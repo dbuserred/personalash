@@ -30,7 +30,8 @@ STANDBY_PATHS = ("/healthz", "/v1/platform/failover", "/v1/platform/regional-sta
 
 
 def default_adapters(settings: Settings, vault: Vault) -> list[Adapter]:
-    return [MercuryAdapter(vault, settings.data_dir, settings.mercury_admin_url, require_tls=settings.require_db_tls),
+    return [MercuryAdapter(vault, settings.data_dir, settings.mercury_admin_url, require_tls=settings.require_db_tls,
+                           public_address=settings.mercury_public_address),
             AnalyticsAdapter(vault, settings.data_dir), auth_adapter(), data_api_adapter(), storage_adapter(),
             WorkspaceAdapter()]
 

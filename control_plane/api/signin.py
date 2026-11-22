@@ -203,7 +203,8 @@ def resend_verification(request: Request, db: DB, ctx: CTX):
     if ctx.kind != "user":
         raise errors.Forbidden("only people verify an email")
     p = db.get(Principal, ctx.principal_id)
-    out = send(db, _p(request).settings, p, base_url=str(request.base_url).rstrip("/"))
+    settings = _p(request).settings
+    out = send(db, settings, p, base_url=settings.public_url or str(request.base_url).rstrip("/"))
     db.commit()
     return out
 

@@ -322,3 +322,99 @@ class FakeVaultTransit:
     def close(self):
         self.server.shutdown()
         self.server.server_close()
+
+
+class FakeVaultDev:
+    """A dev-mode Vault, enough for the demo tour: the admin calls a customer makes (enable Transit,
+    create a key, write an ACL policy, issue a token under it) and Transit encrypt/decrypt checked
+    against that policy. Rewriting the policy to deny is how the customer takes access away."""
+
+    def __init__(self, root_token="demo-root"):
+        import base64
+        import re
+        import secrets
+
+        from cryptography.fernet import Fernet
+
+        self.root = root_token
+        self.mounts: set[str] = set()
+        self.keys: dict[tuple[str, str], Fernet] = {}
+        self.policies: dict[str, str] = {}
+        self.tokens: dict[str, list[str]] = {}
+        outer = self
+        rule = re.compile(r'path\s+"([^"]+)"\s*\{\s*capabilities\s*=\s*\[([^\]]*)\]')
+
+        def allowed(token: str, path: str) -> bool:
+            if token == outer.root:
+                return True
+            caps: set[str] = set()
+            for name in outer.tokens.get(token, []):
+                for pattern, cap in rule.findall(outer.policies.get(name, "")):
+                    if path == pattern or (pattern.endswith("*") and path.startswith(pattern[:-1])):
+                        caps |= {c.strip().strip('"') for c in cap.split(",")}
+            return "update" in caps and "deny" not in caps
+
+        class Handler(BaseHTTPRequestHandler):
+            def _json(self, code, body=None):
+                raw = json.dumps(body).encode() if body is not None else b""
+                self.send_response(code)
+                if raw:
+                    self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_PUT(self):  # noqa: N802
+                self.do_POST()
+
+            def do_POST(self):  # noqa: N802
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                token = self.headers.get("X-Vault-Token", "")
+                path = self.path.strip("/").removeprefix("v1/")
+                if path.startswith("sys/") or path.startswith("auth/") or "/keys/" in path:
+                    if token != outer.root:
+                        return self._json(403, {"errors": ["permission denied"]})
+                    if path.startswith("sys/mounts/"):
+                        mount = path.removeprefix("sys/mounts/")
+                        if mount in outer.mounts:
+                            return self._json(400, {"errors": [f"path is already in use at {mount}/"]})
+                        outer.mounts.add(mount)
+                        return self._json(204)
+                    if path.startswith("sys/policies/acl/"):
+                        outer.policies[path.removeprefix("sys/policies/acl/")] = body["policy"]
+                        return self._json(204)
+                    if path == "auth/token/create":
+                        t = "hvs." + secrets.token_urlsafe(18)
+                        outer.tokens[t] = list(body.get("policies", []))
+                        return self._json(200, {"auth": {"client_token": t, "policies": body.get("policies", [])}})
+                    mount, _, name = path.partition("/keys/")
+                    if mount not in outer.mounts:
+                        return self._json(404, {"errors": ["no handler for route"]})
+                    outer.keys.setdefault((mount, name), Fernet(Fernet.generate_key()))
+                    return self._json(204)
+                parts = path.split("/")  # mount, op, key
+                if len(parts) != 3 or parts[0] not in outer.mounts:
+                    return self._json(404, {"errors": ["no handler for route"]})
+                if not allowed(token, path):
+                    return self._json(403, {"errors": ["1 error occurred:\n\t* permission denied\n\n"]})
+                f = outer.keys.get((parts[0], parts[2]))
+                if f is None:
+                    return self._json(400, {"errors": ["encryption key not found"]})
+                if parts[1] == "encrypt":
+                    ct = f.encrypt(base64.b64decode(body["plaintext"])).decode()
+                    return self._json(200, {"data": {"ciphertext": "vault:v1:" + ct}})
+                if parts[1] == "decrypt":
+                    pt = f.decrypt(body["ciphertext"].removeprefix("vault:v1:").encode())
+                    return self._json(200, {"data": {"plaintext": base64.b64encode(pt).decode()}})
+                self._json(404, {"errors": ["unsupported path"]})
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()

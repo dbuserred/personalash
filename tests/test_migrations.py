@@ -62,3 +62,29 @@ def test_upgrade_downgrade_roundtrip(engine):
             assert conn.execute(text("SELECT typname FROM pg_type WHERE typtype = 'e'")).all() == []
     migrate.upgrade(engine)
     assert _diff(engine) == []
+
+
+@pytest.mark.skipif(not os.environ.get("CP_TEST_POSTGRES_URL"), reason="needs Postgres")
+def test_processes_starting_together_migrate_one_at_a_time():
+    """API workers and the controller start at once against a fresh store; each runs migrations.
+    They take turns, and every one of them ends at head."""
+    import subprocess
+    import sys
+
+    url = os.environ["CP_TEST_POSTGRES_URL"]
+    eng = make_engine(url)
+    with eng.begin() as conn:
+        conn.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public"))
+    eng.dispose()
+    code = ("import sys; from control_plane import migrate; from control_plane.db import make_engine; "
+            "migrate.upgrade(make_engine(sys.argv[1]))")
+    procs = [subprocess.Popen([sys.executable, "-c", code, url], stderr=subprocess.PIPE) for _ in range(4)]
+    errs = [p.communicate(timeout=120)[1].decode() for p in procs]
+    assert [p.returncode for p in procs] == [0, 0, 0, 0], errs
+    eng = make_engine(url)
+    try:
+        head = ScriptDirectory.from_config(migrate.alembic_config()).get_current_head()
+        with eng.connect() as conn:
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == head
+    finally:
+        eng.dispose()

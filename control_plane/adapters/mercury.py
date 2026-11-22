@@ -97,10 +97,12 @@ class MercuryAdapter(Adapter):
 
     supports_pitr = True
 
-    def __init__(self, vault: Vault, data_dir: str, admin_url: str = "", require_tls: bool = False):
+    def __init__(self, vault: Vault, data_dir: str, admin_url: str = "", require_tls: bool = False,
+                 public_address: str = ""):
         self.vault = vault
         self.backup_dir = Path(data_dir) / "backups" / "mercury"
-        self.backend = RealPostgres(admin_url, require_tls=require_tls) if admin_url else SimulatedPostgres()
+        self.backend = (RealPostgres(admin_url, require_tls=require_tls, public_address=public_address)
+                        if admin_url else SimulatedPostgres())
         self.applied: dict[tuple, dict] = {}  # (op, resource, action, target) -> result
         self.broken_versions: set[str] = set()  # test hook: versions that fail validation
         self._lock = threading.Lock()
@@ -459,7 +461,7 @@ class SimulatedPostgres:
 
 
 class RealPostgres:
-    def __init__(self, admin_url: str, require_tls: bool = False):
+    def __init__(self, admin_url: str, require_tls: bool = False, public_address: str = ""):
         import psycopg  # noqa: F401  (fail fast if the driver is missing)
 
         self.url = admin_url.replace("postgresql+psycopg://", "postgresql://")
@@ -469,6 +471,11 @@ class RealPostgres:
         self.sslmode = "require" if require_tls else None
         parsed = urlparse(self.url)
         self.host, self.port = parsed.hostname or "localhost", parsed.port or 5432
+        # What customers are told to connect to; the control plane itself keeps using the admin host.
+        self.public_host, self.public_port = self.host, self.port
+        if public_address:
+            host, _, port = public_address.rpartition(":") if ":" in public_address else (public_address, "", "")
+            self.public_host, self.public_port = host or public_address, int(port) if port else 5432
         self._bin: Path | None = None
 
     def _tls(self) -> dict:
@@ -598,7 +605,8 @@ class RealPostgres:
         return int(self._run("SELECT pg_database_size(%s)", (name,), fetch=True)[0][0])
 
     def connection_info(self, database: str, role: str) -> dict:
-        info = {"driver": "postgres", "host": self.host, "port": self.port, "database": database, "user": role}
+        info = {"driver": "postgres", "host": self.public_host, "port": self.public_port, "database": database,
+                "user": role}
         if self.sslmode:
             info["sslmode"] = self.sslmode  # CMP-01: customer connections are encrypted too
         return info

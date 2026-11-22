@@ -127,3 +127,39 @@ def test_backup_restore_marker_row(client, dev, run):
     with psycopg.connect(_uri(client, dev, pid, ep)) as c:
         assert c.execute("SELECT count(*) FROM marks").fetchone() == (2,)
 
+
+
+def test_customers_get_the_public_address_while_the_platform_uses_its_own(settings):
+    """A container or load balancer in front of Postgres: customers are told the published address
+    (CP_MERCURY_PUBLIC_ADDRESS); provisioning, backups and the platform's own queries keep using the
+    admin URL's host."""
+    import dataclasses
+    import uuid
+    from urllib.parse import urlsplit
+
+    from fastapi.testclient import TestClient
+
+    from control_plane import create_app
+
+    app = create_app(dataclasses.replace(settings, mercury_public_address="db.customers.example:6543"))
+    with TestClient(app) as client:
+        s = client.post("/v1/signup", json={"email": f"{uuid.uuid4().hex[:8]}@example.com", "name": "P"}).json()
+        h = {"Authorization": f"Bearer {s['token']}"}
+        app.state.controller.run_once()
+        r = client.post("/v1/projects", json={"workspace_id": s["workspace"]["id"], "name": "pub"},
+                        headers={**h, "Idempotency-Key": uuid.uuid4().hex})
+        assert r.status_code == 202, r.text
+        pid = r.json()["project"]["id"]
+        for _ in range(5):
+            app.state.controller.run_once()
+        ep = next(x for x in client.get(f"/v1/projects/{pid}/resources", headers=h).json()["items"]
+                  if x["kind"] == "endpoint")
+        assert ep["state"] == "ready" and ep["outputs"]["connect"]["host"] == "db.customers.example"
+        uri = client.post(f"/v1/projects/{pid}/resources/{ep['id']}/credentials:reveal", headers=h).json()["connection_uri"]
+        u = urlsplit(uri)
+        assert (u.hostname, u.port) == ("db.customers.example", 6543)
+        # The same credentials work at the server's real address (what the published port forwards to).
+        backend = app.state.platform.registry.get("mercury").backend
+        with psycopg.connect(host=backend.host, port=backend.port, dbname=u.path.lstrip("/"), user=u.username,
+                             password=u.password) as c:
+            assert c.execute("SELECT 1").fetchone() == (1,)

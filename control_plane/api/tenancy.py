@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import timedelta
 from typing import Literal
 
@@ -156,8 +157,9 @@ def signup(body: SignUp, request: Request, db: DB, key: IdemKey = None):
 
     p = _platform(request)
     region = body.region or p.settings.region
-    slug = body.tenant_slug or (body.email.split("@")[0].lower().replace(".", "-").replace("_", "-")[:40]
-                                + "-" + sha256(body.email)[:6])
+    # The address's local part, reduced to what a name allows (plus-addressing, dots, anything else).
+    local = re.sub(r"[^a-z0-9]+", "-", body.email.split("@")[0].lower()).strip("-")[:40].strip("-")
+    slug = body.tenant_slug or f"{local or 'dev'}-{sha256(body.email)[:6]}"
     check_name(slug, "tenant name")
     request_ = {"slug": slug, "email": body.email, "plan": "free", "region": region}
     r = _signup_replay(db, request, key, request_)
@@ -174,7 +176,7 @@ def signup(body: SignUp, request: Request, db: DB, key: IdemKey = None):
     out = json.loads(resp.body)
     try:
         out["verification"] = send(db, p.settings, db.get(Principal, out["user"]["id"]),
-                                   base_url=str(request.base_url).rstrip("/"))
+                                   base_url=p.settings.public_url or str(request.base_url).rstrip("/"))
         db.commit()
     except Exception as exc:  # noqa: BLE001 - sign-up never fails for want of an email
         db.rollback()

@@ -26,6 +26,12 @@ class Settings:
     # Real Postgres for the Mercury engine, e.g. postgresql://postgres@localhost:5432/postgres.
     # Unset: Mercury runs against an in-memory simulation.
     mercury_admin_url: str = ""
+    # The host:port customers connect to, when it differs from the admin URL's (a load balancer or
+    # proxy in front of Postgres, or a port published from a container). Unset: the admin URL's.
+    mercury_public_address: str = ""
+    # The control plane's external base URL, for links it sends (email verification). Unset: the
+    # URL the request arrived on.
+    public_url: str = ""
     # Key for encryption at rest (secrets, signing keys, backups). Fernet key, urlsafe base64.
     master_key: str = ""
     idempotency_ttl_hours: float = 24.0
@@ -92,6 +98,9 @@ class Settings:
     meter_every_s: float = 60.0
     # API-01: requests from these networks arrive through the private endpoint.
     private_networks: tuple[str, ...] = ()
+    # CMP-02: how often each tenant's customer-managed key is checked with its key service. Detection
+    # is part of the published cutoff bound (10 minutes), so this must stay well under it.
+    key_check_interval_s: float = 60.0
     extra: dict = field(default_factory=dict)
 
     @classmethod
@@ -109,6 +118,8 @@ class Settings:
             auto_migrate=_bool(e("CP_AUTO_MIGRATE", "1")),
             data_dir=e("CP_DATA_DIR", cls.data_dir),
             mercury_admin_url=e("CP_MERCURY_ADMIN_URL", ""),
+            mercury_public_address=e("CP_MERCURY_PUBLIC_ADDRESS", ""),
+            public_url=e("CP_PUBLIC_URL", "").rstrip("/"),
             master_key=e("CP_MASTER_KEY", ""),
             capacity_units=int(e("CP_CAPACITY_UNITS", cls.capacity_units)),
             replica_url=e("CP_REPLICA_URL", ""),
@@ -136,5 +147,6 @@ class Settings:
             db_pool_size=int(e("CP_DB_POOL_SIZE", "20")),
             db_max_overflow=int(e("CP_DB_MAX_OVERFLOW", "30")),
             meter_every_s=float(e("CP_METER_EVERY_S", "60")),
+            key_check_interval_s=float(e("CP_KEY_CHECK_INTERVAL_S", "60")),
             private_networks=tuple(n.strip() for n in e("CP_PRIVATE_NETWORKS", "").split(",") if n.strip()),
         )

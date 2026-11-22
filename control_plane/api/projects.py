@@ -1445,7 +1445,7 @@ def meta(request: Request):
     return {"api_version": "v1", "deprecation_policy": "Breaking changes ship only in a new version; the previous "
             "version stays supported for 12 months after its successor ships.", "versions": versions(),
             "endpoints": {"public": True, "private": bool(p.settings.private_networks)},
-            "customer_managed_keys": cmk_published(),
+            "customer_managed_keys": cmk_published(p.settings.key_check_interval_s),
             "resource_states": published(),
             "adapters": [a.manifest.public() for a in p.registry.all()],
             "plans": {n: {"paid": pl.paid, "availability": pl.availability, "compute_cap_cu_s": pl.compute_cap_cu_s,

@@ -21,6 +21,16 @@ const { chromium } = require("playwright");
     if (!(await row.innerText()).includes("ready")) throw new Error("project not shown as ready");
     await (await row.$("button")).click();
     await page.waitForSelector("#resources tr:has-text('uploads')");
+    // Connection details come from the audited reveal call.
+    await page.click("#resources tr:has-text('main-rw') button:has-text('Connect')");
+    await page.waitForSelector("#conn:not([hidden])");
+    const conn = await page.textContent("#connstr");
+    if (!/postgresql:\/\/|password/.test(conn)) throw new Error("no connection details shown: " + conn);
+    await page.waitForSelector("#ops tr:has-text('project.create')");
+    // The tenant view: plan, usage and the audit log, including this console's own actions.
+    await page.click('[data-tab="tenant"]');
+    await page.waitForSelector("#tinfo dt");
+    await page.waitForSelector("#audit tr:has-text('credentials.reveal')");
     if (errors.length) throw new Error("page errors: " + errors.join("; "));
     console.log("CONSOLE-OK");
   } catch (e) {

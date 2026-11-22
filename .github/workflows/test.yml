@@ -171,3 +171,44 @@ jobs:
         with:
           name: loadtest-report
           path: loadtest-report.*
+
+  demo:
+    # The laptop demo exactly as a presenter runs it: `demo/demo.sh` brings up the Docker Compose
+    # stack, runs the guided tour, stops and restarts the control plane mid-tour, and fails if any
+    # check in the tour fails.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the demo
+        shell: bash  # -o pipefail: a failing tour fails the step despite the tee
+        run: bash demo/demo.sh ci 2>&1 | tee demo-output.txt
+      - name: Summary
+        if: always()
+        run: |
+          { echo '## Demo tour'; echo '```'; sed 's/\x1b\[[0-9;]*m//g' demo-output.txt | tail -120; echo '```'; } \
+            >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Diagnostics
+        if: failure()
+        run: docker compose -f demo/compose.yaml logs --no-color --tail 150 || true
+      - name: Tear down
+        if: always()
+        run: docker compose -f demo/compose.yaml --profile tour down -v || true
+
+  image-arm64:
+    # Apple-silicon Macs run the image as linux/arm64: build it for that platform and import
+    # every dependency with native code (cryptography, psycopg, DuckDB) under emulation.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build for linux/arm64
+        run: docker buildx build --platform linux/arm64 --load -t control-plane:arm64 .
+      - name: Start on arm64
+        run: |
+          docker run --rm --platform linux/arm64 --entrypoint python control-plane:arm64 -c \
+            "import platform, cryptography, psycopg, duckdb, control_plane.app; print(platform.machine(), 'imports ok')"
+          docker run --rm --platform linux/arm64 control-plane:arm64 digest
+          docker run --rm --platform linux/arm64 --entrypoint pg_dump control-plane:arm64 --version

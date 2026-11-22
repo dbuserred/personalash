@@ -182,13 +182,13 @@ def require_key(db, tenant_id: str | None) -> None:
         raise unavailable(tenant_id, k.state_reason)
 
 
-def key_view(k) -> dict:
+def key_view(k, check_interval_s: float = CHECK_INTERVAL_S) -> dict:
     ts = lambda d: d.isoformat() if d else None  # noqa: E731
     return {"tenant_id": k.tenant_id, "provider": k.provider, "address": k.address, "key_name": k.key_name,
             "state": k.state, "state_reason": k.state_reason, "last_ok_at": ts(k.last_ok_at),
             "last_check_at": ts(k.last_check_at), "refused_at": ts(k.refused_at), "sealed_at": ts(k.sealed_at),
             "restored_at": ts(k.restored_at), "history": k.history,
-            "published": {"cutoff_bound_s": CUTOFF_BOUND_S, "check_interval_s": CHECK_INTERVAL_S,
+            "published": {"cutoff_bound_s": CUTOFF_BOUND_S, "check_interval_s": check_interval_s,
                           "data_key_cache_s": CACHE_TTL_S, "unreachable_grace_s": UNREACHABLE_GRACE_S}}
 
 
@@ -200,7 +200,8 @@ def check(db, platform, k) -> str | None:
     """Ask the key service. Returns the workflow to start, if any."""
     kr = platform.keyring
     now = clock.now()
-    if k.last_check_at and (now - k.last_check_at).total_seconds() < CHECK_INTERVAL_S:
+    interval = getattr(platform.settings, "key_check_interval_s", CHECK_INTERVAL_S)
+    if k.last_check_at and (now - k.last_check_at).total_seconds() < interval:
         return None
     k.last_check_at = now
     svc, cfg, token = kr.config(k)
@@ -352,8 +353,8 @@ def register() -> None:
     workflow("tenant.key_enable", Step("reencrypt", _enable))
 
 
-def published() -> dict:
+def published(check_interval_s: float = CHECK_INTERVAL_S) -> dict:
     return {"eligible_plans": list(ELIGIBLE_PLANS), "providers": sorted(SERVICES), "cutoff_bound_s": CUTOFF_BOUND_S,
-            "check_interval_s": CHECK_INTERVAL_S, "data_key_cache_s": CACHE_TTL_S,
+            "check_interval_s": check_interval_s, "data_key_cache_s": CACHE_TTL_S,
             "unreachable_grace_s": UNREACHABLE_GRACE_S,
             "covers": ["backups", "parked analytics sessions", "live databases and sessions, sealed at cutoff"]}

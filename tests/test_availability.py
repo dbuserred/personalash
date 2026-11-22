@@ -13,11 +13,21 @@ def test_availability_counts_server_errors_and_slow_requests_not_customer_errors
     for _ in range(5):
         assert client.get("/v1/projects/prj_" + "0" * 20, headers=dev.h).status_code == 404  # customer error
     client.get(f"/v1/projects/{pid}/usage", headers=dev.h)  # standard class
+    # The real requests above are measured against real latency targets, so on a slow machine one
+    # of them can legitimately miss its target. Count what the controlled observations below add.
+    before = client.get("/v1/platform/availability", headers=admin).json()["classes"]["critical"]
+    for _ in range(3):
+        app.state.sli.observe(f"/v1/projects/{pid}", "GET", 200, elapsed_ms=1)  # good
+    app.state.sli.observe(f"/v1/projects/{pid}", "GET", 404, elapsed_ms=1)  # customer error: still good
     app.state.sli.observe(f"/v1/projects/{pid}", "GET", 200, elapsed_ms=5000)  # too slow: not good
     app.state.sli.observe(f"/v1/projects/{pid}", "POST", 503, elapsed_ms=10)  # server error
     rep = client.get("/v1/platform/availability", headers=admin).json()
     crit = rep["classes"]["critical"]
-    assert crit["requests"] - crit["good"] == 2 and 0 < crit["availability"] < 1
+    # Between the two reports only these observations land (the report itself is not a measured
+    # function): the customer error is excluded, the slow read and the server error are not good.
+    assert crit["requests"] - before["requests"] == 5
+    assert crit["good"] - before["good"] == 3
+    assert 0 < crit["availability"] < 1
     assert rep["classes"]["standard"]["requests"] >= 1
     # This test region has no recovery pair, so it states its lower target.
     assert crit["target"] == 0.995 and "no qualified recovery pair" in rep["note"]
