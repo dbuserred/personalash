@@ -30,6 +30,16 @@ class DirectoryEntry(_Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class Deletion(_Base):
+    """A deletion tombstone. It lives in the global layer, outside every regional store, so a
+    regional restore from an older snapshot can't bring a deleted tenant back (TEN-05)."""
+    __tablename__ = "directory_deletions"
+    kind: Mapped[str] = mapped_column(String(16), primary_key=True)  # tenant | project
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32))
+    deleted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class Directory:
     def __init__(self, url: str):
         self.engine = make_engine(url)
@@ -67,6 +77,17 @@ class Directory:
                 raise errors.NotFound("not found")
             return {"tenant_id": row.tenant_id, "slug": row.slug, "home_region": row.home_region,
                     "active_region": row.active_region}
+
+    def tombstone(self, kind: str, id: str, tenant_id: str) -> None:
+        self._check()
+        with self.sessions() as db:
+            if db.get(Deletion, (kind, id)) is None:
+                db.add(Deletion(kind=kind, id=id, tenant_id=tenant_id, deleted_at=clock.now()))
+                db.commit()
+
+    def deletions(self) -> list[tuple[str, str, str]]:
+        with self.sessions() as db:
+            return [(d.kind, d.id, d.tenant_id) for d in db.scalars(select(Deletion))]
 
     def fail_over(self, home_region: str, to_region: str) -> int:
         self._check()

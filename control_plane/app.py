@@ -69,6 +69,10 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     from .gateway import Gateway
 
     platform.gateway = gateway if gateway is not None else Gateway(settings.region, registry)
+    if directory is not None and not settings.standby:
+        from .offboarding import enforce_tombstones
+
+        enforce_tombstones(platform)  # a restored store can't revive a deleted tenant
     controller = Controller(platform)
     controller.on_pass = lambda: _flush_sli(app, platform)
 

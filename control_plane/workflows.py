@@ -468,6 +468,8 @@ def _project_finalize(w: W):
     from .crypto import new_publishable_key
 
     proj = w.project()
+    if w.p.directory is not None:
+        w.p.directory.tombstone("project", proj.id, proj.tenant_id)
     plan = project_plan(w.db, proj)
     proj.publishable_key = new_publishable_key()  # the old publishable key stops working
     for sid in w.db.scalars(select(Principal.id).where(Principal.project_id == proj.id)):
@@ -560,8 +562,14 @@ def _offboard_projects(w: W):
 
 def _offboard_report(w: W):
     from .metering import summary
+    from .offboarding import export_link
 
     t = w.tenant()
+    if w.p.directory is not None:
+        w.p.directory.tombstone("tenant", t.id, t.id)  # global: survives a regional restore
+        for pid in w.op.result.get("deleted_projects", []):
+            w.p.directory.tombstone("project", pid, t.id)
+    link = export_link(w.p, w.db, t.id)
     backups = w.db.scalars(select(Backup).where(Backup.tenant_id == t.id, Backup.deleted_at.is_(None))).all()
     retained = [{"backup_id": b.id, "until": (b.expires_at.isoformat() if b.expires_at else None),
                  "legal_hold": b.legal_hold} for b in backups]
@@ -572,6 +580,9 @@ def _offboard_report(w: W):
         "retained": {"backups": retained, "audit": "kept for the compliance retention period",
                      "usage": "kept for invoicing"},
         "settled": {"usage_summary": summary(w.db, t.id)},
+        "exports": {"audit_and_usage": link, "valid_for_days": 30},
+        "deletion_tracking": {"tombstones_recorded": w.p.directory is not None,
+                              "backups_pending_deletion": [b["backup_id"] for b in retained if not b["legal_hold"]]},
         "notice": ("Still works: audit and usage export for 30 days. Final: projects, credentials and "
                    "endpoints are deleted. Retained: backups until their retention ends (or legal hold), "
                    "audit and usage records."),

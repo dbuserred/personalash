@@ -56,5 +56,7 @@ jobs:
           if [ "${{ matrix.metadata-store }}" = "postgres" ]; then
             psql postgresql://postgres:postgres@localhost:5432/postgres -c "CREATE DATABASE cp_meta"
             export CP_TEST_DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5432/cp_meta
+            # Region pairs (primary, recovery store, directory) on Postgres too.
+            export CP_TEST_REGION_PG=postgresql+psycopg://postgres:postgres@localhost:5432
           fi
           pytest -q

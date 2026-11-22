@@ -43,6 +43,9 @@ def promote(body: PromoteIn, request: Request):
     if not p.standby:
         raise errors.Conflict("this control plane is already the writer", next_step="Nothing to do.")
     report = do_promote(p, body.served_by)
+    from ..offboarding import enforce_tombstones
+
+    report["tombstones"] = enforce_tombstones(p)
     request.app.state.controller._ensure_schedules()  # Tier 2 rebuilt from manifests
     if p.directory is not None:
         try:
@@ -305,3 +308,58 @@ def recovery_tests(request: Request, db: DB, ctx: CTX):
     require_platform(ctx)
     rows = db.scalars(select(RecoveryTest).order_by(RecoveryTest.started_at.desc()).limit(100))
     return {"record": record(db, _p(request).settings.region), "items": [_drill_view(r) for r in rows]}
+
+
+# ---- offboarding (TEN-05, CX-10) ----------------------------------------------------------------------------
+
+@router.get("/tenants/{tenant_id}/offboarding-plan", tags=["tenants"])
+def offboarding_plan(tenant_id: str, db: DB, ctx: CTX):
+    from ..authz import require_tenant_admin
+    from ..models import Tenant
+    from ..offboarding import plan
+
+    t = db.get(Tenant, tenant_id)
+    if t is None:
+        raise errors.NotFound("not found")
+    if not ctx.is_platform:
+        require_tenant_admin(db, ctx, tenant_id, "tenant.offboarding_plan")
+    return plan(db, t)
+
+
+@router.get("/exports/{token}", tags=["tenants"])
+def download_export(token: str, request: Request, db: DB):
+    """Audit and usage export, reachable after offboarding revokes every credential (CX-10)."""
+    from ..offboarding import read_export
+
+    return read_export(_p(request), db, token)
+
+
+# ---- residency and compliance (CMP-03, CMP-04) --------------------------------------------------------------
+
+@router.get("/projects/{project_id}/residency", tags=["security"])
+def project_residency(project_id: str, request: Request, db: DB, ctx: CTX):
+    """Where this project's data, backups, logs and usage are kept, against its approved locations."""
+    from ..authz import VIEWER, authorize
+    from ..compliance import residency
+    from .common import get_project
+
+    p = get_project(db, project_id)
+    authorize(db, ctx, "residency.read", VIEWER, tenant_id=p.tenant_id, workspace_id=p.workspace_id, project_id=p.id)
+    return residency(db, _p(request).settings, p)
+
+
+@router.get("/platform/compliance/controls", tags=["platform"])
+def compliance_controls(ctx: CTX):
+    from ..compliance import mapping
+
+    require_platform(ctx)
+    return {"frameworks": ["SOC 2 (2017 TSC)", "ISO/IEC 27001:2022 Annex A"], "controls": mapping()}
+
+
+@router.get("/platform/compliance/evidence", tags=["platform"])
+def compliance_evidence(db: DB, ctx: CTX, control: str | None = None):
+    """Evidence for each control, collected from audit and operations records on request."""
+    from ..compliance import evidence
+
+    require_platform(ctx)
+    return {"generated_at": clock.now().isoformat(), "items": evidence(db, control)}

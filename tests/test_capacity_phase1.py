@@ -4,7 +4,6 @@ from sqlalchemy import select
 
 from control_plane import errors
 from control_plane.models import Resource
-from tests.conftest import auth
 
 
 def _ep(client, d, pid, name, branch_id, **spec):
