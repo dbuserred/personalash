@@ -102,7 +102,8 @@ outage() {
 
 psql_session() {
   # The URI as the compose network reaches Postgres; psql runs inside the Postgres container.
-  uri="$(compose run --rm -T tour uri "${1:-dev}")"
+  # </dev/null: `compose run` forwards stdin, and must not swallow SQL piped in for psql.
+  uri="$(compose run --rm -T tour uri "${1:-dev}" </dev/null)"
   if [ -t 0 ]; then
     compose exec mercury psql "$uri"
   else
