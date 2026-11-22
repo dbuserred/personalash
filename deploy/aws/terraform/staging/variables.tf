@@ -1,0 +1,83 @@
+variable "environment" {
+  type    = string
+  default = "staging"
+}
+
+variable "primary_region" {
+  type    = string
+  default = "us-east-1"
+}
+
+variable "primary_short" {
+  description = "Short region name used in resource names."
+  type        = string
+  default     = "use1"
+}
+
+variable "primary_azs" {
+  type    = list(string)
+  default = ["us-east-1a", "us-east-1b", "us-east-1c"]
+}
+
+variable "primary_cidr" {
+  type    = string
+  default = "10.10.0.0/16"
+}
+
+variable "recovery_region" {
+  type    = string
+  default = "us-west-2"
+}
+
+variable "recovery_short" {
+  type    = string
+  default = "usw2"
+}
+
+variable "recovery_azs" {
+  type    = list(string)
+  default = ["us-west-2a", "us-west-2b", "us-west-2c"]
+}
+
+variable "recovery_cidr" {
+  type    = string
+  default = "10.20.0.0/16"
+}
+
+variable "kubernetes_version" {
+  type    = string
+  default = "1.34"
+}
+
+variable "api_allowed_cidrs" {
+  description = "Who may reach the EKS API endpoints. Narrow this to your office and CI egress if you can."
+  type        = list(string)
+  default     = ["0.0.0.0/0"]
+}
+
+variable "deployer_role_arn" {
+  description = "The GitHub Actions deploy role from ../bootstrap (output deployer_role_arn)."
+  type        = string
+}
+
+variable "node_instance_types" {
+  type    = list(string)
+  default = ["m7i.large"]
+}
+
+variable "db_instance_class" {
+  type    = string
+  default = "db.t4g.medium"
+}
+
+variable "single_nat_gateway" {
+  description = "Must match the region module's setting (it decides how many private route tables exist)."
+  type        = bool
+  default     = true
+}
+
+variable "deletion_protection" {
+  description = "Protect stores and images from deletion. Off for a disposable staging."
+  type        = bool
+  default     = false
+}

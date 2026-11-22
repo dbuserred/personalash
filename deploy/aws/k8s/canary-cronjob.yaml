@@ -1,0 +1,33 @@
+# Runs deploy/aws/k8s/canary.py every five minutes (HA-01 burn-in). deploy.sh fills in the image.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: canary
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 10
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 240
+      template:
+        spec:
+          restartPolicy: Never
+          securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
+          containers:
+            - name: canary
+              image: __IMAGE__
+              imagePullPolicy: __PULL__
+              command: ["python", "/canary/canary.py"]
+              env:
+                - {name: CP_URL, value: "http://cp-control-plane:8080"}
+              securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+              resources:
+                requests: {cpu: 20m, memory: 64Mi}
+              volumeMounts:
+                - {name: canary, mountPath: /canary}
+          volumes:
+            - name: canary
+              configMap: {name: canary}

@@ -1,0 +1,239 @@
+# The staging region pair (HA-05, REC-01):
+#   primary   the writer control plane, its engine, its store (RDS Multi-AZ)
+#   recovery  the standby control plane, the recovery store the primary writes Tier 0 to
+#             synchronously, the global directory, and an engine that replicates the primary's
+# The two VPCs are peered so the primary reaches the recovery store privately.
+
+provider "aws" {
+  alias  = "primary"
+  region = var.primary_region
+  default_tags { tags = local.tags }
+}
+
+provider "aws" {
+  alias  = "recovery"
+  region = var.recovery_region
+  default_tags { tags = local.tags }
+}
+
+locals {
+  tags = { "cp:environment" = var.environment, "cp:managed-by" = "terraform" }
+  name = "cp-${var.environment}"
+}
+
+data "aws_caller_identity" "current" {
+  provider = aws.primary
+}
+
+module "primary" {
+  source    = "../modules/region"
+  providers = { aws = aws.primary }
+
+  name                = "${local.name}-${var.primary_short}"
+  role                = "primary"
+  cidr                = var.primary_cidr
+  azs                 = var.primary_azs
+  peer_cidrs          = [var.recovery_cidr]
+  kubernetes_version  = var.kubernetes_version
+  api_allowed_cidrs   = var.api_allowed_cidrs
+  deployer_role_arn   = var.deployer_role_arn
+  node_instance_types = var.node_instance_types
+  single_nat_gateway  = var.single_nat_gateway
+  db_name             = "cp"
+  db_instance_class   = var.db_instance_class
+  deletion_protection = var.deletion_protection
+}
+
+module "recovery" {
+  source    = "../modules/region"
+  providers = { aws = aws.recovery }
+
+  name                = "${local.name}-${var.recovery_short}"
+  role                = "recovery"
+  cidr                = var.recovery_cidr
+  azs                 = var.recovery_azs
+  peer_cidrs          = [var.primary_cidr]
+  kubernetes_version  = var.kubernetes_version
+  api_allowed_cidrs   = var.api_allowed_cidrs
+  deployer_role_arn   = var.deployer_role_arn
+  node_instance_types = var.node_instance_types
+  node_min_size       = 3
+  node_desired_size   = 3
+  single_nat_gateway  = var.single_nat_gateway
+  db_name             = "cp_replica"
+  db_instance_class   = var.db_instance_class
+  deletion_protection = var.deletion_protection
+
+  # Its engine runs as a replica of the primary's, restored from the primary's archive.
+  engine_read_bucket_arns  = [module.primary.engine_backup_bucket_arn]
+  engine_read_kms_key_arns = [module.primary.kms_key_arn]
+}
+
+# ---- peering: the primary writes Tier 0 to the recovery store (synchronously) -------------------
+
+resource "aws_vpc_peering_connection" "pair" {
+  provider    = aws.primary
+  vpc_id      = module.primary.vpc_id
+  peer_vpc_id = module.recovery.vpc_id
+  peer_region = var.recovery_region
+  auto_accept = false
+  tags        = { Name = "${local.name}-pair" }
+}
+
+resource "aws_vpc_peering_connection_accepter" "pair" {
+  provider                  = aws.recovery
+  vpc_peering_connection_id = aws_vpc_peering_connection.pair.id
+  auto_accept               = true
+  tags                      = { Name = "${local.name}-pair" }
+}
+
+# The VPC module makes one private route table per NAT gateway: one, or one per AZ.
+resource "aws_route" "primary_to_recovery" {
+  provider                  = aws.primary
+  count                     = var.single_nat_gateway ? 1 : length(var.primary_azs)
+  route_table_id            = module.primary.private_route_table_ids[count.index]
+  destination_cidr_block    = var.recovery_cidr
+  vpc_peering_connection_id = aws_vpc_peering_connection.pair.id
+}
+
+resource "aws_route" "recovery_to_primary" {
+  provider                  = aws.recovery
+  count                     = var.single_nat_gateway ? 1 : length(var.recovery_azs)
+  route_table_id            = module.recovery.private_route_table_ids[count.index]
+  destination_cidr_block    = var.primary_cidr
+  vpc_peering_connection_id = aws_vpc_peering_connection_accepter.pair.id
+}
+
+# ---- credentials: one secret, replicated to the recovery region ----------------------------------
+
+resource "random_password" "admin_token" {
+  length  = 48
+  special = false
+}
+
+# The platform key (Fernet: 32 random bytes, URL-safe base64). The standby decrypts what the
+# primary encrypted, so both regions use the same one.
+resource "random_bytes" "master_key" {
+  length = 32
+}
+
+locals {
+  store = {
+    primary  = "${module.primary.store_username}:${module.primary.store_password}@${module.primary.store_address}:${module.primary.store_port}"
+    recovery = "${module.recovery.store_username}:${module.recovery.store_password}@${module.recovery.store_address}:${module.recovery.store_port}"
+  }
+  credentials = {
+    CP_ADMIN_TOKEN = random_password.admin_token.result
+    CP_MASTER_KEY  = replace(replace(random_bytes.master_key.base64, "+", "-"), "/", "_")
+    # Which of these each control plane gets is decided by deploy.sh (primary or standby).
+    PRIMARY_STORE_URL   = "postgresql+psycopg://${local.store.primary}/cp"
+    RECOVERY_STORE_URL  = "postgresql+psycopg://${local.store.recovery}/cp_replica"
+    DIRECTORY_URL       = "postgresql+psycopg://${local.store.recovery}/cp_directory"
+    RECOVERY_ADMIN_URL  = "postgresql://${local.store.recovery}/postgres"
+  }
+}
+
+resource "aws_secretsmanager_secret" "control_plane" {
+  provider                = aws.primary
+  name                    = "${local.name}/control-plane"
+  description             = "Control plane credentials for ${var.environment} (deploy.sh reads them)"
+  recovery_window_in_days = 7
+  replica {
+    region = var.recovery_region
+  }
+}
+
+resource "aws_secretsmanager_secret_version" "control_plane" {
+  provider      = aws.primary
+  secret_id     = aws_secretsmanager_secret.control_plane.id
+  secret_string = jsonencode(local.credentials)
+}
+
+# ---- the image ------------------------------------------------------------------------------------
+
+resource "aws_ecr_repository" "control_plane" {
+  provider             = aws.primary
+  name                 = "${local.name}/control-plane"
+  image_tag_mutability = "IMMUTABLE" # a deployed tag always means the same image
+  force_delete         = !var.deletion_protection
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+  encryption_configuration {
+    encryption_type = "KMS"
+  }
+}
+
+resource "aws_ecr_lifecycle_policy" "control_plane" {
+  provider   = aws.primary
+  repository = aws_ecr_repository.control_plane.name
+  policy = jsonencode({
+    rules = [{
+      rulePriority = 1
+      description  = "keep the last 50 images"
+      selection    = { tagStatus = "any", countType = "imageCountMoreThan", countNumber = 50 }
+      action       = { type = "expire" }
+    }]
+  })
+}
+
+# Images pushed to the primary are copied to the recovery region, so the standby never depends
+# on the primary region to start.
+resource "aws_ecr_replication_configuration" "control_plane" {
+  provider = aws.primary
+  replication_configuration {
+    rule {
+      destination {
+        region      = var.recovery_region
+        registry_id = data.aws_caller_identity.current.account_id
+      }
+      repository_filter {
+        filter      = "${local.name}/"
+        filter_type = "PREFIX_MATCH"
+      }
+    }
+  }
+}
+
+# ---- what deploy.sh needs (nothing secret) ---------------------------------------------------------
+
+locals {
+  deploy_config = {
+    environment = var.environment
+    namespace   = "cp"
+    secret_name = aws_secretsmanager_secret.control_plane.name
+    image_repo  = aws_ecr_repository.control_plane.name
+    regions = {
+      primary = {
+        region         = var.primary_region
+        cluster        = module.primary.cluster_name
+        efs_id         = module.primary.efs_id
+        kms_key_arn    = module.primary.kms_key_arn
+        engine_bucket  = module.primary.engine_backup_bucket
+        engine_role    = module.primary.engine_role_arn
+      }
+      recovery = {
+        region         = var.recovery_region
+        cluster        = module.recovery.cluster_name
+        efs_id         = module.recovery.efs_id
+        kms_key_arn    = module.recovery.kms_key_arn
+        engine_bucket  = module.recovery.engine_backup_bucket
+        engine_role    = module.recovery.engine_role_arn
+      }
+    }
+  }
+}
+
+resource "aws_ssm_parameter" "deploy_config_primary" {
+  provider = aws.primary
+  name     = "/${local.name}/deploy-config"
+  type     = "String"
+  value    = jsonencode(local.deploy_config)
+}
+
+resource "aws_ssm_parameter" "deploy_config_recovery" {
+  provider = aws.recovery
+  name     = "/${local.name}/deploy-config"
+  type     = "String"
+  value    = jsonencode(local.deploy_config)
+}

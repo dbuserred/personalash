@@ -267,6 +267,14 @@ curl -X POST localhost:8080/v1/oauth/token -H 'content-type: application/json' \
   - Primary and standby region profiles are included.
   - CI proves HA-02 on a three-zone kind cluster: a rolling upgrade and a zone loss under load,
     with no failed requests and no lost operations.
+- [`deploy/aws/`](deploy/aws/README.md): a staging region pair on AWS, defined in Terraform.
+  - Each region has EKS across three AZs, a CloudNativePG engine with a synchronous standby, RDS
+    Multi-AZ stores, EFS, and a per-region KMS key.
+  - The standby region follows the primary through the recovery store and the engine's WAL archive.
+  - A GitHub Actions workflow deploys and verifies with the guided tour; a canary and a daily
+    report run the availability burn-in.
+  - CI validates the Terraform and rehearses the whole Kubernetes layer on kind. It has not been
+    applied to an AWS account yet.
 - [`loadtest/`](loadtest/README.md): `python -m loadtest` seeds 100,000 projects, times the
   controller, drives API traffic and checks budgets.
   - At that scale a steady controller pass is 2.5 s.

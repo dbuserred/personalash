@@ -1,0 +1,8 @@
+# The standby control plane in the recovery region: serves nothing until promoted
+# (POST /v1/platform/failover:promote). Its store is the recovery store the primary writes Tier 0 to.
+api:
+  replicas: 2
+controller:
+  replicas: 1
+config:
+  CP_STANDBY: "1"

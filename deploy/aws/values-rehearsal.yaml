@@ -1,0 +1,25 @@
+# The staging deployment rehearsed on a three-zone kind cluster in CI: the same chart, values,
+# engine (CloudNativePG, three instances across zones) and verification as staging, with a
+# CloudNativePG cluster standing in for RDS and no shared file storage.
+image:
+  repository: control-plane
+  tag: ci
+  pullPolicy: Never
+api:
+  replicas: 3
+  workers: 1
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+controller:
+  # One controller: without shared storage (EFS in staging), backup files must stay with one pod.
+  replicas: 1
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+  pdb:
+    minAvailable: 0
+config:
+  CP_DB_POOL_SIZE: "10"
+  CP_DB_MAX_OVERFLOW: "10"
+  CP_KEY_CHECK_INTERVAL_S: "10"
+persistence:
+  enabled: false

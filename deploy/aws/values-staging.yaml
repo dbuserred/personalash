@@ -1,0 +1,32 @@
+# Staging, both regions (deploy.sh adds the region, image, and the standby overlay where needed).
+# Secrets come from the `cp-secrets` Secret deploy.sh builds from Secrets Manager and the engine's
+# credentials; nothing secret is in this file.
+regions: [us-east-1, us-west-2]
+
+api:
+  replicas: 3
+  workers: 2
+controller:
+  replicas: 2
+
+config:
+  CP_REQUIRE_DB_TLS: "1"         # RDS forces TLS; the engine (CloudNativePG) serves it too
+  CP_SWEEP_EVERY_S: "30"
+  CP_METER_EVERY_S: "60"
+  # Customers inside the VPC reach the engine through its read-write service.
+  CP_MERCURY_PUBLIC_ADDRESS: engine-rw.cp.svc:5432
+  # Staging only: the test tenant's Vault (deploy/aws/k8s/test-vault.yaml) is an in-cluster
+  # address. Production keeps the default and requires https to public addresses.
+  CP_ALLOW_PRIVATE_WEBHOOKS: "1"
+
+secrets:
+  existingSecret: cp-secrets
+
+persistence:
+  enabled: true
+  storageClass: cp-efs           # EFS, encrypted under the region's KMS key
+  accessMode: ReadWriteMany
+  size: 100Gi                    # EFS is elastic; the size is nominal
+
+networkPolicy:
+  enabled: true

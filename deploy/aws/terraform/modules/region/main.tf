@@ -1,0 +1,336 @@
+# One regional footprint of the control plane: a three-AZ VPC, an EKS cluster whose nodes span
+# the AZs, encrypted shared storage (EFS) for backup artifacts and analytics files, a bucket for the
+# engine's WAL archive and base backups, and a Multi-AZ RDS Postgres for the control plane's own
+# store. Everything at rest is encrypted under this region's KMS key (CMP-01).
+
+data "aws_caller_identity" "current" {}
+data "aws_partition" "current" {}
+
+locals {
+  tags = merge(var.tags, { "cp:region-role" = var.role })
+  # 10.x.0.0/16 → private /20s, public /24s, database /24s, one per AZ.
+  private_subnets  = [for i, _ in var.azs : cidrsubnet(var.cidr, 4, i)]
+  public_subnets   = [for i, _ in var.azs : cidrsubnet(var.cidr, 8, 48 + i)]
+  database_subnets = [for i, _ in var.azs : cidrsubnet(var.cidr, 8, 64 + i)]
+}
+
+# ---- keys ---------------------------------------------------------------------------------------
+
+resource "aws_kms_key" "this" {
+  description             = "${var.name}: control plane data at rest"
+  deletion_window_in_days = 30
+  enable_key_rotation     = true
+  tags                    = local.tags
+}
+
+resource "aws_kms_alias" "this" {
+  name          = "alias/${var.name}"
+  target_key_id = aws_kms_key.this.key_id
+}
+
+# ---- network ------------------------------------------------------------------------------------
+
+module "vpc" {
+  source  = "terraform-aws-modules/vpc/aws"
+  version = "~> 5.21"
+
+  name             = var.name
+  cidr             = var.cidr
+  azs              = var.azs
+  private_subnets  = local.private_subnets
+  public_subnets   = local.public_subnets
+  database_subnets = local.database_subnets
+
+  create_database_subnet_group = true
+  enable_nat_gateway           = true
+  single_nat_gateway           = var.single_nat_gateway # staging: one NAT; production: one per AZ
+  one_nat_gateway_per_az       = !var.single_nat_gateway
+  enable_dns_hostnames         = true
+
+  public_subnet_tags  = { "kubernetes.io/role/elb" = 1 }
+  private_subnet_tags = { "kubernetes.io/role/internal-elb" = 1 }
+  tags                = local.tags
+}
+
+# ---- Kubernetes -----------------------------------------------------------------------------------
+
+module "eks" {
+  source  = "terraform-aws-modules/eks/aws"
+  version = "~> 20.37"
+
+  cluster_name    = var.name
+  cluster_version = var.kubernetes_version
+
+  cluster_endpoint_public_access       = true
+  cluster_endpoint_public_access_cidrs = var.api_allowed_cidrs
+
+  vpc_id                   = module.vpc.vpc_id
+  subnet_ids               = module.vpc.private_subnets
+  control_plane_subnet_ids = module.vpc.private_subnets
+
+  create_kms_key = false
+  cluster_encryption_config = {
+    resources        = ["secrets"]
+    provider_key_arn = aws_kms_key.this.arn
+  }
+
+  enable_cluster_creator_admin_permissions = true
+  access_entries = var.deployer_role_arn == "" ? {} : {
+    deployer = {
+      principal_arn = var.deployer_role_arn
+      policy_associations = {
+        admin = {
+          policy_arn   = "arn:${data.aws_partition.current.partition}:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
+          access_scope = { type = "cluster" }
+        }
+      }
+    }
+  }
+
+  cluster_addons = {
+    coredns                = {}
+    kube-proxy             = {}
+    vpc-cni                = { before_compute = true }
+    eks-pod-identity-agent = {}
+    aws-ebs-csi-driver     = { service_account_role_arn = module.ebs_csi_irsa.iam_role_arn }
+    aws-efs-csi-driver     = { service_account_role_arn = module.efs_csi_irsa.iam_role_arn }
+  }
+
+  # One managed node group across every AZ: losing an AZ leaves nodes in the others (HA-02).
+  eks_managed_node_groups = {
+    default = {
+      ami_type       = var.node_ami_type
+      instance_types = var.node_instance_types
+      min_size       = var.node_min_size
+      max_size       = var.node_max_size
+      desired_size   = var.node_desired_size
+      subnet_ids     = module.vpc.private_subnets
+      labels         = { "cp/pool" = "default" }
+    }
+  }
+
+  tags = local.tags
+}
+
+module "ebs_csi_irsa" {
+  source  = "terraform-aws-modules/iam/aws//modules/iam-role-for-service-accounts-eks"
+  version = "~> 5.55"
+
+  role_name             = "${var.name}-ebs-csi"
+  attach_ebs_csi_policy = true
+  ebs_csi_kms_cmk_ids   = [aws_kms_key.this.arn]
+  oidc_providers = {
+    main = {
+      provider_arn               = module.eks.oidc_provider_arn
+      namespace_service_accounts = ["kube-system:ebs-csi-controller-sa"]
+    }
+  }
+  tags = local.tags
+}
+
+module "efs_csi_irsa" {
+  source  = "terraform-aws-modules/iam/aws//modules/iam-role-for-service-accounts-eks"
+  version = "~> 5.55"
+
+  role_name             = "${var.name}-efs-csi"
+  attach_efs_csi_policy = true
+  oidc_providers = {
+    main = {
+      provider_arn               = module.eks.oidc_provider_arn
+      namespace_service_accounts = ["kube-system:efs-csi-controller-sa", "kube-system:efs-csi-node-sa"]
+    }
+  }
+  tags = local.tags
+}
+
+# ---- shared files (backup artifacts, sealed data, analytics sessions) ------------------------------
+
+resource "aws_security_group" "efs" {
+  name        = "${var.name}-efs"
+  description = "NFS from the cluster"
+  vpc_id      = module.vpc.vpc_id
+  ingress {
+    description = "NFS from this VPC"
+    from_port   = 2049
+    to_port     = 2049
+    protocol    = "tcp"
+    cidr_blocks = [var.cidr]
+  }
+  tags = local.tags
+}
+
+resource "aws_efs_file_system" "this" {
+  creation_token   = var.name
+  encrypted        = true
+  kms_key_id       = aws_kms_key.this.arn
+  performance_mode = "generalPurpose"
+  throughput_mode  = "elastic"
+  tags             = merge(local.tags, { Name = var.name })
+}
+
+resource "aws_efs_mount_target" "this" {
+  count           = length(var.azs)
+  file_system_id  = aws_efs_file_system.this.id
+  subnet_id       = module.vpc.private_subnets[count.index]
+  security_groups = [aws_security_group.efs.id]
+}
+
+resource "aws_efs_backup_policy" "this" {
+  file_system_id = aws_efs_file_system.this.id
+  backup_policy {
+    status = "ENABLED"
+  }
+}
+
+# ---- engine backups (CloudNativePG: WAL archive and base backups) ---------------------------------
+
+resource "aws_s3_bucket" "engine_backups" {
+  bucket        = "${var.name}-engine-backups-${data.aws_caller_identity.current.account_id}"
+  force_destroy = var.force_destroy
+  tags          = local.tags
+}
+
+resource "aws_s3_bucket_versioning" "engine_backups" {
+  bucket = aws_s3_bucket.engine_backups.id
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "engine_backups" {
+  bucket = aws_s3_bucket.engine_backups.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm     = "aws:kms"
+      kms_master_key_id = aws_kms_key.this.arn
+    }
+    bucket_key_enabled = true
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "engine_backups" {
+  bucket                  = aws_s3_bucket.engine_backups.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_lifecycle_configuration" "engine_backups" {
+  bucket = aws_s3_bucket.engine_backups.id
+  rule {
+    id     = "expire-old-versions"
+    status = "Enabled"
+    filter {}
+    noncurrent_version_expiration {
+      noncurrent_days = 30
+    }
+  }
+}
+
+# The engine's pods (service account `engine` in the control plane's namespace) write their own
+# region's archive and may read the archives named in `engine_read_buckets` (the recovery region
+# reads the primary's, to run as its replica).
+data "aws_iam_policy_document" "engine_backups" {
+  statement {
+    sid       = "OwnArchive"
+    actions   = ["s3:PutObject", "s3:GetObject", "s3:DeleteObject", "s3:ListBucket", "s3:GetBucketLocation"]
+    resources = [aws_s3_bucket.engine_backups.arn, "${aws_s3_bucket.engine_backups.arn}/*"]
+  }
+  dynamic "statement" {
+    for_each = length(var.engine_read_bucket_arns) > 0 ? [1] : []
+    content {
+      sid       = "SourceArchives"
+      actions   = ["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"]
+      resources = flatten([for b in var.engine_read_bucket_arns : [b, "${b}/*"]])
+    }
+  }
+  statement {
+    sid       = "Keys"
+    actions   = ["kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey*", "kms:DescribeKey"]
+    resources = concat([aws_kms_key.this.arn], var.engine_read_kms_key_arns)
+  }
+}
+
+resource "aws_iam_policy" "engine_backups" {
+  name   = "${var.name}-engine-backups"
+  policy = data.aws_iam_policy_document.engine_backups.json
+  tags   = local.tags
+}
+
+module "engine_irsa" {
+  source  = "terraform-aws-modules/iam/aws//modules/iam-role-for-service-accounts-eks"
+  version = "~> 5.55"
+
+  role_name        = "${var.name}-engine"
+  role_policy_arns = { backups = aws_iam_policy.engine_backups.arn }
+  oidc_providers = {
+    main = {
+      provider_arn               = module.eks.oidc_provider_arn
+      namespace_service_accounts = ["${var.namespace}:engine"]
+    }
+  }
+  tags = local.tags
+}
+
+# ---- the control plane's own store --------------------------------------------------------------
+
+resource "random_password" "db" {
+  length  = 32
+  special = false # it goes into connection URLs
+}
+
+resource "aws_security_group" "db" {
+  name        = "${var.name}-db"
+  description = "Postgres from the cluster and the paired region"
+  vpc_id      = module.vpc.vpc_id
+  ingress {
+    description = "Postgres from this VPC and peered regions"
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = concat([var.cidr], var.peer_cidrs)
+  }
+  tags = local.tags
+}
+
+resource "aws_db_parameter_group" "this" {
+  name   = "${var.name}-pg16"
+  family = "postgres16"
+  parameter {
+    name  = "rds.force_ssl" # CMP-01: no plaintext connections to the store
+    value = "1"
+  }
+  tags = local.tags
+}
+
+resource "aws_db_instance" "store" {
+  identifier            = "${var.name}-store"
+  engine                = "postgres"
+  engine_version        = "16"
+  instance_class        = var.db_instance_class
+  allocated_storage     = 50
+  max_allocated_storage = 500
+  storage_type          = "gp3"
+  storage_encrypted     = true
+  kms_key_id            = aws_kms_key.this.arn
+  multi_az              = true # a synchronous standby in another AZ (HA-02, DAT-06)
+
+  db_name  = var.db_name
+  username = "cpadmin"
+  password = random_password.db.result
+
+  db_subnet_group_name   = module.vpc.database_subnet_group_name
+  vpc_security_group_ids = [aws_security_group.db.id]
+  parameter_group_name   = aws_db_parameter_group.this.name
+  publicly_accessible    = false
+
+  backup_retention_period    = 7
+  copy_tags_to_snapshot      = true
+  deletion_protection        = var.deletion_protection
+  skip_final_snapshot        = !var.deletion_protection
+  final_snapshot_identifier  = var.deletion_protection ? "${var.name}-store-final" : null
+  auto_minor_version_upgrade = true
+  apply_immediately          = true
+  tags                       = local.tags
+}
