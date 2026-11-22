@@ -15,6 +15,18 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: cp_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      # Migration tests also run against Postgres when this is set.
+      CP_TEST_POSTGRES_URL: postgresql+psycopg://postgres:postgres@localhost:5432/cp_test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -23,6 +35,10 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install
-        run: pip install -e '.[dev]'
+        run: pip install -e '.[dev,postgres,duckdb]'
+      - name: Check migrations match models
+        run: alembic upgrade head && alembic check
+        env:
+          CP_DATABASE_URL: ${{ env.CP_TEST_POSTGRES_URL }}
       - name: Test
         run: pytest -q

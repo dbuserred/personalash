@@ -2,7 +2,7 @@
 
 A control plane for managing tenants and the resources they own. Each tenant gets
 scoped API keys, quotas set by its plan, and declarative resources (`database`, `cache`,
-`queue`, `worker`). A background reconciler provisions those resources through a
+`queue`, `worker`, `duckdb`). A background reconciler provisions those resources through a
 pluggable data-plane `Provisioner`.
 
 ## Concepts
@@ -10,7 +10,7 @@ pluggable data-plane `Provisioner`.
 | Concept | Notes |
 |---|---|
 | **Tenant** | `active` → `suspended` (read-only, not reconciled) → `deleting` → `deleted` (kept as a record). |
-| **Plan** | `free` / `pro` / `enterprise`, defined in `control_plane/plans.py`: max resources, max units (sum of `size`), max API keys, allowed kinds. |
+| **Plan** | `free` / `pro` / `enterprise`, defined in `control_plane/plans.py`: max resources, max units (sum of `size`), max API keys, allowed kinds. `duckdb` is available on every plan. |
 | **API key** | `cpk_<prefix>_<secret>`, stored as a SHA-256 hash and shown only once. Roles: `owner > admin > member > viewer`. |
 | **Resource** | Desired state plus `generation`. The reconciler sets `observed_generation` once the resource has converged. |
 | **Audit log** | Every change, by an API key, a platform admin or `system:reconciler`. It is kept after the tenant is deleted. |
@@ -65,16 +65,54 @@ pytest
 CP_ADMIN_TOKEN=change-me python -m control_plane      # :8080
 ```
 
-Config (env): `CP_DATABASE_URL` (default SQLite file; any SQLAlchemy URL, e.g. Postgres),
-`CP_ADMIN_TOKEN`, `CP_RECONCILE_INTERVAL` (seconds, `0` = off), `CP_MAX_ATTEMPTS`,
-`CP_BACKOFF_BASE`.
+Config (env): `CP_DATABASE_URL` (default SQLite file; any SQLAlchemy URL, e.g.
+`postgresql+psycopg://…` after `pip install -e '.[postgres]'`), `CP_ADMIN_TOKEN`,
+`CP_RECONCILE_INTERVAL` (seconds, `0` = off), `CP_MAX_ATTEMPTS`, `CP_BACKOFF_BASE`,
+`CP_AUTO_MIGRATE` (default on).
+
+## Database migrations
+
+The schema is managed with Alembic; migrations live in `control_plane/migrations/versions/`
+and ship inside the package.
+
+- **At startup** the server runs `upgrade head` unless `CP_AUTO_MIGRATE=0`.
+- **As a deploy step** (recommended with several replicas), set `CP_AUTO_MIGRATE=0` and run
+  `python -m control_plane migrate` once before rolling out. `python -m control_plane downgrade <rev>`
+  rolls back.
+- **Changing the schema:** edit `models.py`, then
+  `CP_DATABASE_URL=… alembic revision --autogenerate -m "describe change"`, review the generated
+  file, and commit it. `tests/test_migrations.py` fails if models and migrations drift, and CI also
+  runs `alembic check` against Postgres.
+- **Database created before migrations existed** (by the old `create_all`): mark it as current with
+  `CP_DATABASE_URL=… alembic stamp 0001` instead of migrating.
+
+## DuckDB resources
+
+`duckdb` resources are real databases, not simulations. Each one is a DuckDB file at
+`$CP_DUCKDB_DIR/<tenant_id>/<resource_id>.duckdb` (default `./data/duckdb`), created by
+`control_plane/duckdb_provisioner.py`. Install with `pip install -e '.[duckdb]'`.
+
+```bash
+curl -X POST localhost:8080/v1/tenants/$TID/resources -H "Authorization: Bearer $KEY" \
+  -d '{"name": "warehouse", "kind": "duckdb", "size": 2}'
+# once ready: outputs = {"path", "uri": "duckdb:///…", "size_bytes", "capacity_units", "duckdb_version"}
+```
+
+- Each database has a `_control_plane` table recording its resource ID, tenant, name, generation
+  and capacity units. It is updated on every reconcile; tenant data is left alone.
+- Deleting the resource removes the file (and its WAL); the tenant directory goes when it's empty.
+- `size` is recorded and counts toward quota, but DuckDB has no file-size cap, so it isn't enforced.
+- The provisioner never runs SQL from `spec`. DuckDB can read local files and `ATTACH` other
+  databases, so running tenant SQL on the control-plane host would break isolation.
+- Files are local to the host running the reconciler. With several replicas, `CP_DUCKDB_DIR`
+  must be shared storage.
 
 ## Plugging in a real data plane
 
 Implement `control_plane.provisioner.Provisioner` (`apply(snapshot) -> outputs`,
-`destroy(snapshot)`) and pass it to `create_app(settings, provisioner)`. The bundled
-`InMemoryProvisioner` simulates the data plane for development and tests.
+`destroy(snapshot)`) and pass it to `create_app(settings, provisioner)`. Use `KindRouter` to
+send each kind to its own provisioner. By default, `duckdb` goes to `DuckDBProvisioner` and
+every other kind to `InMemoryProvisioner`, which simulates the data plane.
 
 ## Not included yet
-Schema migrations (tables are created at startup; add Alembic before the first schema change),
-per-tenant request rate limiting, SSO/user accounts (auth is API-key only), metrics.
+Per-tenant request rate limiting, SSO/user accounts (auth is API-key only), metrics.

@@ -13,11 +13,11 @@ class Plan:
     allowed_kinds: frozenset[str]
 
 
-RESOURCE_KINDS = frozenset({"database", "cache", "queue", "worker"})
+RESOURCE_KINDS = frozenset({"database", "cache", "queue", "worker", "duckdb"})
 
 PLANS: dict[str, Plan] = {
     "free": Plan("free", max_resources=3, max_units=3, max_api_keys=3,
-                 allowed_kinds=frozenset({"database", "cache"})),
+                 allowed_kinds=frozenset({"database", "cache", "duckdb"})),
     "pro": Plan("pro", max_resources=25, max_units=100, max_api_keys=20,
                 allowed_kinds=RESOURCE_KINDS),
     "enterprise": Plan("enterprise", max_resources=500, max_units=5000, max_api_keys=200,

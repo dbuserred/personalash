@@ -65,3 +65,23 @@ class InMemoryProvisioner:
         with self._lock:
             self.calls.append(("destroy", res.id, res.generation))
             self.state.pop((res.tenant_id, res.id), None)
+
+
+class KindRouter:
+    """Dispatches each resource to the provisioner registered for its kind."""
+
+    def __init__(self, routes: dict[str, Provisioner], default: Provisioner | None = None) -> None:
+        self.routes = routes
+        self.default = default
+
+    def _for(self, res: ResourceSnapshot) -> Provisioner:
+        p = self.routes.get(res.kind, self.default)
+        if p is None:
+            raise ProvisionError(f"no provisioner for kind '{res.kind}'", permanent=True)
+        return p
+
+    def apply(self, res: ResourceSnapshot) -> dict[str, Any]:
+        return self._for(res).apply(res)
+
+    def destroy(self, res: ResourceSnapshot) -> None:
+        self._for(res).destroy(res)
