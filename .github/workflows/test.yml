@@ -43,9 +43,9 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: Install
         run: |
-          # Client tools matching the server's major version (16), so pg_dump/pg_restore
-          # emit nothing the server doesn't understand.
-          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client-16
+          # The runner's default client (newer than the 16 server) on purpose: it exercises Mercury's
+          # handling of a newer pg_dump/pg_restore against an older server.
+          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
           pip install -e '.[dev,postgres]'
       - name: Check migrations match models
         run: alembic upgrade head && alembic check
