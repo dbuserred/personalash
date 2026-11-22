@@ -1289,9 +1289,10 @@ def resolve_incident(incident_id: str, db: DB, ctx: CTX):
 
 
 class FailureIn(BaseModel):
-    type: Literal["host_lost"] = "host_lost"
+    type: Literal["host_lost", "zone_lost"] = "host_lost"
     region: str
-    host: str
+    host: str | None = None
+    zone: str | None = None
 
 
 @router.post("/platform/failures", status_code=202, tags=["platform"])
@@ -1324,7 +1325,9 @@ def revoke_key(kid: str, request: Request, db: DB, ctx: CTX):
 
 @router.get("/meta", tags=["meta"])
 def meta(request: Request):
+    from ..capacity import DESIGNS, PRIORITY_DESCRIPTION, PRIORITY_ORDER
     from ..plans import PLANS
+    from ..tiers import published as published_tiers
 
     p = _p(request)
     return {"api_version": "v1", "deprecation_policy": "Breaking changes ship only in a new version; the previous "
@@ -1334,5 +1337,8 @@ def meta(request: Request):
             "plans": {n: {"paid": pl.paid, "availability": pl.availability, "compute_cap_cu_s": pl.compute_cap_cu_s,
                           "max_cu": pl.max_cu, "idle_window_s": pl.idle_window_s, "services": sorted(pl.services)}
                       for n, pl in PLANS.items()},
-            "region": p.settings.region, "regions": list(p.settings.regions)}
+            "region": p.settings.region, "regions": list(p.settings.regions),
+            "priority_classes": [{"class": c, "covers": PRIORITY_DESCRIPTION[c], "gives_way_order": i + 1}
+                                 for i, c in enumerate(PRIORITY_ORDER)],
+            "compute_designs": DESIGNS, "stores": published_tiers()}
 

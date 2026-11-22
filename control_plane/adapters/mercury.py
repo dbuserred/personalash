@@ -79,6 +79,7 @@ MANIFEST = Manifest(
                "impaired": "degraded", "unreachable": "unavailable", "dropping": "deleting", "error": "failed"},
     data_retention_on_disable="All Mercury databases, branches and endpoints are deleted. Backups follow "
                               "the plan's retention.",
+    workload_classes={"serving": 0.7, "build": 0.2, "maintenance": 0.1},
 )
 
 

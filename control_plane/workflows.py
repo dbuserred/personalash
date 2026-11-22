@@ -26,7 +26,8 @@ def start_cu(spec: dict) -> float:
     return max(lo, min(hi, 1.0))
 
 
-def admit_compute(w: W, res: Resource, what: str, *, recovery: bool = False, avoid_host: str | None = None) -> None:
+def admit_compute(w: W, res: Resource, what: str, *, recovery: bool = False, avoid_host: str | None = None,
+                  avoid_zone: str | None = None) -> None:
     """Check limits and allowance, then take capacity, before any compute starts (SUB-03, FIN-02)."""
     if res.current_cu > 0 and not recovery:
         return  # already admitted by an earlier attempt of this step
@@ -36,8 +37,23 @@ def admit_compute(w: W, res: Resource, what: str, *, recovery: bool = False, avo
         w.p.admission.check(w.db, tenant=w.tenant(), project=w.db.get(Project, res.project_id),
                             region=res.region, need_cu_s=need, what=what)
     adapter = w.adapter(res)
-    w.p.capacity.allocate(w.db, res, cu, software_version=adapter.manifest.version, recovery=recovery,
-                          avoid_host=avoid_host)
+    try:
+        w.p.capacity.allocate(w.db, res, cu, software_version=adapter.manifest.version, recovery=recovery,
+                              avoid_host=avoid_host, avoid_zone=avoid_zone)
+    except errors.CapacityExhausted:
+        # SUB-04: under pressure, lower priority classes give way first, in the published order.
+        victims = [] if recovery else w.p.capacity.preemptable(w.db, res, cu)
+        if not victims:
+            raise
+        from .capacity import priority_of
+
+        mine = priority_of(w.db, res)
+        for v in victims:
+            suspend_one(w, v, f"preempted under capacity pressure: {priority_of(w.db, v)} work gives way to "
+                              f"{mine}; data is kept and the next connection resumes it when capacity returns")
+            sync_project_state(w, w.db.get(Project, v.project_id))
+        w.p.capacity.allocate(w.db, res, cu, software_version=adapter.manifest.version, recovery=recovery,
+                              avoid_host=avoid_host, avoid_zone=avoid_zone)
     if not recovery:
         w.p.admission.reserve(w.db, res, need)
     res.metered_until = clock.now()
@@ -263,13 +279,16 @@ workflow("credentials.rotate", Step("rotate", _rotate))
 def _recover(w: W):
     """Failure-triggered (HA-11, API-06): restart elsewhere with the same endpoint identity."""
     res = w.resource()
-    if res.state == "ready" and res.placement.get("host") != w.op.request.get("host"):
+    if res.state == "ready" and res.placement.get("host") != w.op.request.get("host") and \
+            res.placement.get("zone") != w.op.request.get("zone"):
         return None
     lost = w.op.request.get("host")
+    lost_zone = w.op.request.get("zone")
     if res.state not in ("unavailable",):
-        w.transition(res, "unavailable", f"host failure: {w.op.request.get('reason', 'host lost')}")
+        w.transition(res, "unavailable", f"{'zone' if lost_zone else 'host'} failure: "
+                                         f"{w.op.request.get('reason', 'lost')}")
     w.p.meter(w.db, res)
-    admit_compute(w, res, "recover", recovery=True, avoid_host=lost)
+    admit_compute(w, res, "recover", recovery=True, avoid_host=lost, avoid_zone=lost_zone)
     w.apply(res, "recover", lost_host=lost)
     obs = w.observe(res)
     if not obs.ready:

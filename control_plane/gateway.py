@@ -48,6 +48,7 @@ class EndpointView:
     start_cu: float
     snapshot: object = None  # adapter Snapshots, for engine-level resume
     parent: object = None
+    capacity_cu: float = 1.0
 
 
 @dataclass
@@ -77,6 +78,7 @@ class Gateway:
     sessions: dict[str, Session] = field(default_factory=dict)
     offline_resumed: dict[str, datetime] = field(default_factory=dict)
     pending_usage: list[dict] = field(default_factory=list)
+    work: dict[str, tuple[str, str, float]] = field(default_factory=dict)  # work id -> (endpoint, class, cu)
     reachable: bool = True  # tests and drills cut the control plane -> gateway path
     synced_at: datetime | None = None
 
@@ -157,6 +159,40 @@ class Gateway:
         ep.state = "ready"
         self.offline_resumed[ep.endpoint_id] = clock.now()
 
+    def admit_work(self, endpoint_id: str, cls: str, cu: float) -> dict:
+        """LIM-03: admit work against its class's reservation on this resource. Background classes
+        never take serving's share, so one tenant's builds can't starve its own queries."""
+        with self._lock:
+            ep = self.endpoints.get(endpoint_id)
+            if ep is None:
+                raise errors.NotFound("not found")
+            classes = self.registry.get(ep.service).manifest.workload_classes
+            if cls not in classes:
+                raise errors.InvalidRequest(f"unknown workload class '{cls}'", next_step=f"One of {sorted(classes)}.")
+            used = {c: 0.0 for c in classes}
+            for (eid, c, amount) in self.work.values():
+                if eid == endpoint_id:
+                    used[c] += amount
+            capacity = ep.capacity_cu
+            if cls == "serving":
+                limit = capacity - sum(v for c, v in used.items() if c != "serving")
+            else:
+                limit = classes[cls] * capacity
+            if used[cls] + cu > limit + 1e-9:
+                raise errors.QuotaExceeded(
+                    f"{cls} work limit reached on this resource ({used[cls]:g}+{cu:g} > {limit:g} CU)",
+                    scope=f"endpoint:{endpoint_id}/class:{cls}", retry_after=5,
+                    next_step=("Retry when current work finishes; serving keeps its reserved share."
+                               if cls != "serving" else "Retry shortly, or raise max_cu."),
+                    workload_class=cls, limit_cu=round(limit, 3), in_use_cu=round(used[cls], 3), retry_helps=True)
+            wid = uuid.uuid4().hex
+            self.work[wid] = (endpoint_id, cls, cu)
+            return {"work_id": wid, "class": cls, "admitted_cu": cu, "class_limit_cu": round(limit, 3)}
+
+    def finish_work(self, work_id: str) -> None:
+        with self._lock:
+            self.work.pop(work_id, None)
+
     def meter(self, until: datetime | None = None) -> None:
         """Account compute for endpoints resumed while the control plane was away."""
         until = until or clock.now()
@@ -222,7 +258,8 @@ def sync(platform) -> None:
             w = W(db, None, platform)
             eps.append(EndpointView(r.id, r.tenant_id, r.project_id, r.workspace_id, r.service, r.region, r.isolation,
                                     r.outputs.get("user", ""), sha(pw), r.state, start_cu(r.spec), w.snapshot(r),
-                                    w.snapshot(db.get(Resource, r.parent_id)) if r.parent_id else None))
+                                    w.snapshot(db.get(Resource, r.parent_id)) if r.parent_id else None,
+                                    max(r.current_cu, float(r.spec.get("max_cu", 1)))))
         period = period_of(clock.now())
         allowances = []
         for t in db.scalars(select(Tenant).where(Tenant.state == "ready")):
@@ -289,6 +326,12 @@ class ConnectIn(BaseModel):
     password: str
 
 
+class WorkIn(BaseModel):
+    endpoint_id: str
+    workload_class: str
+    cu: float
+
+
 def create_gateway_app(gw: Gateway):
     """The gateway as its own service: it has no route to the control plane's stores."""
     from fastapi import FastAPI
@@ -303,6 +346,10 @@ def create_gateway_app(gw: Gateway):
     @app.post("/connect")
     def connect(body: ConnectIn):
         return gw.connect(body.endpoint_id, body.user, body.password)
+
+    @app.post("/work")
+    def work(body: WorkIn):
+        return gw.admit_work(body.endpoint_id, body.workload_class, body.cu)
 
     @app.get("/health")
     def health():

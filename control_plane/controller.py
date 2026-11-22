@@ -93,13 +93,18 @@ class Controller:
     def _dispatch(self, db, ev: Event) -> int:
         n = 0
         is_failure = ev.type.startswith("failure.")
-        if ev.type == "failure.host_lost":
-            host, region = ev.payload.get("host"), ev.payload.get("region")
+        if ev.type in ("failure.host_lost", "failure.zone_lost"):
+            host, zone, region = ev.payload.get("host"), ev.payload.get("zone"), ev.payload.get("region")
+            if host:
+                self.p.capacity.lost_hosts.add((region, host))
             for res in db.scalars(select(Resource).where(Resource.region == region, Resource.deleted_at.is_(None),
                                                          Resource.current_cu > 0)):
-                if res.placement.get("host") == host and res.state in ACTIVE_COMPUTE:
+                hit = res.placement.get("host") == host if host else res.placement.get("zone") == zone
+                if hit and res.state in ACTIVE_COMPUTE:
+                    req = {"host": res.placement.get("host"), "zone": zone,
+                           "reason": "zone lost" if zone else "host lost"}
                     if self._submit(db, type="resource.recover", key=f"{ev.id}:{res.id}", tenant_id=res.tenant_id,
-                                    scope_id=res.project_id, request={"host": host, "reason": "host lost"},
+                                    scope_id=res.project_id, request=req,
                                     project_id=res.project_id, workspace_id=res.workspace_id,
                                     resource_id=res.id, trigger="failure"):
                         n += 1

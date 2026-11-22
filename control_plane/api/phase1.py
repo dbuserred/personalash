@@ -90,3 +90,55 @@ def directory_lookup(key: str, request: Request, ctx: CTX):
 
 
 __all__ = ["router", "require_platform"]
+
+
+# ---- capacity (SUB-04, SUB-08) ---------------------------------------------------------------------------
+
+class DesignMove(BaseModel):
+    service: str
+    kind: str
+    design: str
+
+
+@router.post("/platform/compute-designs:move", tags=["platform"])
+def move_compute_design(body: DesignMove, request: Request, db: DB, ctx: CTX):
+    """SUB-08: move a workload class between compute designs. API, project, endpoint and bill
+    stay the same; only the internal placement changes."""
+    from ..capacity import DESIGN_CONFIG, DESIGNS
+    from ..models import CellConfig, Resource
+    from ..states import ACTIVE_COMPUTE
+
+    require_platform(ctx)
+    if body.design not in DESIGNS:
+        raise errors.InvalidRequest(f"unknown compute design {body.design}", next_step=f"One of {sorted(DESIGNS)}.")
+    p = _p(request)
+    row = db.get(CellConfig, DESIGN_CONFIG)
+    if row is None:
+        row = CellConfig(cell=DESIGN_CONFIG, version=0, config={})
+        db.add(row)
+    row.previous, row.config = dict(row.config), {**row.config, f"{body.service}/{body.kind}": body.design}
+    row.version += 1
+    db.flush()
+    moved = []
+    for r in db.scalars(select(Resource).where(Resource.service == body.service, Resource.kind == body.kind,
+                                               Resource.deleted_at.is_(None), Resource.current_cu > 0,
+                                               Resource.state.in_(tuple(ACTIVE_COMPUTE)))):
+        p.meter(db, r)
+        p.capacity.allocate(db, r, r.current_cu, software_version=r.placement.get("software_version", ""),
+                            recovery=True)
+        moved.append(r.id)
+    db.commit()
+    return {"workload_class": f"{body.service}/{body.kind}", "design": body.design, "moved": moved,
+            "version": row.version}
+
+
+class WorkIn(BaseModel):
+    endpoint_id: str
+    workload_class: str
+    cu: float
+
+
+@router.post("/dataplane/work", tags=["data-path"])
+def admit_work(body: WorkIn, request: Request):
+    """LIM-03 through the control-plane host; the gateway serves the same call on its own."""
+    return _p(request).gateway.admit_work(body.endpoint_id, body.workload_class, body.cu)
