@@ -95,12 +95,23 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
         stop.set()
         if thread:
             thread.join(timeout=5)
+        close()
 
     app = FastAPI(title="Regional Control Plane", version="1.0.0", lifespan=lifespan,
                   description="Multi-tenant control plane: tenants, workspaces, projects, services, operations, "
                               "metering and the adapter contract. See /v1/meta.")
     app.state.platform = platform
     app.state.controller = controller
+
+    def close() -> None:
+        """Release every connection pool this control plane opened."""
+        engine.dispose()
+        if replicator is not None:
+            replicator.replica.dispose()
+        if directory is not None:
+            directory.engine.dispose()
+
+    app.state.close = close
     app.state.ratelimiter = RateLimiter(settings)
     app.state.auth_cache = {}
 
