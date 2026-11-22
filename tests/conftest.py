@@ -58,7 +58,7 @@ def settings(tmp_path):
         with eng.begin() as conn:
             conn.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public"))
         eng.dispose()
-    return Settings(database_url=DATABASE_URL or "sqlite://", admin_token=ADMIN, controller_interval=0, max_attempts=3,
+    return Settings(database_url=DATABASE_URL or "sqlite://", admin_token=ADMIN, controller_interval=0, sweep_every_s=0, meter_every_s=0, flush_interval_s=0, max_attempts=3,
                     backoff_base=0, data_dir=str(tmp_path / "data"), master_key=MASTER_KEY,
                     mercury_admin_url=MERCURY_URL, capacity_units=1000)
 

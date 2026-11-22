@@ -1,0 +1,27 @@
+# CI: a three-zone kind cluster (deploy/ci/kind.yaml), the image loaded locally, Postgres in-cluster.
+image:
+  repository: control-plane
+  tag: ci
+  pullPolicy: Never
+api:
+  replicas: 3
+  workers: 1
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+controller:
+  replicas: 2
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+config:
+  CP_SWEEP_EVERY_S: "10"
+  CP_REQUIRE_DB_TLS: "0"     # the in-cluster Postgres has no certificate
+  CP_DB_POOL_SIZE: "10"
+  CP_DB_MAX_OVERFLOW: "10"
+persistence:
+  enabled: false
+secrets:
+  values:
+    CP_ADMIN_TOKEN: ci-admin-token
+    CP_DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/cp
+    CP_MERCURY_ADMIN_URL: postgresql://postgres:postgres@postgres:5432/postgres
+    # CP_MASTER_KEY is set on the command line

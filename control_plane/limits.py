@@ -67,7 +67,10 @@ class SharedRateLimiter(RateLimiter):
         grown = RateBucket.tokens + elapsed * refill
         return case((grown > burst, literal(float(burst))), else_=grown)
 
-    def take(self, tenant: Tenant, region: str, cls: str) -> None:
+    def take(self, tenant: Tenant, region: str, cls: str, db: Session | None = None) -> None:
+        """`db`: the request's own session, so a request never holds a second pooled connection
+        (under load that deadlocks the pool)."""
+        import contextlib
         import logging
 
         from sqlalchemy import case, literal, update
@@ -78,7 +81,7 @@ class SharedRateLimiter(RateLimiter):
         now = clock.now().timestamp()
         key = f"{tenant.id}|{region}|{cls}"
         try:
-            with self.sessions() as db:
+            with (contextlib.nullcontext(db) if db is not None else self.sessions()) as db:
                 if db.get(RateBucket, key) is None:
                     db.add(RateBucket(key=key, tokens=float(burst), updated_at=now))
                     try:

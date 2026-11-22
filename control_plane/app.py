@@ -38,7 +38,8 @@ def default_adapters(settings: Settings, vault: Vault) -> list[Adapter]:
 def create_app(settings: Settings | None = None, adapters: list[Adapter] | None = None,
                gateway=None, billing=None) -> FastAPI:
     settings = settings or Settings.from_env()
-    engine = make_engine(settings.database_url, require_tls=settings.require_db_tls)
+    engine = make_engine(settings.database_url, require_tls=settings.require_db_tls,
+                         pool_size=settings.db_pool_size, max_overflow=settings.db_max_overflow)
     if settings.auto_migrate:
         migrate.upgrade(engine)
     sessions = make_sessionmaker(engine)
@@ -99,7 +100,23 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
 
             thread = threading.Thread(target=loop, name="controller", daemon=True)
             thread.start()
+        elif settings.flush_interval_s > 0:
+            # An API-only process (the controller runs elsewhere) still records its SLI counters.
+            def flush_loop():
+                while not stop.wait(settings.flush_interval_s):
+                    try:
+                        _flush_sli(app, platform)
+                    except Exception:  # noqa: BLE001
+                        log.exception("SLI flush failed")
+
+            thread = threading.Thread(target=flush_loop, name="sli-flush", daemon=True)
+            thread.start()
         yield
+        if thread is None or settings.controller_interval <= 0:
+            try:
+                _flush_sli(app, platform)  # the last counters before exit
+            except Exception:  # noqa: BLE001
+                log.exception("SLI flush failed")
         stop.set()
         if thread:
             thread.join(timeout=5)
@@ -168,7 +185,21 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
         sli.observe(request.url.path, request.method, response.status_code, elapsed_ms)
         m = PROJECT_PATH.match(request.url.path)
         if m:
-            _log_request(platform, m.group(1), request, response.status_code, rid, elapsed_ms)
+            # Written after the response is sent: the caller doesn't wait for its own request log.
+            from starlette.background import BackgroundTask
+
+            log_it = BackgroundTask(_log_request, platform, m.group(1), request.method, request.url.path,
+                                    str(request.url.query), getattr(request.state, "error", None),
+                                    response.status_code, rid, elapsed_ms)
+            if response.background is None:
+                response.background = log_it
+            else:
+                earlier = response.background
+
+                async def both():
+                    await earlier()
+                    await log_it()
+                response.background = BackgroundTask(both)
         return response
 
     @app.exception_handler(errors.ControlPlaneError)
@@ -231,8 +262,8 @@ def _flush_sli(app, platform: Platform) -> None:
         db.commit()
 
 
-def _log_request(platform: Platform, project_id: str, request: Request, status: int, rid: str,
-                 elapsed_ms: float = 0.0) -> None:
+def _log_request(platform: Platform, project_id: str, method: str, path: str, query: str, err: str | None,
+                 status: int, rid: str, elapsed_ms: float = 0.0) -> None:
     """Every management request against a project lands in that project's logs (OBS-02) and in its
     request rate and latency series (OBS-03)."""
     try:
@@ -240,11 +271,10 @@ def _log_request(platform: Platform, project_id: str, request: Request, status: 
             proj = db.get(Project, project_id)
             if proj is None:
                 return
-            err = getattr(request.state, "error", None)
             write_log(db, tenant_id=proj.tenant_id, project_id=proj.id, region=proj.region, service="management-api",
                       request_id=rid, level="error" if status >= 500 else ("warn" if status >= 400 else "info"),
-                      message=f"{request.method} {request.url.path} -> {status}" + (f": {err}" if err else ""),
-                      method=request.method, status=status, query=str(request.url.query),
+                      message=f"{method} {path} -> {status}" + (f": {err}" if err else ""),
+                      method=method, status=status, query=query,
                       latency_ms=round(elapsed_ms, 3))
             from .series import record
 

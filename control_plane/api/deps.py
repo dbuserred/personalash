@@ -67,7 +67,7 @@ def get_ctx(request: Request, db: Annotated[Session, Depends(get_db)],
             raise errors.Forbidden("this tenant accepts management requests only through its private endpoint",
                                    scope=tenant.id, next_step="Connect through the private endpoint.")
         cls = "read" if request.method in ("GET", "HEAD", "OPTIONS") else "change"
-        request.app.state.ratelimiter.take(tenant, platform.settings.region, cls)
+        request.app.state.ratelimiter.take(tenant, platform.settings.region, cls, db=db)
     return ctx
 
 

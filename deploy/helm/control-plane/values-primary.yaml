@@ -1,0 +1,5 @@
+# The writer control plane for a region with a qualified recovery pair (HA-01: 99.9%).
+region: us-east-1
+config:
+  CP_RECOVERY_REGION: us-west-2
+# secrets: CP_REPLICA_URL is the recovery region's store; CP_DIRECTORY_URL the global directory.

@@ -1,0 +1,80 @@
+{{- define "cp.name" -}}{{ .Release.Name }}-control-plane{{- end -}}
+{{- define "cp.image" -}}{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}{{- end -}}
+{{- define "cp.secret" -}}{{ .Values.secrets.existingSecret | default (printf "%s-secrets" (include "cp.name" .)) }}{{- end -}}
+{{- define "cp.serviceAccount" -}}{{ .Values.serviceAccount.name | default (include "cp.name" .) }}{{- end -}}
+{{- define "cp.labels" -}}
+app.kubernetes.io/name: control-plane
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
+{{- end -}}
+{{- define "cp.selector" -}}
+app.kubernetes.io/name: control-plane
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end -}}
+
+{{/* Environment shared by every component. */}}
+{{- define "cp.env" -}}
+- name: CP_REGION
+  value: {{ .Values.region | quote }}
+- name: CP_REGIONS
+  value: {{ join "," .Values.regions | quote }}
+- name: CP_CELLS
+  value: {{ join "," .Values.cells | quote }}
+- name: CP_AUTO_MIGRATE
+  value: "0"
+{{- range $k, $v := .Values.config }}
+- name: {{ $k }}
+  value: {{ $v | quote }}
+{{- end }}
+{{- end -}}
+
+{{/* Spread across zones and hosts; `component` is api or controller. */}}
+{{- define "cp.spread" -}}
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: {{ .root.Values.topologySpread.zoneKey }}
+    whenUnsatisfiable: {{ .root.Values.topologySpread.whenUnsatisfiable }}
+    # A cordoned (lost) zone doesn't count, so its pods reschedule into the zones that are left.
+    nodeTaintsPolicy: Honor
+    labelSelector:
+      matchLabels:
+        {{- include "cp.selector" .root | nindent 8 }}
+        app.kubernetes.io/component: {{ .component }}
+  - maxSkew: 1
+    topologyKey: {{ .root.Values.topologySpread.hostKey }}
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        {{- include "cp.selector" .root | nindent 8 }}
+        app.kubernetes.io/component: {{ .component }}
+{{- end -}}
+
+{{- define "cp.volumes" -}}
+- name: tmp
+  emptyDir: {}
+- name: data
+{{- if .Values.persistence.enabled }}
+  persistentVolumeClaim:
+    claimName: {{ include "cp.name" . }}-data
+{{- else }}
+  emptyDir: {}
+{{- end }}
+{{- if .Values.tls.secretName }}
+- name: tls
+  secret:
+    secretName: {{ .Values.tls.secretName }}
+{{- end }}
+{{- end -}}
+
+{{- define "cp.mounts" -}}
+- name: tmp
+  mountPath: /tmp
+- name: data
+  mountPath: /data
+{{- if .Values.tls.secretName }}
+- name: tls
+  mountPath: /etc/cp-tls
+  readOnly: true
+{{- end }}
+{{- end -}}

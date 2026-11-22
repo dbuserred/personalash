@@ -1,0 +1,12 @@
+# The standby control plane for a region, running in its recovery region (HA-05, REC-01). It serves
+# nothing until promoted (POST /v1/platform/failover:promote); its store is the replica.
+region: us-east-1
+api:
+  replicas: 2
+controller:
+  replicas: 1
+config:
+  CP_STANDBY: "1"
+  CP_WRITER_REGION: us-east-1
+  CP_RECOVERY_REGION: us-west-2
+# secrets: CP_DATABASE_URL here is the replica store the primary writes Tier 0 to.

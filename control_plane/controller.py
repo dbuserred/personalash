@@ -18,6 +18,7 @@ from .states import ACTIVE_COMPUTE
 
 log = logging.getLogger(__name__)
 IN_FLIGHT = ("awaiting_approval", "accepted", "running")
+MIN_IDLE_WINDOW_S = 60  # the smallest idle window a project may set (ProjectPatch: ge=60)
 
 
 class Controller:
@@ -30,6 +31,7 @@ class Controller:
         self.handles_global = handles_global
         self.engine = Engine(platform.sessions, platform, cells=cells, handles_global=handles_global)
         self._last_tier2 = None
+        self._last_run: dict = {}
         self.on_pass = None  # e.g. flush SLI counters
         if not platform.standby:
             self._ensure_schedules()
@@ -50,7 +52,8 @@ class Controller:
             self._ship()
             from .gateway import sync as sync_gateway
 
-            sync_gateway(self.p)
+            if self._due("gateway"):
+                sync_gateway(self.p)
             if self.on_pass:
                 self.on_pass()
         except Fenced:
@@ -193,21 +196,56 @@ class Controller:
         t = db.get(Tenant, tenant_id)
         return t is not None and t.cell in self.cells
 
+    def _due(self, name: str) -> bool:
+        """Periodic work runs at most every `sweep_every_s` (0 = every pass)."""
+        every = self.p.settings.sweep_every_s
+        now = clock.now()
+        last = self._last_run.get(name)
+        if every > 0 and last is not None and (now - last).total_seconds() < every:
+            return False
+        self._last_run[name] = now
+        return True
+
+    def _branches(self, db) -> list:
+        """Ready branches as plain rows: the periodic sweeps read a few columns of every branch, and
+        loading 100,000 full ORM objects costs more than the work itself."""
+        return db.execute(select(Resource.id, Resource.tenant_id, Resource.workspace_id, Resource.project_id,
+                                 Resource.service, Resource.region, Resource.observed)
+                          .where(Resource.deleted_at.is_(None), Resource.kind == "branch",
+                                 Resource.state == "ready")).all()
+
+    def _plans(self, db) -> dict:
+        """Every live project's effective plan, in one query (a per-project lookup is two)."""
+        from .billing import effective
+
+        rows = db.execute(select(Project.id, Project.plan, Tenant.plan, Tenant.paid_opt_in)
+                          .join(Tenant, Tenant.id == Project.tenant_id).where(Project.deleted_at.is_(None)))
+        return {pid: effective(pplan or tplan, paid) for pid, pplan, tplan, paid in rows}
+
     def sweep(self) -> int:
         n = 0
         with self.p.sessions() as db:
             n += self._meter_and_renew(db)
             n += self._idle(db)
             n += self._expire(db)
-            self._pitr(db)
-            n += self._backups(db)
-            self._prune_backups(db)
-            self._retention(db)
+            if self._due("periodic"):
+                plans = self._plans(db)
+                branches = self._branches(db)
+                changed = self._pitr(db, plans, branches)
+                if changed:  # journaling just started somewhere: those branches need a base backup now
+                    db.flush()
+                    branches = self._branches(db)
+                n += changed + self._backups(db, plans, branches)
+                self._prune_backups(db)
+                self._retention(db)
+                from .metering import AllowanceBook, period_of
+
+                book = AllowanceBook(db, period_of(clock.now()))
+                for t in db.scalars(select(Tenant).where(Tenant.state == "ready")):
+                    rebalance(db, t, self.p.settings, book)
+                    cap_alerts(db, t, self.p.settings, book)
             release_stale_keys(db)
             self.p.ledger.drain_outbox(db)
-            for t in db.scalars(select(Tenant).where(Tenant.state == "ready")):
-                rebalance(db, t, self.p.settings)
-                cap_alerts(db, t, self.p.settings)
             from .notify import evaluate_rules
 
             n += evaluate_rules(db, lambda tid: self._mine(db, tid))
@@ -215,15 +253,25 @@ class Controller:
             db.commit()
         return n
 
+    def _in_flight(self, db) -> set:
+        """Resources with an operation in flight, in one query (not one per resource)."""
+        return set(db.scalars(select(Operation.resource_id).where(Operation.state.in_(IN_FLIGHT),
+                                                                  Operation.resource_id.is_not(None))))
+
     def _meter_and_renew(self, db) -> int:
         n = 0
         window = self.p.settings.admission_window_s
+        busy = self._in_flight(db)
         for res in db.scalars(select(Resource).where(Resource.deleted_at.is_(None), Resource.current_cu > 0,
                                                      Resource.state.in_(tuple(ACTIVE_COMPUTE)))):
             if not self._mine(db, res.tenant_id):
                 continue
+            last = res.metered_until
+            every = self.p.settings.meter_every_s
+            if every > 0 and last is not None and (clock.now() - clock.as_utc(last)).total_seconds() < every:
+                continue  # metered recently; the next pass covers the gap, so nothing is lost
             self.p.meter(db, res)
-            if res.reserved_cu_s > 0 or self._busy(db, res.id):
+            if res.reserved_cu_s > 0 or res.id in busy:
                 continue
             proj = db.get(Project, res.project_id)
             need = res.current_cu * window
@@ -243,16 +291,21 @@ class Controller:
     def _idle(self, db) -> int:
         n = 0
         now = clock.now()
+        busy = None
         for res in db.scalars(select(Resource).where(Resource.deleted_at.is_(None), Resource.state == "ready",
                                                      Resource.current_cu > 0)):
             if not self._mine(db, res.tenant_id):
                 continue
+            last = res.last_activity_at or res.state_changed_at
+            if last > now - timedelta(seconds=MIN_IDLE_WINDOW_S):
+                continue  # active within the shortest idle window any plan has: no lookups needed
             proj = db.get(Project, res.project_id)
             plan = project_plan(db, proj)
             may_suspend = plan.must_suspend_when_idle or res.spec.get("suspend_when_idle", True)
             window = int(proj.policy.get("idle_window_s", plan.idle_window_s))
-            last = res.last_activity_at or res.state_changed_at
-            if not may_suspend or last > now - timedelta(seconds=window) or self._busy(db, res.id):
+            if busy is None:
+                busy = self._in_flight(db)
+            if not may_suspend or last > now - timedelta(seconds=window) or res.id in busy:
                 continue
             if self._submit(db, type="resource.suspend", key=f"idle:{res.id}:{last.isoformat()}",
                             tenant_id=res.tenant_id, scope_id=res.project_id,
@@ -277,25 +330,30 @@ class Controller:
                 n += 1
         return n
 
-    def _backups(self, db) -> int:
-        """Automatic backups for every project database, no setup, interval by plan (DAT-01)."""
+    def _backups(self, db, plans: dict | None = None, branches: list | None = None) -> int:
+        """Automatic backups for every project database, no setup, interval by plan (DAT-01). The
+        latest backups come from two aggregate queries, not one query per branch."""
         n = 0
         now = clock.now()
-        for br in db.scalars(select(Resource).where(Resource.deleted_at.is_(None), Resource.kind == "branch",
-                                                    Resource.state == "ready")):
+        plans = plans if plans is not None else self._plans(db)
+        last_auto = dict(db.execute(select(Backup.resource_id, func.max(Backup.created_at))
+                                    .where(Backup.kind == "automatic").group_by(Backup.resource_id)).all())
+        last_any = dict(db.execute(select(Backup.resource_id, func.max(Backup.created_at))
+                                   .where(Backup.deleted_at.is_(None), Backup.state.in_(("ready", "creating")))
+                                   .group_by(Backup.resource_id)).all())
+        for br in (branches if branches is not None else self._branches(db)):
             adapter = self.p.registry.get(br.service)
-            if not adapter.manifest.backup_coverage or not self._mine(db, br.tenant_id):
+            plan = plans.get(br.project_id)
+            if plan is None or not adapter.manifest.backup_coverage or not self._mine(db, br.tenant_id):
                 continue
-            proj = db.get(Project, br.project_id)
-            plan = project_plan(db, proj)
-            last = db.scalar(select(func.max(Backup.created_at)).where(Backup.resource_id == br.id,
-                                                                       Backup.kind == "automatic"))
-            if last is not None and last > now - timedelta(seconds=plan.backup_interval_s) \
-                    and not self._needs_pitr_base(db, br):
+            needs_base = self._needs_pitr_base(br, last_any.get(br.id))
+            last = last_auto.get(br.id)
+            if last is not None and clock.as_utc(last) > now - timedelta(seconds=plan.backup_interval_s) \
+                    and not needs_base:
                 continue
             slot = int(now.timestamp() // plan.backup_interval_s)
             key = f"autobackup:{br.id}:{slot}"
-            if self._needs_pitr_base(db, br):
+            if needs_base:
                 slot = f"pitr-base:{br.observed['pitr_since']}"
                 key = f"pitrbase:{br.id}:{br.observed['pitr_since']}"
             if find_replay(db, tenant_scope=br.tenant_id, scope_id=br.project_id, key=key,
@@ -314,18 +372,21 @@ class Controller:
             n += 1
         return n
 
-    def _pitr(self, db) -> None:
+    def _pitr(self, db, plans: dict | None = None, branches: list | None = None) -> int:
         """DAT-02: branches on a plan with a point-in-time window journal their changes; others don't.
         Turned on after an upgrade, off after a downgrade."""
-        for br in db.scalars(select(Resource).where(Resource.deleted_at.is_(None), Resource.kind == "branch",
-                                                    Resource.state == "ready")):
-            adapter = self.p.registry.get(br.service)
-            if not adapter.supports_pitr or not self._mine(db, br.tenant_id):
+        plans = plans if plans is not None else self._plans(db)
+        changed = 0
+        for row in (branches if branches is not None else self._branches(db)):
+            adapter = self.p.registry.get(row.service)
+            plan = plans.get(row.project_id)
+            if plan is None or not adapter.supports_pitr or not self._mine(db, row.tenant_id):
                 continue
-            want = project_plan(db, db.get(Project, br.project_id)).pitr_window_s > 0
-            have = bool(br.observed.get("pitr_since"))
+            want = plan.pitr_window_s > 0
+            have = bool((row.observed or {}).get("pitr_since"))
             if want == have:
                 continue
+            br = db.get(Resource, row.id)  # only the few that change are loaded in full
             from .operations import W
 
             snap = W(db, Operation(id="op_pitr"), self.p).snapshot(br)
@@ -335,6 +396,8 @@ class Controller:
                 log.exception("could not %s point-in-time journaling", "enable" if want else "disable")
                 continue
             br.observed = {**br.observed, **out}
+            changed += 1
+        return changed
 
     def _keys(self, db) -> int:
         """CMP-02: ask each tenant's key service about its key; a refusal starts cutoff, acceptance
@@ -357,19 +420,16 @@ class Controller:
                 n += 1
         return n
 
-    def _needs_pitr_base(self, db, br: Resource) -> bool:
-        """A journaling branch needs a backup taken since journaling started, to replay onto."""
+    @staticmethod
+    def _needs_pitr_base(br: Resource, last_backup) -> bool:
+        """A journaling branch needs a backup taken since journaling started, to replay onto. Every
+        backup taken while journaling records its journal position, so the latest one decides."""
         since = br.observed.get("pitr_since")
         if not since:
             return False
         from datetime import datetime
 
-        start = datetime.fromisoformat(since)
-        for b in db.scalars(select(Backup).where(Backup.resource_id == br.id, Backup.deleted_at.is_(None),
-                                                 Backup.state.in_(("ready", "creating")))):
-            if b.state == "creating" or (b.artifact.get("pitr_point") and b.created_at >= start):
-                return False
-        return True
+        return last_backup is None or clock.as_utc(last_backup) < datetime.fromisoformat(since)
 
     def _prune_backups(self, db) -> None:
         now = clock.now()
@@ -381,13 +441,19 @@ class Controller:
             b.deleted_at, b.state = now, "deleted"
 
     def _retention(self, db) -> None:
-        now = clock.now()
-        for t in db.scalars(select(Tenant)):
-            keep = tenant_plan(t).log_retention_s
-            db.execute(delete(LogEntry).where(LogEntry.tenant_id == t.id,
-                                              LogEntry.created_at < now - timedelta(seconds=keep)))
-            from .models import MetricPoint
+        """Logs and metric points past each plan's retention. One delete per retention period, for all
+        the tenants it applies to, rather than one per tenant."""
+        from .models import MetricPoint
 
-            db.execute(delete(MetricPoint).where(MetricPoint.tenant_id == t.id,
-                                                 MetricPoint.minute < now - timedelta(seconds=max(keep, 86400))))
+        now = clock.now()
+        by_keep: dict[int, list[str]] = {}
+        for t in db.scalars(select(Tenant)):
+            by_keep.setdefault(tenant_plan(t).log_retention_s, []).append(t.id)
+        for keep, ids in by_keep.items():
+            for i in range(0, len(ids), 1000):
+                chunk = ids[i:i + 1000]
+                db.execute(delete(LogEntry).where(LogEntry.tenant_id.in_(chunk),
+                                                  LogEntry.created_at < now - timedelta(seconds=keep)))
+                db.execute(delete(MetricPoint).where(MetricPoint.tenant_id.in_(chunk),
+                                                     MetricPoint.minute < now - timedelta(seconds=max(keep, 86400))))
 
