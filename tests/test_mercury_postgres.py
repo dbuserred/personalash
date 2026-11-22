@@ -126,3 +126,4 @@ def test_backup_restore_marker_row(client, dev, run):
         c.execute("INSERT INTO marks VALUES ('writable')")  # restored objects belong to the owner role
     with psycopg.connect(_uri(client, dev, pid, ep)) as c:
         assert c.execute("SELECT count(*) FROM marks").fetchone() == (2,)
+

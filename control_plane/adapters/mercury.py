@@ -333,7 +333,16 @@ class RealPostgres:
         self.url = admin_url.replace("postgresql+psycopg://", "postgresql://")
         parsed = urlparse(self.url)
         self.host, self.port = parsed.hostname or "localhost", parsed.port or 5432
-        self.bin = _pg_bin()
+        self._bin: Path | None = None
+
+    @property
+    def bin(self) -> Path:
+        """pg_dump/pg_restore matching the server's major version when installed, so dumps carry no
+        settings the server doesn't know."""
+        if self._bin is None:
+            major = int(self._run("SHOW server_version_num", fetch=True)[0][0]) // 10000
+            self._bin = _pg_bin(major)
+        return self._bin
 
     def _run(self, sql: str, params=None, dbname: str | None = None, fetch: bool = False):
         import psycopg
@@ -445,8 +454,10 @@ class RealPostgres:
         with tempfile.NamedTemporaryFile(suffix=".dump") as f:
             f.write(data)
             f.flush()
-            subprocess.run([str(self.bin / "pg_restore"), "--no-owner", "--no-privileges", f"--role={owner}",
-                            "-d", name, f.name], env=env, capture_output=True, check=True)
+            out = subprocess.run([str(self.bin / "pg_restore"), "--no-owner", "--no-privileges",
+                                  f"--role={owner}", "-d", name, f.name], env=env, capture_output=True, text=True)
+        if not restore_succeeded(out.returncode, out.stderr):
+            raise RuntimeError(f"pg_restore failed: {out.stderr.strip()[-500:]}")
 
 
 def _with_db(url: str, dbname: str) -> str:
@@ -462,11 +473,32 @@ def _pg_env(url: str) -> dict:
     return env
 
 
-def _pg_bin() -> Path:
+# Settings a newer pg_dump/pg_restore emits that an older server rejects. Skipping them changes
+# nothing about the restored data.
+_HARMLESS_ON_OLDER_SERVERS = ("transaction_timeout",)
+
+
+def restore_succeeded(returncode: int, stderr: str) -> bool:
+    """pg_restore exits 1 when it ignored any error. Accept that only when every error is an
+    unknown setting from a newer client; anything else is a real failure."""
+    if returncode == 0:
+        return True
+    errors = [line for line in stderr.splitlines() if "error:" in line.lower() or line.startswith("ERROR")]
+    if not errors:
+        return False
+    return all(any(h in line for h in _HARMLESS_ON_OLDER_SERVERS) or "errors ignored on restore" in line
+               for line in errors)
+
+
+def _pg_bin(major: int | None = None) -> Path:
+    versioned = Path("/usr/lib/postgresql")
+    if major is not None and (versioned / str(major) / "bin" / "pg_dump").exists():
+        return versioned / str(major) / "bin"
     found = shutil.which("pg_dump")
     if found:
         return Path(found).parent
-    for cand in sorted(Path("/usr/lib/postgresql").glob("*/bin"), reverse=True):
+    for cand in sorted(versioned.glob("*/bin"), key=lambda p: int(p.parent.name) if p.parent.name.isdigit() else 0,
+                       reverse=True):
         if (cand / "pg_dump").exists():
             return cand
     return Path("/usr/bin")
