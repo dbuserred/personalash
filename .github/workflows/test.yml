@@ -157,9 +157,11 @@ jobs:
       - name: Install
         run: pip install -e '.[dev,postgres]'
       - name: Load test
+        # The 2-vCPU runner hosts Postgres, the controller, the load generator and one API worker,
+        # so 4 clients is that one worker's sized load (8 only measures queueing). Budgets are unchanged.
         run: |
           python -m loadtest --db postgresql+psycopg://postgres:postgres@localhost:5432/cp_load \
-            --tenants 2000 --projects-per-tenant 10 --concurrency 8 --seconds 45 \
+            --tenants 2000 --projects-per-tenant 10 --concurrency 4 --seconds 45 \
             --report loadtest-report.md --json loadtest-report.json
       - name: Summary
         if: always()
