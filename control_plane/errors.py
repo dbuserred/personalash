@@ -69,6 +69,11 @@ class CapacityExhausted(ControlPlaneError):
     status_code, code = 503, "capacity_exhausted"
 
 
+class Unavailable(ControlPlaneError):
+    """A dependency needed to do this safely is impaired; nothing was changed (HA-06)."""
+    status_code, code = 503, "unavailable"
+
+
 class Unsupported(ControlPlaneError):
     status_code, code = 501, "unsupported"
 

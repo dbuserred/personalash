@@ -29,7 +29,14 @@ def get_ctx(request: Request, db: Annotated[Session, Depends(get_db)],
     client = client if client in CLIENTS else "api"
     ctx = authenticate(db, platform.signer, authorization[7:].strip(), admin_token=platform.settings.admin_token,
                        client=client, request_id=request.state.request_id, correlation_id=x_correlation_id)
-    db.commit()
+    try:
+        db.commit()
+    except errors.ControlPlaneError as exc:
+        # last_used_at is bookkeeping: if it can't be confirmed (recovery store impaired), reads
+        # still proceed (HA-06). A fenced former writer refuses everything.
+        db.rollback()
+        if exc.code == "fenced":
+            raise
     if ctx.tenant_id:
         tenant = db.get(Tenant, ctx.tenant_id)
         cls = "read" if request.method in ("GET", "HEAD", "OPTIONS") else "change"

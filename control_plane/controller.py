@@ -24,15 +24,36 @@ class Controller:
     def __init__(self, platform: Platform):
         self.p = platform
         self.engine = Engine(platform.sessions, platform)
-        self._ensure_schedules()
+        self._last_tier2 = None
+        if not platform.standby:
+            self._ensure_schedules()
 
     # -- public ----------------------------------------------------------------------------------
     def run_once(self) -> int:
-        n = self.dispatch_events()
-        n += self.run_schedules()
-        n += self.sweep()
-        n += self.engine.run_once()
+        from .replication import Fenced
+
+        rep = self.p.replicator
+        if self.p.standby or (rep is not None and rep.fenced):
+            return 0  # a standby or fenced control plane does no work
+        try:
+            n = self.dispatch_events()
+            n += self.run_schedules()
+            n += self.sweep()
+            n += self.engine.run_once()
+            self._ship()
+        except Fenced:
+            return 0
         return n
+
+    def _ship(self) -> None:
+        rep = self.p.replicator
+        if rep is None:
+            return
+        tiers = (1,)
+        now = clock.now()
+        if self._last_tier2 is None or (now - self._last_tier2).total_seconds() >= 300:
+            tiers, self._last_tier2 = (1, 2), now
+        rep.ship(self.p.sessions, tiers)
 
     def run_until_idle(self, max_passes: int = 100) -> None:
         for _ in range(max_passes):

@@ -3,6 +3,8 @@
     python -m control_plane serve
     python -m control_plane migrate [revision]          # default: head
     python -m control_plane downgrade <revision>
+    python -m control_plane rebuild <source-url> <target-url>   # REC-02
+    python -m control_plane digest                                # release digest
 """
 import sys
 
@@ -38,6 +40,18 @@ def main(argv: list[str]) -> None:
                 cfg.attributes["connection"] = conn
                 command.downgrade(cfg, argv[1])
         print(f"{cmd}: ok")
+    elif cmd == "rebuild":
+        import json
+
+        from .rebuild import rebuild
+
+        if len(argv) < 3:
+            raise SystemExit("usage: python -m control_plane rebuild <source-url> <target-url>")
+        print(json.dumps(rebuild(argv[1], argv[2], settings), indent=2))
+    elif cmd == "digest":
+        from .rebuild import release_digest
+
+        print(release_digest())
     else:
         raise SystemExit(__doc__)
 

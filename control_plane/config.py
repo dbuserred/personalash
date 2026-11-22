@@ -41,6 +41,20 @@ class Settings:
     token_ttl_s: int = 300
     # How long a compute admission reserves allowance for before it is renewed.
     admission_window_s: int = 900
+    # ---- Phase 1: regional recovery (HA-05, REC-01) ----
+    # The recovery region's store for this region's Tier 0 records (synchronous) and Tier 1/2
+    # records (shipped). Unset: no recovery pair, and the published availability says so.
+    replica_url: str = ""
+    recovery_region: str = ""
+    # A standby control plane runs in the recovery region against the replica store. It serves
+    # nothing until promoted.
+    standby: bool = False
+    # Which region's control plane is the writer (defaults to this region).
+    writer_region: str = ""
+    directory_url: str = ""
+    # Cells in this region (HA-07): tenants are assigned to one; a controller serves its cells.
+    cells: tuple[str, ...] = ("cell-1",)
+    max_tenants_per_cell: int = 1000
     extra: dict = field(default_factory=dict)
 
     @classmethod
@@ -60,4 +74,10 @@ class Settings:
             mercury_admin_url=e("CP_MERCURY_ADMIN_URL", ""),
             master_key=e("CP_MASTER_KEY", ""),
             capacity_units=int(e("CP_CAPACITY_UNITS", cls.capacity_units)),
+            replica_url=e("CP_REPLICA_URL", ""),
+            recovery_region=e("CP_RECOVERY_REGION", ""),
+            standby=_bool(e("CP_STANDBY", "0")),
+            writer_region=e("CP_WRITER_REGION", ""),
+            directory_url=e("CP_DIRECTORY_URL", ""),
+            cells=tuple(c.strip() for c in e("CP_CELLS", "cell-1").split(",") if c.strip()),
         )

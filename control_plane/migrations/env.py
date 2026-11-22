@@ -20,10 +20,20 @@ if not config.get_main_option("sqlalchemy.url"):
                            Settings.from_env().database_url.replace("%", "%%"))
 
 
+def _render_item(type_, obj, autogen_context):
+    """Render the app's UTC-normalising column type as the plain type it stores."""
+    from control_plane.db import UTCDateTime
+
+    if type_ == "type" and isinstance(obj, UTCDateTime):
+        return "sa.DateTime(timezone=True)"
+    return False
+
+
 def _configure(**kwargs) -> None:
     context.configure(
         target_metadata=target_metadata,
         compare_type=True,
+        render_item=_render_item,
         # SQLite can't ALTER most things; batch mode rebuilds tables instead.
         render_as_batch=True,
         **kwargs,

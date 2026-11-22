@@ -71,7 +71,7 @@ def _new_tenant(db, request: Request, ctx, *, slug: str, name: str, region: str,
     if region not in p.settings.regions:
         raise errors.InvalidRequest(f"unknown region {region}", next_step=f"One of {list(p.settings.regions)}.")
     t = Tenant(slug=slug, name=name, home_region=region, plan=plan, billing_ref=billing_ref,
-               policy={"allowed_regions": allowed_regions or [region]})
+               policy={"allowed_regions": allowed_regions or [region]}, cell=_assign_cell(db, p.settings))
     db.add(t)
     try:
         db.flush()
@@ -79,6 +79,18 @@ def _new_tenant(db, request: Request, ctx, *, slug: str, name: str, region: str,
         db.rollback()
         # CX-07: a name another tenant holds is refused like any unavailable name.
         raise errors.Conflict("that name is unavailable", next_step="Choose another tenant name.")
+    if p.directory is not None:
+        try:
+            # Global uniqueness lives in the global directory. If it is down, new sign-ups fail
+            # closed; existing tenants are unaffected (HA-06).
+            p.directory.reserve(tenant_id=t.id, slug=slug, home_region=region)
+        except errors.ControlPlaneError as exc:
+            db.rollback()
+            if exc.code == "conflict":
+                raise
+            raise errors.Unavailable("sign-up is unavailable while the global directory is impaired",
+                                           next_step="Retry shortly; existing projects are unaffected.",
+                                           retry_after=30)
     user = Principal(tenant_id=t.id, kind="user", name=admin_name, email=admin_email, auth_source=auth_source)
     db.add(user)
     db.flush()
@@ -102,6 +114,18 @@ def _new_tenant(db, request: Request, ctx, *, slug: str, name: str, region: str,
                               expires_at=clock.now() + timedelta(hours=p.settings.idempotency_ttl_hours)))
         db.commit()
     return resp
+
+
+def _assign_cell(db, settings) -> str:
+    """The least-loaded cell with room (HA-07)."""
+    from sqlalchemy import func
+
+    counts = dict(db.execute(select(Tenant.cell, func.count()).group_by(Tenant.cell)).all())
+    open_cells = [c for c in settings.cells if counts.get(c, 0) < settings.max_tenants_per_cell]
+    if not open_cells:
+        raise errors.CapacityExhausted("every cell in this region is full", retry_after=3600,
+                                       next_step="Sign-up resumes when a new cell opens.")
+    return min(open_cells, key=lambda c: (counts.get(c, 0), c))
 
 
 def _signup_replay(db, request: Request, key: str | None, request_: dict):
