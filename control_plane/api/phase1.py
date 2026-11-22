@@ -142,3 +142,104 @@ class WorkIn(BaseModel):
 def admit_work(body: WorkIn, request: Request):
     """LIM-03 through the control-plane host; the gateway serves the same call on its own."""
     return _p(request).gateway.admit_work(body.endpoint_id, body.workload_class, body.cu)
+
+
+# ---- degraded modes (HA-06) ------------------------------------------------------------------------------
+
+class ImpairmentIn(BaseModel):
+    dependency: str
+    impaired: bool
+    service: str | None = None  # for dependency == "engine"
+
+
+def set_impairment(p, dependency: str, impaired: bool, service: str | None = None) -> list[str]:
+    from ..degraded import DEPENDENCIES
+
+    if dependency not in DEPENDENCIES:
+        raise errors.InvalidRequest(f"unknown dependency {dependency}", next_step=f"One of {list(DEPENDENCIES)}.")
+    key = f"engine:{service}" if dependency == "engine" else dependency
+    (p.impaired.add if impaired else p.impaired.discard)(key)
+    if dependency == "secrets":
+        p.vault.available = not impaired
+    elif dependency == "metering":
+        p.ledger.impaired = impaired
+    elif dependency == "global_directory" and p.directory is not None:
+        p.directory.available = not impaired
+    elif dependency == "recovery_store" and p.replicator is not None:
+        p.replicator.available = not impaired
+    return sorted(p.impaired)
+
+
+@router.post("/platform/impairments", tags=["platform"])
+def impair(body: ImpairmentIn, request: Request, ctx: CTX):
+    """Impair a dependency (drills and tests). Behaviour follows the published degraded modes."""
+    require_platform(ctx)
+    return {"impaired": set_impairment(_p(request), body.dependency, body.impaired, body.service)}
+
+
+@router.get("/platform/degraded-modes", tags=["platform"])
+def degraded_modes(request: Request):
+    from ..degraded import published
+
+    return {"modes": published(), "impaired": sorted(_p(request).impaired)}
+
+
+# ---- staged change (HA-07, HA-08) ----------------------------------------------------------------------
+
+class RolloutIn(BaseModel):
+    kind: str  # config | engine
+    stages: list[list[str]]  # cells per stage, canary first
+    config: dict | None = None  # kind=config
+    service: str | None = None  # kind=engine
+    to_version: str | None = None
+    bake_s: int = 60
+
+
+def _rollout_view(r) -> dict:
+    return {"id": r.id, "kind": r.kind, "target": r.target, "state": r.state, "current_stage": r.current_stage,
+            "stages": [{k: v for k, v in s.items() if k != "previous"} for s in r.stages], "history": r.history,
+            "operation_id": r.operation_id}
+
+
+@router.post("/platform/rollouts", status_code=202, tags=["platform"])
+def start_rollout(body: RolloutIn, request: Request, db: DB, ctx: CTX):
+    """Roll a change out in stages (canary cell first). Promotion stops automatically on failed
+    health checks, and the stage it reached is rolled back."""
+    from ..models import Rollout
+    from ..operations import submit
+
+    require_platform(ctx)
+    p = _p(request)
+    if body.kind not in ("config", "engine"):
+        raise errors.InvalidRequest("kind must be config or engine")
+    cells = {c for stage in body.stages for c in stage}
+    if not body.stages or not cells <= set(p.settings.cells):
+        raise errors.InvalidRequest(f"stages must name cells of this region {list(p.settings.cells)}")
+    target = {"bake_s": body.bake_s}
+    if body.kind == "config":
+        if not body.config:
+            raise errors.InvalidRequest("a config rollout needs config")
+        target["config"] = body.config
+    else:
+        if not (body.service and body.to_version):
+            raise errors.InvalidRequest("an engine rollout needs service and to_version")
+        target.update(service=body.service, to_version=body.to_version)
+    ro = Rollout(kind=body.kind, target=target, stages=[{"cells": s, "state": "pending"} for s in body.stages])
+    db.add(ro)
+    db.flush()
+    op = submit(db, ctx, type="rollout.run", tenant_id=None, scope_id="platform", request={"rollout_id": ro.id},
+                ttl_hours=p.settings.idempotency_ttl_hours, trigger="api")
+    ro.operation_id = op.id
+    db.commit()
+    return _rollout_view(ro)
+
+
+@router.get("/platform/rollouts/{rollout_id}", tags=["platform"])
+def get_rollout(rollout_id: str, db: DB, ctx: CTX):
+    from ..models import Rollout
+
+    require_platform(ctx)
+    r = db.get(Rollout, rollout_id)
+    if r is None:
+        raise errors.NotFound("not found")
+    return _rollout_view(r)

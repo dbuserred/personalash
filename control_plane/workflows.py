@@ -626,3 +626,129 @@ def _restore(w: W):
 
 
 workflow("backup.restore", Step("restore", _restore), on_fail=_fail_resource)
+
+
+# ---- staged change (HA-07, HA-08) ---------------------------------------------------------------------
+
+def _rollout_resources(w: W, cells: list[str], service: str) -> list[Resource]:
+    from .models import Tenant
+
+    tenants = set(w.db.scalars(select(Tenant.id).where(Tenant.cell.in_(cells))))
+    kinds = [k for k, v in w.p.registry.get(service).manifest.kinds.items() if "upgrade" in v.actions]
+    return [r for r in w.db.scalars(select(Resource).where(Resource.service == service, Resource.kind.in_(kinds),
+                                                           Resource.deleted_at.is_(None)))
+            if r.tenant_id in tenants and r.state in ("ready", "degraded")]
+
+
+def _apply_stage(w: W, ro, stage: dict) -> str | None:
+    """Apply the change to one stage. Returns why it failed validation, or None."""
+    from .models import CellConfig
+
+    if ro.kind == "config":
+        for cell in stage["cells"]:
+            cfg = w.db.get(CellConfig, cell)
+            if cfg is None:
+                cfg = CellConfig(cell=cell, version=0, config={})
+                w.db.add(cfg)
+            cfg.previous, cfg.config = dict(cfg.config), {**cfg.config, **ro.target["config"]}
+            cfg.version += 1
+        return None
+    service, to_version = ro.target["service"], ro.target["to_version"]
+    previous: dict[str, str] = {}
+    stage["previous"] = previous  # recorded before each upgrade, so rollback knows exactly what moved
+    for r in _rollout_resources(w, stage["cells"], service):
+        previous[r.id] = r.observed.get("engine_version") or r.adapter_version
+        try:
+            w.apply(r, "upgrade", to_version=to_version)
+        except errors.StepError as exc:
+            if r.state == "ready":
+                w.transition(r, "degraded", f"engine upgrade to {to_version} failed validation")
+            return f"{r.name}: {exc}"
+        r.adapter_version = to_version
+        r.placement = {**r.placement, "software_version": to_version}
+    return None
+
+
+def _stage_healthy(w: W, ro, stage: dict) -> tuple[bool, str]:
+    from datetime import datetime
+
+    from .models import Operation, Tenant
+
+    since = datetime.fromisoformat(stage["applied_at"])
+    tenants = set(w.db.scalars(select(Tenant.id).where(Tenant.cell.in_(stage["cells"]))))
+    failed = [o for o in w.db.scalars(select(Operation).where(Operation.state == "failed",
+                                                              Operation.finished_at >= since))
+              if o.tenant_id in tenants and o.failure_class not in ("admission", "quota", "validation")]
+    if failed:
+        return False, f"{len(failed)} operation(s) failed in {', '.join(stage['cells'])} since the change"
+    if ro.kind == "engine":
+        bad = [r.id for r in _rollout_resources(w, stage["cells"], ro.target["service"])
+               if r.adapter_version == ro.target["to_version"] and not w.observe(r).ready]
+        if bad:
+            return False, f"{len(bad)} upgraded resource(s) not ready"
+    return True, "healthy"
+
+
+def _rollback_stage(w: W, ro, stage: dict, why: str) -> None:
+    from .models import CellConfig
+
+    if ro.kind == "config":
+        for cell in stage["cells"]:
+            cfg = w.db.get(CellConfig, cell)
+            if cfg is not None:
+                cfg.config, cfg.version = dict(cfg.previous), cfg.version + 1
+    else:
+        for rid, version in (stage.get("previous") or {}).items():
+            r = w.db.get(Resource, rid)
+            if r is None:
+                continue
+            w.apply(r, "upgrade", to_version=version)
+            r.adapter_version = version
+            r.placement = {**r.placement, "software_version": version}
+            if r.state == "degraded":
+                w.transition(r, "ready", "rolled back to the previous engine version")
+    stage["state"] = "rolled_back"
+    ro.state = "rolled_back"
+    ro.history = [*ro.history, {"at": clock.now().isoformat(), "event": "rolled_back", "cells": stage["cells"],
+                                "reason": why}]
+
+
+def _rollout_step(w: W):
+    from .models import Rollout
+
+    ro = w.db.get(Rollout, w.op.request["rollout_id"])
+    if ro.state in ("completed", "rolled_back"):
+        return {"rollout": ro.state}
+    stages = [dict(s) for s in ro.stages]
+    stage = stages[ro.current_stage]
+    if stage.get("state", "pending") == "pending":
+        ro.state = "running"
+        failure = _apply_stage(w, ro, stage)
+        if failure:
+            return _stop(w, ro, stages, stage, f"validation failed: {failure}")
+        stage.update(state="baking", applied_at=clock.now().isoformat())
+        ro.history = [*ro.history, {"at": clock.now().isoformat(), "event": "applied", "cells": stage["cells"]}]
+        ro.stages = stages
+        return Wait(ro.target.get("bake_s", 60), f"baking {stage['cells']}")
+    healthy, why = _stage_healthy(w, ro, stage)
+    if not healthy:
+        return _stop(w, ro, stages, stage, why)
+    stage["state"] = "done"
+    ro.history = [*ro.history, {"at": clock.now().isoformat(), "event": "promoted", "cells": stage["cells"]}]
+    ro.current_stage += 1
+    ro.stages = stages
+    if ro.current_stage >= len(stages):
+        ro.state = "completed"
+        return {"rollout": "completed"}
+    return Wait(0, "next stage")
+
+
+def _stop(w: W, ro, stages: list, stage: dict, why: str) -> dict:
+    """Stop promotion: the change stays within the stage it reached, which is rolled back."""
+    _rollback_stage(w, ro, stage, why)
+    ro.stages = stages
+    w.log(f"rollout {ro.id} stopped in {stage['cells']}: {why}; rolled back", level="error")
+    return {"rollout": "rolled_back", "reason": why, "stopped_at": stage["cells"]}
+
+
+workflow("rollout.run", Step("advance", _rollout_step, max_waits=10_000))

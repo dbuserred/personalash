@@ -176,11 +176,16 @@ class W:
                         res.kind, res.name, dict(res.spec), dict(res.observed), dict(res.outputs), res.region,
                         res.isolation, res.current_cu, res.generation, dict(res.placement))
 
-    def plan_name(self) -> str:
+    def plan_name(self, res: Resource | None = None) -> str:
+        """The plan governing `res` (or this operation's project). Platform operations such as
+        rollouts belong to no tenant, so the resource decides."""
         from .metering import project_plan, tenant_plan
 
-        proj = self.project()
-        return project_plan(self.db, proj).name if proj else tenant_plan(self.tenant()).name
+        proj = self.db.get(Project, res.project_id) if res is not None and res.project_id else self.project()
+        if proj is not None:
+            return project_plan(self.db, proj).name
+        tenant = self.db.get(Tenant, res.tenant_id) if res is not None else self.tenant()
+        return tenant_plan(tenant).name
 
     # -- engine calls
     def secret_seed(self, res: Resource) -> str:
@@ -190,12 +195,23 @@ class W:
     def apply(self, res: Resource, action: str, **params) -> ApplyResult:
         adapter = self.adapter(res)
         parent = self.db.get(Resource, res.parent_id) if res.parent_id else None
-        req = ActionRequest(self.op.id, action, self.snapshot(res), self.snapshot(parent), self.plan_name(),
-                            {"secret_seed": self.secret_seed(res), **params})
+        from .models import CellConfig
+
+        if self.p.impaired and f"engine:{res.service}" in self.p.impaired:
+            raise errors.Unavailable(f"{res.service} engine API is impaired", retry_after=30)
+        tenant = self.db.get(Tenant, res.tenant_id)
+        cell_cfg = self.db.get(CellConfig, tenant.cell) if tenant and tenant.cell else None
+        req = ActionRequest(self.op.id, action, self.snapshot(res), self.snapshot(parent), self.plan_name(res),
+                            {"secret_seed": self.secret_seed(res), "cell_config": dict(cell_cfg.config) if cell_cfg else {},
+                             **params})
         result = adapter.apply(req)
         if result.unsupported:
             raise errors.PermanentStepError(result.unsupported, "unsupported",
                                             next_step="This action is not available for this service.")
+        if result.internal_state and adapter.manifest.published_state(result.internal_state) == "failed":
+            res.observed = {**res.observed, **result.observed}
+            raise errors.PermanentStepError(result.observed.get("error") or f"{res.service} reported a failure",
+                                            "engine", next_step="See the resource's state reason.")
         self._store(res, adapter, result)
         res.last_operation_id = self.op.id
         return result
@@ -251,9 +267,12 @@ class W:
 
 
 class Engine:
-    def __init__(self, sessions, platform, lease_s: float = 30.0, batch: int = 50):
+    def __init__(self, sessions, platform, lease_s: float = 30.0, batch: int = 50,
+                 cells: set[str] | None = None, handles_global: bool = True):
         self.sessions = sessions
         self.p = platform
+        self.cells = cells  # HA-07: None = every cell
+        self.handles_global = handles_global
         self.lease = timedelta(seconds=lease_s)
         self.batch = batch
         self.worker_id = f"{socket.gethostname()}:{uuid.uuid4().hex[:8]}"
@@ -274,7 +293,14 @@ class Engine:
                     or_(Operation.lease_until.is_(None), Operation.lease_until < now),
                 ).order_by(Operation.created_at).limit(self.batch * 20)).all()
             by_tenant: dict[str | None, list[str]] = {}
+            served = None
+            if self.cells is not None:
+                served = set(db.scalars(select(Tenant.id).where(Tenant.cell.in_(self.cells))))
             for oid, tid in rows:
+                if tid is None and not self.handles_global:
+                    continue
+                if tid is not None and served is not None and tid not in served:
+                    continue
                 by_tenant.setdefault(tid, []).append(oid)
             weights = {}
             for tid in by_tenant:

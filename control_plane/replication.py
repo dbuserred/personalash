@@ -43,6 +43,7 @@ class Replicator:
         self.writer_region = writer_region
         self.epoch: int | None = None
         self.fenced = False
+        self.available = True  # drills impair the recovery store
         self.last_sync_ms = 0.0
 
     # -- bootstrap ---------------------------------------------------------------------------
@@ -119,6 +120,8 @@ class Replicator:
             current.setdefault(tname, {})[pk] = dict(row) if row is not None else None
         t0 = time.perf_counter()
         try:
+            if not self.available:
+                raise ConnectionError("recovery store impaired")
             self.write(current)
         except Fenced:
             self.fenced = True

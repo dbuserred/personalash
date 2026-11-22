@@ -59,7 +59,7 @@ MANIFEST = Manifest(
         "branch": EntityKind("branch", "database", expires=True,
                              actions=frozenset({"create", "update", "delete", "backup", "restore"})),
         "endpoint": EntityKind("endpoint", "branch", compute=True,
-                               actions=COMPUTE_ACTIONS | {"rotate_credentials", "recover"}),
+                               actions=COMPUTE_ACTIONS | {"rotate_credentials", "recover", "upgrade"}),
     },
     isolation_tiers=("shared-workload", "dedicated"),
     readiness_target_s=60, resume_target_s=5,
@@ -90,7 +90,8 @@ class MercuryAdapter(Adapter):
         self.vault = vault
         self.backup_dir = Path(data_dir) / "backups" / "mercury"
         self.backend = RealPostgres(admin_url) if admin_url else SimulatedPostgres()
-        self.applied: dict[tuple[str, str, str], dict] = {}  # (op, resource, action) -> result
+        self.applied: dict[tuple, dict] = {}  # (op, resource, action, target) -> result
+        self.broken_versions: set[str] = set()  # test hook: versions that fail validation
         self._lock = threading.Lock()
 
     @property
@@ -123,7 +124,9 @@ class MercuryAdapter(Adapter):
         kind = self.manifest.kinds[req.resource.kind]
         if req.action not in kind.actions:
             return ApplyResult.not_supported(req.action, f"mercury {req.resource.kind}")
-        key = (req.operation_id, req.resource.id, req.action)
+        # Same operation, resource, action and target: the same effect. A different target version
+        # (an upgrade, then its rollback) is a different effect.
+        key = (req.operation_id, req.resource.id, req.action, req.params.get("to_version"))
         with self._lock:
             if key in self.applied and req.action != "create":
                 return ApplyResult(**self.applied[key])  # same operation ID: no second effect
@@ -175,6 +178,17 @@ class MercuryAdapter(Adapter):
             return ApplyResult("available")
         if req.action == "update":
             return ApplyResult("available", observed={"mode": mode})
+        if req.action == "upgrade":
+            # Patch the software behind the endpoint in place: same role, database and host (HA-08).
+            version = req.params["to_version"]
+            if version in self.broken_versions:
+                return ApplyResult("error", observed={"engine_version": version,
+                                                         "error": f"version {version} failed validation"})
+            return ApplyResult("available", observed={"engine_version": version})
+        max_conn = req.params.get("cell_config", {}).get("max_connections_per_endpoint")
+        if max_conn is not None and int(max_conn) <= 0:
+            return ApplyResult("error", observed={"error": f"invalid cell configuration: "
+                                                           f"max_connections_per_endpoint={max_conn}"})
         password = req.params["secret_seed"]
         if req.action == "rotate_credentials":
             password = self.vault.derive(f"rotate:{req.operation_id}:{res.id}")

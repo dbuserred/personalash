@@ -254,7 +254,10 @@ def sync(platform) -> None:
             ref = r.outputs.get("secret_refs", {}).get("password")
             if not ref or r.state not in ("ready", "suspended"):
                 continue
-            pw = read_secret(db, platform.vault, ref, tenant_id=r.tenant_id)
+            try:
+                pw = read_secret(db, platform.vault, ref, tenant_id=r.tenant_id)
+            except errors.ControlPlaneError:
+                return  # secret store impaired: the gateway keeps its last pushed state (HA-06)
             w = W(db, None, platform)
             eps.append(EndpointView(r.id, r.tenant_id, r.project_id, r.workspace_id, r.service, r.region, r.isolation,
                                     r.outputs.get("user", ""), sha(pw), r.state, start_cu(r.spec), w.snapshot(r),

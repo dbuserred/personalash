@@ -6,11 +6,19 @@ from typing import Annotated, Iterator
 from fastapi import Depends, Header, Request
 from sqlalchemy.orm import Session
 
-from .. import errors
+from dataclasses import replace
+
+from .. import clock, errors
 from ..authz import Ctx, authenticate
 from ..models import Tenant
 
 CLIENTS = {"api", "console", "cli", "sdk", "iac", "mcp", "ai-studio"}
+
+
+def _key(token: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(token.encode()).hexdigest()
 
 
 def get_db(request: Request) -> Iterator[Session]:
@@ -27,6 +35,19 @@ def get_ctx(request: Request, db: Annotated[Session, Depends(get_db)],
         raise errors.Unauthorized("missing bearer token", next_step="Send Authorization: Bearer <token>.")
     client = (x_client or "api").lower()
     client = client if client in CLIENTS else "api"
+    token = authorization[7:].strip()
+    cache = request.app.state.auth_cache
+    is_break_glass = bool(platform.settings.admin_token) and token == platform.settings.admin_token
+    if "identity" in platform.impaired and not is_break_glass:
+        # HA-06: reads for callers authenticated in the last 60 s; changes fail closed.
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            raise errors.Unavailable("authorization cannot be established: identity is impaired, so changes "
+                                     "fail closed", retry_after=30, next_step="Retry shortly; reads still work.")
+        hit = cache.get(_key(token))
+        if hit is None or (clock.now() - hit[1]).total_seconds() > 60:
+            raise errors.Unavailable("identity is impaired and this caller has no recent authentication",
+                                     retry_after=30)
+        return replace(hit[0], request_id=request.state.request_id, client=client)
     ctx = authenticate(db, platform.signer, authorization[7:].strip(), admin_token=platform.settings.admin_token,
                        client=client, request_id=request.state.request_id, correlation_id=x_correlation_id)
     try:
@@ -37,6 +58,7 @@ def get_ctx(request: Request, db: Annotated[Session, Depends(get_db)],
         db.rollback()
         if exc.code == "fenced":
             raise
+    cache[_key(token)] = (ctx, clock.now())
     if ctx.tenant_id:
         tenant = db.get(Tenant, ctx.tenant_id)
         cls = "read" if request.method in ("GET", "HEAD", "OPTIONS") else "change"

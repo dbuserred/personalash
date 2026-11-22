@@ -27,7 +27,7 @@ from .platform import Platform
 
 log = logging.getLogger(__name__)
 PROJECT_PATH = re.compile(r"^/v1/projects/(prj_[0-9a-f]{20})")
-STANDBY_PATHS = ("/healthz", "/v1/platform/failover", "/v1/platform/regional-state")
+STANDBY_PATHS = ("/healthz", "/v1/platform/failover", "/v1/platform/regional-state", "/v1/platform/degraded-modes")
 
 
 def default_adapters(settings: Settings, vault: Vault) -> list[Adapter]:
@@ -97,6 +97,7 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     app.state.platform = platform
     app.state.controller = controller
     app.state.ratelimiter = RateLimiter(settings)
+    app.state.auth_cache = {}
 
     @app.middleware("http")
     async def request_context(request: Request, call_next):

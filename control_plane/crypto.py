@@ -31,6 +31,7 @@ class Vault:
             master_key = Fernet.generate_key().decode()
             log.warning("CP_MASTER_KEY not set: generated an ephemeral key; encrypted data will "
                         "not survive a restart")
+        self.available = True  # HA-06: the regional secret store can be impaired
         raw = master_key.encode() if isinstance(master_key, str) else master_key
         self._f = Fernet(raw)
         self._derive_key = hashlib.sha256(b"cp-derive:" + raw).digest()
@@ -58,8 +59,15 @@ def secret_ref(sec: Secret) -> str:
     return f"secret://{sec.region}/{sec.tenant_id}/{sec.id}#v{sec.version}"
 
 
+def _secrets_up(vault: Vault) -> None:
+    if not vault.available:
+        raise errors.Unavailable("the regional secret store is impaired; credential changes fail closed",
+                                 retry_after=30, next_step="Retry shortly; running workloads are unaffected.")
+
+
 def put_secret(db: Session, vault: Vault, *, tenant_id: str, project_id: str | None, region: str,
                name: str, value: str) -> Secret:
+    _secrets_up(vault)
     sec = Secret(tenant_id=tenant_id, project_id=project_id, region=region, name=name,
                  value_enc=vault.encrypt_str(value))
     db.add(sec)
@@ -68,12 +76,14 @@ def put_secret(db: Session, vault: Vault, *, tenant_id: str, project_id: str | N
 
 
 def rotate_secret(db: Session, vault: Vault, sec: Secret, value: str) -> Secret:
+    _secrets_up(vault)
     sec.value_enc = vault.encrypt_str(value)
     sec.version += 1
     return sec
 
 
 def read_secret(db: Session, vault: Vault, ref_or_id: str, *, tenant_id: str) -> str:
+    _secrets_up(vault)
     sid = ref_or_id.split("/")[-1].split("#")[0]
     sec = db.get(Secret, sid)
     # Deleted secrets, and secrets of another tenant, are indistinguishable from missing ones.
