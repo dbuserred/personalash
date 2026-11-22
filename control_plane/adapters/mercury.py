@@ -12,6 +12,15 @@ Model: service > database > branch > endpoint (PRJ-02, PRJ-03, PRJ-04).
 Isolation: CONNECT is revoked from PUBLIC on every branch database, so a role can only reach
 the branches it was granted.
 
+Point-in-time restore (DAT-02): branches share one Postgres cluster, so physical WAL replay cannot
+restore one branch alone. Instead each branch database keeps a change journal in schema
+`_cp_pitr`: row triggers record every insert, update, delete and truncate, and an event trigger
+records schema changes and attaches the row triggers to new tables. Writing the journal is part of
+the customer's own transaction, so every committed write is in it (recovery point 0). A backup
+records the snapshot it was taken at; restoring to time T restores the newest backup taken
+before T and replays the journal entries that backup did not see, transaction by transaction, up
+to T. The journal is owned by the platform; tenant roles can neither read nor change it.
+
 Runs against real Postgres when given an admin URL, otherwise against an in-memory simulation
 with the same behaviour.
 """
@@ -86,6 +95,8 @@ MANIFEST = Manifest(
 class MercuryAdapter(Adapter):
     manifest = MANIFEST
 
+    supports_pitr = True
+
     def __init__(self, vault: Vault, data_dir: str, admin_url: str = ""):
         self.vault = vault
         self.backup_dir = Path(data_dir) / "backups" / "mercury"
@@ -156,10 +167,17 @@ class MercuryAdapter(Adapter):
             self.backend.drop_database(name)
             return ApplyResult("dropping")
         if req.action == "create":
+            from ..plans import PLANS
+
             src = req.resource.spec.get("from_branch")
             self.backend.ensure_database(name, owner_role(database_id), template=db_name(src) if src else None)
-            return ApplyResult("available", observed={"database": name, "parent_branch": src},
-                               outputs={"database": name})
+            plan = PLANS.get(req.plan)
+            pitr = bool(plan and plan.pitr_window_s)
+            self.backend.install_pitr(name, enabled=pitr, fresh=bool(src))
+            observed = {"database": name, "parent_branch": src}
+            if pitr and not req.resource.observed.get("pitr_since"):
+                observed["pitr_since"] = clock.now().isoformat()
+            return ApplyResult("available", observed=observed, outputs={"database": name})
         return ApplyResult("available")
 
     def _endpoint(self, req: ActionRequest) -> ApplyResult:
@@ -233,18 +251,38 @@ class MercuryAdapter(Adapter):
 
     # -- backups (DAT-01, DAT-03): encrypted at rest --------------------------------------------------
     def backup(self, res: Snapshot, backup_id: str) -> dict:
-        data = self.backend.dump(db_name(res.id))
+        data, point = self.backend.dump_point(db_name(res.id))
         self.backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = self.backup_dir / f"{backup_id}.dump.enc"
         path.write_bytes(self.vault.encrypt(data))
-        return {"path": str(path), "size_bytes": len(data), "format": "pg_dump-custom" if self.real else "sim",
-                "source_branch": res.id, "taken_at": clock.now().isoformat()}
+        out = {"path": str(path), "size_bytes": len(data), "format": "pg_dump-custom" if self.real else "sim",
+               "source_branch": res.id, "taken_at": (point or {}).get("at") or clock.now().isoformat()}
+        if point and point.get("journaling"):
+            out["pitr_point"] = point  # where in the change journal this backup stands
+        return out
 
     def restore(self, artifact: dict, target: Snapshot, operation_id: str) -> ApplyResult:
         data = self.vault.decrypt(Path(artifact["path"]).read_bytes())
         name = db_name(target.id)
         self.backend.restore(name, owner_role(target.parent_id), data)
-        return ApplyResult("available", observed={"database": name}, outputs={"database": name})
+        # A restored database starts a new history: journaling is re-enabled by the control plane.
+        return ApplyResult("available", observed={"database": name, "pitr_since": None}, outputs={"database": name})
+
+    def enable_pitr(self, res: Snapshot, on: bool = True) -> dict:
+        name = db_name(res.id)
+        self.backend.install_pitr(name, enabled=on, fresh=False)
+        return {"pitr_since": clock.now().isoformat() if on else None}
+
+    def restore_to_point(self, base: dict, source: Snapshot, target: Snapshot, until: datetime,
+                         operation_id: str) -> ApplyResult:
+        data = self.vault.decrypt(Path(base["path"]).read_bytes())
+        name = db_name(target.id)
+        owner = owner_role(target.parent_id)
+        self.backend.restore(name, owner, data)
+        applied = self.backend.replay(db_name(source.id), name, owner, base["pitr_point"], until)
+        return ApplyResult("available", observed={"database": name, "pitr_since": None,
+                                                  "restored_to": until.isoformat(), "replayed_changes": applied},
+                           outputs={"database": name})
 
     def run_workflow(self, name: str, res: Snapshot | None, params: dict) -> dict:
         if name == "refresh_connection_pooler":
@@ -267,6 +305,7 @@ class SimulatedPostgres:
     def __init__(self) -> None:
         self.databases: dict[str, dict] = {}
         self.roles: dict[str, dict] = {}
+        self._seq = 0
 
     def ping(self) -> None:
         return None
@@ -277,7 +316,20 @@ class SimulatedPostgres:
     def ensure_database(self, name: str, owner: str, template: str | None) -> None:
         if name not in self.databases:
             rows = dict(self.databases[template]["rows"]) if template else {}
-            self.databases[name] = {"owner": owner, "rows": rows}
+            self.databases[name] = {"owner": owner, "rows": rows, "pitr": False, "journal": []}
+
+    def install_pitr(self, name: str, enabled: bool, fresh: bool) -> None:
+        d = self.databases[name]
+        d["pitr"] = enabled
+        if fresh:
+            d["journal"] = []
+
+    def _journal(self, database: str, key: str, value: str | None) -> None:
+        d = self.databases[database]
+        if d.get("pitr"):
+            self._seq += 1
+            d.setdefault("journal", []).append({"seq": self._seq, "at": clock.now().isoformat(), "key": key,
+                                                "value": value})
 
     def drop_database(self, name: str) -> None:
         self.databases.pop(name, None)
@@ -324,6 +376,13 @@ class SimulatedPostgres:
         if self.roles[role]["read_only"]:
             raise PermissionError("cannot execute INSERT in a read-only transaction")
         self.databases[database]["rows"][key] = value
+        self._journal(database, key, value)
+
+    def delete(self, role: str, password: str, database: str, key: str) -> None:
+        if not self.login(role, password, database) or self.roles[role]["read_only"]:
+            raise PermissionError("not allowed")
+        self.databases[database]["rows"].pop(key, None)
+        self._journal(database, key, None)
 
     def read(self, role: str, password: str, database: str, key: str) -> str | None:
         if not self.login(role, password, database):
@@ -335,10 +394,29 @@ class SimulatedPostgres:
 
         return json.dumps(self.databases[name]["rows"]).encode()
 
+    def dump_point(self, name: str) -> tuple[bytes, dict | None]:
+        d = self.databases[name]
+        point = {"journaling": bool(d.get("pitr")), "seq": max((e["seq"] for e in d.get("journal", [])), default=0),
+                 "at": clock.now().isoformat()}
+        return self.dump(name), point
+
     def restore(self, name: str, owner: str, data: bytes) -> None:
         import json
 
-        self.databases[name] = {"owner": owner, "rows": json.loads(data)}
+        self.databases[name] = {"owner": owner, "rows": json.loads(data), "pitr": False, "journal": []}
+
+    def replay(self, source: str, target: str, owner: str, point: dict, until: datetime) -> int:
+        n = 0
+        rows = self.databases[target]["rows"]
+        for e in self.databases[source].get("journal", []):
+            if e["seq"] <= point["seq"] or datetime.fromisoformat(e["at"]) > until:
+                continue
+            if e["value"] is None:
+                rows.pop(e["key"], None)
+            else:
+                rows[e["key"]] = e["value"]
+            n += 1
+        return n
 
 
 class RealPostgres:
@@ -383,6 +461,20 @@ class RealPostgres:
     def _terminate(self, name: str) -> None:
         self._run("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s "
                   "AND pid <> pg_backend_pid()", (name,))
+
+    def install_pitr(self, name: str, enabled: bool, fresh: bool) -> None:
+        """Install (or update) the change journal in a branch database. `fresh`: the database was
+        copied from another branch, whose history is not this branch's."""
+        self._run(PITR_SQL, dbname=name)
+        if not self._run("SELECT 1 FROM pg_event_trigger WHERE evtname = '_cp_pitr_ddl'", dbname=name, fetch=True):
+            self._run("CREATE EVENT TRIGGER _cp_pitr_ddl ON ddl_command_end EXECUTE FUNCTION _cp_pitr.on_ddl()",
+                      dbname=name)
+        if fresh:
+            self._run("TRUNCATE _cp_pitr.journal", dbname=name)
+        self._run("SELECT _cp_pitr.attach_all()", dbname=name)
+        self._run("DELETE FROM _cp_pitr.settings", dbname=name)
+        self._run("INSERT INTO _cp_pitr.settings (enabled, since) VALUES (%s, clock_timestamp())", (enabled,),
+                  dbname=name)
 
     def ensure_database(self, name: str, owner: str, template: str | None) -> None:
         if self.database_exists(name):
@@ -454,10 +546,26 @@ class RealPostgres:
         return {"driver": "postgres", "host": self.host, "port": self.port, "database": database, "user": role}
 
     def dump(self, name: str) -> bytes:
+        return self.dump_point(name)[0]
+
+    def dump_point(self, name: str) -> tuple[bytes, dict | None]:
+        """pg_dump from an exported snapshot, recording that snapshot, so a restore knows exactly
+        which journal entries the dump already contains. The journal itself is not dumped."""
+        import psycopg
+
         env = {**os.environ, **_pg_env(self.url)}
-        out = subprocess.run([str(self.bin / "pg_dump"), "-Fc", "--no-owner", "--no-privileges", "-d", name],
-                             env=env, capture_output=True, check=True)
-        return out.stdout
+        with psycopg.connect(_with_db(self.url, name)) as conn:
+            conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+            snap = conn.execute("SELECT pg_export_snapshot()").fetchone()[0]
+            current, at = conn.execute("SELECT pg_current_snapshot()::text, clock_timestamp()").fetchone()
+            has = conn.execute("SELECT to_regclass('_cp_pitr.journal') IS NOT NULL").fetchone()[0]
+            journaling = bool(has and conn.execute(
+                "SELECT coalesce((SELECT enabled FROM _cp_pitr.settings LIMIT 1), false)").fetchone()[0])
+            out = subprocess.run([str(self.bin / "pg_dump"), "-Fc", "--no-owner", "--no-privileges",
+                                  f"--snapshot={snap}", "--exclude-schema=_cp_pitr", "-d", name],
+                                 env=env, capture_output=True, check=True)
+            conn.rollback()
+        return out.stdout, {"journaling": journaling, "snapshot": current, "at": at.isoformat()}
 
     def restore(self, name: str, owner: str, data: bytes) -> None:
         if self.database_exists(name):
@@ -465,14 +573,189 @@ class RealPostgres:
         self._run(f'CREATE DATABASE "{name}" OWNER "{owner}"')
         self._run(f'ALTER SCHEMA public OWNER TO "{owner}"', dbname=name)
         self._run(f'REVOKE ALL ON DATABASE "{name}" FROM PUBLIC')
+        # The dump's tables carry journal triggers; their function must exist before they do.
+        # Journaling stays off until the control plane turns it on for this branch.
+        self.install_pitr(name, enabled=False, fresh=True)
         env = {**os.environ, **_pg_env(self.url)}
-        with tempfile.NamedTemporaryFile(suffix=".dump") as f:
-            f.write(data)
-            f.flush()
+        with tempfile.TemporaryDirectory() as tmp:
+            dump, listing = Path(tmp) / "data.dump", Path(tmp) / "list.txt"
+            dump.write_bytes(data)
+            toc = subprocess.run([str(self.bin / "pg_restore"), "-l", str(dump)], env=env, capture_output=True,
+                                 text=True, check=True).stdout
+            # Event triggers are the platform's, created by install_pitr; never from a dump.
+            listing.write_text("\n".join(line for line in toc.splitlines() if "EVENT TRIGGER" not in line))
             out = subprocess.run([str(self.bin / "pg_restore"), "--no-owner", "--no-privileges",
-                                  f"--role={owner}", "-d", name, f.name], env=env, capture_output=True, text=True)
+                                  f"--role={owner}", "-L", str(listing), "-d", name, str(dump)], env=env,
+                                 capture_output=True, text=True)
         if not restore_succeeded(out.returncode, out.stderr):
             raise RuntimeError(f"pg_restore failed: {out.stderr.strip()[-500:]}")
+        self._run("SELECT _cp_pitr.attach_all()", dbname=name)
+
+    def replay(self, source: str, target: str, owner: str, point: dict, until: datetime) -> int:
+        """Apply, in order, the journal entries of every transaction the base dump did not see and
+        whose last change is at or before `until`."""
+        import psycopg
+        from psycopg import sql
+
+        rows = self._run(
+            """SELECT j.seq, j.tbl, j.op, j.old_row::text, j.new_row::text, j.stmt
+                 FROM _cp_pitr.journal j
+                 JOIN (SELECT xid FROM _cp_pitr.journal
+                        WHERE NOT pg_visible_in_snapshot(xid, %s::pg_snapshot)
+                        GROUP BY xid HAVING max(at) <= %s) t USING (xid)
+                ORDER BY j.seq""", (point["snapshot"], until), dbname=source, fetch=True)
+        if not rows:
+            return 0
+        # Customer statements are replayed in a session that can never be more than the branch's
+        # owner: a temporary login role that is only a member of the owner role. A superuser
+        # session with SET ROLE would not do, since the statement text could RESET ROLE.
+        import secrets as _secrets
+
+        tmp, pw = f"r_{_secrets.token_hex(8)}", _secrets.token_urlsafe(24)
+        major = int(self._run("SHOW server_version_num", fetch=True)[0][0]) // 10000
+        self._run(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {} IN ROLE {}").format(
+            sql.Identifier(tmp), sql.Literal(pw), sql.Identifier(owner)))
+        self._run(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(sql.Identifier(target), sql.Identifier(tmp)))
+        replica = major >= 15
+        if replica:
+            self._run(sql.SQL("GRANT SET ON PARAMETER session_replication_role TO {}").format(sql.Identifier(tmp)))
+        try:
+            with psycopg.connect(host=self.host, port=self.port, dbname=target, user=tmp, password=pw) as conn:
+                if replica:
+                    # The target's own triggers stay quiet: their effects are in the journal already.
+                    conn.execute("SET session_replication_role = replica")
+                conn.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(owner)))
+                seen_ddl = set()
+                for _seq, tbl, op, old, new, stmt in rows:
+                    if op == "X":
+                        if stmt not in seen_ddl:
+                            conn.execute(stmt)
+                            seen_ddl.add(stmt)
+                        continue
+                    rel = sql.SQL(tbl)  # quoted by format('%I.%I') in the platform-owned trigger
+                    if op in ("U", "D"):
+                        conn.execute(sql.SQL("DELETE FROM {t} WHERE ctid = (SELECT ctid FROM {t} x "
+                                             "WHERE to_jsonb(x) = %s::jsonb LIMIT 1)").format(t=rel), (old,))
+                    if op in ("I", "U"):
+                        conn.execute(sql.SQL("INSERT INTO {t} OVERRIDING SYSTEM VALUE SELECT * FROM "
+                                             "jsonb_populate_record(NULL::{t}, %s::jsonb)").format(t=rel), (new,))
+                    if op == "T":
+                        conn.execute(sql.SQL("DELETE FROM {t}").format(t=rel))
+                conn.execute(SYNC_SEQUENCES_SQL)
+                conn.commit()
+        finally:
+            self._run("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s", (tmp,))
+            if replica:
+                self._run(sql.SQL("REVOKE SET ON PARAMETER session_replication_role FROM {}").format(
+                    sql.Identifier(tmp)))
+            self._run(sql.SQL("REVOKE ALL ON DATABASE {} FROM {}").format(sql.Identifier(target),
+                                                                           sql.Identifier(tmp)))
+            self._run(sql.SQL("DROP ROLE {}").format(sql.Identifier(tmp)))
+        self._run("SELECT _cp_pitr.attach_all()", dbname=target)
+        return len(rows)
+
+
+# The change journal (DAT-02). Installed by the admin role; every function runs as its owner with a
+# fixed search_path, and tenant roles have no privileges on the schema's tables.
+PITR_SQL = r"""
+CREATE SCHEMA IF NOT EXISTS _cp_pitr;
+REVOKE ALL ON SCHEMA _cp_pitr FROM PUBLIC;
+GRANT USAGE ON SCHEMA _cp_pitr TO PUBLIC;
+CREATE TABLE IF NOT EXISTS _cp_pitr.settings (enabled boolean NOT NULL, since timestamptz);
+CREATE TABLE IF NOT EXISTS _cp_pitr.journal (
+    seq bigserial PRIMARY KEY,
+    at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    xid xid8 NOT NULL DEFAULT pg_current_xact_id(),
+    tbl text NOT NULL,
+    op char(1) NOT NULL,
+    old_row jsonb,
+    new_row jsonb,
+    stmt text);
+CREATE INDEX IF NOT EXISTS journal_xid ON _cp_pitr.journal (xid);
+REVOKE ALL ON ALL TABLES IN SCHEMA _cp_pitr FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA _cp_pitr FROM PUBLIC;
+
+CREATE OR REPLACE FUNCTION _cp_pitr.capture() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+    IF NOT coalesce((SELECT enabled FROM _cp_pitr.settings LIMIT 1), false) THEN
+        RETURN NULL;
+    END IF;
+    INSERT INTO _cp_pitr.journal (tbl, op, old_row, new_row) VALUES (
+        format('%I.%I', TG_TABLE_SCHEMA, TG_TABLE_NAME), left(TG_OP, 1),
+        CASE WHEN TG_OP IN ('UPDATE', 'DELETE') THEN to_jsonb(OLD) END,
+        CASE WHEN TG_OP IN ('UPDATE', 'INSERT') THEN to_jsonb(NEW) END);
+    RETURN NULL;
+END $$;
+
+CREATE OR REPLACE FUNCTION _cp_pitr.attach(rel regclass) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = rel AND tgname = '_cp_pitr_row') THEN
+        EXECUTE format('CREATE TRIGGER _cp_pitr_row AFTER INSERT OR UPDATE OR DELETE ON %s '
+                       'FOR EACH ROW EXECUTE FUNCTION _cp_pitr.capture()', rel);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = rel AND tgname = '_cp_pitr_truncate') THEN
+        EXECUTE format('CREATE TRIGGER _cp_pitr_truncate AFTER TRUNCATE ON %s '
+                       'FOR EACH STATEMENT EXECUTE FUNCTION _cp_pitr.capture()', rel);
+    END IF;
+END $$;
+
+CREATE OR REPLACE FUNCTION _cp_pitr.attach_all() RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE r record;
+BEGIN
+    PERFORM set_config('cp_pitr.busy', 'on', true);
+    FOR r IN SELECT c.oid::regclass AS rel FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog', 'information_schema', '_cp_pitr')
+                AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%' LOOP
+        PERFORM _cp_pitr.attach(r.rel);
+    END LOOP;
+    PERFORM set_config('cp_pitr.busy', 'off', true);
+END $$;
+
+-- Schema changes: recorded once per statement, and new tables get the row triggers. The
+-- platform's own maintenance (superuser sessions) is not customer history and is not recorded.
+CREATE OR REPLACE FUNCTION _cp_pitr.on_ddl() RETURNS event_trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE r record;
+BEGIN
+    IF coalesce(current_setting('cp_pitr.busy', true), '') = 'on'
+       OR (SELECT rolsuper FROM pg_roles WHERE rolname = session_user) THEN
+        RETURN;
+    END IF;
+    PERFORM set_config('cp_pitr.busy', 'on', true);
+    IF coalesce((SELECT enabled FROM _cp_pitr.settings LIMIT 1), false) AND NOT EXISTS (
+            SELECT 1 FROM _cp_pitr.journal WHERE xid = pg_current_xact_id() AND op = 'X'
+               AND stmt = current_query()) THEN
+        INSERT INTO _cp_pitr.journal (tbl, op, stmt) VALUES ('', 'X', current_query());
+    END IF;
+    FOR r IN SELECT objid FROM pg_event_trigger_ddl_commands()
+              WHERE object_type = 'table' AND command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO') LOOP
+        PERFORM _cp_pitr.attach(r.objid::regclass);
+    END LOOP;
+    PERFORM set_config('cp_pitr.busy', 'off', true);
+END $$;
+"""
+
+# After a replay, every identity or serial sequence continues after the highest value restored.
+SYNC_SEQUENCES_SQL = r"""
+DO $$
+DECLARE r record; seq text; mx bigint;
+BEGIN
+    FOR r IN SELECT table_schema, table_name, column_name FROM information_schema.columns
+              WHERE table_schema NOT IN ('pg_catalog', 'information_schema', '_cp_pitr')
+                AND (column_default LIKE 'nextval(%' OR is_identity = 'YES') LOOP
+        seq := pg_get_serial_sequence(format('%I.%I', r.table_schema, r.table_name), r.column_name);
+        IF seq IS NOT NULL THEN
+            EXECUTE format('SELECT max(%I) FROM %I.%I', r.column_name, r.table_schema, r.table_name) INTO mx;
+            IF mx IS NOT NULL THEN
+                PERFORM setval(seq, mx, true);
+            END IF;
+        END IF;
+    END LOOP;
+END $$;
+"""
 
 
 def _with_db(url: str, dbname: str) -> str:

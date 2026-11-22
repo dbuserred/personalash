@@ -33,6 +33,9 @@ class Platform:
     standby: bool = False
     writer_region: str = ""
     impaired: set = field(default_factory=set)  # dependencies currently impaired (HA-06)
+    # Public free tier
+    billing: object | None = None  # BillingProvider (FIN-04)
+    notifier: object | None = None  # alert delivery (OBS-04)
 
     def compute_unit(self, res: Resource) -> str:
         meters = self.registry.get(res.service).manifest.meters

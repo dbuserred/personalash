@@ -9,13 +9,13 @@ Every requirement in the PRD's catalog (79), with what this repository does abou
 | 🟡 Partial | Some of the outcome is implemented; the gap is stated. |
 | ⬜ Not built | Not implemented here. Usually infrastructure, operations or a later milestone. |
 
-Counts: **58 built, 15 partial, 6 not built** (79 total). By the PRD's milestones:
+Counts: **66 built, 11 partial, 2 not built** (79 total). By the PRD's milestones:
 
 | Milestone | Requirements | Built | Partial | Not built |
 |---|---|---|---|---|
 | Developer private preview | 43 | 34 | 8 | 1 (DAT-06, a storage-engine property) |
 | Phase 1, production | 25 | 22 | 3 (HA-01, HA-02, CMP-04) | 0 |
-| Public free tier | 9 | 1 | 4 | 4 |
+| Public free tier | 9 | 9 | 0 | 0 |
 | Expansion | 2 | 1 | 0 | 1 |
 
 The three partial Phase 1 items are built in software, but their outcomes need things a codebase
@@ -34,6 +34,12 @@ and a SOC 2 Type II observation period and audit (CMP-04).
 - **Simulated data planes.** Auth, Data API and Storage have simulated data planes behind real adapters.
 - **Data-path stand-in.** `POST /v1/dataplane/connect` stands in for the connection layer in front of
   the engines.
+- **Billing provider.** FIN-04 integrates through the `BillingProvider` interface (`billing.py`). The
+  provider wired in by default, `LocalBillingProvider`, runs in-process with a card processor's
+  test-mode behaviour (test tokens, declines, fraud blocks, tax by country, idempotent invoices).
+  Binding a real billing system means implementing that interface; the control plane's side
+  (plan history, usage cut at each change, invoices from the ledger) does not change.
+- **Email.** Alert email goes to the SMTP relay in `CP_SMTP_HOST`; tests use a local relay.
 
 ## Tenancy, identity and isolation
 
@@ -55,9 +61,9 @@ and a SOC 2 Type II observation period and audit (CMP-04).
 | PRJ-02 Independent service enablement | P0 · preview | ✅ | Services are enabled one at a time after entitlement, dependency and policy checks. Concurrent enables yield one service, and a failed enable leaves the others working. Disabling lists dependents and the data-retention effect first. | `test_services_enable_independently_and_concurrent_enables_yield_one`, `test_failed_enablement_…`, `test_dependencies_and_disable_shows_dependents_first` |
 | PRJ-03 Project endpoints and keys | P0 · preview | ✅ | A publishable key per project, refused on all management calls. Endpoints are separate resources: read-write and read-only on one branch. Endpoint identity is stable across resize, suspend, resume and recovery. **Gap:** moving between shared and dedicated is not built. | `test_branches_and_endpoints_are_independent_resources`, `test_endpoint_identity_unchanged_…`, `test_removing_an_endpoint_keeps_the_data` |
 | PRJ-04 Branches | P0 · preview | ✅ | A branch is a child of a database, copied with `CREATE DATABASE … TEMPLATE`. Each has its own endpoints, credentials and expiry. A retried create yields one branch, and expiry releases compute and credentials. | `test_branches_and_endpoints_…`, `test_expired_branch_releases_compute_and_credentials`, `test_query_ready_and_branch_copy` |
-| PRJ-05 Project templates | P1 · free tier | ⬜ | Not built. | |
-| PRJ-06 Environments | P1 · free tier | ⬜ | Not built. | |
-| PRJ-07 Project transfer | P1 · free tier | 🟡 | Moving between workspaces keeps the endpoint, keys and usage. **Gap:** no transfer between tenants. | `test_project_move_between_workspaces_keeps_endpoint_and_keys` |
+| PRJ-05 Project templates | P1 · free tier | ✅ | Versioned templates (services, entities, sample project settings), published by the platform or by a tenant for its own members (`templates.py`). Versions are immutable and a project records the one it came from. Creating from a template runs the same steps as enabling each service and creating each entity by hand, and is checked against the plan before anything starts. | `test_template_gives_the_same_project_as_enabling_one_by_one`, `test_tenant_templates_are_versioned_and_private`, `test_bad_or_unentitled_templates_are_refused_…` |
+| PRJ-06 Environments | P1 · free tier | ✅ | Every project has `production` (its main branch); more environments are branches with their own endpoints, secrets, environment-bound service identities and limits (`max_cu`, a compute cap), copied from another environment or empty (`environments.py`). An environment-bound identity sees and changes only its environment. Usage carries the environment, so each is reported apart. | `test_development_credential_cannot_reach_production`, `test_each_environments_usage_is_reported_separately`, `test_environment_limits_bound_capacity_and_compute` |
+| PRJ-07 Project transfer | P1 · free tier | ✅ | Between workspaces: only workspace-granted reach changes. Between tenants: the source's administrator offers, the destination's accepts into a workspace, and one operation cuts usage at a recorded instant, moves ownership and billing, then revokes the old tenant's access: project and data grants, project service identities, the publishable key and every endpoint password (`transfers.py`). The endpoint host is unchanged. | `test_transfer_between_tenants_moves_ownership_and_billing_at_a_recorded_time`, `test_transfer_needs_both_administrators_…`, `test_project_move_between_workspaces_keeps_endpoint_and_keys` |
 
 ## Management API and operations
 
@@ -125,7 +131,7 @@ Tests: `test_host_failure_recovers_affected_tenants_only`, `test_workflows_start
 | FIN-01 Usage ledger | P0 · preview | ✅ | Raw usage is append-only, one effect per event ID, and fully attributed. Rated at a price version; zero-charge usage is recorded. A 5-minute skew flag. Late events become labelled adjustments. Replay rebuilds an identical ledger. | `test_usage_ledger_once_per_event_replay_and_late_events` |
 | FIN-02 Admission for chargeable work | P0 · preview | ✅ | Reservations against a regional allowance divided in advance; admission never calls another region. Refusals give a reason and next step and allocate nothing. Rebalancing runs outside the request path. | `test_tenant_cap_holds_across_two_regions_under_partition`, `test_resume_refused_…` |
 | FIN-03 Free tier with a hard cap | P0 · preview | 🟡 | Hard compute cap with no charge (usage is recorded at a zero price) and auto-suspend at the cap. Export stays open. Paid use needs explicit opt-in. **Gap:** values are placeholders for FinOps, and "restricted egress for unverified accounts" is only a plan flag. | `test_reaching_free_cap_stops_chargeable_work_but_export_still_works`, `test_paid_use_needs_explicit_opt_in` |
-| FIN-04 Self-serve and committed billing | P0 · free tier | 🟡 | Free to pay-as-you-go to committed, with no change to usage history. **Gap:** no billing-system integration (card, invoicing, tax). | `test_paid_use_needs_explicit_opt_in` |
+| FIN-04 Self-serve and committed billing | P0 · free tier | ✅ | Free to card needs a payment method attached through the billing provider (declines and fraud screening are the provider's; repeated declines are limited). Card to contract needs a signed contract. Each change meters running compute up to that instant and is recorded, and usage is rated at the plan in effect when it occurred, so a ledger replay after both changes is identical. Invoices are built from the ledger, with tax from the provider and a contract's minimum commitment. See the billing-provider note above. | `test_free_to_card_to_contract_keeps_usage_history_whole`, `test_card_declines_and_fraud_screening_…`, `test_tax_is_computed_by_the_billing_system` |
 | FIN-05 Estimates before commitment | P0 · preview | ✅ | Estimates are labelled and shown on dry run and on the operation. The reconciled actual for the same operation is shown beside them. | `test_estimate_before_and_reconciled_actual_after` |
 | FIN-06 Budgets | P1 · free tier | ✅ | Tenant and project budgets alert at thresholds and can block. | `test_blocking_budget_stops_new_chargeable_work` |
 
@@ -134,7 +140,7 @@ Tests: `test_host_failure_recovers_affected_tenants_only`, `test_workflows_start
 | ID | Pri · milestone | Status | Where / how | Tests |
 |---|---|---|---|---|
 | DAT-01 Automatic backups | P0 · preview | ✅ | Every database branch, interval and retention by plan. Encrypted at rest (`pg_dump` plus Fernet), tenant-scoped and metered. | `test_automatic_backup_without_setup_and_retention`, `test_backups_cannot_be_listed_…` |
-| DAT-02 Point-in-time restore | P1 · free tier | ⬜ | Restore is from backups only; no WAL archiving or PITR. | |
+| DAT-02 Point-in-time restore | P1 · free tier | ✅ | Paid plans restore a branch to any moment in their window (7 days pay-as-you-go, 30 committed; recovery point 0), published in `/v1/meta` and per branch at `…/recovery-window`. Branches share one Postgres cluster, so instead of WAL each branch database keeps a change journal written by triggers in the customer's own transaction; a restore takes the newest backup before the target time and replays what it did not see, transaction by transaction, into a new branch (`adapters/mercury.py`). Replay runs as a temporary role that is only a member of the branch owner. **Limits:** a customer can drop the journal triggers on their own tables; a single query string that mixes schema changes with row changes can replay those rows twice; generated columns are not replayed. | `test_marker_row_absent_before_and_present_after` (simulation and real Postgres), `test_restore_uses_a_later_backup_as_its_base`, `test_tenant_roles_cannot_read_or_change_the_journal` |
 | DAT-03 Restore as an operation | P0 · preview | ✅ | Restores into a new branch by default; overwriting requires confirmation and is audited. | `test_restore_into_new_branch_and_overwrite_needs_confirmation`, `test_backup_restore_marker_row` |
 | DAT-04 Backup coverage by service | P0 · Phase 1 | ✅ | Coverage is declared by each adapter and shown in one view, including services that are not backed up. | `test_backup_coverage_by_service` |
 | DAT-05 Backup lifecycle and deletion | P0 · Phase 1 | ✅ | After deletion, backups expire after the retention period unless under legal hold. | `test_deleted_project_backups_expire_…` |
@@ -147,8 +153,8 @@ Tests: `test_host_failure_recovers_affected_tenants_only`, `test_workflows_start
 | OBS-01 Project health and status | P0 · preview | ✅ | Per service: state, since, engine health, affected resources, platform incidents, recent operations and freshness. | `test_project_health_shows_degraded_service_incident_and_freshness` |
 | OBS-02 Project logs | P0 · preview | 🟡 | Every management request and workflow event is logged per project, by request ID, with secrets redacted and retention by plan. **Gap:** engine-side logs (database, function and auth logs) are not ingested. | `test_failing_request_found_in_logs_by_request_id_with_secrets_redacted` |
 | OBS-03 Project metrics | P0 · preview | 🟡 | CU, connections (real Postgres), storage, usage and request and error counts, shown beside limits. **Gap:** no latency or rate series. | `test_metrics_alongside_limits` |
-| OBS-04 Alerts and notifications | P1 · free tier | 🟡 | Durable alerts (cap, budget, failed deployment, recovery) that can be acknowledged, assigned and resolved, with history. **Gap:** no email or webhook delivery, and no custom metric alerts. | `test_alert_is_a_durable_record_ack_assign_resolve` |
-| OBS-05 Export to customer tools | P1 · free tier | ⬜ | No OpenTelemetry export. | |
+| OBS-04 Alerts and notifications | P1 · free tier | ✅ | Alerts are durable records (severity, resource, reason, action required, history) that can be acknowledged, assigned and resolved. Each is delivered to the tenant's email and signed-webhook channels as a retried, recorded notification, within the published target (`GET /v1/alerting`, 60 s). Developers set threshold rules on project metrics; platform alerts (caps, budgets, incidents, failed deployments, recoveries) are sent automatically (`notify.py`). Webhooks must be public https addresses. **Gap:** email addresses are not verified before use. | `test_threshold_alert_and_cap_alert_reach_webhook_and_email_in_time`, `test_failed_deployment_alert_lifecycle_and_full_read_back`, `test_failed_deliveries_are_retried_…` |
+| OBS-05 Export to customer tools | P1 · free tier | ✅ | OTLP/HTTP (JSON) export of a project's logs, metrics and traces (one span per operation) to the customer's collector, with headers held as a secret (`telemetry.py`). The metrics are computed by the same function as the console's `/metrics`. A watermark per signal advances only when the collector accepts, so an outage delays export without losing data. Exports what the console shows, so OBS-02's gap (no engine-side logs) applies here too. | `test_telemetry_exports_to_an_otlp_collector_and_matches_the_console`, `test_collector_outage_delays_export_and_loses_nothing` |
 
 ## Security and compliance
 
@@ -159,7 +165,7 @@ Tests: `test_host_failure_recovers_affected_tenants_only`, `test_workflows_start
 | CMP-03 Data residency | P0 · Phase 1 | ✅ | `GET /v1/projects/{id}/residency` lists where data, backups, logs, usage and control-plane replicas are kept, compared with the approved locations (home region plus recovery region). | `test_residency_evidence_matches_approved_locations` |
 | CMP-04 Compliance program | P0 · Phase 1 | 🟡 | Controls are mapped to SOC 2 TSC and ISO/IEC 27001:2022 Annex A (`compliance.py`). Each control names its implementation and produces evidence on request from audit and operation records (`/v1/platform/compliance/evidence`). **Gap:** the SOC 2 Type II observation period and the audit itself are calendar time and an auditor's work. | `test_control_mapping_complete_and_evidence_on_request` |
 | CMP-05 Regulated workloads | P1 · Expansion | ✅ | A regulated project is limited to approved regions and isolation choices. | `test_regulated_project_restricted_to_approved_regions_and_isolation` |
-| CMP-06 Customer access to evidence | P1 · free tier | 🟡 | Filtered audit export (NDJSON) for the tenant's own data only. **Gap:** no compliance reports. | `test_filtered_audit_export_for_own_tenant` |
+| CMP-06 Customer access to evidence | P1 · free tier | ✅ | GRC publishes reports (e.g. SOC 2 Type II), stored encrypted with a checksum; tenant administrators list the current ones and download them, plus a generated control-mapping report (`/v1/tenants/{id}/compliance/reports`). Downloads are audited. The filtered audit export (NDJSON) covers the tenant's own data only. | `test_administrator_downloads_latest_report_and_own_audit_export`, `test_filtered_audit_export_for_own_tenant` |
 
 ## Experience requirements
 

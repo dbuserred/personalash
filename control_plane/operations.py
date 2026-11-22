@@ -229,7 +229,8 @@ class W:
                     refs[name] = secret_ref(existing)
                 else:
                     sec = put_secret(self.db, self.p.vault, tenant_id=res.tenant_id, project_id=res.project_id,
-                                     region=res.region, name=f"{res.id}/{name}", value=value)
+                                     region=res.region, name=f"{res.id}/{name}", value=value,
+                                     environment_id=res.environment_id)
                     refs[name] = secret_ref(sec)
             result.outputs = {**result.outputs, "secret_refs": refs}
         if result.outputs:

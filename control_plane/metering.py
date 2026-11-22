@@ -75,7 +75,8 @@ class Ledger:
     def record(self, db: Session, *, event_id: str, tenant_id: str, service: str, unit: str,
                quantity: float, region: str, isolation: str, occurred_at: datetime,
                workspace_id: str | None = None, project_id: str | None = None,
-               resource_id: str | None = None, operation_id: str | None = None) -> bool:
+               resource_id: str | None = None, operation_id: str | None = None,
+               environment_id: str | None = None) -> bool:
         """Record usage once. Returns False for a duplicate delivery (no second billing effect)."""
         if self.impaired:
             from .models import UsageOutbox
@@ -85,13 +86,17 @@ class Ledger:
             db.add(UsageOutbox(event_id=event_id, payload={
                 "tenant_id": tenant_id, "service": service, "unit": unit, "quantity": quantity, "region": region,
                 "isolation": isolation, "occurred_at": occurred_at.isoformat(), "workspace_id": workspace_id,
-                "project_id": project_id, "resource_id": resource_id, "operation_id": operation_id}))
+                "project_id": project_id, "resource_id": resource_id, "operation_id": operation_id,
+                "environment_id": environment_id}))
             return True
         if db.scalars(select(UsageEvent.id).where(UsageEvent.event_id == event_id)).first():
             return False
+        if environment_id is None and resource_id:
+            res = db.get(Resource, resource_id)
+            environment_id = res.environment_id if res is not None else None
         raw = UsageEvent(event_id=event_id, tenant_id=tenant_id, workspace_id=workspace_id,
                          project_id=project_id, service=service, resource_id=resource_id,
-                         operation_id=operation_id, unit=unit, quantity=quantity, region=region,
+                         operation_id=operation_id, environment_id=environment_id, unit=unit, quantity=quantity, region=region,
                          isolation=isolation, occurred_at=occurred_at, received_at=clock.now())
         db.add(raw)
         db.flush()
@@ -101,8 +106,10 @@ class Ledger:
         return True
 
     def _rate(self, db: Session, raw: UsageEvent) -> LedgerEntry:
+        from .billing import plan_at
+
         tenant = db.get(Tenant, raw.tenant_id)
-        plan = tenant_plan(tenant)
+        plan = plan_at(db, tenant, raw.occurred_at)  # FIN-04: the plan in effect when it occurred
         pv = price_version(raw.occurred_at)
         unit_price = pv.prices.get(raw.unit, 0.0)
         usage_period = period_of(raw.occurred_at)
@@ -117,7 +124,8 @@ class Ledger:
         return LedgerEntry(
             event_id=raw.event_id, tenant_id=raw.tenant_id, workspace_id=raw.workspace_id,
             project_id=raw.project_id, service=raw.service, resource_id=raw.resource_id,
-            operation_id=raw.operation_id, unit=raw.unit, quantity=raw.quantity, region=raw.region,
+            operation_id=raw.operation_id, environment_id=raw.environment_id, unit=raw.unit,
+            quantity=raw.quantity, region=raw.region,
             isolation=raw.isolation, plan=plan.name, price_version=pv.version, unit_price=unit_price,
             amount=round(raw.quantity * unit_price * plan.price_multiplier, 10), period=billed_period,
             usage_period=usage_period, adjustment=adjustment, adjustment_label=label,
@@ -169,13 +177,16 @@ class Ledger:
         bp.finalized_at = bp.finalized_at or clock.now()
 
 
-def summary(db: Session, tenant_id: str, period: str | None = None, project_id: str | None = None) -> dict:
+def summary(db: Session, tenant_id: str, period: str | None = None, project_id: str | None = None,
+            environment_id: str | None = None) -> dict:
     stmt = select(LedgerEntry.service, LedgerEntry.unit, func.sum(LedgerEntry.quantity),
                   func.sum(LedgerEntry.amount), func.count()).where(LedgerEntry.tenant_id == tenant_id)
     if period:
         stmt = stmt.where(LedgerEntry.period == period)
     if project_id:
         stmt = stmt.where(LedgerEntry.project_id == project_id)
+    if environment_id:
+        stmt = stmt.where(LedgerEntry.environment_id == environment_id)
     lines = [{"service": s, "unit": u, "quantity": q, "amount": round(a, 6), "events": n}
              for s, u, q, a, n in db.execute(stmt.group_by(LedgerEntry.service, LedgerEntry.unit))]
     adj = db.scalars(select(LedgerEntry).where(LedgerEntry.tenant_id == tenant_id,
@@ -292,7 +303,7 @@ class Admission:
         self.settings = settings
 
     def check(self, db: Session, *, tenant: Tenant, project: Project, region: str, need_cu_s: float,
-              what: str) -> None:
+              what: str, environment_id: str | None = None) -> None:
         """Raise unless the chargeable work is covered. Allocates nothing on refusal (FIN-02)."""
         if tenant.state != "ready":
             raise errors.AdmissionDenied(f"tenant is {tenant.state}", scope=tenant.id,
@@ -319,6 +330,9 @@ class Admission:
                 granted_cu_s=round(al.granted_cu_s, 3), consumed_cu_s=round(al.consumed_cu_s, 3),
                 reserved_cu_s=round(al.reserved_cu_s, 3), requested_cu_s=need_cu_s)
         self._check_budgets(db, tenant, project, plan, need_cu_s)
+        from .environments import check_cap
+
+        check_cap(db, environment_id, need_cu_s, what)
 
     def _check_budgets(self, db: Session, tenant: Tenant, project: Project, plan: Plan, need_cu_s: float):
         price = PRICE_BOOK[-1].prices["compute.cu_s"] * plan.price_multiplier

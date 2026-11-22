@@ -37,7 +37,7 @@ def default_adapters(settings: Settings, vault: Vault) -> list[Adapter]:
 
 
 def create_app(settings: Settings | None = None, adapters: list[Adapter] | None = None,
-               gateway=None) -> FastAPI:
+               gateway=None, billing=None) -> FastAPI:
     settings = settings or Settings.from_env()
     engine = make_engine(settings.database_url)
     if settings.auto_migrate:
@@ -69,6 +69,11 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     from .gateway import Gateway
 
     platform.gateway = gateway if gateway is not None else Gateway(settings.region, registry)
+    from .billing import LocalBillingProvider
+    from .notify import Notifier
+
+    platform.billing = billing if billing is not None else LocalBillingProvider(settings.data_dir)
+    platform.notifier = Notifier(settings)
     if directory is not None and not settings.standby:
         from .offboarding import enforce_tombstones
 
@@ -170,12 +175,13 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
         role = "standby" if platform.standby else ("fenced" if replicator is not None and replicator.fenced else "writer")
         return {"status": "ok", "region": settings.region, "role": role, "release_digest": digest}
 
-    from .api import phase1, projects, tenancy
+    from .api import freetier, phase1, projects, tenancy
     from .mcp import router as mcp_router
 
     app.include_router(tenancy.router)
     app.include_router(projects.router)
     app.include_router(phase1.router)
+    app.include_router(freetier.router)
     app.include_router(mcp_router)
     return app
 

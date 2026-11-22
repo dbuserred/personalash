@@ -13,6 +13,7 @@ from .models import Backup, Credential, Delegation, Principal, Project, Resource
 from .observability import raise_alert
 from .operations import Step, W, Wait, workflow
 from .states import ACTIVE_COMPUTE, TERMINAL
+from .templates import apply_step as _apply_template
 
 # ---- helpers ------------------------------------------------------------------------------------
 
@@ -34,8 +35,10 @@ def admit_compute(w: W, res: Resource, what: str, *, recovery: bool = False, avo
     cu = start_cu(res.spec)
     need = cu * w.p.settings.admission_window_s
     if not recovery:
-        w.p.admission.check(w.db, tenant=w.tenant(), project=w.db.get(Project, res.project_id),
-                            region=res.region, need_cu_s=need, what=what)
+        from .models import Tenant
+
+        w.p.admission.check(w.db, tenant=w.db.get(Tenant, res.tenant_id), project=w.db.get(Project, res.project_id),
+                            region=res.region, need_cu_s=need, what=what, environment_id=res.environment_id)
     adapter = w.adapter(res)
     try:
         w.p.capacity.allocate(w.db, res, cu, software_version=adapter.manifest.version, recovery=recovery,
@@ -94,7 +97,8 @@ def ensure_child(w: W, *, parent: Resource | None, service: str, kind: str, name
         res = Resource(tenant_id=proj.tenant_id, workspace_id=proj.workspace_id, project_id=proj.id,
                        parent_id=parent.id if parent else None, service=service, kind=kind, name=name,
                        spec=spec, region=proj.region, isolation=proj.isolation, uniq_key=key,
-                       adapter_version=w.p.registry.get(service).manifest.version)
+                       adapter_version=w.p.registry.get(service).manifest.version,
+                       environment_id=parent.environment_id if parent else None)
         w.db.add(res)
         w.db.flush()
     return res
@@ -326,7 +330,10 @@ workflow("adapter.workflow", Step("run", _adapter_workflow))
 # ---- services -------------------------------------------------------------------------------
 
 def _check_dependencies(w: W):
-    res = w.resource()
+    _check_dependencies_of(w, w.resource())
+
+
+def _check_dependencies_of(w: W, res: Resource) -> None:
     for dep in w.adapter(res).manifest.dependencies:
         dep_res = w.db.scalars(select(Resource).where(
             Resource.project_id == res.project_id, Resource.kind == "service", Resource.service == dep,
@@ -382,7 +389,10 @@ def _endpoint(w: W):
 
 
 def _project_ready(w: W):
+    from .environments import ensure_default
+
     proj = w.project()
+    ensure_default(w.db, proj)
     if proj.state == "creating":
         w.transition(proj, "ready")
     w.log("project is ready: Postgres is query-ready")
@@ -406,6 +416,7 @@ workflow("project.create",
          Step("create_database", _database),
          Step("create_branch", _branch),
          Step("create_endpoint", _endpoint),
+         Step("apply_template", _apply_template),
          Step("ready", _project_ready),
          on_fail=_project_failed,
          on_cancel=lambda w: _discard_project(w.project()))
@@ -639,6 +650,32 @@ def _restore(w: W):
 workflow("backup.restore", Step("restore", _restore), on_fail=_fail_resource)
 
 
+def _restore_to_point(w: W):
+    """DAT-02: the newest backup before the target time, plus the journal up to it."""
+    from datetime import datetime
+
+    req = w.op.request
+    target, source = w.resource(), w.resource(req["source_id"])
+    if target.state == "ready" and target.observed.get("restored_to") == req["at"]:
+        return None
+    base = w.db.get(Backup, req["base_backup_id"])
+    if base is None or base.deleted_at is not None:
+        raise errors.PermanentStepError("the base backup is no longer available", "not_found",
+                                        next_step="Choose a later restore time.")
+    until = datetime.fromisoformat(req["at"])
+    result = w.adapter(target).restore_to_point(base.artifact, w.snapshot(source), w.snapshot(target), until, w.op.id)
+    w._store(target, w.adapter(target), result)
+    if target.state in ("creating", "updating"):
+        w.transition(target, "ready")
+    target.observed_generation = target.generation
+    w.log(f"restored {source.kind} {source.name} to {req['at']} into {target.kind} {target.name} "
+          f"(base {base.id}, {result.observed.get('replayed_changes', 0)} changes replayed)", res=target)
+    return {"restored_into": target.id, "base_backup_id": base.id, "at": req["at"]}
+
+
+workflow("backup.restore_to_point", Step("restore", _restore_to_point), on_fail=_fail_resource)
+
+
 # ---- staged change (HA-07, HA-08) ---------------------------------------------------------------------
 
 def _rollout_resources(w: W, cells: list[str], service: str) -> list[Resource]:
@@ -763,3 +800,8 @@ def _stop(w: W, ro, stages: list, stage: dict, why: str) -> dict:
 
 
 workflow("rollout.run", Step("advance", _rollout_step, max_waits=10_000))
+
+
+# Public free tier workflows live with their features.
+from . import environments as _environments  # noqa: E402,F401
+from . import transfers as _transfers  # noqa: E402,F401

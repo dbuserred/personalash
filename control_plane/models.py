@@ -81,6 +81,8 @@ class Project(TimestampMixin, Base):
     # Unique per tenant while live; cleared on delete so the name can be reused.
     uniq_key: Mapped[str | None] = mapped_column(String(200), nullable=True)
     deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    # The template it was created from, if any: {publisher, name, version} (PRJ-05).
+    template: Mapped[dict] = mapped_column(JSON, default=dict)
     __table_args__ = (UniqueConstraint("tenant_id", "uniq_key", name="uq_project_name"),)
 
 
@@ -126,6 +128,9 @@ class Resource(TimestampMixin, Base):
     expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     uniq_key: Mapped[str | None] = mapped_column(String(300), nullable=True)
     deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    # The project environment this resource belongs to (PRJ-06). None for services and databases,
+    # which every environment shares.
+    environment_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
 
 
 # ---- identity --------------------------------------------------------------------------------
@@ -142,6 +147,8 @@ class Principal(TimestampMixin, Base):
     project_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="active")
     auth_source: Mapped[str] = mapped_column(String(16), default="email")  # email | sso | git | token
+    # A service identity may be bound to one environment of its project (PRJ-06).
+    environment_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
 class Credential(TimestampMixin, Base):
@@ -217,6 +224,7 @@ class Secret(TimestampMixin, Base):
     version: Mapped[int] = mapped_column(Integer, default=1)
     value_enc: Mapped[str] = mapped_column(Text)
     deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    environment_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
 # ---- operations, workflows, events -----------------------------------------------------------
@@ -378,6 +386,7 @@ class UsageEvent(Base):
     service: Mapped[str] = mapped_column(String(32))
     resource_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     operation_id: Mapped[str | None] = mapped_column(String(32), index=True, nullable=True)
+    environment_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     unit: Mapped[str] = mapped_column(String(32))
     quantity: Mapped[float] = mapped_column(Float)
     region: Mapped[str] = mapped_column(String(32))
@@ -397,6 +406,7 @@ class LedgerEntry(Base):
     service: Mapped[str] = mapped_column(String(32))
     resource_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     operation_id: Mapped[str | None] = mapped_column(String(32), index=True, nullable=True)
+    environment_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     unit: Mapped[str] = mapped_column(String(32))
     quantity: Mapped[float] = mapped_column(Float)
     region: Mapped[str] = mapped_column(String(32))
@@ -547,3 +557,185 @@ class UsageOutbox(Base):
     event_id: Mapped[str] = mapped_column(String(200), unique=True)
     payload: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+
+
+# ---- public free tier ----------------------------------------------------------------------------
+
+class Template(TimestampMixin, Base):
+    """A versioned project template (PRJ-05), published by the platform or by a tenant.
+    A published version never changes; publishing again makes the next version."""
+    __tablename__ = "templates"
+    __table_args__ = (UniqueConstraint("publisher", "name", "version", name="uq_template_version"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("tpl"))
+    publisher: Mapped[str] = mapped_column(String(32), index=True)  # "platform" or a tenant ID
+    name: Mapped[str] = mapped_column(String(63))
+    version: Mapped[int] = mapped_column(Integer)
+    description: Mapped[str] = mapped_column(String(500), default="")
+    spec: Mapped[dict] = mapped_column(JSON, default=dict)
+    published_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    deprecated: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class Environment(TimestampMixin, Base):
+    """A project environment (PRJ-06): its own branch, endpoint, secrets, identities and limits."""
+    __tablename__ = "environments"
+    __table_args__ = (UniqueConstraint("project_id", "uniq_key", name="uq_environment_name"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("env"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    workspace_id: Mapped[str] = mapped_column(String(32))
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    name: Mapped[str] = mapped_column(String(63))
+    tier: Mapped[str] = mapped_column(String(16), default="development")  # development | staging | production
+    branch_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    endpoint_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # max_cu per endpoint, compute_cap_cu_s per period
+    limits: Mapped[dict] = mapped_column(JSON, default=dict)
+    state: Mapped[str] = mapped_column(String(16), default="creating")
+    uniq_key: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class ProjectTransfer(TimestampMixin, Base):
+    """A project offered by one tenant and accepted by another (PRJ-07)."""
+    __tablename__ = "project_transfers"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("xfr"))
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    from_tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    to_tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    to_workspace_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # offered | accepted | completed | cancelled | expired | failed
+    state: Mapped[str] = mapped_column(String(16), default="offered")
+    offered_by: Mapped[str] = mapped_column(String(32))
+    accepted_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    transferred_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    operation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    result: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class PlanChange(Base):
+    """When a tenant's plan changed (FIN-04). Usage is rated at the plan in effect when it occurred,
+    so a replay after an upgrade gives the same ledger."""
+    __tablename__ = "plan_changes"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    plan: Mapped[str] = mapped_column(String(32))
+    paid_opt_in: Mapped[bool] = mapped_column(Boolean, default=False)
+    effective_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    reason: Mapped[str] = mapped_column(String(200), default="")
+    contract_ref: Mapped[str | None] = mapped_column(String(100), nullable=True)
+
+
+class BillingAccount(TimestampMixin, Base):
+    """The tenant's identity in the billing system (FIN-04). Card numbers never reach the control
+    plane: it holds the provider's customer and payment-method references only."""
+    __tablename__ = "billing_accounts"
+    tenant_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(32))
+    customer_ref: Mapped[str] = mapped_column(String(100))
+    payment_method: Mapped[dict] = mapped_column(JSON, default=dict)  # ref, brand, last4, exp
+    billing_address: Mapped[dict] = mapped_column(JSON, default=dict)
+    tax_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    contract: Mapped[dict] = mapped_column(JSON, default=dict)
+    risk: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class Invoice(TimestampMixin, Base):
+    __tablename__ = "invoices"
+    __table_args__ = (UniqueConstraint("tenant_id", "period", name="uq_invoice_period"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("inv"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    period: Mapped[str] = mapped_column(String(7))
+    provider_ref: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    state: Mapped[str] = mapped_column(String(16), default="draft")  # draft | issued | paid | failed
+    lines: Mapped[list] = mapped_column(JSON, default=list)
+    subtotal: Mapped[float] = mapped_column(Float, default=0.0)
+    tax: Mapped[float] = mapped_column(Float, default=0.0)
+    total: Mapped[float] = mapped_column(Float, default=0.0)
+    currency: Mapped[str] = mapped_column(String(3), default="USD")
+    issued_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class NotificationChannel(TimestampMixin, Base):
+    """Where a tenant's alerts are sent (OBS-04): an email address or a signed webhook."""
+    __tablename__ = "notification_channels"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("nch"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    kind: Mapped[str] = mapped_column(String(16))  # email | webhook
+    target: Mapped[str] = mapped_column(String(500))
+    secret_ref: Mapped[str | None] = mapped_column(String(200), nullable=True)  # webhook signing key
+    alert_kinds: Mapped[list] = mapped_column(JSON, default=list)  # empty = every kind
+    min_severity: Mapped[str] = mapped_column(String(16), default="info")
+    project_id: Mapped[str | None] = mapped_column(String(32), nullable=True)  # None = every project
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class AlertRule(TimestampMixin, Base):
+    """A developer's threshold on a project metric (OBS-04)."""
+    __tablename__ = "alert_rules"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("arl"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    environment_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    name: Mapped[str] = mapped_column(String(100))
+    metric: Mapped[str] = mapped_column(String(64))
+    comparator: Mapped[str] = mapped_column(String(4))  # > >= < <=
+    threshold: Mapped[float] = mapped_column(Float)
+    severity: Mapped[str] = mapped_column(String(16), default="warning")
+    state: Mapped[str] = mapped_column(String(16), default="ok")  # ok | firing
+    last_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    last_evaluated_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    breaches: Mapped[int] = mapped_column(Integer, default=0)
+    deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class Notification(TimestampMixin, Base):
+    """One alert's delivery to one channel, retried until delivered or out of attempts."""
+    __tablename__ = "notifications"
+    __table_args__ = (UniqueConstraint("alert_id", "channel_id", "event", name="uq_notification"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("ntf"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    alert_id: Mapped[str] = mapped_column(String(32), index=True)
+    channel_id: Mapped[str] = mapped_column(String(32))
+    event: Mapped[str] = mapped_column(String(16), default="raised")
+    state: Mapped[str] = mapped_column(String(16), default="pending", index=True)  # pending | delivered | failed
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    latency_s: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class TelemetryExport(TimestampMixin, Base):
+    """A project's OpenTelemetry export to the customer's own collector (OBS-05)."""
+    __tablename__ = "telemetry_exports"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("otl"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    endpoint: Mapped[str] = mapped_column(String(500))
+    headers_ref: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    signals: Mapped[list] = mapped_column(JSON, default=lambda: ["logs", "metrics", "traces"])
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # How far each signal has been exported: last log ID, last finished operation time.
+    watermarks: Mapped[dict] = mapped_column(JSON, default=dict)
+    exported: Mapped[dict] = mapped_column(JSON, default=dict)
+    last_export_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class ComplianceReport(TimestampMixin, Base):
+    """A compliance report the platform publishes for tenant administrators (CMP-06)."""
+    __tablename__ = "compliance_reports"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("rpt"))
+    framework: Mapped[str] = mapped_column(String(32))  # soc2 | iso27001 | pentest | controls
+    title: Mapped[str] = mapped_column(String(200))
+    period: Mapped[str] = mapped_column(String(64))
+    filename: Mapped[str] = mapped_column(String(200))
+    media_type: Mapped[str] = mapped_column(String(100))
+    artifact: Mapped[dict] = mapped_column(JSON, default=dict)  # internal location, never returned
+    sha256: Mapped[str] = mapped_column(String(64))
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    published_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    superseded_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)

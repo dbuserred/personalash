@@ -66,10 +66,10 @@ def _secrets_up(vault: Vault) -> None:
 
 
 def put_secret(db: Session, vault: Vault, *, tenant_id: str, project_id: str | None, region: str,
-               name: str, value: str) -> Secret:
+               name: str, value: str, environment_id: str | None = None) -> Secret:
     _secrets_up(vault)
     sec = Secret(tenant_id=tenant_id, project_id=project_id, region=region, name=name,
-                 value_enc=vault.encrypt_str(value))
+                 value_enc=vault.encrypt_str(value), environment_id=environment_id)
     db.add(sec)
     db.flush()
     return sec

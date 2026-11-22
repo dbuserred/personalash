@@ -58,4 +58,7 @@ def raise_alert(db: Session, *, tenant_id: str, kind: str, severity: str, reason
             db.flush()
     except IntegrityError:
         return None
+    from .notify import enqueue
+
+    enqueue(db, alert)  # OBS-04: delivered to the tenant's channels by the controller
     return alert

@@ -3,6 +3,7 @@ for every mutating endpoint, and starts no new work (CX-03)."""
 import pytest
 from sqlalchemy import func, select
 
+from control_plane import clock
 from control_plane.models import Operation
 
 
@@ -24,6 +25,8 @@ def _setup(client, dev, run, paid_tenant):
                      json={"kind": "dataset", "name": "d", "content": "x"}).json()
     run()
     ids["ds"] = ds["resource"]["id"]
+    client.post(f"/v1/projects/{pid}/environments", json={"name": "staging"}, headers=corp.h)
+    run()
     return corp, ids
 
 
@@ -42,6 +45,10 @@ CASES = [
     ("POST", "/v1/projects/{pid}:resume", None),
     ("POST", "/v1/workspaces/{ws}/resources", lambda i: {"kind": "notebook", "name": "nb", "content": "1"}),
     ("DELETE", "/v1/workspaces/{ws}/resources/{ds}", None),
+    ("POST", "/v1/projects/{pid}/environments", lambda i: {"name": "preview-1", "tier": "preview"}),
+    ("DELETE", "/v1/projects/{pid}/environments/staging", None),
+    ("POST", "/v1/projects/{pid}/resources/{br}:restore-to-point",
+     lambda i: {"at": clock.now().isoformat(), "name": "pitr"}),
     ("DELETE", "/v1/projects/{pid}/resources/{br}", None),
     ("DELETE", "/v1/projects/{pid}", None),
 ]

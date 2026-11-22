@@ -46,6 +46,7 @@ class Controller:
             n += self.run_schedules()
             n += self.sweep()
             n += self.engine.run_once()
+            self._deliver()
             self._ship()
             from .gateway import sync as sync_gateway
 
@@ -55,6 +56,23 @@ class Controller:
         except Fenced:
             return 0
         return n
+
+    def _deliver(self) -> None:
+        """Alert notifications (OBS-04) and telemetry export (OBS-05). Network calls to customer
+        endpoints, so a slow or failing one is recorded and retried, never fatal to the pass."""
+        from .telemetry import Exporter
+
+        mine = (lambda tid: True) if self.cells is None else None
+        with self.p.sessions() as db:
+            check = mine or (lambda tid: self._mine(db, tid))
+            try:
+                if self.p.notifier is not None:
+                    self.p.notifier.deliver_due(db, self.p.vault, tenant_filter=check)
+                Exporter(self.p).run(db, check)
+                db.commit()
+            except Exception:  # noqa: BLE001
+                db.rollback()
+                log.exception("delivery pass failed")
 
     def _ship(self) -> None:
         rep = self.p.replicator
@@ -181,6 +199,7 @@ class Controller:
             n += self._meter_and_renew(db)
             n += self._idle(db)
             n += self._expire(db)
+            self._pitr(db)
             n += self._backups(db)
             self._prune_backups(db)
             self._retention(db)
@@ -189,6 +208,9 @@ class Controller:
             for t in db.scalars(select(Tenant).where(Tenant.state == "ready")):
                 rebalance(db, t, self.p.settings)
                 cap_alerts(db, t, self.p.settings)
+            from .notify import evaluate_rules
+
+            n += evaluate_rules(db, lambda tid: self._mine(db, tid))
             db.commit()
         return n
 
@@ -206,7 +228,7 @@ class Controller:
             need = res.current_cu * window
             try:
                 self.p.admission.check(db, tenant=db.get(Tenant, res.tenant_id), project=proj, region=res.region,
-                                       need_cu_s=need, what="continue")
+                                       need_cu_s=need, what="continue", environment_id=res.environment_id)
                 self.p.admission.reserve(db, res, need)
             except errors.ControlPlaneError as exc:
                 # Reaching a cap stops new chargeable work (FIN-03). Data stays; export stays open.
@@ -267,10 +289,14 @@ class Controller:
             plan = project_plan(db, proj)
             last = db.scalar(select(func.max(Backup.created_at)).where(Backup.resource_id == br.id,
                                                                        Backup.kind == "automatic"))
-            if last is not None and last > now - timedelta(seconds=plan.backup_interval_s):
+            if last is not None and last > now - timedelta(seconds=plan.backup_interval_s) \
+                    and not self._needs_pitr_base(db, br):
                 continue
             slot = int(now.timestamp() // plan.backup_interval_s)
             key = f"autobackup:{br.id}:{slot}"
+            if self._needs_pitr_base(db, br):
+                slot = f"pitr-base:{br.observed['pitr_since']}"
+                key = f"pitrbase:{br.id}:{br.observed['pitr_since']}"
             if find_replay(db, tenant_scope=br.tenant_id, scope_id=br.project_id, key=key,
                            type="backup.create", request={"slot": slot, "resource_id": br.id}):
                 continue
@@ -286,6 +312,42 @@ class Controller:
             b.operation_id = op.id
             n += 1
         return n
+
+    def _pitr(self, db) -> None:
+        """DAT-02: branches on a plan with a point-in-time window journal their changes; others don't.
+        Turned on after an upgrade, off after a downgrade."""
+        for br in db.scalars(select(Resource).where(Resource.deleted_at.is_(None), Resource.kind == "branch",
+                                                    Resource.state == "ready")):
+            adapter = self.p.registry.get(br.service)
+            if not adapter.supports_pitr or not self._mine(db, br.tenant_id):
+                continue
+            want = project_plan(db, db.get(Project, br.project_id)).pitr_window_s > 0
+            have = bool(br.observed.get("pitr_since"))
+            if want == have:
+                continue
+            from .operations import W
+
+            snap = W(db, Operation(id="op_pitr"), self.p).snapshot(br)
+            try:
+                out = adapter.enable_pitr(snap, on=want)
+            except Exception:  # noqa: BLE001 - retried next pass
+                log.exception("could not %s point-in-time journaling", "enable" if want else "disable")
+                continue
+            br.observed = {**br.observed, **out}
+
+    def _needs_pitr_base(self, db, br: Resource) -> bool:
+        """A journaling branch needs a backup taken since journaling started, to replay onto."""
+        since = br.observed.get("pitr_since")
+        if not since:
+            return False
+        from datetime import datetime
+
+        start = datetime.fromisoformat(since)
+        for b in db.scalars(select(Backup).where(Backup.resource_id == br.id, Backup.deleted_at.is_(None),
+                                                 Backup.state.in_(("ready", "creating")))):
+            if b.state == "creating" or (b.artifact.get("pitr_point") and b.created_at >= start):
+                return False
+        return True
 
     def _prune_backups(self, db) -> None:
         now = clock.now()
