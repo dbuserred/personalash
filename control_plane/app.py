@@ -9,9 +9,9 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
-from . import errors, services
+from . import errors, migrate, services
 from .config import Settings
-from .db import Base, make_engine, make_sessionmaker
+from .db import make_engine, make_sessionmaker
 from .models import ApiKey, Tenant, TenantStatus, utcnow
 from .provisioner import InMemoryProvisioner, Provisioner
 from .reconciler import Reconciler
@@ -27,7 +27,8 @@ log = logging.getLogger(__name__)
 def create_app(settings: Settings | None = None, provisioner: Provisioner | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     engine = make_engine(settings.database_url)
-    Base.metadata.create_all(engine)
+    if settings.auto_migrate:
+        migrate.upgrade(engine)
     sessions = make_sessionmaker(engine)
     reconciler = Reconciler(sessions, provisioner or InMemoryProvisioner(), settings)
 

@@ -65,9 +65,26 @@ pytest
 CP_ADMIN_TOKEN=change-me python -m control_plane      # :8080
 ```
 
-Config (env): `CP_DATABASE_URL` (default SQLite file; any SQLAlchemy URL, e.g. Postgres),
-`CP_ADMIN_TOKEN`, `CP_RECONCILE_INTERVAL` (seconds, `0` = off), `CP_MAX_ATTEMPTS`,
-`CP_BACKOFF_BASE`.
+Config (env): `CP_DATABASE_URL` (default SQLite file; any SQLAlchemy URL, e.g.
+`postgresql+psycopg://…` after `pip install -e '.[postgres]'`), `CP_ADMIN_TOKEN`,
+`CP_RECONCILE_INTERVAL` (seconds, `0` = off), `CP_MAX_ATTEMPTS`, `CP_BACKOFF_BASE`,
+`CP_AUTO_MIGRATE` (default on).
+
+## Database migrations
+
+The schema is managed with Alembic; migrations live in `control_plane/migrations/versions/`
+and ship inside the package.
+
+- **At startup** the server runs `upgrade head` unless `CP_AUTO_MIGRATE=0`.
+- **As a deploy step** (recommended with several replicas), set `CP_AUTO_MIGRATE=0` and run
+  `python -m control_plane migrate` once before rolling out. `python -m control_plane downgrade <rev>`
+  rolls back.
+- **Changing the schema:** edit `models.py`, then
+  `CP_DATABASE_URL=… alembic revision --autogenerate -m "describe change"`, review the generated
+  file, and commit it. `tests/test_migrations.py` fails if models and migrations drift, and CI also
+  runs `alembic check` against Postgres.
+- **Database created before migrations existed** (by the old `create_all`): mark it as current with
+  `CP_DATABASE_URL=… alembic stamp 0001` instead of migrating.
 
 ## Plugging in a real data plane
 
@@ -76,5 +93,4 @@ Implement `control_plane.provisioner.Provisioner` (`apply(snapshot) -> outputs`,
 `InMemoryProvisioner` simulates the data plane for development and tests.
 
 ## Not included yet
-Schema migrations (tables are created at startup; add Alembic before the first schema change),
-per-tenant request rate limiting, SSO/user accounts (auth is API-key only), metrics.
+Per-tenant request rate limiting, SSO/user accounts (auth is API-key only), metrics.
