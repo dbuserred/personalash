@@ -99,13 +99,16 @@ def find_replay(db: Session, *, tenant_scope: str, scope_id: str, key: str | Non
 def submit(db: Session, ctx: Ctx, *, type: str, tenant_id: str | None, scope_id: str, request: dict,
            ttl_hours: float, workspace_id: str | None = None, project_id: str | None = None,
            resource_id: str | None = None, idempotency_key: str | None = None,
-           estimate: dict | None = None, trigger: str = "api", requires_approval: bool = False) -> Operation:
+           estimate: dict | None = None, trigger: str = "api", requires_approval: bool = False,
+           params: dict | None = None) -> Operation:
+    """`request` is what the client sent: the idempotency key's hash covers exactly that, so a retry
+    of the same request matches. `params` carries internal workflow data and is never hashed."""
     wf = WORKFLOWS[type]
     op = Operation(
         tenant_id=tenant_id, workspace_id=workspace_id, project_id=project_id, resource_id=resource_id,
         type=type, state="awaiting_approval" if requires_approval else "accepted",
         steps=[{"name": s.name, "state": "pending", "attempts": 0, "waits": 0} for s in wf.steps],
-        request=request, trigger=trigger, requester_id=ctx.principal_id,
+        request={**request, **(params or {})}, trigger=trigger, requester_id=ctx.principal_id,
         on_behalf_of=ctx.person_id if ctx.is_delegated else None, actor_id=ctx.agent_id,
         delegation_id=ctx.delegation_id, client=ctx.client,
         correlation_id=ctx.correlation_id or ctx.request_id, idempotency_key=idempotency_key,

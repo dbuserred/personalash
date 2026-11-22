@@ -8,6 +8,7 @@ from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
 from .. import clock, errors
 from ..adapters.base import ActionRequest, Snapshot
@@ -19,8 +20,8 @@ from ..models import (Backup, Event, Incident, LogEntry, OperatorGrant, Operatio
                       Tenant, Workspace)
 from ..states import ACTIVE_COMPUTE, published
 from ..workflows import start_cu, uniq_key
-from .common import (accept, check_name, get_project, get_resource, get_tenant, get_workspace, needs_approval,
-                     replay, require_tenant_ready)
+from .common import (accept, check_name, conflict_or_replay, get_project, get_resource, get_tenant, get_workspace,
+                     needs_approval, replay, require_tenant_ready)
 from .deps import CTX, DB, IdemKey
 from .views import backup_view, operation_view, project_view, resource_view
 
@@ -106,10 +107,11 @@ def create_project(body: ProjectIn, request: Request, db: DB, ctx: CTX, key: Ide
     db.add(proj)
     try:
         db.flush()
-    except Exception:
-        db.rollback()
-        raise errors.Conflict("a project with that name already exists in this tenant", scope=w.id,
-                              next_step="Choose another name.")
+    except IntegrityError:
+        db.rollback()  # before touching any loaded object again
+        return conflict_or_replay(db, errors.Conflict("a project with that name already exists in this tenant",
+                                                      scope=w.id, next_step="Choose another name."),
+                                  tenant_scope=t.id, scope_id=w.id, key=key, type="project.create", request=request_)
     return accept(db, ctx, p, type="project.create", tenant_id=t.id, scope_id=w.id, request=request_, key=key,
                   workspace_id=w.id, project_id=proj.id, estimate=est,
                   extra=lambda op: {"admission": preview})
@@ -185,7 +187,7 @@ def suspend_project(project_id: str, request: Request, db: DB, ctx: CTX, key: Id
     if r:
         return r
     return accept(db, ctx, _p(request), type="project.suspend", tenant_id=proj.tenant_id, scope_id=proj.id,
-                  request={"reason": "suspended on request; the next connection resumes it"}, key=key,
+                  request={}, params={"reason": "suspended on request; the next connection resumes it"}, key=key,
                   workspace_id=proj.workspace_id, project_id=proj.id,
                   requires_approval=needs_approval(ctx, proj, "project.suspend"))
 
@@ -289,20 +291,23 @@ def enable_service(project_id: str, body: ServiceIn, request: Request, db: DB, c
                                   next_step=f"Enable {dep}, then retry.")
     key_ = uniq_key(proj.id, None, "service", body.service)
     existing = db.scalars(select(Resource).where(Resource.tenant_id == proj.tenant_id, Resource.uniq_key == key_)).first()
+    already = errors.Conflict(f"{body.service} is already enabled or being enabled", scope=proj.id,
+                              next_step="Check the existing operation.")
     if existing is not None:
-        # Two concurrent enables yield one service.
-        raise errors.Conflict(f"{body.service} is already enabled or being enabled", scope=proj.id,
-                              next_step="Check the existing operation.", resource_id=existing.id,
-                              operation_id=existing.last_operation_id)
+        # Two concurrent enables yield one service; the same request racing itself gets a replay.
+        already.details.update(resource_id=existing.id, operation_id=existing.last_operation_id)
+        return conflict_or_replay(db, already, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key,
+                                  type="service.enable", request=request_)
     res = Resource(tenant_id=proj.tenant_id, workspace_id=proj.workspace_id, project_id=proj.id, service=body.service,
                    kind="service", name=body.service, region=proj.region, isolation=proj.isolation, uniq_key=key_,
                    adapter_version=adapter.manifest.version)
     db.add(res)
     try:
         db.flush()
-    except Exception:
-        db.rollback()
-        raise errors.Conflict(f"{body.service} is already enabled or being enabled", scope=proj.id)
+    except IntegrityError:
+        db.rollback()  # before touching any loaded object again
+        return conflict_or_replay(db, already, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key,
+                                  type="service.enable", request=request_)
     resp = accept(db, ctx, p, type="service.enable", tenant_id=proj.tenant_id, scope_id=proj.id, request=request_,
                   key=key, workspace_id=proj.workspace_id, project_id=proj.id, resource_id=res.id,
                   requires_approval=needs_approval(ctx, proj, "service.enable"))
@@ -469,10 +474,12 @@ def create_resource(project_id: str, body: ResourceIn, request: Request, db: DB,
     db.add(res)
     try:
         db.flush()
-    except Exception:
-        db.rollback()
-        raise errors.Conflict(f"a {body.kind} named {body.name} already exists here", scope=proj.id,
-                              next_step="Choose another name.")
+    except IntegrityError:
+        db.rollback()  # before touching any loaded object again
+        return conflict_or_replay(db, errors.Conflict(f"a {body.kind} named {body.name} already exists here",
+                                                      scope=proj.id, next_step="Choose another name."),
+                                  tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="resource.create",
+                                  request=request_)
     return accept(db, ctx, p, type="resource.create", tenant_id=proj.tenant_id, scope_id=proj.id, request=request_,
                   key=key, workspace_id=proj.workspace_id, project_id=proj.id, resource_id=res.id, estimate=est,
                   requires_approval=needs_approval(ctx, proj, "resource.create"),
@@ -537,8 +544,8 @@ def update_resource(project_id: str, resource_id: str, body: ResourcePatch, requ
     transition(res, "scaling" if only_capacity else "updating")
     res.spec = new_spec
     res.generation += 1
-    request_["return_to"] = return_to
     return accept(db, ctx, p, type="resource.update", tenant_id=proj.tenant_id, scope_id=proj.id, request=request_,
+                  params={"return_to": return_to},
                   key=key, workspace_id=proj.workspace_id, project_id=proj.id, resource_id=res.id,
                   requires_approval=needs_approval(ctx, proj, "resource.update"))
 
@@ -596,9 +603,9 @@ def _compute_action(project_id, resource_id, request, db, ctx, key, action: str,
     elif action == "suspend":
         if res.state not in ("ready", "degraded"):
             raise errors.Conflict(f"{res.kind} is {res.state}", scope=res.id)
-    return accept(db, ctx, p, type=type_, tenant_id=proj.tenant_id, scope_id=proj.id,
-                  request={**request_, "reason": "suspended on request; the next connection resumes it"}
-                  if action == "suspend" else request_,
+    return accept(db, ctx, p, type=type_, tenant_id=proj.tenant_id, scope_id=proj.id, request=request_,
+                  params={"reason": "suspended on request; the next connection resumes it"}
+                  if action == "suspend" else None,
                   key=key, workspace_id=proj.workspace_id, project_id=proj.id, resource_id=res.id, estimate=est,
                   requires_approval=needs_approval(ctx, proj, type_),
                   extra=(lambda op: {"admission": preview}) if preview else None)
@@ -718,8 +725,8 @@ def create_backup(project_id: str, body: BackupIn, request: Request, db: DB, ctx
                expires_at=clock.now() + timedelta(seconds=plan.backup_retention_s))
     db.add(b)
     db.flush()
-    request_["backup_id"] = b.id
     resp = accept(db, ctx, p, type="backup.create", tenant_id=proj.tenant_id, scope_id=proj.id, request=request_,
+                  params={"backup_id": b.id},
                   key=key, workspace_id=proj.workspace_id, project_id=proj.id, resource_id=res.id,
                   extra=lambda op: {"backup": backup_view(b)})
     b.operation_id = resp.headers.get("Operation-Id")
@@ -772,9 +779,12 @@ def restore_backup(project_id: str, backup_id: str, body: RestoreIn, request: Re
         db.add(target)
         try:
             db.flush()
-        except Exception:
-            db.rollback()
-            raise errors.Conflict(f"a branch named {name} exists", next_step="Choose another name.")
+        except IntegrityError:
+            db.rollback()  # before touching any loaded object again
+            return conflict_or_replay(db, errors.Conflict(f"a branch named {name} exists",
+                                                          next_step="Choose another name."),
+                                      tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="backup.restore",
+                                      request=request_)
     return accept(db, ctx, p, type="backup.restore", tenant_id=proj.tenant_id, scope_id=proj.id, request=request_,
                   key=key, workspace_id=proj.workspace_id, project_id=proj.id, resource_id=target.id)
 
@@ -1104,9 +1114,12 @@ def create_workspace_resource(workspace_id: str, body: WorkspaceResourceIn, requ
     db.add(res)
     try:
         db.flush()
-    except Exception:
-        db.rollback()
-        raise errors.Conflict(f"a {body.kind} named {body.name} exists in this workspace")
+    except IntegrityError:
+        db.rollback()  # before touching any loaded object again
+        return conflict_or_replay(db, errors.Conflict(f"a {body.kind} named {body.name} exists in this workspace",
+                                                      scope=w.id, next_step="Choose another name."),
+                                  tenant_scope=w.tenant_id, scope_id=w.id, key=key, type="resource.create",
+                                  request=request_)
     size = len(str(body.content or "").encode())
     p.ledger.record(db, event_id=f"{res.id}:created", tenant_id=w.tenant_id, workspace_id=w.id, service="workspace",
                     resource_id=res.id, unit="workspace.byte_hour", quantity=float(size), region=t.home_region,
