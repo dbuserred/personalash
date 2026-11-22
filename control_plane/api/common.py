@@ -116,11 +116,19 @@ def get_workspace(db: Session, workspace_id: str) -> Workspace:
     return w
 
 
-def get_resource(db: Session, project: Project, rid: str, *, include_deleted: bool = False) -> Resource:
+def get_resource(db: Session, project: Project, rid: str, *, include_deleted: bool = False,
+                 ctx: Ctx | None = None) -> Resource:
     r = db.get(Resource, rid)
     if r is None or r.project_id != project.id or (r.deleted_at is not None and not include_deleted):
         raise errors.NotFound("not found")
+    if ctx is not None and not in_environment(ctx, r):
+        raise errors.NotFound("not found")  # PRJ-06: another environment's resources are invisible
     return r
+
+
+def in_environment(ctx: Ctx, r) -> bool:
+    """An environment-bound identity reaches only its environment's resources."""
+    return not ctx.environment_id or getattr(r, "environment_id", None) == ctx.environment_id
 
 
 def require_tenant_ready(t: Tenant) -> None:

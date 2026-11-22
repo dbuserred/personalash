@@ -95,6 +95,36 @@ drills, using in-process failure injection.
 - **Residency (CMP-03):** evidence per project.
 - **Compliance (CMP-04):** a SOC 2 and ISO 27001 control mapping, with evidence produced on request.
 
+## Public free tier
+
+Everything a self-serve developer needs once there are paying customers and teams:
+
+- **Templates (PRJ-05):** create a project from a versioned template (`"template": "web-app"`).
+  The platform publishes some; a tenant can publish its own. Creating from one runs exactly the
+  steps of enabling each service and creating each entity by hand.
+- **Environments (PRJ-06):** `production` is the main branch. Add `development`, `staging` or
+  previews, each with its own branch, endpoints, secrets, limits and usage. A service identity
+  bound to `development` cannot see, change or connect to production.
+- **Transfer between tenants (PRJ-07):** one tenant's administrator offers a project and the
+  other's accepts. Usage is cut at a recorded instant, so billing moves with no gap or duplicate.
+  The old tenant's grants, identities, publishable key and endpoint passwords stop working, and
+  the endpoint address stays the same.
+- **Billing (FIN-04):** free, then a card, then a contract, through a `BillingProvider` interface
+  (cards, fraud screening, tax, invoices). Usage is rated at the plan in effect when it occurred,
+  so replaying the ledger after upgrades gives the same result.
+- **Point-in-time restore (DAT-02):** paid plans restore a branch to any moment in their window,
+  into a new branch. Each branch database journals its changes; a restore replays them onto the
+  newest earlier backup. It works on real Postgres, including schema changes.
+- **Alert delivery (OBS-04):**
+  - Every alert goes to the tenant's email and signed-webhook channels, with retries and a
+    record of each attempt.
+  - Developers set threshold rules on project metrics.
+  - Incidents alert every affected project.
+- **OpenTelemetry export (OBS-05):** a project's logs, metrics and traces go over OTLP/HTTP to
+  the customer's collector. The metrics match the console's, and a collector outage loses nothing.
+- **Compliance reports (CMP-06):** tenant administrators download the current SOC 2 and other
+  reports, a control mapping and their own audit export.
+
 ## What else is in it
 
 - **Identity:**
@@ -179,6 +209,8 @@ curl -X POST localhost:8080/v1/oauth/token -H 'content-type: application/json' \
 | `CP_STANDBY` / `CP_WRITER_REGION` | off / this region | Run as the standby for a region; who writes it |
 | `CP_DIRECTORY_URL` | (none) | Global directory: placement, name uniqueness, deletion tombstones |
 | `CP_CELLS` | `cell-1` | Cells in this region |
+| `CP_SMTP_HOST` / `CP_SMTP_PORT` / `CP_SMTP_FROM` | (none) / `25` | SMTP relay for alert email |
+| `CP_ALLOW_PRIVATE_WEBHOOKS` | off | Let webhooks and OTLP collectors use http and private addresses (development only) |
 
 Plans (`free`, `payg`, `committed`) live in `control_plane/plans.py`. Their caps, prices and
 windows are placeholders for FinOps' decisions (FIN-03).
@@ -200,7 +232,8 @@ Postgres 16 on Python 3.11 to 3.13.
 
 Alembic, shipped in the package (`python -m control_plane migrate | downgrade <rev>`). Revision
 `0002` replaces the pre-PRD schema from `0001` (tenants with API keys and flat resources): its
-tables are dropped, so **data in a pre-PRD deployment is not carried over.**
+tables are dropped, so **data in a pre-PRD deployment is not carried over.** `0003` adds Phase 1
+and `0004` the public free tier; both keep existing data.
 `tests/test_migrations.py` fails on any drift between models and migrations.
 
 ## Not built
@@ -217,5 +250,7 @@ These need infrastructure, calendar time or a later milestone. The matrix has th
   - Network-level workload isolation (substrate).
   - Rate-limit buckets shared across replicas.
   - Engine-side log ingestion.
-- **Later milestones:** templates, environments, cross-tenant transfer, point-in-time restore,
-  OpenTelemetry export, customer-managed keys, and billing-system integration.
+- **Free tier, stand-ins:** the billing provider is a local implementation of the
+  `BillingProvider` interface (binding a real billing system means implementing it), and alert
+  email addresses are not verified before use.
+- **Later milestones:** customer-managed keys (CMP-02).

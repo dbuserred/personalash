@@ -39,6 +39,8 @@ class Ctx:
     request_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     correlation_id: str | None = None
     publishable_project: str | None = None
+    # A service identity bound to one project environment (PRJ-06).
+    environment_id: str | None = None
 
     @property
     def is_platform(self) -> bool:
@@ -87,7 +89,8 @@ def authenticate(db: Session, signer: Signer, token: str, *, admin_token: str, c
         return Ctx(principal_id=principal.id, kind="agent", tenant_id=principal.tenant_id,
                    agent_id=principal.id, **base)
     return Ctx(principal_id=principal.id, kind=principal.kind, tenant_id=principal.tenant_id,
-               person_id=principal.id if principal.kind == "user" else None, **base)
+               person_id=principal.id if principal.kind == "user" else None,
+               environment_id=principal.environment_id, **base)
 
 
 def _active_principal(db: Session, pid: str) -> Principal:
@@ -119,10 +122,22 @@ def _ctx_from_claims(db: Session, claims: dict, base: dict) -> Ctx:
     kind = subject.kind
     return Ctx(principal_id=subject.id, kind=kind, tenant_id=subject.tenant_id,
                person_id=subject.id if kind == "user" else None,
-               agent_id=subject.id if kind == "agent" else None, via=claims.get("azp"), **base)
+               agent_id=subject.id if kind == "agent" else None, via=claims.get("azp"),
+               environment_id=subject.environment_id, **base)
 
 
 # ---- authorization ----------------------------------------------------------------------------------
+
+# What an environment-bound identity may do: work inside its environment, read its project.
+# Anything project-wide (services, members, the project itself, other environments) is refused.
+ENV_ACTIONS = frozenset({
+    "project.read", "project.health", "logs.read", "metrics.read", "usage.read", "residency.read",
+    "resource.list", "resource.read", "resource.create", "resource.update", "resource.delete",
+    "resource.suspend", "resource.resume", "resource.rotate_credentials", "credentials.reveal",
+    "backup.list", "backup.create", "backup.restore", "backup.download", "backup.coverage", "backup.pitr",
+    "environment.read", "environment.secret.read", "environment.secret.write", "operation.read",
+    "operation.cancel", "operation.list", "service.list",
+})
 
 def tenant_role(db: Session, principal_id: str, tenant_id: str) -> str | None:
     rb = db.scalars(select(RoleBinding).where(
@@ -202,6 +217,11 @@ def authorize(db: Session, ctx: Ctx, action: str, required: int, *, tenant_id: s
         raise errors.Forbidden("platform administrators reach tenant resources only through a "
                                "time-limited operator grant", scope=tenant_id,
                                next_step="Create an operator grant for this tenant.")
+    if ctx.environment_id and action not in ENV_ACTIONS:
+        deny(db, ctx, action, "environment-scope", tenant_id, project_id, resource_id)
+        raise errors.Forbidden(f"an identity bound to one environment cannot perform '{action}'",
+                               scope=ctx.environment_id, next_step="Use a project-level identity.",
+                               policy="environment-scope")
     level, rule = effective_level(db, ctx, tenant_id, workspace_id, project_id)
     if level >= required:
         return rule

@@ -203,18 +203,29 @@ def test_blocking_budget_stops_new_chargeable_work(client, paid_tenant, run):
     assert any(a["kind"] == "budget" for a in alerts)
 
 
-def test_paid_use_needs_explicit_opt_in(client, dev, run):
+def test_paid_use_needs_explicit_opt_in(client, dev, run, platform):
     """FIN-03, FIN-04: a developer must opt in explicitly; upgrade keeps usage history."""
+    from control_plane.models import LedgerEntry
+
     dev.create_project(run=run)
     clock.advance(60)
     run()
-    before = client.get(f"/v1/tenants/{dev.tenant_id}/usage", headers=dev.h).json()["lines"]
+    with platform.sessions() as db:
+        before = {(e.event_id, e.quantity, e.amount, e.plan) for e in
+                  db.query(LedgerEntry).filter(LedgerEntry.tenant_id == dev.tenant_id)}
     r = client.post(f"/v1/tenants/{dev.tenant_id}:upgrade", json={"plan": "payg"}, headers=dev.h)
     assert r.status_code == 422 and "accept_charges" in r.json()["error"]["next_step"]
     r = client.post(f"/v1/tenants/{dev.tenant_id}:upgrade", json={"plan": "payg", "accept_charges": True}, headers=dev.h)
+    assert r.status_code == 412 and "payment-method" in r.json()["error"]["next_step"]
+    r = client.post(f"/v1/tenants/{dev.tenant_id}/billing/payment-method", headers=dev.h,
+                    json={"token": "tok_visa", "address": {"country": "US"}})
+    assert r.status_code == 200, r.text
+    r = client.post(f"/v1/tenants/{dev.tenant_id}:upgrade", json={"plan": "payg", "accept_charges": True}, headers=dev.h)
     assert r.json()["effective_plan"] == "payg"
-    after = client.get(f"/v1/tenants/{dev.tenant_id}/usage", headers=dev.h).json()["lines"]
-    assert [(x["unit"], x["quantity"]) for x in after] == [(x["unit"], x["quantity"]) for x in before]
+    with platform.sessions() as db:
+        after = {(e.event_id, e.quantity, e.amount, e.plan) for e in
+                 db.query(LedgerEntry).filter(LedgerEntry.tenant_id == dev.tenant_id)}
+    assert before <= after  # every earlier entry is unchanged, still rated on the free plan
 
 
 def test_capacity_exhaustion_fails_cleanly_and_keeps_recovery_reserve(client, paid_tenant, run, platform, admin):

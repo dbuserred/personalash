@@ -1,0 +1,231 @@
+"""Export a project's logs, metrics and traces to the customer's own tools (OBS-05).
+
+Uses OpenTelemetry's OTLP/HTTP protocol with JSON encoding (`/v1/logs`, `/v1/metrics`,
+`/v1/traces` under the configured collector endpoint), so any OpenTelemetry Collector or
+OTLP-compatible backend can receive it. The data is the same data the console shows:
+logs are the project's log entries, metrics are the values `/metrics` returns, and each
+operation is a span.
+
+Delivery is at least once: a watermark per signal advances only after the collector accepts a
+batch, so a collector outage delays export and loses nothing still within log retention.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import timedelta
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from . import clock
+from .models import LogEntry, Operation, Project, Resource, TelemetryExport
+
+BATCH = 500
+METRICS_EVERY_S = 10
+SEVERITY_NUMBER = {"debug": 5, "info": 9, "warn": 13, "warning": 13, "error": 17}
+
+
+def _ns(dt) -> str:
+    return str(int(dt.timestamp() * 1_000_000_000))
+
+
+def _attr(key: str, value) -> dict:
+    if isinstance(value, bool):
+        v = {"boolValue": value}
+    elif isinstance(value, int):
+        v = {"intValue": str(value)}
+    elif isinstance(value, float):
+        v = {"doubleValue": value}
+    else:
+        v = {"stringValue": "" if value is None else str(value)}
+    return {"key": key, "value": v}
+
+
+def _resource(proj: Project) -> dict:
+    return {"attributes": [_attr("service.name", "control-plane"), _attr("cp.tenant_id", proj.tenant_id),
+                           _attr("cp.project_id", proj.id), _attr("cp.project_name", proj.name),
+                           _attr("cloud.region", proj.region)]}
+
+
+SCOPE = {"name": "control-plane", "version": "1"}
+
+
+def logs_payload(proj: Project, rows: list[LogEntry]) -> dict:
+    records = []
+    for e in rows:
+        attrs = [_attr("cp.service", e.service), _attr("cp.log_id", e.id)]
+        if e.request_id:
+            attrs.append(_attr("cp.request_id", e.request_id))
+        if e.resource_id:
+            attrs.append(_attr("cp.resource_id", e.resource_id))
+        for k, v in (e.attrs or {}).items():
+            attrs.append(_attr(f"cp.attr.{k}", v if isinstance(v, (str, int, float, bool)) else json.dumps(v)))
+        records.append({"timeUnixNano": _ns(e.created_at), "observedTimeUnixNano": _ns(e.created_at),
+                        "severityText": e.level.upper(), "severityNumber": SEVERITY_NUMBER.get(e.level, 9),
+                        "body": {"stringValue": e.message}, "attributes": attrs})
+    return {"resourceLogs": [{"resource": _resource(proj), "scopeLogs": [{"scope": SCOPE, "logRecords": records}]}]}
+
+
+def metric_points(console: dict) -> list[dict]:
+    """The console's `/metrics` view as OTLP gauges (and a sum for period usage)."""
+    now = _ns(clock.now())
+    gauges: dict[str, list] = {"cp.resource.current_cu": [], "cp.resource.connections": [],
+                               "cp.branch.size_bytes": []}
+    for r in console["resources"]:
+        attrs = [_attr("cp.resource_id", r["id"]), _attr("cp.kind", r["kind"]), _attr("cp.name", r["name"])]
+        gauges["cp.resource.current_cu"].append({"timeUnixNano": now, "asDouble": float(r["current_cu"] or 0),
+                                                 "attributes": attrs})
+        if r.get("connections") is not None:
+            gauges["cp.resource.connections"].append({"timeUnixNano": now, "asInt": str(int(r["connections"])),
+                                                      "attributes": attrs})
+        if r.get("size_bytes") is not None:
+            gauges["cp.branch.size_bytes"].append({"timeUnixNano": now, "asInt": str(int(r["size_bytes"])),
+                                                   "attributes": attrs})
+    out = [{"name": k, "unit": {"cp.resource.current_cu": "CU", "cp.branch.size_bytes": "By"}.get(k, "1"),
+            "gauge": {"dataPoints": v}} for k, v in gauges.items() if v]
+    out.append({"name": "cp.management.requests_5m", "unit": "1",
+                "gauge": {"dataPoints": [{"timeUnixNano": now, "asInt": str(console["management_requests_5m"])}]}})
+    out.append({"name": "cp.errors_5m", "unit": "1",
+                "gauge": {"dataPoints": [{"timeUnixNano": now, "asInt": str(console["errors_5m"])}]}})
+    usage = [{"timeUnixNano": now, "asDouble": float(line["quantity"]),
+              "attributes": [_attr("cp.service", line["service"]), _attr("cp.unit", line["unit"]),
+                             _attr("cp.period", console["usage"]["period"])]}
+             for line in console["usage"]["lines"]]
+    if usage:
+        out.append({"name": "cp.usage.quantity", "unit": "1",
+                    "sum": {"aggregationTemporality": 2, "isMonotonic": True, "dataPoints": usage}})
+    return out
+
+
+def metrics_payload(proj: Project, console: dict) -> dict:
+    return {"resourceMetrics": [{"resource": _resource(proj),
+                                 "scopeMetrics": [{"scope": SCOPE, "metrics": metric_points(console)}]}]}
+
+
+def _hex(s: str, n: int) -> str:
+    return hashlib.sha256(s.encode()).hexdigest()[:n]
+
+
+def traces_payload(proj: Project, ops: list[Operation]) -> dict:
+    spans = []
+    for op in ops:
+        failed = op.state in ("failed", "cancelled")
+        attrs = [_attr("cp.operation_id", op.id), _attr("cp.operation_type", op.type), _attr("cp.state", op.state),
+                 _attr("cp.trigger", op.trigger), _attr("cp.client", op.client),
+                 _attr("cp.steps", ",".join(f"{s['name']}:{s['state']}" for s in op.steps))]
+        if op.resource_id:
+            attrs.append(_attr("cp.resource_id", op.resource_id))
+        if op.failure_class:
+            attrs.append(_attr("cp.failure_class", op.failure_class))
+        spans.append({"traceId": _hex(op.correlation_id or op.id, 32), "spanId": _hex(op.id, 16),
+                      "name": op.type, "kind": 1, "startTimeUnixNano": _ns(op.created_at),
+                      "endTimeUnixNano": _ns(op.finished_at or op.updated_at), "attributes": attrs,
+                      "status": {"code": 2 if failed else 1, "message": op.failure_reason or ""}})
+    return {"resourceSpans": [{"resource": _resource(proj), "scopeSpans": [{"scope": SCOPE, "spans": spans}]}]}
+
+
+def console_metrics(db: Session, proj: Project, registry) -> dict:
+    """What GET /projects/{id}/metrics shows, computed the same way."""
+    from sqlalchemy import func
+
+    from .limits import project_limits
+    from .metering import period_of, summary
+    from .models import LogEntry as L
+
+    resources = []
+    for r in db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.deleted_at.is_(None))
+                        .order_by(Resource.created_at)):
+        if r.kind in ("endpoint", "session", "branch"):
+            resources.append({"id": r.id, "kind": r.kind, "name": r.name, "state": r.state, "current_cu": r.current_cu,
+                              "environment_id": r.environment_id,
+                              "connections": r.observed.get("connections"), "size_bytes": r.observed.get("size_bytes"),
+                              "observed_at": r.observed_at.isoformat() if r.observed_at else None})
+    since = clock.now() - timedelta(minutes=5)
+    req_count = db.scalar(select(func.count()).select_from(L).where(
+        L.project_id == proj.id, L.service == "management-api", L.created_at >= since)) or 0
+    errs = db.scalar(select(func.count()).select_from(L).where(
+        L.project_id == proj.id, L.level == "error", L.created_at >= since)) or 0
+    return {"resources": resources, "management_requests_5m": req_count, "errors_5m": errs,
+            "usage": summary(db, proj.tenant_id, period_of(clock.now()), proj.id),
+            "limits": project_limits(db, proj, registry) if registry is not None else None}
+
+
+class Exporter:
+    def __init__(self, platform):
+        self.p = platform
+
+    def _post(self, db: Session, exp: TelemetryExport, path: str, body: dict) -> None:
+        import httpx
+
+        from .crypto import read_secret
+
+        headers = {"Content-Type": "application/json", "User-Agent": "control-plane-otlp/1"}
+        if exp.headers_ref:
+            headers.update(json.loads(read_secret(db, self.p.vault, exp.headers_ref, tenant_id=exp.tenant_id)))
+        r = httpx.post(exp.endpoint.rstrip("/") + path, content=json.dumps(body).encode(), headers=headers,
+                       timeout=5.0, follow_redirects=False)
+        if r.status_code >= 300:
+            raise RuntimeError(f"collector answered {r.status_code} on {path}")
+
+    def export(self, db: Session, exp: TelemetryExport, *, force_metrics: bool = False) -> dict:
+        proj = db.get(Project, exp.project_id)
+        if proj is None or proj.deleted_at is not None or not exp.enabled:
+            return {}
+        wm, sent = dict(exp.watermarks or {}), dict(exp.exported or {})
+        out = {}
+        try:
+            if "logs" in exp.signals:
+                rows = list(db.scalars(select(LogEntry).where(LogEntry.project_id == proj.id,
+                                                              LogEntry.tenant_id == proj.tenant_id,
+                                                              LogEntry.id > int(wm.get("logs", 0)))
+                                       .order_by(LogEntry.id).limit(BATCH)))
+                if rows:
+                    self._post(db, exp, "/v1/logs", logs_payload(proj, rows))
+                    wm["logs"] = rows[-1].id
+                    sent["logs"] = sent.get("logs", 0) + len(rows)
+                    out["logs"] = len(rows)
+            if "traces" in exp.signals:
+                after = wm.get("traces", "")
+                stmt = select(Operation).where(Operation.project_id == proj.id, Operation.finished_at.is_not(None))
+                if after:
+                    from datetime import datetime
+
+                    stmt = stmt.where(Operation.finished_at >= datetime.fromisoformat(after.split("|")[0]))
+                ops = [o for o in db.scalars(stmt.order_by(Operation.finished_at, Operation.id).limit(BATCH * 2))
+                       if f"{o.finished_at.isoformat()}|{o.id}" > after][:BATCH]
+                if ops:
+                    self._post(db, exp, "/v1/traces", traces_payload(proj, ops))
+                    wm["traces"] = f"{ops[-1].finished_at.isoformat()}|{ops[-1].id}"
+                    sent["spans"] = sent.get("spans", 0) + len(ops)
+                    out["spans"] = len(ops)
+            last = wm.get("metrics_at")
+            due = force_metrics or last is None or \
+                (clock.now().timestamp() - float(last)) >= METRICS_EVERY_S
+            if "metrics" in exp.signals and due:
+                self._post(db, exp, "/v1/metrics", metrics_payload(proj, console_metrics(db, proj, self.p.registry)))
+                wm["metrics_at"] = clock.now().timestamp()
+                sent["metric_batches"] = sent.get("metric_batches", 0) + 1
+                out["metrics"] = 1
+            exp.last_error = None
+        except Exception as exc:  # noqa: BLE001 - recorded; the watermark holds, so nothing is lost
+            exp.last_error = f"{type(exc).__name__}: {exc}"[:500]
+        exp.watermarks, exp.exported = wm, sent
+        if out:
+            exp.last_export_at = clock.now()
+        return out
+
+    def run(self, db: Session, mine=lambda tenant_id: True) -> int:
+        n = 0
+        for exp in db.scalars(select(TelemetryExport).where(TelemetryExport.enabled.is_(True),
+                                                            TelemetryExport.deleted_at.is_(None))):
+            if mine(exp.tenant_id) and self.export(db, exp):
+                n += 1
+        return n
+
+
+def export_view(e: TelemetryExport) -> dict:
+    return {"id": e.id, "project_id": e.project_id, "endpoint": e.endpoint, "protocol": "otlp/http+json",
+            "signals": e.signals, "enabled": e.enabled, "has_headers": e.headers_ref is not None,
+            "exported": e.exported, "last_export_at": e.last_export_at.isoformat() if e.last_export_at else None,
+            "last_error": e.last_error}

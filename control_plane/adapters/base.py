@@ -181,6 +181,17 @@ class Adapter(ABC):
     def restore(self, artifact: dict, target: Snapshot, operation_id: str) -> ApplyResult:
         raise NotImplementedError
 
+    # Point-in-time restore (DAT-02). Optional: an engine that offers it records changes from the
+    # moment `enable_pitr` is called, and `backup` artifacts then carry a `pitr_point`.
+    supports_pitr = False
+
+    def enable_pitr(self, res: Snapshot, on: bool = True) -> dict:
+        raise NotImplementedError
+
+    def restore_to_point(self, base: dict, source: Snapshot, target: Snapshot, until: datetime,
+                         operation_id: str) -> ApplyResult:
+        raise NotImplementedError
+
     def run_workflow(self, name: str, res: Snapshot | None, params: dict) -> dict:
         """Steps of adapter-declared workflows (API-06). Must be idempotent."""
         return {}

@@ -263,9 +263,12 @@ def patch_tenant(tenant_id: str, body: TenantPatch, request: Request, db: DB, ct
     if "name" in changes:
         t.name = changes["name"]
     if "plan" in changes:
+        from ..billing import change_plan
+
         if changes["plan"] not in PLANS:
             raise errors.InvalidRequest("unknown plan")
-        t.plan = changes["plan"]
+        change_plan(db, _platform(request), t, plan=changes["plan"], paid_opt_in=t.paid_opt_in,
+                    reason="changed by a platform administrator")
     if "state" in changes and t.state in ("ready", "suspended"):
         # TEN-05: suspension blocks new chargeable work, shows the reason, keeps export open.
         t.state, t.state_reason, t.state_changed_at = changes["state"], changes.get("state_reason"), clock.now()
@@ -279,21 +282,39 @@ class Upgrade(BaseModel):
     plan: Literal["payg", "committed"] = "payg"
     accept_charges: bool = False
     billing_ref: str | None = None
+    contract_ref: str | None = None
 
 
 @router.post("/tenants/{tenant_id}:upgrade", tags=["billing"])
 def upgrade(tenant_id: str, body: Upgrade, request: Request, db: DB, ctx: CTX):
-    """Explicit opt-in to paid use (FIN-03). Usage history is unchanged (FIN-04)."""
+    """Explicit opt-in to paid use (FIN-03). Free to card needs a payment method on file; card to
+    contract needs a signed contract. Usage is cut at the change, so history has no gap or
+    duplicate (FIN-04)."""
+    from ..billing import account, change_plan
+
     t = get_tenant(db, tenant_id)
     require_tenant_admin(db, ctx, tenant_id, "tenant.upgrade")
     if not body.accept_charges:
         raise errors.InvalidRequest("paid use needs explicit opt-in", scope=tenant_id,
                                     next_step="Resend with accept_charges=true.")
-    t.plan, t.paid_opt_in = body.plan, True
-    t.billing_ref = body.billing_ref or t.billing_ref
     p = _platform(request)
-    issue_allowances(db, t, p.settings)
-    audit(db, ctx, "tenant.upgrade", tenant_id=t.id, result="ok", plan=body.plan)
+    acct = account(db, p.billing, t)
+    contract_ref = None
+    if body.plan == "payg" and not acct.payment_method:
+        raise errors.PreconditionFailed("pay-as-you-go needs a payment method", scope=tenant_id,
+                                        next_step=f"Add a card: POST /v1/tenants/{tenant_id}/billing/payment-method.")
+    if body.plan == "committed":
+        c = p.billing.contract(body.contract_ref) if body.contract_ref else None
+        if c is None or c.get("customer") != acct.customer_ref or not c.get("signed"):
+            raise errors.PreconditionFailed("a committed plan needs a signed contract for this tenant",
+                                            scope=tenant_id, next_step="Ask your account team for a contract "
+                                                                       "reference, then resend with contract_ref.")
+        acct.contract = c
+        contract_ref = c["ref"]
+    change_plan(db, p, t, plan=body.plan, paid_opt_in=True, reason=f"upgrade to {body.plan}",
+                contract_ref=contract_ref)
+    t.billing_ref = body.billing_ref or contract_ref or t.billing_ref
+    audit(db, ctx, "tenant.upgrade", tenant_id=t.id, result="ok", plan=body.plan, contract_ref=contract_ref)
     db.commit()
     return tenant_view(t)
 
@@ -457,7 +478,7 @@ class MemberIn(BaseModel):
 
 def _principal_view(p: Principal) -> dict:
     return {"id": p.id, "kind": p.kind, "name": p.name, "email": p.email, "status": p.status,
-            "project_id": p.project_id, "auth_source": p.auth_source}
+            "project_id": p.project_id, "environment_id": p.environment_id, "auth_source": p.auth_source}
 
 
 @router.post("/tenants/{tenant_id}/members", status_code=201, tags=["identity"])
@@ -521,6 +542,7 @@ def register_agent(tenant_id: str, body: AgentIn, db: DB, ctx: CTX):
 class ServiceIdentityIn(BaseModel):
     name: str
     role: Literal["viewer", "editor"] = "editor"
+    environment: str | None = None  # bind to one environment (PRJ-06)
 
 
 @router.post("/projects/{project_id}/service-identities", status_code=201, tags=["identity"])
@@ -528,7 +550,13 @@ def service_identity(project_id: str, body: ServiceIdentityIn, db: DB, ctx: CTX)
     proj = get_project(db, project_id)
     authorize(db, ctx, "service_identity.create", OWNER, tenant_id=proj.tenant_id, workspace_id=proj.workspace_id,
               project_id=proj.id)
-    sp = Principal(tenant_id=proj.tenant_id, kind="service", name=body.name, project_id=proj.id, auth_source="token")
+    env_id = None
+    if body.environment:
+        from ..environments import get_env
+
+        env_id = get_env(db, proj, body.environment).id
+    sp = Principal(tenant_id=proj.tenant_id, kind="service", name=body.name, project_id=proj.id, auth_source="token",
+                   environment_id=env_id)
     db.add(sp)
     db.flush()
     _bind(db, proj.tenant_id, sp.id, "project", proj.id, body.role, ctx.principal_id)

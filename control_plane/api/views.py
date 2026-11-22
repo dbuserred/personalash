@@ -33,7 +33,8 @@ def project_view(db: Session, p: Project) -> dict:
          "isolation": p.isolation, "plan": plan.name, "state": p.state, "state_reason": p.state_reason,
          "state_changed_at": _ts(p.state_changed_at), "publishable_key": p.publishable_key,
          "regulated": p.regulated, "availability_commitment": plan.availability,
-         "policy": p.policy, "created_at": _ts(p.created_at), "updated_at": _ts(p.updated_at)}
+         "policy": p.policy, "template": p.template or None,
+         "created_at": _ts(p.created_at), "updated_at": _ts(p.updated_at)}
     if p.state == "suspended":
         # CX-08: suspended, why, and that the next connection resumes it.
         v["suspension"] = {"reason": p.state_reason, "since": _ts(p.state_changed_at),
@@ -55,7 +56,7 @@ def resource_view(r: Resource) -> dict:
          "observed_age_s": round((now - r.observed_at).total_seconds(), 3) if r.observed_at else None,
          "generation": r.generation, "observed_generation": r.observed_generation,
          "change_in_flight": r.generation != r.observed_generation,
-         "region": r.region, "isolation": r.isolation, "outputs": outputs,
+         "region": r.region, "isolation": r.isolation, "environment_id": r.environment_id, "outputs": outputs,
          "expires_at": _ts(r.expires_at), "created_at": _ts(r.created_at), "updated_at": _ts(r.updated_at),
          "deleted_at": _ts(r.deleted_at)}
     if r.kind in ("endpoint", "session"):
