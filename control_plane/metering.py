@@ -305,6 +305,9 @@ class Admission:
     def check(self, db: Session, *, tenant: Tenant, project: Project, region: str, need_cu_s: float,
               what: str, environment_id: str | None = None) -> None:
         """Raise unless the chargeable work is covered. Allocates nothing on refusal (FIN-02)."""
+        from .keys import require_key
+
+        require_key(db, tenant.id)  # CMP-02: no compute starts while the tenant's key is refused
         if tenant.state != "ready":
             raise errors.AdmissionDenied(f"tenant is {tenant.state}", scope=tenant.id,
                                          next_step="Resolve the tenant suspension; exports remain available.")

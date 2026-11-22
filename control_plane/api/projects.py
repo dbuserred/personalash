@@ -49,7 +49,8 @@ def _admission_preview(db, platform, *, tenant: Tenant, project: Project, region
 
 def _require_admitted(preview: dict) -> None:
     if not preview["allowed"]:
-        cls = {"admission_denied": errors.AdmissionDenied, "quota_exceeded": errors.QuotaExceeded}.get(
+        cls = {"admission_denied": errors.AdmissionDenied, "quota_exceeded": errors.QuotaExceeded,
+               "customer_key_unavailable": errors.KeyUnavailable}.get(
             preview["code"], errors.AdmissionDenied)
         raise cls(preview["reason"], scope=preview["scope"], next_step=preview["next_step"])
 
@@ -657,6 +658,9 @@ def reveal_credentials(project_id: str, resource_id: str, request: Request, db: 
     """Server-side secrets are held as references; revealing one is an audited editor action."""
     p = _p(request)
     proj = _project_for(db, ctx, project_id, EDITOR, "credentials.reveal")
+    from ..keys import require_key
+
+    require_key(db, proj.tenant_id)
     res = get_resource(db, proj, resource_id, ctx=ctx)
     refs = res.outputs.get("secret_refs", {})
     if not refs:
@@ -737,6 +741,9 @@ def create_backup(project_id: str, body: BackupIn, request: Request, db: DB, ctx
     """A manual backup. Allowed even when a cap stops chargeable work, so data can be exported."""
     p = _p(request)
     proj = _project_for(db, ctx, project_id, EDITOR, "backup.create")
+    from ..keys import require_key
+
+    require_key(db, proj.tenant_id)  # CMP-02
     request_ = body.model_dump()
     r = replay(db, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="backup.create", request=request_)
     if r:
@@ -772,6 +779,9 @@ def restore_backup(project_id: str, backup_id: str, body: RestoreIn, request: Re
     """Restore is an operation (DAT-03): into a new branch by default; overwriting needs confirmation."""
     p = _p(request)
     proj = _project_for(db, ctx, project_id, EDITOR, "backup.restore")
+    from ..keys import require_key
+
+    require_key(db, proj.tenant_id)  # CMP-02
     request_ = {"backup_id": backup_id, **body.model_dump()}
     r = replay(db, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="backup.restore", request=request_)
     if r:
@@ -823,6 +833,9 @@ def download_backup(project_id: str, backup_id: str, request: Request, db: DB, c
 
     p = _p(request)
     proj = _project_for(db, ctx, project_id, EDITOR, "backup.download")
+    from ..keys import require_key
+
+    require_key(db, proj.tenant_id)  # CMP-02
     b = db.get(Backup, backup_id)
     if b is None or b.project_id != proj.id or b.deleted_at is not None or b.state != "ready" or \
             not in_environment(ctx, db.get(Resource, b.resource_id)):
@@ -1066,6 +1079,15 @@ def connect(body: ConnectIn, request: Request, db: DB):
                          message=f"connection refused: authentication failed for user {body.user[:63]!r}")
         db.commit()
         raise errors.Unauthorized("authentication failed")
+    from ..keys import require_key
+
+    try:
+        require_key(db, res.tenant_id)  # CMP-02: no data served while the tenant's key is refused
+    except errors.ControlPlaneError:
+        _data_path_event(db, res, started, ok=False, level="warn",
+                         message="connection refused: the tenant's customer-managed key is unavailable")
+        db.commit()
+        raise
     proj = db.get(Project, res.project_id)
     res.last_activity_at = clock.now()
     if res.state in ACTIVE_COMPUTE:
@@ -1415,11 +1437,13 @@ def meta(request: Request):
     from ..tiers import published as published_tiers
 
     p = _p(request)
+    from ..keys import published as cmk_published
     from ..versions import published as versions
 
     return {"api_version": "v1", "deprecation_policy": "Breaking changes ship only in a new version; the previous "
             "version stays supported for 12 months after its successor ships.", "versions": versions(),
             "endpoints": {"public": True, "private": bool(p.settings.private_networks)},
+            "customer_managed_keys": cmk_published(),
             "resource_states": published(),
             "adapters": [a.manifest.public() for a in p.registry.all()],
             "plans": {n: {"paid": pl.paid, "availability": pl.availability, "compute_cap_cu_s": pl.compute_cap_cu_s,

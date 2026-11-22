@@ -211,6 +211,7 @@ class Controller:
             from .notify import evaluate_rules
 
             n += evaluate_rules(db, lambda tid: self._mine(db, tid))
+            n += self._keys(db)
             db.commit()
         return n
 
@@ -334,6 +335,27 @@ class Controller:
                 log.exception("could not %s point-in-time journaling", "enable" if want else "disable")
                 continue
             br.observed = {**br.observed, **out}
+
+    def _keys(self, db) -> int:
+        """CMP-02: ask each tenant's key service about its key; a refusal starts cutoff, acceptance
+        after a refusal starts restore."""
+        from .keys import check
+        from .models import TenantKey
+
+        n = 0
+        for k in db.scalars(select(TenantKey).where(TenantKey.state.in_(("active", "revoked", "sealed")))):
+            if not self._mine(db, k.tenant_id):
+                continue
+            try:
+                wf = check(db, self.p, k)
+            except Exception:  # noqa: BLE001 - one tenant's key service never stalls the pass
+                log.exception("key check failed for %s", k.tenant_id)
+                continue
+            if wf and self._submit(db, type=wf, key=f"{wf}:{k.tenant_id}:{(k.refused_at or k.last_ok_at).isoformat()}",
+                                   tenant_id=k.tenant_id, scope_id=k.tenant_id, request={"tenant_id": k.tenant_id},
+                                   trigger="event"):
+                n += 1
+        return n
 
     def _needs_pitr_base(self, db, br: Resource) -> bool:
         """A journaling branch needs a backup taken since journaling started, to replay onto."""

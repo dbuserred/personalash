@@ -42,6 +42,7 @@ class Plan:
     # smaller allowance until their email is verified.
     egress_cap_bytes: int | None = None
     unverified_egress_cap_bytes: int | None = None
+    customer_managed_keys: bool = False  # CMP-02
 
 
 ALL_SERVICES = frozenset({"mercury", "auth", "data_api", "storage", "analytics"})
@@ -79,7 +80,7 @@ PLANS: dict[str, Plan] = {
         log_retention_s=30 * DAY, pitr_window_s=30 * DAY, isolation=frozenset({"shared", "dedicated"}),
         services=ALL_SERVICES, restricted_egress=False,
         availability="99.9% monthly for critical management (HA-01), with contract credits.",
-        price_multiplier=0.85,
+        price_multiplier=0.85, customer_managed_keys=True,
     ),
 }
 

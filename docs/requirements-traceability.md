@@ -9,14 +9,14 @@ Every requirement in the PRD's catalog (79), with what this repository does abou
 | 🟡 Partial | Some of the outcome is implemented; the gap is stated. |
 | ⬜ Not built | Not implemented here. Usually infrastructure, operations or a later milestone. |
 
-Counts: **72 built, 5 partial, 2 not built** (79 total). By the PRD's milestones:
+Counts: **73 built, 5 partial, 1 not built** (79 total). By the PRD's milestones:
 
 | Milestone | Requirements | Built | Partial | Not built |
 |---|---|---|---|---|
 | Developer private preview | 43 | 40 | 2 (SUB-05, CMP-01) | 1 (DAT-06, a storage-engine property) |
 | Phase 1, production | 25 | 22 | 3 (HA-01, HA-02, CMP-04) | 0 |
 | Public free tier | 9 | 9 | 0 | 0 |
-| Expansion | 2 | 1 | 0 | 1 |
+| Expansion | 2 | 2 | 0 | 0 |
 
 All five partial items are built as far as software goes; what is left needs things a codebase
 can't supply:
@@ -166,7 +166,7 @@ Tests: `test_host_failure_recovers_affected_tenants_only`, `test_workflows_start
 | ID | Pri · milestone | Status | Where / how | Tests |
 |---|---|---|---|---|
 | CMP-01 Encryption | P0 · preview | 🟡 | **At rest:** secrets, signing keys, backups and compliance reports are encrypted with the platform key. **In transit:** the API serves TLS (`CP_TLS_CERT`/`CP_TLS_KEY`). With `CP_REQUIRE_DB_TLS`, every Postgres connection requires TLS and refuses a server without it: metadata, replica, directory, Mercury admin, endpoints, replay, `pg_dump` and `pg_restore`. Customers' connection strings then carry `sslmode=require`. **Gap:** at-rest encryption of the metadata store, logs and DuckDB files belongs to the storage they live on (volume encryption). | `test_automatic_backup_without_setup_and_retention`, `test_the_api_serves_tls`, `test_postgres_connections_can_be_required_to_use_tls`, `test_mercury_uses_tls_end_to_end_when_required` |
-| CMP-02 Customer-managed keys | P1 · Expansion | ⬜ | | |
+| CMP-02 Customer-managed keys | P1 · Expansion | ✅ | Committed-plan tenants connect a key in their own key service (HashiCorp Vault Transit, behind a `KeyService` interface; `keys.py`). A per-tenant data key is wrapped by it, and only the wrapped form is stored. Backups (existing ones are re-encrypted) and parked analytics sessions are encrypted under it. The key is checked every 60 s. When the key service refuses it (or can't be reached for 10 minutes), cutoff runs: every data path returns `customer_key_unavailable` (connect, the gateway, credential reveal, backup download and restore, resume, create); compute is suspended and sessions are cut; each Postgres branch is dumped, encrypted with the data key still in memory, verified and dropped; session files are encrypted; and the data key is purged. The published bound is 10 minutes from refusal. Restoring the key unseals everything, and compute resumes on the next connection. **Note:** Postgres pages are not encrypted per tenant while the key works, because branches share one cluster; that is sealed at cutoff instead. | `test_revoking_the_key_cuts_access_and_makes_data_and_backups_unreadable` (simulation and real Postgres), `test_parked_analytics_sessions_rest_encrypted_under_the_customer_key`, `test_an_unreachable_key_service_fails_closed_after_the_grace_period`, `test_changing_keys_rewraps_without_re_encrypting` |
 | CMP-03 Data residency | P0 · Phase 1 | ✅ | `GET /v1/projects/{id}/residency` lists where data, backups, logs, usage and control-plane replicas are kept, compared with the approved locations (home region plus recovery region). | `test_residency_evidence_matches_approved_locations` |
 | CMP-04 Compliance program | P0 · Phase 1 | 🟡 | Controls are mapped to SOC 2 TSC and ISO/IEC 27001:2022 Annex A (`compliance.py`). Each control names its implementation and produces evidence on request from audit and operation records (`/v1/platform/compliance/evidence`). **Gap:** the SOC 2 Type II observation period and the audit itself are calendar time and an auditor's work. | `test_control_mapping_complete_and_evidence_on_request` |
 | CMP-05 Regulated workloads | P1 · Expansion | ✅ | A regulated project is limited to approved regions and isolation choices. | `test_regulated_project_restricted_to_approved_regions_and_isolation` |

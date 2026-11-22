@@ -80,15 +80,19 @@ class Gateway:
     pending_usage: list[dict] = field(default_factory=list)
     work: dict[str, tuple[str, str, float]] = field(default_factory=dict)  # work id -> (endpoint, class, cu)
     reachable: bool = True  # tests and drills cut the control plane -> gateway path
+    cut_tenants: set = field(default_factory=set)  # CMP-02: tenants whose key is refused
     synced_at: datetime | None = None
 
     def __post_init__(self):
         self._lock = threading.RLock()
 
     # -- pushed by the control plane ---------------------------------------------------------------
-    def apply_snapshot(self, endpoints: list[EndpointView], allowances: list[TenantAllowance]) -> None:
+    def apply_snapshot(self, endpoints: list[EndpointView], allowances: list[TenantAllowance],
+                       cut_tenants: set | None = None) -> None:
         self._reachable()
         with self._lock:
+            if cut_tenants is not None:
+                self.cut_tenants = set(cut_tenants)  # a restarted gateway relearns them
             live = {e.endpoint_id: e for e in endpoints}
             for eid in list(self.endpoints):
                 if eid not in live and eid not in self.offline_resumed:
@@ -112,6 +116,21 @@ class Gateway:
             for h in password_hashes:
                 self.revoked[h] = clock.now()
 
+    def cut_tenant(self, tenant_id: str) -> None:
+        """CMP-02: synchronous push when a tenant's key is refused. Its sessions are dropped and new
+        connections refused until the key is accepted again, control plane reachable or not."""
+        self._reachable()
+        with self._lock:
+            self.cut_tenants.add(tenant_id)
+            gone = {e for e, v in self.endpoints.items() if v.tenant_id == tenant_id}
+            for sid in [s for s, sess in self.sessions.items() if sess.endpoint_id in gone]:
+                self.sessions.pop(sid)
+
+    def restore_tenant(self, tenant_id: str) -> None:
+        self._reachable()
+        with self._lock:
+            self.cut_tenants.discard(tenant_id)
+
     def _reachable(self) -> None:
         if not self.reachable:
             raise errors.Unavailable("data-plane gateway unreachable", retry_after=5)
@@ -123,6 +142,10 @@ class Gateway:
             ep = self.endpoints.get(endpoint_id)
             if ep is None or ep.user != user or ep.password_sha256 != h or h in self.revoked:
                 raise errors.Unauthorized("authentication failed")
+            if ep.tenant_id in self.cut_tenants:
+                from .keys import unavailable
+
+                raise unavailable(ep.tenant_id)
             if ep.state == "suspended":
                 self._resume_offline(ep)
             elif ep.state != "ready":
@@ -276,8 +299,12 @@ def sync(platform) -> None:
             al.reserved_cu_s += target - prev  # carved out, so the control plane can't spend it twice
             t.policy = {**t.policy, "dp_allowance": {"period": period, "issued_cu_s": target}}
             allowances.append(TenantAllowance(t.id, target, plan.paid, period=period))
+        from .models import TenantKey
+
+        cut = set(db.scalars(select(TenantKey.tenant_id).where(TenantKey.state.in_(("revoked", "sealing", "sealed",
+                                                                                    "restoring")))))
         try:
-            gw.apply_snapshot(eps, allowances)
+            gw.apply_snapshot(eps, allowances, cut)
         except errors.ControlPlaneError:
             db.rollback()
             return

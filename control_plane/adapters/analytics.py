@@ -95,7 +95,7 @@ class AnalyticsAdapter(Adapter):
         res = req.resource
         path = self.path_for(res)
         if req.action == "delete":
-            for p in (path, path.with_name(path.name + ".wal")):
+            for p in (path, path.with_name(path.name + ".wal"), self._sealed_path(path)):
                 p.unlink(missing_ok=True)
             try:
                 path.parent.rmdir()
@@ -105,8 +105,10 @@ class AnalyticsAdapter(Adapter):
             return ApplyResult("expiring")
         if req.action == "suspend":
             self.parked.add(res.id)
+            self._park_encrypted(res, path)
             return ApplyResult("parked")
         if req.action in ("resume", "recover"):
+            self._unpark(res, path)
             self.parked.discard(res.id)
             return ApplyResult("active")
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -122,10 +124,54 @@ class AnalyticsAdapter(Adapter):
         return ApplyResult("active", observed={"size_bytes": path.stat().st_size},
                            outputs={"path": str(path), "uri": f"duckdb:///{path}", "duckdb_version": duckdb.__version__})
 
+    # -- customer-managed keys (CMP-02) -----------------------------------------------------------------
+    def _sealed_path(self, path: Path) -> Path:
+        return path.with_name(path.name + ".cmk")
+
+    def _park_encrypted(self, res: Snapshot, path: Path) -> None:
+        """A parked session of a tenant with its own key rests encrypted under that key."""
+        from .. import errors
+
+        kr = self.vault.keyring
+        if kr is None or not kr.uses_cmk(res.tenant_id) or not path.exists():
+            return
+        try:
+            blob = kr.encrypt(res.tenant_id, path.read_bytes())
+        except errors.KeyUnavailable:
+            return  # cutoff in progress: its seal step encrypts this file with the data key still in memory
+        self._sealed_path(path).write_bytes(blob)
+        path.unlink()
+        path.with_name(path.name + ".wal").unlink(missing_ok=True)
+
+    def _unpark(self, res: Snapshot, path: Path) -> None:
+        sealed = self._sealed_path(path)
+        if sealed.exists() and not path.exists():
+            path.write_bytes(self.vault.decrypt(sealed.read_bytes()))  # needs the key: refused if revoked
+            sealed.unlink()
+
+    def seal(self, res: Snapshot, encrypt) -> dict:
+        path = self.path_for(res)
+        sealed = self._sealed_path(path)
+        if path.exists():
+            sealed.write_bytes(encrypt(path.read_bytes()))
+            path.unlink()
+            path.with_name(path.name + ".wal").unlink(missing_ok=True)
+        return {"path": str(sealed)} if sealed.exists() else {"path": None}
+
+    def unseal(self, res: Snapshot, artifact: dict, decrypt, children: list) -> dict:
+        path = self.path_for(res)
+        sealed = self._sealed_path(path)
+        if sealed.exists() and res.id not in self.parked:
+            path.write_bytes(decrypt(sealed.read_bytes()))
+            sealed.unlink()
+        return {}  # a parked session stays encrypted until it resumes
+
     def observe(self, res: Snapshot) -> Observation:
         if res.kind == "service":
             return Observation("active")
         path = self.path_for(res)
+        if not path.exists() and self._sealed_path(path).exists():
+            return Observation("parked", observed={"size_bytes": self._sealed_path(path).stat().st_size})
         if not path.exists():
             return Observation("warming", ready=False)
         return Observation("parked" if res.id in self.parked else "active",
@@ -141,10 +187,11 @@ class AnalyticsAdapter(Adapter):
                             f"{res.id}:storage:{since.timestamp():.0f}-{until.timestamp():.0f}")]
 
     def backup(self, res: Snapshot, backup_id: str) -> dict:
-        data = self.path_for(res).read_bytes()
+        path = self.path_for(res)
+        data = path.read_bytes() if path.exists() else self.vault.decrypt(self._sealed_path(path).read_bytes())
         out = self.root.parent / "backups" / "analytics" / f"{backup_id}.duckdb.enc"
         out.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        out.write_bytes(self.vault.encrypt(data))
+        out.write_bytes(self.vault.encrypt_for(res.tenant_id, data))
         return {"path": str(out), "size_bytes": len(data), "taken_at": clock.now().isoformat()}
 
     def restore(self, artifact: dict, target: Snapshot, operation_id: str) -> ApplyResult:

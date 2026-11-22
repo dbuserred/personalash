@@ -73,6 +73,10 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
 
     platform.billing = billing if billing is not None else LocalBillingProvider(settings.data_dir)
     platform.notifier = Notifier(settings)
+    from .keys import Keyring
+
+    platform.keyring = Keyring(sessions, vault)
+    vault.keyring = platform.keyring  # tenant data at rest under the tenant's own key, if it has one
     if directory is not None and not settings.standby:
         from .offboarding import enforce_tombstones
 
@@ -207,7 +211,7 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
         role = "standby" if platform.standby else ("fenced" if replicator is not None and replicator.fenced else "writer")
         return {"status": "ok", "region": settings.region, "role": role, "release_digest": digest}
 
-    from .api import freetier, ingest, phase1, projects, signin, tenancy
+    from .api import freetier, ingest, keys, phase1, projects, signin, tenancy
     from .mcp import router as mcp_router
 
     app.include_router(tenancy.router)
@@ -216,6 +220,7 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     app.include_router(freetier.router)
     app.include_router(signin.router)
     app.include_router(ingest.router)
+    app.include_router(keys.router)
     app.include_router(mcp_router)
     return app
 

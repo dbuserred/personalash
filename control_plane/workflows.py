@@ -805,3 +805,6 @@ workflow("rollout.run", Step("advance", _rollout_step, max_waits=10_000))
 # Public free tier workflows live with their features.
 from . import environments as _environments  # noqa: E402,F401
 from . import transfers as _transfers  # noqa: E402,F401
+from .keys import register as _register_keys  # noqa: E402
+
+_register_keys()

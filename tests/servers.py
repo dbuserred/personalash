@@ -267,3 +267,58 @@ class FakeGitHub:
     def close(self):
         self.server.shutdown()
         self.server.server_close()
+
+
+class FakeVaultTransit:
+    """Vault's Transit engine, enough of it: encrypt and decrypt with a named key, a token, and the
+    ways a customer takes access away. `mode`: None | "revoked" (403, token's policy removed) |
+    "deleted" (400, key gone) | "down" (503)."""
+
+    def __init__(self, token="s.customer-token", key_name="cp-tenant"):
+        import base64
+
+        from cryptography.fernet import Fernet
+
+        self.token, self.key_name = token, key_name
+        self.mode = None
+        self.calls: list[str] = []
+        f = Fernet(Fernet.generate_key())
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _json(self, code, body):
+                raw = json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):  # noqa: N802
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                parts = self.path.strip("/").split("/")  # v1, transit, op, key
+                outer.calls.append(self.path)
+                if outer.mode == "down":
+                    return self._json(503, {"errors": ["Vault is sealed"]})
+                if self.headers.get("X-Vault-Token") != outer.token or outer.mode == "revoked":
+                    return self._json(403, {"errors": ["permission denied"]})
+                if len(parts) != 4 or parts[3] != outer.key_name or outer.mode == "deleted":
+                    return self._json(400, {"errors": ["encryption key not found"]})
+                if parts[2] == "encrypt":
+                    ct = f.encrypt(base64.b64decode(body["plaintext"])).decode()
+                    return self._json(200, {"data": {"ciphertext": "vault:v1:" + ct}})
+                if parts[2] == "decrypt":
+                    pt = f.decrypt(body["ciphertext"].removeprefix("vault:v1:").encode())
+                    return self._json(200, {"data": {"plaintext": base64.b64encode(pt).decode()}})
+                self._json(404, {"errors": ["unsupported path"]})
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()

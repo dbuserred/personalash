@@ -40,11 +40,24 @@ class Vault:
         """A stable secret for `label` (e.g. operation + resource), never stored."""
         return hmac.new(self._derive_key, label.encode(), hashlib.sha256).hexdigest()[:32]
 
+    keyring = None  # customer-managed keys (CMP-02), set by the app
+
     def encrypt(self, data: bytes) -> bytes:
         return self._f.encrypt(data)
 
     def decrypt(self, token: bytes) -> bytes:
+        if token.startswith(b"CMK1:"):
+            if self.keyring is None:
+                raise errors.KeyUnavailable("this data is encrypted with a customer-managed key")
+            return self.keyring.decrypt(token)
         return self._f.decrypt(token)
+
+    def encrypt_for(self, tenant_id: str | None, data: bytes) -> bytes:
+        """Tenant data at rest: under the tenant's own key when it has one (CMP-02), else the
+        platform key."""
+        if self.keyring is not None and self.keyring.uses_cmk(tenant_id):
+            return self.keyring.encrypt(tenant_id, data)
+        return self._f.encrypt(data)
 
     def encrypt_str(self, s: str) -> str:
         return self.encrypt(s.encode()).decode()
