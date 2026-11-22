@@ -184,7 +184,7 @@ resource "aws_ecr_replication_configuration" "control_plane" {
   replication_configuration {
     rule {
       destination {
-        region        = var.recovery_region
+        region      = var.recovery_region
         registry_id = data.aws_caller_identity.current.account_id
       }
       repository_filter {
