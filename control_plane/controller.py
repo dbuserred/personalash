@@ -41,6 +41,9 @@ class Controller:
             n += self.sweep()
             n += self.engine.run_once()
             self._ship()
+            from .gateway import sync as sync_gateway
+
+            sync_gateway(self.p)
         except Fenced:
             return 0
         return n

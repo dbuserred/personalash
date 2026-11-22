@@ -102,6 +102,7 @@ def tear_down(w: W, res: Resource) -> None:
         w.transition(res, "deleting")
     if w.p.is_compute(res):
         release_compute(w, res)
+    _push_revocation(w, res)
     w.apply(res, "delete")
     for name, ref in res.outputs.get("secret_refs", {}).items():
         sec = w.db.get(Secret, ref.split("/")[-1].split("#")[0])
@@ -231,8 +232,26 @@ def _delete(w: W):
 workflow("resource.delete", Step("delete", _delete), on_fail=_fail_resource)
 
 
+def _push_revocation(w: W, res: Resource) -> None:
+    """HA-03: a revocation is accepted only once the data plane has it, so it holds even if the
+    control plane is impaired right afterwards."""
+    from .crypto import read_secret
+    from .gateway import sha
+
+    ref = res.outputs.get("secret_refs", {}).get("password")
+    gw = w.p.gateway
+    if not ref or gw is None:
+        return
+    try:
+        old = read_secret(w.db, w.p.vault, ref, tenant_id=res.tenant_id)
+    except errors.NotFound:
+        return
+    gw.revoke([sha(old)])  # raises Unavailable if unreachable: the step retries
+
+
 def _rotate(w: W):
     res = w.resource()
+    _push_revocation(w, res)
     w.apply(res, "rotate_credentials")
     w.emit("credentials.rotated", res)
     w.log(f"credentials rotated for {res.kind} {res.name}", res=res)

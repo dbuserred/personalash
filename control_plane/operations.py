@@ -382,7 +382,7 @@ class Engine:
         elif isinstance(exc, errors.ControlPlaneError):
             klass = {"capacity_exhausted": "capacity", "admission_denied": "admission",
                      "quota_exceeded": "quota", "illegal_transition": "conflict"}.get(exc.code, exc.code)
-            retryable = exc.code in ("capacity_exhausted", "throttled")
+            retryable = exc.code in ("capacity_exhausted", "throttled", "unavailable")
             nxt = exc.next_step
         else:
             logger.exception("step %s of %s failed", step.name, op_id)
@@ -390,6 +390,18 @@ class Engine:
         with self.sessions() as db:
             op = db.get(Operation, op_id)
             steps = [dict(s) for s in op.steps]
+            if isinstance(exc, errors.ControlPlaneError) and exc.code == "unavailable" \
+                    and steps[op.current_step]["waits"] < step.max_waits:
+                # A dependency is unreachable: wait for it rather than spend the step's failure budget.
+                steps[op.current_step]["waits"] += 1
+                steps[op.current_step]["state"] = "waiting"
+                steps[op.current_step]["last_error"] = str(exc)[:500]
+                op.steps = steps
+                op.lease_owner = op.lease_until = None
+                op.next_attempt_at = clock.now() + timedelta(
+                    seconds=min(5 * 2 ** min(steps[op.current_step]["waits"], 4), 60))
+                db.commit()
+                return
             steps[op.current_step]["attempts"] += 1
             steps[op.current_step]["state"] = "error"
             steps[op.current_step]["last_error"] = str(exc)[:500]

@@ -44,7 +44,8 @@ class Pair:
         self.a_settings = dataclasses.replace(base, database_url=url["primary"], replica_url=url["replica"])
         self.b_settings = dataclasses.replace(base, database_url=url["replica"], standby=True)
         self.a = create_app(self.a_settings, adapters=self.adapters)
-        self.b = create_app(self.b_settings, adapters=self.adapters)
+        # The data plane (engines and the gateway) outlives the control plane: both share it.
+        self.b = create_app(self.b_settings, adapters=self.adapters, gateway=self.a.state.platform.gateway)
         self.ca, self.cb = TestClient(self.a), TestClient(self.b)
         self.url = url
 
@@ -262,3 +263,21 @@ def test_rebuild_region_from_release(tmp_path, settings):
     usage_before = c.get(f"/v1/projects/{pid}/usage", headers=dev.h).json()["lines"]
     usage_after = c2.get(f"/v1/projects/{pid}/usage", headers=dev.h).json()["lines"]
     assert usage_before == usage_after
+
+
+def test_new_revocation_after_failover_is_enforced_within_bound(pair):
+    """HA-03: after failover, a new revocation is accepted and enforced within the same bound."""
+    from control_plane.gateway import REVOCATION_BOUND_S
+
+    dev = pair.signup()
+    pid, _ = dev.create_project("p", run=pair.run_a)
+    ep = pair.ca.get(f"/v1/projects/{pid}/resources", params={"kind": "endpoint"}, headers=dev.h).json()["items"][0]["id"]
+    creds = pair.ca.post(f"/v1/projects/{pid}/resources/{ep}/credentials:reveal", headers=dev.h).json()
+    pair.run_a()  # state pushed to the shared gateway
+    gw = pair.a.state.platform.gateway
+    session = gw.connect(ep, creds["user"], creds["password"])["session_id"]
+    pair.promote()
+    t0 = clock.now()
+    assert pair.cb.post(f"/v1/projects/{pid}/resources/{ep}:rotate-credentials", headers=dev.h).status_code == 202
+    pair.run_b()
+    assert session in gw.enforce() and (clock.now() - t0).total_seconds() <= REVOCATION_BOUND_S

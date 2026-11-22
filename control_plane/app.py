@@ -36,7 +36,8 @@ def default_adapters(settings: Settings, vault: Vault) -> list[Adapter]:
             WorkspaceAdapter()]
 
 
-def create_app(settings: Settings | None = None, adapters: list[Adapter] | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, adapters: list[Adapter] | None = None,
+               gateway=None) -> FastAPI:
     settings = settings or Settings.from_env()
     engine = make_engine(settings.database_url)
     if settings.auto_migrate:
@@ -65,6 +66,9 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
                         signer=Signer(vault, overlap_s=settings.token_ttl_s), replicator=replicator,
                         directory=directory, standby=settings.standby,
                         writer_region=settings.writer_region or settings.region)
+    from .gateway import Gateway
+
+    platform.gateway = gateway if gateway is not None else Gateway(settings.region, registry)
     controller = Controller(platform)
 
     @asynccontextmanager

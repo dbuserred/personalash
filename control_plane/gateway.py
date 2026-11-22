@@ -1,0 +1,312 @@
+"""The data-plane gateway: the connection layer in front of engine endpoints (HA-03, HA-04).
+
+It never reads the control plane's stores. The control plane pushes it what it needs, ahead of
+time:
+  * endpoint credentials (as SHA-256) and state,
+  * a revocation list, pushed synchronously: a revocation is not complete until the gateway has it,
+  * allowances issued in advance per tenant, carved out of the tenant's regional allowance.
+
+So while the regional control plane is impaired, running workloads keep accepting existing and
+new connections, revocations accepted before the impairment cut affected sessions within the
+published bound, and a suspended project can still resume from its allowance: a free project
+never beyond it, a paid one by at most the published overrun bound. Usage incurred meanwhile is
+reconciled once when the control plane returns.
+"""
+from __future__ import annotations
+
+import hashlib
+import threading
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+
+from pydantic import BaseModel
+
+from . import clock, errors
+
+REVOCATION_BOUND_S = 60  # HA-03 (proposed, pending Security approval)
+PAID_OVERRUN_BOUND_CU_S = 1800.0  # HA-04: what a paid tenant may exceed its budget by before the next check
+RESUME_WINDOW_S = 300  # allowance taken per offline resume
+
+
+def sha(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+@dataclass
+class EndpointView:
+    endpoint_id: str
+    tenant_id: str
+    project_id: str
+    workspace_id: str
+    service: str
+    region: str
+    isolation: str
+    user: str
+    password_sha256: str
+    state: str
+    start_cu: float
+    snapshot: object = None  # adapter Snapshots, for engine-level resume
+    parent: object = None
+
+
+@dataclass
+class TenantAllowance:
+    tenant_id: str
+    remaining_cu_s: float
+    paid: bool
+    overrun_used_cu_s: float = 0.0
+    period: str = ""
+
+
+@dataclass
+class Session:
+    id: str
+    endpoint_id: str
+    password_sha256: str
+    opened_at: datetime
+
+
+@dataclass
+class Gateway:
+    region: str
+    registry: object  # adapter registry: engine-level actions, no control-plane store
+    endpoints: dict[str, EndpointView] = field(default_factory=dict)
+    revoked: dict[str, datetime] = field(default_factory=dict)
+    allowances: dict[str, TenantAllowance] = field(default_factory=dict)
+    sessions: dict[str, Session] = field(default_factory=dict)
+    offline_resumed: dict[str, datetime] = field(default_factory=dict)
+    pending_usage: list[dict] = field(default_factory=list)
+    reachable: bool = True  # tests and drills cut the control plane -> gateway path
+    synced_at: datetime | None = None
+
+    def __post_init__(self):
+        self._lock = threading.RLock()
+
+    # -- pushed by the control plane ---------------------------------------------------------------
+    def apply_snapshot(self, endpoints: list[EndpointView], allowances: list[TenantAllowance]) -> None:
+        self._reachable()
+        with self._lock:
+            live = {e.endpoint_id: e for e in endpoints}
+            for eid in list(self.endpoints):
+                if eid not in live and eid not in self.offline_resumed:
+                    self.endpoints.pop(eid)
+            for e in endpoints:
+                if e.endpoint_id in self.offline_resumed:
+                    continue  # we resumed it offline; reconciliation tells the control plane first
+                self.endpoints[e.endpoint_id] = e
+            for a in allowances:
+                cur = self.allowances.get(a.tenant_id)
+                if cur is not None and cur.period == a.period:
+                    a.overrun_used_cu_s = cur.overrun_used_cu_s
+                self.allowances[a.tenant_id] = a
+            self.synced_at = clock.now()
+
+    def revoke(self, password_hashes: list[str]) -> None:
+        """Synchronous push. Raises if the gateway can't be reached: the caller must not treat
+        the revocation as accepted until this returns."""
+        self._reachable()
+        with self._lock:
+            for h in password_hashes:
+                self.revoked[h] = clock.now()
+
+    def _reachable(self) -> None:
+        if not self.reachable:
+            raise errors.Unavailable("data-plane gateway unreachable", retry_after=5)
+
+    # -- the data path -----------------------------------------------------------------------------
+    def connect(self, endpoint_id: str, user: str, password: str) -> dict:
+        h = sha(password)
+        with self._lock:
+            ep = self.endpoints.get(endpoint_id)
+            if ep is None or ep.user != user or ep.password_sha256 != h or h in self.revoked:
+                raise errors.Unauthorized("authentication failed")
+            if ep.state == "suspended":
+                self._resume_offline(ep)
+            elif ep.state != "ready":
+                raise errors.Unavailable(f"endpoint is {ep.state}", retry_after=1)
+            s = Session(uuid.uuid4().hex, endpoint_id, h, clock.now())
+            self.sessions[s.id] = s
+            return {"status": "ready", "session_id": s.id, "endpoint_id": endpoint_id}
+
+    def _resume_offline(self, ep: EndpointView) -> None:
+        """HA-04: resume against allowance issued before the impairment. Admission never waits on
+        the control plane; a refusal allocates nothing."""
+        al = self.allowances.get(ep.tenant_id)
+        need = ep.start_cu * RESUME_WINDOW_S
+        if al is None:
+            raise errors.AdmissionDenied("no allowance issued for this tenant", scope=f"tenant:{ep.tenant_id}",
+                                         next_step="Retry when the control plane is available.")
+        headroom = al.remaining_cu_s + ((PAID_OVERRUN_BOUND_CU_S - al.overrun_used_cu_s) if al.paid else 0.0)
+        if need > headroom:
+            raise errors.AdmissionDenied(
+                "resume refused: allowance issued for use during an impairment is exhausted",
+                scope=f"tenant:{ep.tenant_id}/region:{self.region}",
+                next_step="Resume becomes possible when the control plane recovers"
+                          + ("." if al.paid else "; free plans never exceed their cap."),
+                remaining_cu_s=round(al.remaining_cu_s, 3), requested_cu_s=need)
+        from_allowance = min(need, al.remaining_cu_s)
+        al.remaining_cu_s -= from_allowance
+        al.overrun_used_cu_s += need - from_allowance
+        adapter = self.registry.get(ep.service)
+        from .adapters.base import ActionRequest
+
+        req = ActionRequest(f"dp-resume:{ep.endpoint_id}:{int(clock.now().timestamp())}", "resume", ep.snapshot,
+                            ep.parent, "free" if not al.paid else "payg", {})
+        adapter.apply(req)  # engine-level: the gateway reaches the engine, not the control plane
+        ep.state = "ready"
+        self.offline_resumed[ep.endpoint_id] = clock.now()
+
+    def meter(self, until: datetime | None = None) -> None:
+        """Account compute for endpoints resumed while the control plane was away."""
+        until = until or clock.now()
+        with self._lock:
+            for eid, since in list(self.offline_resumed.items()):
+                ep = self.endpoints.get(eid)
+                if ep is None or until <= since:
+                    continue
+                qty = ep.start_cu * (until - since).total_seconds()
+                self.pending_usage.append({
+                    "event_id": f"dp:{eid}:{since.timestamp():.3f}-{until.timestamp():.3f}", "tenant_id": ep.tenant_id,
+                    "workspace_id": ep.workspace_id, "project_id": ep.project_id, "service": ep.service,
+                    "resource_id": eid, "unit": "compute.cu_s", "quantity": qty, "region": ep.region,
+                    "isolation": ep.isolation, "occurred_at": until})
+                self.offline_resumed[eid] = until
+
+    def enforce(self) -> list[str]:
+        """Close sessions whose credentials were revoked. Runs every few seconds, well inside the
+        revocation bound; it never calls the control plane."""
+        with self._lock:
+            closed = [sid for sid, s in self.sessions.items() if s.password_sha256 in self.revoked]
+            for sid in closed:
+                self.sessions.pop(sid)
+            return closed
+
+    def drain(self) -> tuple[list[dict], dict[str, datetime]]:
+        """Hand usage and offline resumes to the recovered control plane, once."""
+        self._reachable()
+        with self._lock:
+            self.meter()
+            usage, self.pending_usage = self.pending_usage, []
+            resumed, self.offline_resumed = dict(self.offline_resumed), {}
+            return usage, resumed
+
+
+# ---- control-plane side ---------------------------------------------------------------------------------
+
+def issue_slice(plan) -> float:
+    """How much of a tenant's allowance the gateway holds for use during an impairment."""
+    return 3600.0 if not plan.paid else 4 * 3600.0
+
+
+def sync(platform) -> None:
+    """Push endpoint state and allowances to the gateway. Runs on every controller pass."""
+    from sqlalchemy import select
+
+    from .crypto import read_secret
+    from .metering import allowance_row, issue_allowances, period_of, tenant_plan
+    from .models import Resource, Tenant
+    from .operations import W
+    from .workflows import start_cu
+
+    gw = platform.gateway
+    if gw is None:
+        return
+    with platform.sessions() as db:
+        eps = []
+        for r in db.scalars(select(Resource).where(Resource.deleted_at.is_(None), Resource.kind == "endpoint")):
+            ref = r.outputs.get("secret_refs", {}).get("password")
+            if not ref or r.state not in ("ready", "suspended"):
+                continue
+            pw = read_secret(db, platform.vault, ref, tenant_id=r.tenant_id)
+            w = W(db, None, platform)
+            eps.append(EndpointView(r.id, r.tenant_id, r.project_id, r.workspace_id, r.service, r.region, r.isolation,
+                                    r.outputs.get("user", ""), sha(pw), r.state, start_cu(r.spec), w.snapshot(r),
+                                    w.snapshot(db.get(Resource, r.parent_id)) if r.parent_id else None))
+        period = period_of(clock.now())
+        allowances = []
+        for t in db.scalars(select(Tenant).where(Tenant.state == "ready")):
+            plan = tenant_plan(t)
+            issue_allowances(db, t, platform.settings, period)
+            al = allowance_row(db, t.id, t.home_region, period)
+            held = dict(t.policy.get("dp_allowance") or {})
+            prev = held.get("issued_cu_s", 0.0) if held.get("period") == period else 0.0
+            free = al.granted_cu_s - al.consumed_cu_s - (al.reserved_cu_s - prev)
+            target = max(0.0, min(issue_slice(plan), free))
+            al.reserved_cu_s += target - prev  # carved out, so the control plane can't spend it twice
+            t.policy = {**t.policy, "dp_allowance": {"period": period, "issued_cu_s": target}}
+            allowances.append(TenantAllowance(t.id, target, plan.paid, period=period))
+        try:
+            gw.apply_snapshot(eps, allowances)
+        except errors.ControlPlaneError:
+            db.rollback()
+            return
+        db.commit()
+
+
+def reconcile(platform) -> dict:
+    """After an impairment: record the gateway's usage once, and adopt its offline resumes."""
+    from .models import Resource, Tenant
+    from .states import transition
+
+    gw = platform.gateway
+    if gw is None:
+        return {}
+    usage, resumed = gw.drain()
+    recorded = 0
+    with platform.sessions() as db:
+        from .metering import allowance_row, period_of
+
+        for u in usage:
+            if platform.ledger.record(db, **u):
+                recorded += 1
+                al = allowance_row(db, u["tenant_id"], u["region"], period_of(u["occurred_at"]))
+                al.reserved_cu_s = max(0.0, al.reserved_cu_s - u["quantity"])  # issued slice -> consumed
+            t = db.get(Tenant, u["tenant_id"])
+            held = dict(t.policy.get("dp_allowance") or {})
+            if held:
+                held["issued_cu_s"] = max(0.0, held.get("issued_cu_s", 0.0) - u["quantity"])
+                t.policy = {**t.policy, "dp_allowance": held}
+        adopted = []
+        for eid, since in resumed.items():
+            r = db.get(Resource, eid)
+            if r is None or r.state != "suspended":
+                continue
+            transition(r, "resuming", "resumed by the data plane during a control-plane impairment")
+            platform.capacity.allocate(db, r, gw.endpoints[eid].start_cu,
+                                       software_version=r.placement.get("software_version", ""), recovery=True)
+            transition(r, "ready", "resumed by the data plane during a control-plane impairment")
+            r.metered_until = clock.now()  # the gateway metered until now
+            r.last_activity_at = clock.now()
+            adopted.append(eid)
+        db.commit()
+    return {"usage_recorded": recorded, "usage_received": len(usage), "adopted_resumes": adopted}
+
+
+class ConnectIn(BaseModel):
+    endpoint_id: str
+    user: str
+    password: str
+
+
+def create_gateway_app(gw: Gateway):
+    """The gateway as its own service: it has no route to the control plane's stores."""
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+
+    app = FastAPI(title="Data-plane gateway")
+
+    @app.exception_handler(errors.ControlPlaneError)
+    async def _err(_, exc: errors.ControlPlaneError):
+        return JSONResponse(exc.body(), status_code=exc.status_code)
+
+    @app.post("/connect")
+    def connect(body: ConnectIn):
+        return gw.connect(body.endpoint_id, body.user, body.password)
+
+    @app.get("/health")
+    def health():
+        return {"region": gw.region, "endpoints": len(gw.endpoints), "sessions": len(gw.sessions),
+                "synced_at": gw.synced_at.isoformat() if gw.synced_at else None}
+
+    return app
