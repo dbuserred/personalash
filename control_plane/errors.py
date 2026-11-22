@@ -74,6 +74,11 @@ class Unavailable(ControlPlaneError):
     status_code, code = 503, "unavailable"
 
 
+class KeyUnavailable(ControlPlaneError):
+    """The tenant's customer-managed key is refused or unreachable, so its data can't be read (CMP-02)."""
+    status_code, code = 403, "customer_key_unavailable"
+
+
 class Unsupported(ControlPlaneError):
     status_code, code = 501, "unsupported"
 

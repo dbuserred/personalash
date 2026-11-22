@@ -47,6 +47,7 @@ STORES: dict[str, StoreTier] = {
     # public free tier: environments and transfers are ownership and access
     "environments": _t0("projects"), "project_transfers": _t0("projects"),
     "identity_providers": _t0("identity"), "email_verifications": _t0("identity"),
+    "tenant_keys": _t0("secrets"),
     # Tier 1: shipped asynchronously, at most 1 minute behind
     "audit_events": StoreTier(1, "audit", "asynchronous shipping", "test_tier1_shipping_within_rpo", "id", 60),
     "alerts": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo", "updated_at", 60),

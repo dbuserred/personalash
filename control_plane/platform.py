@@ -36,6 +36,7 @@ class Platform:
     # Public free tier
     billing: object | None = None  # BillingProvider (FIN-04)
     notifier: object | None = None  # alert delivery (OBS-04)
+    keyring: object | None = None  # customer-managed keys (CMP-02)
 
     def compute_unit(self, res: Resource) -> str:
         meters = self.registry.get(res.service).manifest.meters

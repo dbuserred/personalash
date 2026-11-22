@@ -596,6 +596,9 @@ def restore_to_point(project_id: str, resource_id: str, body: PointIn, request: 
 
     p = _p(request)
     proj = _project_for(db, ctx, project_id, EDITOR, "backup.pitr")
+    from ..keys import require_key
+
+    require_key(db, proj.tenant_id)  # CMP-02
     at = clock.as_utc(body.at)
     request_ = {"resource_id": resource_id, "at": at.isoformat(), "name": body.name}
     r = replay(db, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="backup.restore_to_point",

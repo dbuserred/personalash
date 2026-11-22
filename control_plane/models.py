@@ -813,3 +813,25 @@ class MetricPoint(Base):
     sum_ms: Mapped[float] = mapped_column(Float, default=0.0)
     max_ms: Mapped[float] = mapped_column(Float, default=0.0)
     histogram: Mapped[dict] = mapped_column(JSON, default=dict)  # bucket index -> count
+
+
+class TenantKey(TimestampMixin, Base):
+    """A tenant's customer-managed key (CMP-02): where it lives, the data key it wraps, its state."""
+    __tablename__ = "tenant_keys"
+    tenant_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(32))
+    address: Mapped[str] = mapped_column(String(500))
+    key_name: Mapped[str] = mapped_column(String(200))
+    mount: Mapped[str] = mapped_column(String(100), default="transit")
+    namespace: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    token_ref: Mapped[str] = mapped_column(String(200))  # the credential for the key service
+    wrapped_dek: Mapped[str] = mapped_column(Text)  # the data key, wrapped by the customer's key
+    # active | revoked | sealing | sealed | restoring | disabled
+    state: Mapped[str] = mapped_column(String(16), default="active")
+    state_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    last_check_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    last_ok_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    refused_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    sealed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    restored_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    history: Mapped[list] = mapped_column(JSON, default=list)

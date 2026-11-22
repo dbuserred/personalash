@@ -132,6 +132,13 @@ def in_environment(ctx: Ctx, r) -> bool:
 
 
 def require_tenant_ready(t: Tenant) -> None:
+    from sqlalchemy.orm import object_session
+
+    from ..keys import require_key
+
+    db = object_session(t)
+    if db is not None:
+        require_key(db, t.id)  # CMP-02
     if t.state != "ready":
         # TEN-04: a partly onboarded tenant cannot create resources.
         raise errors.Conflict(f"tenant is {t.state}", scope=t.id,

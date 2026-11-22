@@ -145,6 +145,11 @@ Everything a self-serve developer needs once there are paying customers and team
     `python -m control_plane ship-logs`.
   - Per-minute request rate, errors and p50/p95/p99 latency, within a published tolerance.
 - **TLS (CMP-01):** the API serves TLS, and every Postgres connection can be required to use TLS.
+- **Customer-managed keys (CMP-02):** a committed-plan tenant connects a key in its own Vault
+  (`PUT /v1/tenants/{id}/keys`).
+  - Its backups and parked sessions are encrypted under that key.
+  - If the key service refuses the key, access is cut within 10 minutes and the live databases
+    are sealed. Restoring the key brings everything back.
 
 ```bash
 # Terraform: build the provider and point Terraform at it
@@ -288,8 +293,8 @@ and runs the provider and console end to end.
 Alembic, shipped in the package (`python -m control_plane migrate | downgrade <rev>`). Revision
 `0002` replaces the pre-PRD schema from `0001` (tenants with API keys and flat resources): its
 tables are dropped, so **data in a pre-PRD deployment is not carried over.** `0003` adds Phase 1,
-`0004` the public free tier and `0005` sign-in, shared limits, verification and metric series;
-all three keep existing data.
+`0004` the public free tier, `0005` sign-in, shared limits, verification and metric series, and
+`0006` customer-managed keys; all four keep existing data.
 `tests/test_migrations.py` fails on any drift between models and migrations.
 
 ## Not built
@@ -306,5 +311,4 @@ These need infrastructure, calendar time or a later milestone. The matrix has th
 - **Stand-ins:** the billing provider is a local implementation of the `BillingProvider` interface
   (binding a real billing system means implementing it), and alert email addresses are not
   verified before use.
-- **Not built:** DAT-06 (a storage-engine durability property) and customer-managed keys (CMP-02,
-  Expansion).
+- **Not built:** DAT-06 (a storage-engine durability property).

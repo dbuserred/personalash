@@ -254,7 +254,7 @@ class MercuryAdapter(Adapter):
         data, point = self.backend.dump_point(db_name(res.id))
         self.backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = self.backup_dir / f"{backup_id}.dump.enc"
-        path.write_bytes(self.vault.encrypt(data))
+        path.write_bytes(self.vault.encrypt_for(res.tenant_id, data))  # the tenant's own key, if it has one
         out = {"path": str(path), "size_bytes": len(data), "format": "pg_dump-custom" if self.real else "sim",
                "source_branch": res.id, "taken_at": (point or {}).get("at") or clock.now().isoformat()}
         if point and point.get("journaling"):
@@ -267,6 +267,42 @@ class MercuryAdapter(Adapter):
         self.backend.restore(name, owner_role(target.parent_id), data)
         # A restored database starts a new history: journaling is re-enabled by the control plane.
         return ApplyResult("available", observed={"database": name, "pitr_since": None}, outputs={"database": name})
+
+    # -- customer-managed keys (CMP-02): sealing a branch when its tenant's key is refused ----------------
+    def seal(self, res: Snapshot, encrypt) -> dict:
+        """Dump the branch, encrypt it with the tenant's data key, write and re-read it, then drop the
+        database: what stays on disk is ciphertext only."""
+        import hashlib
+
+        name = db_name(res.id)
+        if not self.backend.database_exists(name):
+            return {"path": None, "missing": True}
+        data = self.backend.dump(name)
+        blob = encrypt(data)
+        path = self.backup_dir.parent / "sealed" / f"{res.id}.enc"
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.write_bytes(blob)
+        if path.read_bytes() != blob:
+            raise RuntimeError("sealed copy did not verify; the database was kept")
+        self.backend.drop_database(name)
+        return {"path": str(path), "sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data),
+                "sealed_at": clock.now().isoformat()}
+
+    def unseal(self, res: Snapshot, artifact: dict, decrypt, children: list) -> dict:
+        import hashlib
+
+        if not artifact.get("path"):
+            return {}
+        data = decrypt(Path(artifact["path"]).read_bytes())
+        if hashlib.sha256(data).hexdigest() != artifact["sha256"]:
+            raise RuntimeError("sealed copy failed its integrity check")
+        name, owner = db_name(res.id), owner_role(res.parent_id)
+        self.backend.restore(name, owner, data)
+        for ep in children:  # endpoint roles regain their grants on the recreated database
+            if ep.kind == "endpoint":
+                self.backend.regrant(ep_role(ep.id), name, owner, ep.spec.get("mode") == "read_only")
+        Path(artifact["path"]).unlink(missing_ok=True)
+        return {"pitr_since": None}
 
     def enable_pitr(self, res: Snapshot, on: bool = True) -> dict:
         name = db_name(res.id)
@@ -340,6 +376,9 @@ class SimulatedPostgres:
 
     def drop_role(self, role: str, database: str | None = None) -> None:
         self.roles.pop(role, None)
+
+    def regrant(self, role: str, database: str, owner: str, read_only: bool) -> None:
+        return None  # simulated roles name their database; nothing is lost when it is recreated
 
     def set_login(self, role: str, on: bool) -> None:
         if role in self.roles:
@@ -517,6 +556,14 @@ class RealPostgres:
         with psycopg.connect(host=self.host, port=self.port, dbname=database, user=role, password=password,
                              **self._tls()) as c:
             c.execute("SELECT 1")
+
+    def regrant(self, role: str, database: str, owner: str, read_only: bool) -> None:
+        """Grants that lived on a dropped database, put back on its restored copy."""
+        if not self._exists("SELECT 1 FROM pg_roles WHERE rolname = %s", role):
+            return
+        self._run(f'GRANT CONNECT ON DATABASE "{database}" TO "{role}"')
+        if not read_only:
+            self._run(f'ALTER ROLE "{role}" IN DATABASE "{database}" SET role = "{owner}"')
 
     def drop_role(self, role: str, database: str | None = None) -> None:
         if not self._exists("SELECT 1 FROM pg_roles WHERE rolname = %s", role):
