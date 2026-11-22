@@ -1,0 +1,142 @@
+# AWS staging
+
+A staging region pair on AWS: the same chart, engine and verification as CI, on real
+infrastructure. It is where the requirements that need real infrastructure get their evidence:
+- **HA-02:** zone-redundant compute and database.
+- **DAT-06:** synchronous replication across zones.
+- **CMP-01:** volume encryption.
+- **HA-01:** a 30-day availability burn-in.
+
+> **Status:** this definition has been validated (Terraform `validate`, chart rendering, and the
+> whole Kubernetes layer rehearsed on kind in CI), but **it has not been applied to an AWS account
+> yet**. The first `terraform apply` and the first deploy are where AWS-specific problems (quotas,
+> IAM, AMIs, add-on versions) will show up. Read the plan before applying.
+
+## What it builds
+
+```
+ us-east-1 (primary)                                 us-west-2 (recovery)
+ ┌───────────────────────────────────────┐ peering  ┌───────────────────────────────────────┐
+ │ VPC 10.10/16, 3 AZs                   │◄────────►│ VPC 10.20/16, 3 AZs                   │
+ │ EKS: nodes in every AZ                │          │ EKS: nodes in every AZ                │
+ │  · control plane (writer): API ×3,    │          │  · control plane (standby): API ×2,   │
+ │    controller ×2, spread by zone      │          │    controller ×1; serves nothing      │
+ │  · engine: CloudNativePG, 3 instances,│  S3 WAL  │    until promoted                     │
+ │    one per AZ, synchronous standby ───┼─archive─►│  · engine: replica cluster following  │
+ │  · canary (every 5 min), test Vault   │          │    the primary's archive              │
+ │ RDS Postgres Multi-AZ: the store      │  Tier 0  │ RDS Postgres Multi-AZ: the recovery   │
+ │ EFS: backups, sealed data, analytics ─┼─ sync ──►│   store (cp_replica) and the global   │
+ │ KMS key: RDS, EFS, EBS, S3, secrets   │  writes  │   directory (cp_directory)            │
+ └───────────────────────────────────────┘          └───────────────────────────────────────┘
+ ECR (images replicated to us-west-2) · Secrets Manager (replicated) · GitHub OIDC deploy role
+```
+
+**Why the engine runs on CloudNativePG, not RDS.** The engine adapter needs real superuser
+privileges. It runs `GRANT SET ON PARAMETER`, creates databases from templates with an owner it
+creates, grants `pg_read_all_data`, and keeps its own maintenance out of the point-in-time journal
+by checking for superuser sessions. RDS's admin user is not a superuser. The control plane's own
+stores need none of this, so they run on RDS.
+
+**Cost:** roughly **$900 a month** at on-demand prices. That is two EKS control planes, six
+m7i.large nodes, four RDS db.t4g.medium instances (two Multi-AZ pairs), two NAT gateways, EBS,
+EFS and S3. This is an estimate from list prices, so check it with the AWS Pricing Calculator for
+your account. Run `terraform destroy` when you don't need it.
+
+## Set it up
+
+You need Terraform 1.10 or newer, the AWS CLI, kubectl and Helm 3. Use a dedicated AWS account if
+you can. The registry-wide ECR replication rule assumes nothing else in the account uses ECR
+replication.
+
+1. **Bootstrap** (once per account, with local state, as an administrator):
+
+   ```bash
+   cd deploy/aws/terraform/bootstrap
+   terraform init && terraform apply -var github_repository=dbuserred/personalash
+   ```
+
+   It prints two outputs:
+   - `state_bucket`, where the staging state lives.
+   - `deployer_role_arn`, the role GitHub Actions assumes. It can push images and deploy to the
+     clusters, but it cannot change infrastructure.
+
+2. **Staging infrastructure** (as an administrator; about 25 minutes):
+
+   ```bash
+   cd ../staging
+   terraform init -backend-config="bucket=<state_bucket>"
+   terraform plan  -var deployer_role_arn=<deployer_role_arn> -out staging.plan
+   terraform apply staging.plan
+   ```
+
+   Narrow `api_allowed_cidrs` to your own and CI's egress addresses if you can.
+
+3. **GitHub:** in the repository, go to Settings → Environments → **New environment `staging`**.
+   - Add yourself as a required reviewer.
+   - Add the environment variable `AWS_DEPLOY_ROLE_ARN` = `<deployer_role_arn>`.
+
+   Until that variable exists, the `staging` workflow does nothing.
+
+4. **First deploy:** run the `staging` workflow (Actions → staging → Run workflow), or merge to
+   `main`. It runs:
+   1. Build the image and push it to ECR, tagged with the commit.
+   2. Primary region: install the CloudNativePG operator and the encrypted storage classes; bring
+      up the engine (three instances, one per AZ) and wait for its first base backup; create the
+      directory database; install the control plane.
+   3. Verify: run the guided tour (`demo/tour.py`) inside the cluster against the real API,
+      engine and test Vault. The deploy fails if any check fails.
+   4. Recovery region: bring up the engine as a replica cluster of the primary's archive, then
+      install the standby control plane.
+
+   You can run any step by hand with an operator's AWS credentials:
+
+   ```bash
+   deploy/aws/deploy.sh primary --image <tag>     # or recovery
+   deploy/aws/deploy.sh verify primary
+   ```
+
+## Operate it
+
+| | |
+|---|---|
+| Console and API | `deploy/aws/deploy.sh proxy primary`, then http://localhost:8080/console. The operator token is `CP_ADMIN_TOKEN` in the `cp-staging/control-plane` secret. |
+| Availability and drills | `deploy/aws/deploy.sh report`. The workflow also writes it to the run summary daily. |
+| Canary | A CronJob runs `k8s/canary.py` every 5 minutes. It signs up, creates a project, connects, deletes it and offboards the tenant. `kubectl get jobs -n cp` shows failures. |
+| Recovery drills | Console → Platform → Run, or `POST /v1/platform/drills`. Each runs in its own process. |
+| Kubeconfig | `terraform output kubeconfig_commands` |
+
+### Fail over to the recovery region
+
+This is the REC-01 runbook as it applies to staging. It hasn't been run yet; a staged failover is
+the next thing to do after the burn-in starts.
+
+1. **Promote the standby control plane:** `deploy/aws/deploy.sh proxy recovery`, then
+   `POST /v1/platform/failover:promote` with the operator token. From then on the old writer
+   can't confirm another write.
+2. **Promote the engine:**
+
+   ```bash
+   kubectl --context cp-staging-recovery patch cluster engine -n cp --type merge \
+     -p '{"spec":{"replica":{"enabled":false}}}'
+   ```
+
+   Data committed after the last archived WAL segment is lost, a few seconds at most. That is the
+   engine's recovery point.
+3. Point clients at the recovery region.
+
+### Tear down
+
+Run `terraform destroy` in `staging`, then in `bootstrap` if you're done with the account.
+`deletion_protection = false` by default (staging is disposable), so the stores, buckets and
+images are deleted along with everything else.
+
+## Files
+
+| | |
+|---|---|
+| `terraform/bootstrap` | State bucket, GitHub OIDC provider, deploy role |
+| `terraform/modules/region` | One region: VPC, EKS, EFS, KMS, engine backup bucket and role, RDS store |
+| `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM |
+| `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy |
+| `values-staging*.yaml`, `values-rehearsal.yaml` | Chart values for staging, its standby, and the CI rehearsal |
+| `k8s/` | Tour Job, canary, and the test tenant's Vault |

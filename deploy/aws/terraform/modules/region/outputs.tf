@@ -1,0 +1,52 @@
+output "vpc_id" {
+  value = module.vpc.vpc_id
+}
+
+output "vpc_cidr" {
+  value = var.cidr
+}
+
+output "private_route_table_ids" {
+  value = module.vpc.private_route_table_ids
+}
+
+output "cluster_name" {
+  value = module.eks.cluster_name
+}
+
+output "kms_key_arn" {
+  value = aws_kms_key.this.arn
+}
+
+output "efs_id" {
+  value = aws_efs_file_system.this.id
+}
+
+output "engine_backup_bucket" {
+  value = aws_s3_bucket.engine_backups.bucket
+}
+
+output "engine_backup_bucket_arn" {
+  value = aws_s3_bucket.engine_backups.arn
+}
+
+output "engine_role_arn" {
+  value = module.engine_irsa.iam_role_arn
+}
+
+output "store_address" {
+  value = aws_db_instance.store.address
+}
+
+output "store_port" {
+  value = aws_db_instance.store.port
+}
+
+output "store_username" {
+  value = aws_db_instance.store.username
+}
+
+output "store_password" {
+  value     = random_password.db.result
+  sensitive = true
+}

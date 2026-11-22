@@ -158,10 +158,12 @@ jobs:
         run: pip install -e '.[dev,postgres]'
       - name: Load test
         # The 2-vCPU runner hosts Postgres, the controller, the load generator and one API worker,
-        # so 4 clients is that one worker's sized load (8 only measures queueing). Budgets are unchanged.
+        # so 4 clients is that one worker's sized load (8 only measures queueing). Traffic starts after
+        # the controller's cold pass: here both share two CPUs, where a deployment runs them on
+        # separate pods; the cold pass has its own budget. Budgets are unchanged.
         run: |
           python -m loadtest --db postgresql+psycopg://postgres:postgres@localhost:5432/cp_load \
-            --tenants 2000 --projects-per-tenant 10 --concurrency 4 --seconds 45 \
+            --tenants 2000 --projects-per-tenant 10 --concurrency 4 --seconds 45 --after-cold-pass \
             --report loadtest-report.md --json loadtest-report.json
       - name: Summary
         if: always()
@@ -219,3 +221,79 @@ jobs:
             "import platform, cryptography, psycopg, duckdb, control_plane.app; print(platform.machine(), 'imports ok')"
           docker run --rm --platform linux/arm64 control-plane:arm64 digest
           docker run --rm --platform linux/arm64 --entrypoint pg_dump control-plane:arm64 --version
+
+  infra:
+    # The AWS staging definition: Terraform formats and validates (modules and providers resolved),
+    # the chart renders with every staging overlay, and the scripts and manifests parse.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.12.2
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff deploy/aws/terraform
+      - name: terraform validate
+        run: |
+          for root in bootstrap staging; do
+            echo "::group::$root"
+            (cd "deploy/aws/terraform/$root" && terraform init -backend=false -input=false && terraform validate)
+            echo "::endgroup::"
+          done
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.3
+      - name: Render the chart with the staging values
+        run: |
+          C=deploy/helm/control-plane
+          helm template cp $C -f deploy/aws/values-staging.yaml > /tmp/primary.yaml
+          helm template cp $C -f deploy/aws/values-staging.yaml -f deploy/aws/values-staging-standby.yaml \
+            --set-string config.CP_WRITER_REGION=us-east-1 > /tmp/standby.yaml
+          helm template cp $C -f deploy/aws/values-staging.yaml -f deploy/aws/values-rehearsal.yaml > /tmp/rehearsal.yaml
+          grep -q 'CP_STANDBY' /tmp/standby.yaml && ! grep -q 'CP_STANDBY' /tmp/primary.yaml
+          grep -q 'claimName: cp-control-plane-data' /tmp/primary.yaml
+      - name: Scripts and manifests parse
+        run: |
+          bash -n deploy/aws/deploy.sh
+          python3 -c "import sys,yaml; [list(yaml.safe_load_all(open(f))) for f in sys.argv[1:]]" deploy/aws/k8s/*.yaml
+          python3 -m py_compile deploy/aws/k8s/canary.py
+
+  staging-rehearsal:
+    # The staging deployment (deploy/aws/deploy.sh) end to end on a three-zone kind cluster: the
+    # CloudNativePG engine (three instances, one per zone, a synchronous standby), the same chart and
+    # values, then the verification tour staging runs after every deploy.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.3
+      - name: Build the image
+        run: docker build -t control-plane:ci .
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: cp
+          config: deploy/ci/kind.yaml
+          wait: 180s
+      - name: Load the image
+        run: kind load docker-image control-plane:ci --name cp
+      - name: Deploy (as staging does)
+        run: bash deploy/aws/deploy.sh rehearsal
+      - name: Verify (as staging does)
+        run: bash deploy/aws/deploy.sh verify rehearsal
+      - name: Availability report
+        run: bash deploy/aws/deploy.sh report rehearsal | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Diagnostics
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide || true
+          kubectl get cluster,backup -n cp -o wide || true
+          kubectl describe cluster -n cp || true
+          kubectl get events -n cp --sort-by=.lastTimestamp | tail -60 || true
+          kubectl logs -n cp -l app.kubernetes.io/component=api --tail=80 --prefix || true
+          kubectl logs -n cp -l app.kubernetes.io/component=controller --tail=80 --prefix || true
+          kubectl logs -n cnpg-system deploy/cnpg-cloudnative-pg --tail=80 || true
+          # The recovery drills' own records (errors included), asked from inside an API pod.
+          kubectl exec -n cp deploy/cp-control-plane-api -c api -- python -c "import json,os,urllib.request as u; r=u.Request('http://127.0.0.1:8080/v1/platform/recovery-tests', headers={'Authorization': 'Bearer '+os.environ['CP_ADMIN_TOKEN']}); [print(i['scenario'], i['passed'], json.dumps(i['details'])[:800]) for i in json.load(u.urlopen(r))['items'][:8]]" || true

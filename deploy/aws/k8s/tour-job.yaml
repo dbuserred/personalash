@@ -1,0 +1,37 @@
+# The guided tour (demo/tour.py) as a verification of a deployment: every chapter that doesn't
+# need to stop containers, against the real API, engine and the test tenant's Vault. deploy.sh
+# fills in the image.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: tour
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: tour
+          image: __IMAGE__
+          imagePullPolicy: __PULL__
+          command: ["python", "/tour/tour.py", "--auto", "--reset",
+                    "intro", "signup", "branches", "scale", "guardrails", "agents", "pitr", "keys", "operator"]
+          env:
+            - {name: CP_URL, value: "http://cp-control-plane:8080"}
+            - name: CP_ADMIN_TOKEN
+              valueFrom: {secretKeyRef: {name: cp-secrets, key: CP_ADMIN_TOKEN}}
+            - {name: VAULT_ADDR, value: "http://vault.cp-testing.svc:8200"}
+            - {name: VAULT_TOKEN, value: staging-root}
+            - {name: DEMO_STATE, value: /tmp/tour.json}
+            - {name: NO_COLOR, value: "1"}
+            - {name: PYTHONUNBUFFERED, value: "1"}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+          volumeMounts:
+            - {name: tour, mountPath: /tour}
+      volumes:
+        - name: tour
+          configMap: {name: tour}

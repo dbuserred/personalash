@@ -46,6 +46,10 @@ def main() -> int:
     ap.add_argument("--json", default="loadtest-report.json")
     ap.add_argument("--budget-steady-pass-s", type=float, default=5.0)
     ap.add_argument("--budget-full-pass-s", type=float, default=60.0)
+    ap.add_argument("--after-cold-pass", action="store_true",
+                    help="drive traffic once the controller's cold first pass has finished. For machines "
+                         "where the API and controller share too few CPUs (CI); a deployment runs them on "
+                         "separate pods. The cold pass keeps its own budget.")
     a = ap.parse_args()
     from cryptography.fernet import Fernet
 
@@ -57,7 +61,10 @@ def main() -> int:
     ctl = bench(a.db, key, passes=4)
     work = Path(a.report).resolve().parent / "loadtest-data"
     port = _port()
-    env = {**os.environ, "CP_DATABASE_URL": a.db, "CP_MASTER_KEY": key, "CP_ADMIN_TOKEN": "loadtest",
+    work.mkdir(parents=True, exist_ok=True)
+    heartbeat = work / "controller-heartbeat"
+    heartbeat.unlink(missing_ok=True)
+    env = {**os.environ, "CP_HEARTBEAT_FILE": str(heartbeat), "CP_DATABASE_URL": a.db, "CP_MASTER_KEY": key, "CP_ADMIN_TOKEN": "loadtest",
            "CP_HOST": "127.0.0.1", "CP_PORT": str(port), "CP_DATA_DIR": str(work), "CP_AUTO_MIGRATE": "0"}
     api = subprocess.Popen([sys.executable, "-m", "control_plane", "serve"],
                            env={**env, "CP_CONTROLLER_INTERVAL": "0", "CP_WORKERS": str(a.workers)},
@@ -72,7 +79,14 @@ def main() -> int:
                     break
             except httpx.HTTPError:
                 time.sleep(0.2)
-        time.sleep(5)  # let the controller's cold first pass get going, as after a deploy
+        if a.after_cold_pass:
+            # The controller touches its heartbeat file after each finished pass.
+            deadline = time.time() + a.budget_full_pass_s * 2
+            while not heartbeat.exists() and time.time() < deadline:
+                time.sleep(0.5)
+            print(f"controller's cold pass {'finished' if heartbeat.exists() else 'still running'}", flush=True)
+        else:
+            time.sleep(5)  # let the controller's cold first pass get going, as after a deploy
         print(f"driving traffic: {a.concurrency} clients for {a.seconds:.0f}s ...", flush=True)
         api_report = asyncio.run(traffic(url, seeded["tokens"], a.concurrency, a.seconds))
     finally:
@@ -97,7 +111,9 @@ def main() -> int:
         "# Load test", "", f"- Scale: {seeded['counts']['projects']:,} projects, {seeded['counts']['tenants']:,} "
         f"tenants, {seeded['counts']['resources']:,} resources, {seeded['counts']['active_endpoints']:,} active "
         f"endpoints (seeded in {seeded['counts']['seconds']} s)", f"- Machine: {env_line}",
-        f"- Traffic: {a.concurrency} concurrent clients for {a.seconds:.0f} s, as {len(seeded['tokens'])} tenants", "",
+        f"- Traffic: {a.concurrency} concurrent clients for {a.seconds:.0f} s, as {len(seeded['tokens'])} tenants, "
+        + ("after the controller's cold pass" if a.after_cold_pass else "starting during the controller's cold pass"),
+        "",
         "## Budgets", "", "| Check | Measured | Budget | |", "|---|---|---|---|",
         *[f"| {k} | {v} | {b} | {'✅' if v is not None and v <= b else '❌'} |" for k, (v, b) in budgets.items()], "",
         "## API", "", "| Class | Requests/s | p50 ms | p95 ms | p99 ms | Errors | Throttled |", "|---|---|---|---|---|---|---|",

@@ -1,5 +1,8 @@
 # Deploying the control plane
 
+For a staging region pair on AWS built on this chart (Terraform, EKS, CloudNativePG, RDS), see
+[`aws/`](aws/README.md).
+
 One Helm release is one regional control plane. The image (`Dockerfile`) runs every part of it:
 
 | Command | Runs as |

@@ -1,0 +1,103 @@
+name: staging
+
+# Deploys main to the AWS staging region pair, then verifies it; a daily run reports availability
+# for the burn-in (HA-01). Inert until the repository variable AWS_DEPLOY_ROLE_ARN is set (see
+# deploy/aws/README.md). Jobs run in the `staging` GitHub environment: the deploy role trusts only
+# that environment, and required reviewers there gate every deploy.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "17 6 * * *"   # daily availability report
+
+permissions:
+  contents: read
+  id-token: write   # GitHub OIDC -> the deploy role; no AWS keys are stored
+
+concurrency:
+  group: staging
+  cancel-in-progress: false
+
+env:
+  CP_CONFIG_REGION: ${{ vars.AWS_PRIMARY_REGION || 'us-east-1' }}
+
+jobs:
+  image:
+    if: vars.AWS_DEPLOY_ROLE_ARN != '' && github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    environment: staging
+    outputs:
+      tag: ${{ steps.push.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.CP_CONFIG_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push (tags are immutable; one per commit)
+        id: push
+        run: |
+          repo="${{ steps.ecr.outputs.registry }}/cp-${{ vars.CP_ENV || 'staging' }}/control-plane"
+          tag="${GITHUB_SHA::12}"
+          if aws ecr describe-images --repository-name "${repo#*/}" --image-ids imageTag="$tag" >/dev/null 2>&1; then
+            echo "already pushed: $repo:$tag"
+          else
+            docker build -t "$repo:$tag" .
+            docker push "$repo:$tag"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  primary:
+    needs: image
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.3
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.CP_CONFIG_REGION }}
+          role-duration-seconds: 7200
+      - name: Deploy the primary region
+        run: bash deploy/aws/deploy.sh primary --image ${{ needs.image.outputs.tag }}
+      - name: Verify (the guided tour, in the cluster)
+        run: bash deploy/aws/deploy.sh verify primary
+
+  recovery:
+    needs: [image, primary]
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.3
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.CP_CONFIG_REGION }}
+          role-duration-seconds: 7200
+      - name: Deploy the recovery region (standby)
+        run: bash deploy/aws/deploy.sh recovery --image ${{ needs.image.outputs.tag }}
+
+  report:
+    if: vars.AWS_DEPLOY_ROLE_ARN != '' && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.CP_CONFIG_REGION }}
+      - name: Availability and drills
+        run: bash deploy/aws/deploy.sh report primary | tee -a "$GITHUB_STEP_SUMMARY"
