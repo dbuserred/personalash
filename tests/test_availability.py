@@ -88,3 +88,19 @@ def _die(*_):
     import os
 
     os._exit(3)
+
+
+@pytest.mark.parametrize("isolate", [True, False])
+def test_drills_build_their_own_schema_when_the_deployment_does_not_auto_migrate(settings, isolate, monkeypatch):
+    """Under Helm, migrations run as a hook and the processes start with CP_AUTO_MIGRATE=0. A
+    drill's sandbox stores are new, so it must migrate them itself."""
+    import dataclasses
+
+    from control_plane import create_app
+
+    monkeypatch.setattr(drills, "ISOLATE", isolate)
+    app = create_app(settings)  # migrates the live store
+    live = dataclasses.replace(settings, auto_migrate=False)
+    app.state.platform.settings = live
+    rec = drills.run_drill(app.state.platform, "zone_loss")
+    assert rec.passed, rec.details

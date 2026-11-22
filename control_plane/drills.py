@@ -32,7 +32,10 @@ SCENARIOS = tuple(TARGETS)
 def _sandbox(base: Settings, d: Path, **overrides) -> Settings:
     values = dict(database_url=f"sqlite:///{d}/primary.db", data_dir=str(d / "data"), controller_interval=0,
                   mercury_admin_url="", admin_token=base.admin_token or "drill", replica_url="", standby=False,
-                  directory_url="", sweep_every_s=0, meter_every_s=0, flush_interval_s=0)
+                  directory_url="", sweep_every_s=0, meter_every_s=0, flush_interval_s=0,
+                  # The sandbox's stores are new: it builds their schema itself, whatever the live
+                  # deployment does (under Helm, migrations run as a hook and CP_AUTO_MIGRATE=0).
+                  auto_migrate=True)
     return dataclasses.replace(base, **{**values, **overrides})
 
 
