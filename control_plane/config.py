@@ -4,32 +4,60 @@ import os
 from dataclasses import dataclass, field
 
 
+def _bool(v: str) -> bool:
+    return v.lower() not in ("0", "false", "no", "")
+
+
 @dataclass(frozen=True)
 class Settings:
     database_url: str = "sqlite:///./control_plane.db"
-    # Bootstrap credential for platform operators. Must be set in production.
+    # Bootstrap credential for platform operators (creates tenants, grants operator access).
     admin_token: str = ""
-    # Seconds between background reconcile passes; 0 disables the loop.
-    reconcile_interval: float = 2.0
-    # Max provisioning attempts before a resource is marked failed.
+    # The region this regional control plane serves, and the regions it knows about.
+    region: str = "us-east-1"
+    regions: tuple[str, ...] = ("us-east-1", "us-west-2")
+    # Seconds between background controller passes; 0 disables the loop (tests drive it).
+    controller_interval: float = 1.0
     max_attempts: int = 5
-    # Base backoff in seconds (exponential: base * 2**attempt).
     backoff_base: float = 1.0
-    # Apply pending schema migrations at startup. Disable when migrations are run as a
-    # separate deploy step (`python -m control_plane migrate`).
     auto_migrate: bool = True
-    # Where `duckdb` resources are stored: <dir>/<tenant_id>/<resource_id>.duckdb
-    duckdb_dir: str = "./data/duckdb"
+    # Local storage for DuckDB sessions and backup artifacts.
+    data_dir: str = "./data"
+    # Real Postgres for the Mercury engine, e.g. postgresql://postgres@localhost:5432/postgres.
+    # Unset: Mercury runs against an in-memory simulation.
+    mercury_admin_url: str = ""
+    # Key for encryption at rest (secrets, signing keys, backups). Fernet key, urlsafe base64.
+    master_key: str = ""
+    idempotency_ttl_hours: float = 24.0
+    # Shared capacity in compute units per region, and the share held back for recovery.
+    capacity_units: int = 1000
+    recovery_reserve: float = 0.1
+    # Management API rate limits per tenant and region (LIM-01).
+    read_burst: int = 250
+    read_refill: float = 25.0
+    change_burst: int = 200
+    change_refill: float = 10.0
+    clock_skew_s: int = 300
+    token_ttl_s: int = 300
+    # How long a compute admission reserves allowance for before it is renewed.
+    admission_window_s: int = 900
     extra: dict = field(default_factory=dict)
 
     @classmethod
     def from_env(cls) -> "Settings":
+        e = os.environ.get
+        regions = tuple(r.strip() for r in e("CP_REGIONS", ",".join(cls.regions)).split(",") if r.strip())
         return cls(
-            database_url=os.environ.get("CP_DATABASE_URL", cls.database_url),
-            admin_token=os.environ.get("CP_ADMIN_TOKEN", ""),
-            reconcile_interval=float(os.environ.get("CP_RECONCILE_INTERVAL", cls.reconcile_interval)),
-            max_attempts=int(os.environ.get("CP_MAX_ATTEMPTS", cls.max_attempts)),
-            backoff_base=float(os.environ.get("CP_BACKOFF_BASE", cls.backoff_base)),
-            duckdb_dir=os.environ.get("CP_DUCKDB_DIR", cls.duckdb_dir),
-            auto_migrate=os.environ.get("CP_AUTO_MIGRATE", "1").lower() not in ("0", "false", "no"),
+            database_url=e("CP_DATABASE_URL", cls.database_url),
+            admin_token=e("CP_ADMIN_TOKEN", ""),
+            region=e("CP_REGION", cls.region),
+            regions=regions,
+            controller_interval=float(e("CP_CONTROLLER_INTERVAL", cls.controller_interval)),
+            max_attempts=int(e("CP_MAX_ATTEMPTS", cls.max_attempts)),
+            backoff_base=float(e("CP_BACKOFF_BASE", cls.backoff_base)),
+            auto_migrate=_bool(e("CP_AUTO_MIGRATE", "1")),
+            data_dir=e("CP_DATA_DIR", cls.data_dir),
+            mercury_admin_url=e("CP_MERCURY_ADMIN_URL", ""),
+            master_key=e("CP_MASTER_KEY", ""),
+            capacity_units=int(e("CP_CAPACITY_UNITS", cls.capacity_units)),
         )

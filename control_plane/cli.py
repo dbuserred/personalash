@@ -1,0 +1,168 @@
+"""cpctl: the command-line client. It calls the same published management API as every other
+surface (API-01), sends X-Client: cli, and takes --idempotency-key so a retry from the CLI returns
+the operation another client started (API-02, CX-01).
+
+    cpctl signup --email me@example.com --name Me
+    cpctl projects create --name shop
+    cpctl ops wait <operation-id>
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import httpx
+
+CONFIG = Path(os.environ.get("CPCTL_CONFIG", Path.home() / ".config" / "cpctl.json"))
+
+
+def _load() -> dict:
+    try:
+        return json.loads(CONFIG.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _save(cfg: dict) -> None:
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text(json.dumps(cfg, indent=2))
+    CONFIG.chmod(0o600)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="cpctl", description=__doc__.split("\n\n")[0])
+    p.add_argument("--url", default=os.environ.get("CPCTL_URL"))
+    p.add_argument("--token", default=os.environ.get("CPCTL_TOKEN"))
+    p.add_argument("--idempotency-key", help="reuse to retry safely; defaults to a new key")
+    p.add_argument("--dry-run", action="store_true", help="show the estimate and admission outcome only")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("signup")
+    s.add_argument("--email", required=True)
+    s.add_argument("--name", required=True)
+    sub.add_parser("whoami")
+
+    pr = sub.add_parser("projects").add_subparsers(dest="action", required=True)
+    pr.add_parser("list")
+    c = pr.add_parser("create")
+    c.add_argument("--name", required=True)
+    c.add_argument("--workspace")
+    c.add_argument("--region")
+    for a in ("get", "suspend", "resume", "delete", "health", "usage", "logs"):
+        pr.add_parser(a).add_argument("project_id")
+
+    sv = sub.add_parser("services").add_subparsers(dest="action", required=True)
+    sv.add_parser("list").add_argument("project_id")
+    en = sv.add_parser("enable")
+    en.add_argument("project_id")
+    en.add_argument("service")
+
+    br = sub.add_parser("branches").add_subparsers(dest="action", required=True)
+    bc = br.add_parser("create")
+    bc.add_argument("project_id")
+    bc.add_argument("--name", required=True)
+    bc.add_argument("--from-branch")
+    bc.add_argument("--ttl", type=int)
+
+    rs = sub.add_parser("resources").add_subparsers(dest="action", required=True)
+    rs.add_parser("list").add_argument("project_id")
+
+    op = sub.add_parser("ops").add_subparsers(dest="action", required=True)
+    op.add_parser("get").add_argument("operation_id")
+    w = op.add_parser("wait")
+    w.add_argument("operation_id")
+    w.add_argument("--timeout", type=float, default=120)
+    op.add_parser("cancel").add_argument("operation_id")
+
+    sub.add_parser("limits")
+    return p
+
+
+def run(argv: list[str], client: httpx.Client | None = None, out=sys.stdout) -> int:
+    args = build_parser().parse_args(argv)
+    cfg = _load()
+    token = args.token or cfg.get("token")
+    if client is None:
+        client = httpx.Client(base_url=args.url or cfg.get("url") or "http://localhost:8080", timeout=30)
+    headers = {"X-Client": "cli"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    key = args.idempotency_key or uuid.uuid4().hex
+    mutate = {**headers, "Idempotency-Key": key}
+    q = {"dry_run": "true"} if args.dry_run else None
+
+    def show(r: httpx.Response) -> int:
+        try:
+            body = r.json()
+        except ValueError:
+            body = {"raw": r.text}
+        if isinstance(body, dict) and body.get("replayed"):
+            print(f"# {body.get('message')}", file=out)  # CX-03: say that no new work started
+        print(json.dumps(body, indent=2), file=out)
+        return 0 if r.status_code < 400 else 1
+
+    a = args
+    if a.cmd == "signup":
+        r = client.post("/v1/signup", json={"email": a.email, "name": a.name}, headers=mutate)
+        if r.status_code < 400:
+            body = r.json()
+            _save({**cfg, "token": body["token"], "tenant_id": body["tenant"]["id"],
+                   "workspace_id": body["workspace"]["id"], "url": args.url or cfg.get("url")})
+        return show(r)
+    if a.cmd == "whoami":
+        return show(client.get("/v1/whoami", headers=headers))
+    if a.cmd == "limits":
+        return show(client.get(f"/v1/tenants/{cfg.get('tenant_id')}/limits", headers=headers))
+    if a.cmd == "projects":
+        if a.action == "list":
+            return show(client.get("/v1/projects", headers=headers))
+        if a.action == "create":
+            body = {"workspace_id": a.workspace or cfg.get("workspace_id"), "name": a.name}
+            if a.region:
+                body["region"] = a.region
+            return show(client.post("/v1/projects", json=body, headers=mutate, params=q))
+        pid = a.project_id
+        if a.action == "get":
+            return show(client.get(f"/v1/projects/{pid}", headers=headers))
+        if a.action in ("health", "usage", "logs"):
+            return show(client.get(f"/v1/projects/{pid}/{a.action}", headers=headers))
+        if a.action == "delete":
+            return show(client.delete(f"/v1/projects/{pid}", headers=mutate))
+        return show(client.post(f"/v1/projects/{pid}:{a.action}", headers=mutate, params=q))
+    if a.cmd == "services":
+        if a.action == "list":
+            return show(client.get(f"/v1/projects/{a.project_id}/services", headers=headers))
+        return show(client.post(f"/v1/projects/{a.project_id}/services", json={"service": a.service}, headers=mutate))
+    if a.cmd == "branches":
+        dbs = client.get(f"/v1/projects/{a.project_id}/resources", params={"kind": "database"}, headers=headers).json()
+        spec = {k: v for k, v in (("from_branch", a.from_branch), ("ttl_s", a.ttl)) if v}
+        return show(client.post(f"/v1/projects/{a.project_id}/resources", headers=mutate, json={
+            "service": "mercury", "kind": "branch", "name": a.name, "parent_id": dbs["items"][0]["id"], "spec": spec}))
+    if a.cmd == "resources":
+        return show(client.get(f"/v1/projects/{a.project_id}/resources", headers=headers))
+    if a.cmd == "ops":
+        if a.action == "get":
+            return show(client.get(f"/v1/operations/{a.operation_id}", headers=headers))
+        if a.action == "cancel":
+            return show(client.post(f"/v1/operations/{a.operation_id}:cancel", headers=headers))
+        deadline = time.monotonic() + a.timeout
+        while True:  # CX-06: reopen and follow an operation after a disconnect
+            r = client.get(f"/v1/operations/{a.operation_id}", headers=headers)
+            if r.status_code >= 400 or r.json()["state"] in ("succeeded", "failed", "cancelled") \
+                    or time.monotonic() > deadline:
+                return show(r)
+            time.sleep(1)
+    return 2
+
+
+def main() -> None:
+    raise SystemExit(run(sys.argv[1:]))
+
+
+if __name__ == "__main__":
+    main()

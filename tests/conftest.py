@@ -1,23 +1,51 @@
+import os
+import uuid
+
 import pytest
+from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
-from control_plane import create_app
+from control_plane import clock, create_app
 from control_plane.config import Settings
-from control_plane.provisioner import InMemoryProvisioner
 
 ADMIN = "test-admin-token"
+MASTER_KEY = Fernet.generate_key().decode()
+# Real Postgres for Mercury when available (CI provides one); otherwise the simulation.
+MERCURY_URL = os.environ.get("CP_TEST_MERCURY_URL", "")
+# The control plane's own metadata store on Postgres instead of SQLite (reset before each test).
+DATABASE_URL = os.environ.get("CP_TEST_DATABASE_URL", "")
+
+
+def auth(token, client="api", **extra):
+    return {"Authorization": f"Bearer {token}", "X-Client": client, **extra}
+
+
+@pytest.fixture(autouse=True)
+def _clock():
+    clock.reset()
+    yield
+    clock.reset()
 
 
 @pytest.fixture
-def provisioner():
-    return InMemoryProvisioner()
+def settings(tmp_path):
+    if DATABASE_URL:
+        from sqlalchemy import text
+
+        from control_plane.db import make_engine
+
+        eng = make_engine(DATABASE_URL)
+        with eng.begin() as conn:
+            conn.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public"))
+        eng.dispose()
+    return Settings(database_url=DATABASE_URL or "sqlite://", admin_token=ADMIN, controller_interval=0, max_attempts=3,
+                    backoff_base=0, data_dir=str(tmp_path / "data"), master_key=MASTER_KEY,
+                    mercury_admin_url=MERCURY_URL, capacity_units=1000)
 
 
 @pytest.fixture
-def app(provisioner):
-    settings = Settings(database_url="sqlite://", admin_token=ADMIN, reconcile_interval=0,
-                        max_attempts=3, backoff_base=0)
-    return create_app(settings, provisioner)
+def app(settings):
+    return create_app(settings)
 
 
 @pytest.fixture
@@ -27,12 +55,16 @@ def client(app):
 
 
 @pytest.fixture
-def reconcile(app):
-    return app.state.reconciler.run_until_idle
+def platform(app):
+    return app.state.platform
 
 
-def auth(token):
-    return {"Authorization": f"Bearer {token}"}
+@pytest.fixture
+def run(app):
+    """Drive the controller until no work is immediately due."""
+    def _run(passes: int = 200):
+        app.state.controller.run_until_idle(passes)
+    return _run
 
 
 @pytest.fixture
@@ -40,12 +72,68 @@ def admin():
     return auth(ADMIN)
 
 
+class Dev:
+    """A signed-up developer: tenant, user token, default workspace."""
+
+    def __init__(self, client, body):
+        self.client = client
+        self.tenant_id = body["tenant"]["id"]
+        self.user_id = body["user"]["id"]
+        self.workspace_id = body["workspace"]["id"]
+        self.token = body["token"]
+        self.h = auth(self.token)
+        self.signup = body
+
+    def headers(self, client="api", key=None):
+        h = auth(self.token, client)
+        if key:
+            h["Idempotency-Key"] = key
+        return h
+
+    def create_project(self, name="app", run=None, **kw):
+        r = self.client.post("/v1/projects", json={"workspace_id": self.workspace_id, "name": name, **kw},
+                             headers=self.headers(key=uuid.uuid4().hex))
+        assert r.status_code == 202, r.text
+        if run:
+            run()
+        return r.json()["project"]["id"], r.json()["operation"]["id"]
+
+    def resources(self, pid, **params):
+        return self.client.get(f"/v1/projects/{pid}/resources", params=params, headers=self.h).json()["items"]
+
+    def one(self, pid, kind, name=None):
+        items = [r for r in self.resources(pid, kind=kind) if name is None or r["name"] == name]
+        assert items, f"no {kind} {name}"
+        return items[0]
+
+    def op(self, op_id):
+        return self.client.get(f"/v1/operations/{op_id}", headers=self.h).json()
+
+
 @pytest.fixture
-def make_tenant(client, admin):
-    def _make(slug="acme", plan="pro"):
-        r = client.post("/v1/tenants", json={"slug": slug, "display_name": slug.title(), "plan": plan},
-                        headers=admin)
-        assert r.status_code == 201, r.text
-        body = r.json()
-        return body["tenant"]["id"], auth(body["owner_api_key"])
+def signup(client, run):
+    def _signup(email=None, name="Dev", **kw):
+        email = email or f"dev-{uuid.uuid4().hex[:6]}@example.com"
+        r = client.post("/v1/signup", json={"email": email, "name": name, **kw},
+                        headers={"Idempotency-Key": uuid.uuid4().hex})
+        assert r.status_code == 202, r.text
+        run()
+        return Dev(client, r.json())
+    return _signup
+
+
+@pytest.fixture
+def dev(signup):
+    return signup()
+
+
+@pytest.fixture
+def paid_tenant(client, admin, run):
+    def _make(slug=None, plan="payg", **kw):
+        slug = slug or f"corp-{uuid.uuid4().hex[:6]}"
+        r = client.post("/v1/tenants", json={"slug": slug, "name": slug, "home_region": "us-east-1", "plan": plan,
+                                             "admin_email": f"admin@{slug}.example", **kw}, headers=admin)
+        assert r.status_code == 202, r.text
+        run()
+        return Dev(client, r.json())
     return _make

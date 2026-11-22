@@ -1,125 +1,467 @@
+"""Control-plane data model.
+
+Hierarchy (TEN-07, PRJ-01, PRJ-02, PRJ-04): tenant > workspace > project > service > entity >
+branch > endpoint. Every row that belongs to a tenant carries `tenant_id` (TEN-01), and
+project-scoped rows carry `workspace_id` and `project_id` too.
+"""
 from __future__ import annotations
 
-import enum
-import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, Enum, ForeignKey, Integer, String, UniqueConstraint, Index
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy import (JSON, Boolean, Float, ForeignKey, Index, Integer, String, Text,
+                        UniqueConstraint)
+from sqlalchemy.orm import Mapped, mapped_column
 
-from .db import Base
-
-
-def utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+from . import clock
+from .db import Base, UTCDateTime, new_id
 
 
-def new_id(prefix: str) -> str:
-    return f"{prefix}_{uuid.uuid4().hex[:20]}"
+def _now():
+    return clock.now()
 
 
-class TenantStatus(str, enum.Enum):
-    active = "active"
-    suspended = "suspended"
-    deleting = "deleting"
-    deleted = "deleted"
+def _id(prefix: str):
+    return lambda: new_id(prefix)
 
 
-class Role(str, enum.Enum):
-    owner = "owner"
-    admin = "admin"
-    member = "member"
-    viewer = "viewer"
+class TimestampMixin:
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, onupdate=_now)
 
 
-ROLE_RANK = {Role.viewer: 0, Role.member: 1, Role.admin: 2, Role.owner: 3}
+# ---- tenancy -------------------------------------------------------------------------------
 
-
-class ResourceStatus(str, enum.Enum):
-    pending = "pending"
-    provisioning = "provisioning"
-    ready = "ready"
-    updating = "updating"
-    deleting = "deleting"  # terminal: row is hard-deleted once deprovisioned
-    failed = "failed"
-
-
-class Tenant(Base):
+class Tenant(TimestampMixin, Base):
     __tablename__ = "tenants"
-
-    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: new_id("tnt"))
-    slug: Mapped[str] = mapped_column(String(63), unique=True, index=True)
-    display_name: Mapped[str] = mapped_column(String(200))
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("tnt"))
+    slug: Mapped[str] = mapped_column(String(63), unique=True)
+    name: Mapped[str] = mapped_column(String(200))
+    home_region: Mapped[str] = mapped_column(String(32))
     plan: Mapped[str] = mapped_column(String(32), default="free")
-    status: Mapped[TenantStatus] = mapped_column(Enum(TenantStatus), default=TenantStatus.active)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+    paid_opt_in: Mapped[bool] = mapped_column(Boolean, default=False)
+    billing_ref: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    # onboarding -> ready -> suspended / offboarding -> deleted
+    state: Mapped[str] = mapped_column(String(16), default="onboarding")
+    state_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    state_changed_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Tenant policy: allowed regions, isolation choices, regulated rules, limit overrides.
+    policy: Mapped[dict] = mapped_column(JSON, default=dict)
+    onboarding_checks: Mapped[dict] = mapped_column(JSON, default=dict)
 
-    api_keys: Mapped[list["ApiKey"]] = relationship(back_populates="tenant", cascade="all, delete-orphan")
-    resources: Mapped[list["Resource"]] = relationship(back_populates="tenant", cascade="all, delete-orphan")
 
-
-class ApiKey(Base):
-    __tablename__ = "api_keys"
-
-    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: new_id("key"))
-    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), index=True)
+class Workspace(TimestampMixin, Base):
+    __tablename__ = "workspaces"
+    __table_args__ = (UniqueConstraint("tenant_id", "name", name="uq_workspace_name"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("wsp"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
     name: Mapped[str] = mapped_column(String(100))
-    role: Mapped[Role] = mapped_column(Enum(Role))
-    # Public lookup prefix + SHA-256 of the full secret. The secret is never stored.
-    prefix: Mapped[str] = mapped_column(String(16), unique=True, index=True)
-    secret_hash: Mapped[str] = mapped_column(String(64))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-    tenant: Mapped[Tenant] = relationship(back_populates="api_keys")
+    owner_id: Mapped[str] = mapped_column(String(32))
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
-class Resource(Base):
-    """A declaratively managed, tenant-owned resource.
+class Project(TimestampMixin, Base):
+    __tablename__ = "projects"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("prj"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id"), index=True)
+    name: Mapped[str] = mapped_column(String(63))
+    region: Mapped[str] = mapped_column(String(32))
+    isolation: Mapped[str] = mapped_column(String(16), default="shared")
+    plan: Mapped[str | None] = mapped_column(String(32), nullable=True)  # None = tenant's plan
+    state: Mapped[str] = mapped_column(String(16), default="creating")
+    state_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    state_changed_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    publishable_key: Mapped[str] = mapped_column(String(64), unique=True)
+    regulated: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Approval rules for delegated agent calls, idle window override, etc.
+    policy: Mapped[dict] = mapped_column(JSON, default=dict)
+    # Unique per tenant while live; cleared on delete so the name can be reused.
+    uniq_key: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    __table_args__ = (UniqueConstraint("tenant_id", "uniq_key", name="uq_project_name"),)
 
-    `generation` bumps on every spec change; the reconciler converges the real world and
-    records `observed_generation` once it matches.
+
+class Resource(TimestampMixin, Base):
+    """Every managed thing below the project, plus workspace resources (project_id NULL).
+
+    kind: service | database | branch | endpoint | session | bucket | notebook | sql_file | dataset
+    `spec` is what the customer asked for, `observed` what the engine reports (API-08).
     """
-
     __tablename__ = "resources"
     __table_args__ = (
-        UniqueConstraint("tenant_id", "name", name="uq_resource_tenant_name"),
-        Index("ix_resource_reconcile", "status", "next_attempt_at"),
+        UniqueConstraint("tenant_id", "uniq_key", name="uq_resource_name"),
+        Index("ix_resources_project_kind", "project_id", "kind"),
     )
-
-    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: new_id("res"))
-    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), index=True)
-    name: Mapped[str] = mapped_column(String(63))
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("res"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id"), index=True)
+    project_id: Mapped[str | None] = mapped_column(ForeignKey("projects.id"), nullable=True)
+    parent_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    service: Mapped[str] = mapped_column(String(32))
     kind: Mapped[str] = mapped_column(String(32))
-    size: Mapped[int] = mapped_column(Integer, default=1)
+    name: Mapped[str] = mapped_column(String(63))
     spec: Mapped[dict] = mapped_column(JSON, default=dict)
-    status: Mapped[ResourceStatus] = mapped_column(Enum(ResourceStatus), default=ResourceStatus.pending)
-    status_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    observed: Mapped[dict] = mapped_column(JSON, default=dict)
     outputs: Mapped[dict] = mapped_column(JSON, default=dict)
+    state: Mapped[str] = mapped_column(String(16), default="creating")
+    internal_state: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    state_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    state_changed_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    observed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     generation: Mapped[int] = mapped_column(Integer, default=1)
     observed_generation: Mapped[int] = mapped_column(Integer, default=0)
+    region: Mapped[str] = mapped_column(String(32))
+    isolation: Mapped[str] = mapped_column(String(16), default="shared")
+    current_cu: Mapped[float] = mapped_column(Float, default=0.0)
+    # Internal placement (cell, host, software version). Never returned by the public API (SUB-01).
+    placement: Mapped[dict] = mapped_column(JSON, default=dict)
+    adapter_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_operation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_activity_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    metered_until: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    reserved_cu_s: Mapped[float] = mapped_column(Float, default=0.0)
+    expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    uniq_key: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+# ---- identity --------------------------------------------------------------------------------
+
+class Principal(TimestampMixin, Base):
+    """A user, service identity, agent or platform operator."""
+    __tablename__ = "principals"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("usr"))
+    tenant_id: Mapped[str | None] = mapped_column(ForeignKey("tenants.id"), nullable=True, index=True)
+    kind: Mapped[str] = mapped_column(String(16))  # user | service | agent | operator
+    name: Mapped[str] = mapped_column(String(200))
+    email: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    # Service identities are bound to one project.
+    project_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="active")
+    auth_source: Mapped[str] = mapped_column(String(16), default="email")  # email | sso | git | token
+
+
+class Credential(TimestampMixin, Base):
+    """Opaque API tokens (`cpk_<prefix>_<secret>`), stored as SHA-256 only."""
+    __tablename__ = "credentials"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("cred"))
+    principal_id: Mapped[str] = mapped_column(ForeignKey("principals.id"), index=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    name: Mapped[str] = mapped_column(String(100))
+    prefix: Mapped[str] = mapped_column(String(16), unique=True)
+    secret_hash: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class RoleBinding(TimestampMixin, Base):
+    """Grants flow down and add up (TEN-07): tenant > workspace > project."""
+    __tablename__ = "role_bindings"
+    __table_args__ = (UniqueConstraint("principal_id", "scope_type", "scope_id", name="uq_binding"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("rb"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    principal_id: Mapped[str] = mapped_column(ForeignKey("principals.id"), index=True)
+    scope_type: Mapped[str] = mapped_column(String(16))  # tenant | workspace | project
+    scope_id: Mapped[str] = mapped_column(String(32), index=True)
+    role: Mapped[str] = mapped_column(String(16))  # tenant: owner|admin|billing|member; else owner|editor|viewer
+    granted_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class OperatorGrant(TimestampMixin, Base):
+    """Time-limited, scoped, logged operator access to one tenant (TEN-02)."""
+    __tablename__ = "operator_grants"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("opg"))
+    operator_id: Mapped[str] = mapped_column(ForeignKey("principals.id"), index=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    role: Mapped[str] = mapped_column(String(16))  # viewer | editor
+    reason: Mapped[str] = mapped_column(String(500))
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class Delegation(TimestampMixin, Base):
+    """A person's grant to an agent, revocable independently of the person's own access (TEN-03)."""
+    __tablename__ = "delegations"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("dlg"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    person_id: Mapped[str] = mapped_column(ForeignKey("principals.id"))
+    agent_id: Mapped[str] = mapped_column(ForeignKey("principals.id"))
+    # Optional narrowing: list of project/workspace ids the delegation covers. Empty = all the person may reach.
+    scopes: Mapped[list] = mapped_column(JSON, default=list)
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class SigningKey(TimestampMixin, Base):
+    """Token signing keys. Rotation keeps the previous key valid for verification until
+    `verify_until`; revocation invalidates it at once (TEN-06)."""
+    __tablename__ = "signing_keys"
+    kid: Mapped[str] = mapped_column(String(32), primary_key=True)
+    secret_enc: Mapped[str] = mapped_column(Text)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    verify_until: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class Secret(TimestampMixin, Base):
+    """Regional secret storage. Everything else holds only the reference (TEN-06)."""
+    __tablename__ = "secrets"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("sec"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    region: Mapped[str] = mapped_column(String(32))
+    name: Mapped[str] = mapped_column(String(100))
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    value_enc: Mapped[str] = mapped_column(Text)
+    deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+# ---- operations, workflows, events -----------------------------------------------------------
+
+class Operation(TimestampMixin, Base):
+    """Every accepted mutation, and every workflow, is an operation (API-03, API-06)."""
+    __tablename__ = "operations"
+    __table_args__ = (Index("ix_operations_runnable", "state", "next_attempt_at"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("op"))
+    tenant_id: Mapped[str | None] = mapped_column(String(32), index=True, nullable=True)
+    workspace_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    project_id: Mapped[str | None] = mapped_column(String(32), index=True, nullable=True)
+    resource_id: Mapped[str | None] = mapped_column(String(32), index=True, nullable=True)
+    type: Mapped[str] = mapped_column(String(64))
+    # awaiting_approval | accepted | running | succeeded | failed | cancelled
+    state: Mapped[str] = mapped_column(String(24), default="accepted")
+    progress: Mapped[int] = mapped_column(Integer, default=0)
+    steps: Mapped[list] = mapped_column(JSON, default=list)
+    current_step: Mapped[int] = mapped_column(Integer, default=0)
+    request: Mapped[dict] = mapped_column(JSON, default=dict)
+    result: Mapped[dict] = mapped_column(JSON, default=dict)
+    trigger: Mapped[str] = mapped_column(String(16), default="api")  # api | event | schedule | failure
+    requester_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    on_behalf_of: Mapped[str | None] = mapped_column(String(32), nullable=True)  # delegating person
+    actor_id: Mapped[str | None] = mapped_column(String(32), nullable=True)  # agent
+    delegation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    client: Mapped[str] = mapped_column(String(16), default="api")
+    correlation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    failure_class: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    failure_reason: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    next_step: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    estimate: Mapped[dict] = mapped_column(JSON, default=dict)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
-    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    # Lease so multiple reconciler replicas never work the same resource concurrently.
+    next_attempt_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     lease_owner: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+    lease_until: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
+    approved_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
-    tenant: Mapped[Tenant] = relationship(back_populates="resources")
 
+class IdempotencyKey(Base):
+    """Scoped to the tenant and the workspace or project acted in, not the client (API-02)."""
+    __tablename__ = "idempotency_keys"
+    __table_args__ = (UniqueConstraint("tenant_scope", "scope_id", "key", name="uq_idempotency"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_scope: Mapped[str] = mapped_column(String(64))
+    scope_id: Mapped[str] = mapped_column(String(64))
+    key: Mapped[str] = mapped_column(String(200))
+    request_hash: Mapped[str] = mapped_column(String(64))
+    operation_id: Mapped[str] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+
+
+class Event(Base):
+    """Resource and failure events that start workflows (API-06)."""
+    __tablename__ = "events"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("evt"))
+    tenant_id: Mapped[str | None] = mapped_column(String(32), index=True, nullable=True)
+    project_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    resource_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    service: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    type: Mapped[str] = mapped_column(String(64))  # e.g. resource.created, credentials.rotated, failure.host_lost
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    processed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True, index=True)
+
+
+class Schedule(Base):
+    __tablename__ = "schedules"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    workflow: Mapped[str] = mapped_column(String(64))
+    tenant_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    resource_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    interval_s: Mapped[int] = mapped_column(Integer)
+    next_run_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+# ---- audit, observability ----------------------------------------------------------------------
 
 class AuditEvent(Base):
+    """Requester, policy decision, resource and result (TEN-02). Kept after deletion."""
     __tablename__ = "audit_events"
-
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    # Nullable so platform-level events (e.g. tenant creation failures) can be recorded too.
-    # Deliberately no FK: audit history must outlive the tenant row.
     tenant_id: Mapped[str | None] = mapped_column(String(32), index=True, nullable=True)
-    actor: Mapped[str] = mapped_column(String(64))
+    workspace_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    project_id: Mapped[str | None] = mapped_column(String(32), index=True, nullable=True)
+    requester_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    on_behalf_of: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    actor_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     action: Mapped[str] = mapped_column(String(64))
-    target: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    resource_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    operation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    decision: Mapped[str] = mapped_column(String(8))  # allow | deny
+    policy: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    result: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    client: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    correlation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     details: Mapped[dict] = mapped_column(JSON, default=dict)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, index=True)
+
+
+class LogEntry(Base):
+    """Project logs, tenant-scoped, kept in the project's region, redacted (OBS-02)."""
+    __tablename__ = "log_entries"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str | None] = mapped_column(String(32), index=True, nullable=True)
+    region: Mapped[str] = mapped_column(String(32))
+    service: Mapped[str] = mapped_column(String(32))
+    resource_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    request_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    level: Mapped[str] = mapped_column(String(8))
+    message: Mapped[str] = mapped_column(Text)
+    attrs: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, index=True)
+
+
+class Alert(TimestampMixin, Base):
+    """A durable record an administrator can acknowledge, assign and resolve (OBS-04)."""
+    __tablename__ = "alerts"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("alr"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    resource_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    kind: Mapped[str] = mapped_column(String(32))  # cap | budget | deployment_failed | recovery | incident
+    severity: Mapped[str] = mapped_column(String(16))
+    reason: Mapped[str] = mapped_column(String(500))
+    action_required: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    state: Mapped[str] = mapped_column(String(16), default="open")  # open | acknowledged | resolved
+    assignee_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    dedupe_key: Mapped[str | None] = mapped_column(String(200), nullable=True, unique=True)
+    history: Mapped[list] = mapped_column(JSON, default=list)
+
+
+class Incident(TimestampMixin, Base):
+    """A platform incident shown on affected projects' health (OBS-01)."""
+    __tablename__ = "incidents"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("inc"))
+    region: Mapped[str] = mapped_column(String(32))
+    services: Mapped[list] = mapped_column(JSON, default=list)
+    title: Mapped[str] = mapped_column(String(300))
+    resolved_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+# ---- metering and spend ------------------------------------------------------------------------
+
+class UsageEvent(Base):
+    """Raw usage, append-only, recorded once per event_id (FIN-01). The ledger is derived."""
+    __tablename__ = "usage_events"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_id: Mapped[str] = mapped_column(String(200), unique=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    workspace_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    project_id: Mapped[str | None] = mapped_column(String(32), index=True, nullable=True)
+    service: Mapped[str] = mapped_column(String(32))
+    resource_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    operation_id: Mapped[str | None] = mapped_column(String(32), index=True, nullable=True)
+    unit: Mapped[str] = mapped_column(String(32))
+    quantity: Mapped[float] = mapped_column(Float)
+    region: Mapped[str] = mapped_column(String(32))
+    isolation: Mapped[str] = mapped_column(String(16))
+    occurred_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    received_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+
+
+class LedgerEntry(Base):
+    """One billing effect per usage event, rated at the approved price version."""
+    __tablename__ = "ledger_entries"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_id: Mapped[str] = mapped_column(String(200), unique=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    workspace_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    project_id: Mapped[str | None] = mapped_column(String(32), index=True, nullable=True)
+    service: Mapped[str] = mapped_column(String(32))
+    resource_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    operation_id: Mapped[str | None] = mapped_column(String(32), index=True, nullable=True)
+    unit: Mapped[str] = mapped_column(String(32))
+    quantity: Mapped[float] = mapped_column(Float)
+    region: Mapped[str] = mapped_column(String(32))
+    isolation: Mapped[str] = mapped_column(String(16))
+    plan: Mapped[str] = mapped_column(String(32))
+    price_version: Mapped[str] = mapped_column(String(32))
+    unit_price: Mapped[float] = mapped_column(Float)
+    amount: Mapped[float] = mapped_column(Float)
+    period: Mapped[str] = mapped_column(String(7), index=True)  # billed period, YYYY-MM
+    usage_period: Mapped[str] = mapped_column(String(7))  # when usage occurred
+    adjustment: Mapped[bool] = mapped_column(Boolean, default=False)
+    adjustment_label: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    skew_flagged: Mapped[bool] = mapped_column(Boolean, default=False)
+    occurred_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class BillingPeriod(Base):
+    __tablename__ = "billing_periods"
+    __table_args__ = (UniqueConstraint("tenant_id", "period", name="uq_billing_period"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(String(32))
+    period: Mapped[str] = mapped_column(String(7))
+    finalized_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class Allowance(Base):
+    """A tenant's cap, divided among regions in advance (FIN-02). Admission in a region only
+    ever touches that region's row, so no admission waits on another region."""
+    __tablename__ = "allowances"
+    __table_args__ = (UniqueConstraint("tenant_id", "region", "period", name="uq_allowance"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    region: Mapped[str] = mapped_column(String(32))
+    period: Mapped[str] = mapped_column(String(7))
+    granted_cu_s: Mapped[float] = mapped_column(Float)
+    consumed_cu_s: Mapped[float] = mapped_column(Float, default=0.0)
+    reserved_cu_s: Mapped[float] = mapped_column(Float, default=0.0)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, onupdate=_now)
+
+
+class Budget(TimestampMixin, Base):
+    __tablename__ = "budgets"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("bdg"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    amount: Mapped[float] = mapped_column(Float)  # currency per period
+    block: Mapped[bool] = mapped_column(Boolean, default=False)
+    thresholds: Mapped[list] = mapped_column(JSON, default=lambda: [0.5, 0.8, 1.0])
+
+
+# ---- backups -----------------------------------------------------------------------------------
+
+class Backup(TimestampMixin, Base):
+    __tablename__ = "backups"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("bkp"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    workspace_id: Mapped[str] = mapped_column(String(32))
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    resource_id: Mapped[str] = mapped_column(String(32), index=True)
+    service: Mapped[str] = mapped_column(String(32))
+    kind: Mapped[str] = mapped_column(String(16))  # automatic | manual
+    state: Mapped[str] = mapped_column(String(16), default="creating")
+    region: Mapped[str] = mapped_column(String(32))
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    artifact: Mapped[dict] = mapped_column(JSON, default=dict)  # internal location, never returned
+    encrypted: Mapped[bool] = mapped_column(Boolean, default=True)
+    expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    legal_hold: Mapped[bool] = mapped_column(Boolean, default=False)
+    operation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)

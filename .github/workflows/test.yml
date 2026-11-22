@@ -15,6 +15,11 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
+        metadata-store: ["sqlite"]
+        include:
+          # One job also keeps the control plane's own metadata in Postgres.
+          - python-version: "3.13"
+            metadata-store: "postgres"
     services:
       postgres:
         image: postgres:16
@@ -25,8 +30,10 @@ jobs:
         options: >-
           --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      # Migration tests also run against Postgres when this is set.
+      # Migration tests run against Postgres too.
       CP_TEST_POSTGRES_URL: postgresql+psycopg://postgres:postgres@localhost:5432/cp_test
+      # Mercury provisions real Postgres databases, branches and endpoint roles.
+      CP_TEST_MERCURY_URL: postgresql://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -35,10 +42,17 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install
-        run: pip install -e '.[dev,postgres,duckdb]'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
+          pip install -e '.[dev,postgres]'
       - name: Check migrations match models
         run: alembic upgrade head && alembic check
         env:
           CP_DATABASE_URL: ${{ env.CP_TEST_POSTGRES_URL }}
       - name: Test
-        run: pytest -q
+        run: |
+          if [ "${{ matrix.metadata-store }}" = "postgres" ]; then
+            psql postgresql://postgres:postgres@localhost:5432/postgres -c "CREATE DATABASE cp_meta"
+            export CP_TEST_DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5432/cp_meta
+          fi
+          pytest -q
