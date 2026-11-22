@@ -9,16 +9,23 @@ Every requirement in the PRD's catalog (79), with what this repository does abou
 | 🟡 Partial | Some of the outcome is implemented; the gap is stated. |
 | ⬜ Not built | Not implemented here. Usually infrastructure, operations or a later milestone. |
 
-Counts: **41 built, 18 partial, 20 not built** (79 total).
+Counts: **58 built, 15 partial, 6 not built** (79 total). By the PRD's milestones:
 
-The 43 requirements the PRD assigns to the developer private preview split **34 built, 8 partial and
-1 not built**. The one not built is DAT-06, durability of committed writes, which belongs to the
-storage engine. The other 19 not-built items are Phase 1 or later, and are mostly infrastructure or
-operations: HA, regional recovery, the compute substrate and the compliance program.
+| Milestone | Requirements | Built | Partial | Not built |
+|---|---|---|---|---|
+| Developer private preview | 43 | 34 | 8 | 1 (DAT-06, a storage-engine property) |
+| Phase 1, production | 25 | 22 | 3 (HA-01, HA-02, CMP-04) | 0 |
+| Public free tier | 9 | 1 | 4 | 4 |
+| Expansion | 2 | 1 | 0 | 1 |
+
+The three partial Phase 1 items are built in software, but their outcomes need things a codebase
+can't supply: a real multi-zone production deployment (HA-02), a 30-day burn-in at 99.9% (HA-01),
+and a SOC 2 Type II observation period and audit (CMP-04).
 
 **Simulated or local stand-ins.** Read every mark with these in mind:
 
-- **Single region and host.** One regional control plane process, with one simulated region pair for admission.
+- **One machine.** Each regional control plane is one process. Region pairs, cells and replicas are
+  real stores and controllers, run side by side in one place for tests and drills.
 - **Placement is a record, not a scheduler.** Capacity pools and "hosts" are placement records; there is no
   compute substrate.
 - **Real engines:**
@@ -36,7 +43,7 @@ operations: HA, regional recovery, the compute substrate and the compliance prog
 | TEN-02 Management identity, roles and audit | P0 · preview | 🟡 | Users, service identities, agents and operators. Tenant, workspace and project roles. Time-limited operator grants. Audit records requester, policy decision, resource and result, including denials. Revocation is checked on every request. **Gap:** no SSO or Git-provider sign-in; sign-in is by API token (`auth_source` is recorded only). | `test_removed_member_loses_access_on_next_request`, `test_operator_access_is_time_limited_scoped_and_logged`, `test_audit_records_requester_decision_resource_result` |
 | TEN-03 Agent and delegated identities | P0 · preview | ✅ | Agents are registered workload identities. Delegations are revocable on their own. RFC 8693 token exchange names the person as `sub` and the agent as `act`. A delegated call needs both grants (the effective level is the minimum of the two). Approval policies hold calls. Audit records both identities. | `test_agents_mcp.py` |
 | TEN-04 Tenant onboarding, self-serve and contract | P0 · preview | ✅ | `POST /v1/signup` creates a free tenant with no payment method and a private default workspace. Onboarding is a durable operation (permissions, audit, metering, quotas), and the tenant can't create resources until it is ready. Contracted onboarding uses `POST /v1/tenants`. **Note:** email verification is not built. Measured locally: sign-up to Ready in about 0.5 s. | `test_signup_lands_in_private_default_workspace`, `test_partly_onboarded_tenant_cannot_create_and_retry_completes_once` |
-| TEN-05 Suspension and offboarding | P0 · Phase 1 | 🟡 | Platform suspension blocks admission and shows the reason. `:offboard` revokes keys and delegations, deletes projects, and reports what was deleted, retained and settled. Audit and usage export are available. **Gap:** no test that a deleted tenant stays gone after a control-plane restore. | `test_offboarding_report_and_notice` |
+| TEN-05 Suspension and offboarding | P0 · Phase 1 | ✅ | Suspension blocks chargeable admission, shows its reason and keeps export open. `GET …/offboarding-plan` lists dependencies first. `:offboard` revokes keys and delegations, deletes projects and exports audit and usage to a signed link that outlives every credential (30 days). It releases snapshots to retention and reports deleted, retained and settled. **Deletion tombstones** live in the global directory and are re-applied at startup, promotion and rebuild, so a deleted tenant can't reappear after a restore. | `test_suspension_blocks_chargeable_work_…`, `test_offboarding_lists_dependencies_…`, `test_deleted_tenant_cannot_reappear_after_a_restore` |
 | TEN-06 Secrets and keys | P0 · preview | ✅ | Regional secret store, encrypted with the platform key; resources hold `secret://` references only. Signing keys rotate with overlap and can be revoked. Rotated credentials stop working at once. | `test_secrets_are_references_and_rotated_credentials_stop_working`, `test_signing_keys_rotate_with_overlap_and_revoke` |
 | TEN-07 Workspaces | P0 · preview | ✅ | A private default workspace per user. Sharing grants viewer or editor. Grants flow down and add up. Notebooks, SQL files and datasets exist without a project and are audited and metered at workspace scope. A project in another workspace cannot read the dataset. | `test_workspace_grants_flow_down_and_add_up` |
 
@@ -69,13 +76,13 @@ operations: HA, regional recovery, the compute substrate and the compliance prog
 | ID | Pri · milestone | Status | Where / how | Tests |
 |---|---|---|---|---|
 | SUB-01 Capacity in product terms | P0 · preview | ✅ | Compute units only; hosts are never in API responses. | `test_published_state_set_and_transitions` |
-| SUB-02 Isolation choices | P0 · Phase 1 | 🟡 | Shared or dedicated per project, limited by plan and tenant policy; a tenant can forbid logical sharing. **Gap:** placement is a record, not real infrastructure. | `test_regulated_project_…` |
+| SUB-02 Isolation choices | P0 · Phase 1 | ✅ | Shared or dedicated per project, limited by plan and tenant policy. A policy forbidding shared blocks it for every project, and forbidding logical sharing blocks logical-only services. Dedicated workloads share hosts with no other tenant, and placement matches the choice under mixed load. **Note:** hosts are placement records; the customer-boundary profile is Expansion. | `test_isolation_choices_and_placement_match_policy` |
 | SUB-03 Scale to zero and resume | P0 · preview | ✅ | Idle sweep by plan or policy window; zero compute accrues while suspended. A connection resumes after admission, and a refusal allocates nothing and gives a reason. **Gap:** resume-to-first-query is the engine's target and is not measured. | `test_scale_to_zero_accrues_nothing_and_next_connection_resumes`, `test_resume_refused_for_cap_allocates_nothing_and_says_why`, `test_suspend_cuts_sessions_…` |
-| SUB-04 Protecting work under pressure | P0 · Phase 1 | ⬜ | Priority classes not built. | |
+| SUB-04 Protecting work under pressure | P0 · Phase 1 | ✅ | Published priority classes, in this order: background < development < standard < production (`/v1/meta`). When shared capacity is short, lower classes are suspended in that order to make room; their data is kept and the reason is shown. Equal and higher classes are never preempted. | `test_under_pressure_lower_priority_gives_way_in_published_order` |
 | SUB-05 Workload and network isolation | P0 · preview | 🟡 | At the database level: `CONNECT` revoked from `PUBLIC`, per-endpoint roles, and tenant credentials that can't reach other tenants. **Gap:** compute, network and host isolation belong to the substrate. | `test_one_tenant_cannot_reach_another_tenants_database` |
 | SUB-06 Placement evidence | P0 · Phase 1 | ✅ | `GET /v1/tenants/{id}/placement` returns region, isolation, cell, a tenant-salted host fingerprint and software version, for the tenant's own workloads only. | `test_placement_evidence_for_own_tenant_only` |
 | SUB-07 Capacity exhaustion | P0 · preview | ✅ | Refusals are clean, with retry guidance, and allocate nothing; a recovery reserve is held back. | `test_capacity_exhaustion_fails_cleanly_and_keeps_recovery_reserve` |
-| SUB-08 Same contract on any compute | P0 · Phase 1 | ⬜ | No second compute design exists to move between. | |
+| SUB-08 Same contract on any compute | P0 · Phase 1 | ✅ | Two compute designs, `substrate` and `dedicated-instances`. `POST /v1/platform/compute-designs:move` moves a workload class between them; the API response, endpoint and meter are unchanged. **Note:** the designs are host pools in placement records, not real fleets. | `test_move_between_compute_designs_changes_nothing_for_the_customer` |
 | SUB-09 Capacity bounds and the always-ready floor | P0 · Phase 1 | ✅ | min/max CU are validated before apply. Suspension is a separate flag, and no thresholds are accepted. The platform scales between the bounds on reported load. | `test_capacity_bounds_validated_before_apply` |
 
 ## Limits, fair use and admission
@@ -84,32 +91,32 @@ operations: HA, regional recovery, the compute substrate and the compliance prog
 |---|---|---|---|---|
 | LIM-01 Fair use and quotas | P0 · preview | 🟡 | Token buckets per tenant and region (250/25 reads, 200/10 changes). Quotas at tenant, workspace, project and entity scope, shown with use and headroom. Concurrent operations are enforced, and the scheduler is fair by limit, not volume. **Gap:** buckets live in process memory, so they are not shared across replicas. | `test_rate_limited_…`, `test_noisy_tenant_does_not_starve_another`, `test_concurrent_operation_limit_…`, `test_cap_usage_visible_before_reaching_it` |
 | LIM-02 Service limits declared by adapters | P0 · preview | ✅ | Adapter manifests declare limits per plan; they are shown and enforced, with the upgrade path. | `test_service_limits_declared_by_adapters_shown_and_enforced` |
-| LIM-03 Workload classes inside a tenant | P0 · Phase 1 | ⬜ | Not built. | |
+| LIM-03 Workload classes inside a tenant | P0 · Phase 1 | ✅ | Engines declare workload classes with reserved shares (Mercury: serving 0.7, build 0.2, maintenance 0.1). The gateway admits work per class per resource, and background classes can never take serving's share. A refusal names the class, the limit and whether retrying helps. | `test_workload_classes_protect_serving` |
 
 ## High availability and recovery (all Phase 1)
 
-| ID | Status | Notes |
+| ID | Status | Notes / tests |
 |---|---|---|
-| HA-01 Availability of management functions | ⬜ | Operational target; needs a multi-zone deployment and SRE measurement. |
-| HA-02 No downtime for planned work or single failures | ⬜ | Deployment concern. The controller is safe to run on several replicas (leases on operations), but this is untested here. |
-| HA-03 Running workloads independent of the control plane | ⬜ | Needs a real data plane. Mercury endpoints are plain Postgres and keep serving if this process stops, but revocation-list push isn't built. |
-| HA-04 Resume admission during an impairment | 🟡 | Regional allowances are issued in advance (FIN-02). **Gap:** no data-plane-side admission that works while the control plane is down. |
-| HA-05 Regional recovery | ⬜ | Single region. |
-| HA-06 Degraded modes | ⬜ | Not published per function. |
-| HA-07 Blast radius | ⬜ | One cell is modelled; no cell isolation. |
-| HA-08 Safe change | ⬜ | Deployment concern. |
-| HA-09 Recovery testing | ⬜ | Operational. |
-| HA-10 Customer availability commitment | 🟡 | Every plan states its commitment in the API, and the preview says it has none. **Gap:** no measured availability. |
-| HA-11 Workload recovery after host or zone failure | 🟡 | A failure event starts a recovery workflow: re-placement from the recovery reserve, the same endpoint, an alert and history; unaffected tenants are untouched. **Gap:** no real host restart (substrate). | 
+| HA-01 Availability of management functions | 🟡 | **Built:** every request is counted by function class (critical or standard) per region, as good if it returned no server error within its latency target; customer errors are excluded. The monthly report gives availability against target and the error budget. A region without a recovery pair states its lower target (99.5%). The global directory is off the request path. **Gap:** reaching 99.9% needs a production deployment and a 30-day burn-in. `test_availability_counts_…`, `test_global_layer_outage_does_not_affect_existing_tenants` |
+| HA-02 No downtime for planned work or single failures | 🟡 | **Built:** controller replicas share work through leases with no duplicates, and an operation interrupted by a lost replica completes. Workloads in a lost zone restart in other zones with the same endpoint. **Gap:** running the control plane itself across zones is a deployment task. `test_controller_replicas_…`, `test_zone_loss_recovers_workloads_in_other_zones` |
+| HA-03 Running workloads independent of the control plane | ✅ | The data-plane gateway gets endpoint state, revocations and allowances pushed to it, and never reads control-plane stores. With the control plane down, it serves existing and new connections. A revocation counts as accepted only once pushed, and cuts affected sessions within 60 s; after failover, a new revocation is enforced within the same bound. **Note:** the gateway stands in for Mercury's connection layer. `test_data_plane.py`, `test_new_revocation_after_failover_…` |
+| HA-04 Resume admission during an impairment | ✅ | Allowance is issued to the gateway ahead of time, carved out of the tenant's regional allowance. During an impairment, a suspended project resumes from it through the engine directly. A free plan never exceeds it; a paid plan overruns by at most 1,800 CU-s. Usage is reconciled once afterwards. `test_suspended_free_project_resumes_…`, `test_paid_overrun_…` |
+| HA-05 Regional recovery | ✅ | Every store has a tier, owner, replication method and test (`tiers.py`). Tier 0 is replicated synchronously to the recovery region: a write is confirmed only once durable there, and is refused if it can't be. Fencing by epoch at the recovery store gives one writer per resource. Tier 1 is shipped each pass (≤ 1 min); Tier 2 is shipped every 5 min or rebuilt (ledger, schedules). Promotion took about 0.02 s; no confirmed write was lost and in-flight operations completed once. Also verified on Postgres stores. **Note:** failover is started by the on-call engineer through the API (the PRD allows either); automatic loss detection isn't built. `test_regional_recovery.py` |
+| HA-06 Degraded modes | ✅ | Each dependency's behaviour is published at `/v1/platform/degraded-modes`: identity, secrets, metering, global directory, recovery store, engine. Describe, list and health stay up. Changes that need authorization fail closed. Usage waits in an outbox and is recorded once. Engine changes wait rather than fail. `test_degraded_modes_match_what_is_published` |
+| HA-07 Blast radius | ✅ | Tenants are assigned to cells, with the cell size published (`max_tenants_per_cell`). A controller serves only its own cells, and configuration applies per cell. A crashed cell controller or a bad configuration affects only that cell's tenants. **Note:** cells run as separate controllers in one process here. `test_a_failing_cell_controller_…`, `test_bad_config_stops_at_the_canary_cell_…` |
+| HA-08 Safe change | ✅ | Configuration and engine versions roll out cell by cell, canary first. A failed health check or failed validation stops promotion and rolls the stage back. An engine upgrade keeps the endpoint and recreates nothing. `test_bad_config_…`, `test_good_config_…`, `test_engine_upgrade_keeps_endpoints_and_a_failing_version_rolls_back` |
+| HA-09 Recovery testing | ✅ | `python -m control_plane drill <scenario>` or `POST /v1/platform/drills` runs region loss, zone loss, dependency loss and data-plane independence. Each runs in a sandbox built from this release and is recorded against its targets. `/v1/platform/recovery-tests` shows the quarterly record and launch readiness. **Note:** drills run in sandboxes, not against a live region. `test_recovery_drills_pass_and_are_recorded`, `test_launch_ready_…` |
+| HA-10 Customer availability commitment | ✅ | Every plan states its commitment, and the preview states it has none. `GET /v1/tenants/{id}/availability` shows measured availability for the tenant's region. **Note:** credits are the commercial team's. `test_customer_sees_commitment_and_measured_availability` |
+| HA-11 Workload recovery after host or zone failure | ✅ | Host and zone failure events start recovery workflows: re-placement from the recovery reserve, avoiding the failed host or zone, with the same endpoint identity. Status, history and an alert are shown, and unaffected tenants are untouched. **Note:** restarting the actual process is the substrate's job. `test_host_failure_…`, `test_zone_loss_…` |
 
 Tests: `test_host_failure_recovers_affected_tenants_only`, `test_workflows_start_by_event_schedule_and_failure`.
 
 ## Regional state and rebuild
 
-| ID | Status | Notes |
+| ID | Status | Notes / tests |
 |---|---|---|
-| REC-01 Regional state ownership | ⬜ | Single region; no global directory or failover fencing. |
-| REC-02 Rebuild from code | ⬜ | The schema rebuilds from migrations, but there is no state restore or reconciliation tooling. |
+| REC-01 Regional state ownership | ✅ | The global directory owns tenant placement and name uniqueness. The home region owns desired state, operations, audit and usage. Write ownership moves explicitly through the epoch-fenced writer lease: the recovery region resumes in-flight operations once, the old writer is fenced, and confirmed Tier 0 records survive. `test_operation_interrupted_mid_step_completes_once_after_failover`, `test_region_loss_…` |
+| REC-02 Rebuild from code | ✅ | `python -m control_plane rebuild <from> <to>` does a clean install from this release, restores identities, operations, audit and usage, rebuilds Tier 2 and releases in-flight leases. It reports the release digest (also on `/healthz`), the recovery time and a table-by-table confirmed-write comparison. In-flight operations complete once, with one billing effect. `test_rebuild_region_from_release` |
 
 ## Metering, billing and spend
 
@@ -149,8 +156,8 @@ Tests: `test_host_failure_recovers_affected_tenants_only`, `test_workflows_start
 |---|---|---|---|---|
 | CMP-01 Encryption | P0 · preview | 🟡 | Secrets, signing keys and backups are encrypted at rest with the platform key. **Gap:** TLS and encryption of the metadata store are deployment concerns. | `test_automatic_backup_without_setup_and_retention` |
 | CMP-02 Customer-managed keys | P1 · Expansion | ⬜ | | |
-| CMP-03 Data residency | P0 · Phase 1 | 🟡 | Projects, backups, logs and usage all carry their region. **Gap:** no residency-evidence endpoint beyond placement. | |
-| CMP-04 Compliance program | P0 · Phase 1 | ⬜ | Program work; the audit and operation records are the evidence sources. | |
+| CMP-03 Data residency | P0 · Phase 1 | ✅ | `GET /v1/projects/{id}/residency` lists where data, backups, logs, usage and control-plane replicas are kept, compared with the approved locations (home region plus recovery region). | `test_residency_evidence_matches_approved_locations` |
+| CMP-04 Compliance program | P0 · Phase 1 | 🟡 | Controls are mapped to SOC 2 TSC and ISO/IEC 27001:2022 Annex A (`compliance.py`). Each control names its implementation and produces evidence on request from audit and operation records (`/v1/platform/compliance/evidence`). **Gap:** the SOC 2 Type II observation period and the audit itself are calendar time and an auditor's work. | `test_control_mapping_complete_and_evidence_on_request` |
 | CMP-05 Regulated workloads | P1 · Expansion | ✅ | A regulated project is limited to approved regions and isolation choices. | `test_regulated_project_restricted_to_approved_regions_and_isolation` |
 | CMP-06 Customer access to evidence | P1 · free tier | 🟡 | Filtered audit export (NDJSON) for the tenant's own data only. **Gap:** no compliance reports. | `test_filtered_audit_export_for_own_tenant` |
 

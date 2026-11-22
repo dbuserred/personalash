@@ -21,18 +21,50 @@ IN_FLIGHT = ("awaiting_approval", "accepted", "running")
 
 
 class Controller:
-    def __init__(self, platform: Platform):
+    """`cells`: serve only these cells' tenants (HA-07). One controller per cell keeps a failure or
+    bad change in one cell away from the others. `handles_global`: also run tenant-less work."""
+
+    def __init__(self, platform: Platform, cells: set[str] | None = None, handles_global: bool = True):
         self.p = platform
-        self.engine = Engine(platform.sessions, platform)
-        self._ensure_schedules()
+        self.cells = cells
+        self.handles_global = handles_global
+        self.engine = Engine(platform.sessions, platform, cells=cells, handles_global=handles_global)
+        self._last_tier2 = None
+        self.on_pass = None  # e.g. flush SLI counters
+        if not platform.standby:
+            self._ensure_schedules()
 
     # -- public ----------------------------------------------------------------------------------
     def run_once(self) -> int:
-        n = self.dispatch_events()
-        n += self.run_schedules()
-        n += self.sweep()
-        n += self.engine.run_once()
+        from .replication import Fenced
+
+        rep = self.p.replicator
+        if self.p.standby or (rep is not None and rep.fenced):
+            return 0  # a standby or fenced control plane does no work
+        try:
+            n = self.dispatch_events()
+            n += self.run_schedules()
+            n += self.sweep()
+            n += self.engine.run_once()
+            self._ship()
+            from .gateway import sync as sync_gateway
+
+            sync_gateway(self.p)
+            if self.on_pass:
+                self.on_pass()
+        except Fenced:
+            return 0
         return n
+
+    def _ship(self) -> None:
+        rep = self.p.replicator
+        if rep is None:
+            return
+        tiers = (1,)
+        now = clock.now()
+        if self._last_tier2 is None or (now - self._last_tier2).total_seconds() >= 300:
+            tiers, self._last_tier2 = (1, 2), now
+        rep.ship(self.p.sessions, tiers)
 
     def run_until_idle(self, max_passes: int = 100) -> None:
         for _ in range(max_passes):
@@ -61,6 +93,8 @@ class Controller:
             events = db.scalars(select(Event).where(Event.processed_at.is_(None)).order_by(Event.created_at)
                                 .limit(200)).all()
             for ev in events:
+                if not self._mine(db, ev.tenant_id):
+                    continue
                 n += self._dispatch(db, ev)
                 ev.processed_at = clock.now()
             db.commit()
@@ -69,13 +103,18 @@ class Controller:
     def _dispatch(self, db, ev: Event) -> int:
         n = 0
         is_failure = ev.type.startswith("failure.")
-        if ev.type == "failure.host_lost":
-            host, region = ev.payload.get("host"), ev.payload.get("region")
+        if ev.type in ("failure.host_lost", "failure.zone_lost"):
+            host, zone, region = ev.payload.get("host"), ev.payload.get("zone"), ev.payload.get("region")
+            if host:
+                self.p.capacity.lost_hosts.add((region, host))
             for res in db.scalars(select(Resource).where(Resource.region == region, Resource.deleted_at.is_(None),
                                                          Resource.current_cu > 0)):
-                if res.placement.get("host") == host and res.state in ACTIVE_COMPUTE:
+                hit = res.placement.get("host") == host if host else res.placement.get("zone") == zone
+                if hit and res.state in ACTIVE_COMPUTE:
+                    req = {"host": res.placement.get("host"), "zone": zone,
+                           "reason": "zone lost" if zone else "host lost"}
                     if self._submit(db, type="resource.recover", key=f"{ev.id}:{res.id}", tenant_id=res.tenant_id,
-                                    scope_id=res.project_id, request={"host": host, "reason": "host lost"},
+                                    scope_id=res.project_id, request=req,
                                     project_id=res.project_id, workspace_id=res.workspace_id,
                                     resource_id=res.id, trigger="failure"):
                         n += 1
@@ -110,6 +149,8 @@ class Controller:
             db.commit()
 
     def run_schedules(self) -> int:
+        if not self.handles_global:
+            return 0
         n = 0
         now = clock.now()
         with self.p.sessions() as db:
@@ -126,6 +167,14 @@ class Controller:
         return n
 
     # -- sweeps ----------------------------------------------------------------------------------------
+    def _mine(self, db, tenant_id: str | None) -> bool:
+        if self.cells is None:
+            return True
+        if tenant_id is None:
+            return self.handles_global
+        t = db.get(Tenant, tenant_id)
+        return t is not None and t.cell in self.cells
+
     def sweep(self) -> int:
         n = 0
         with self.p.sessions() as db:
@@ -136,6 +185,7 @@ class Controller:
             self._prune_backups(db)
             self._retention(db)
             release_stale_keys(db)
+            self.p.ledger.drain_outbox(db)
             for t in db.scalars(select(Tenant).where(Tenant.state == "ready")):
                 rebalance(db, t, self.p.settings)
                 cap_alerts(db, t, self.p.settings)
@@ -147,6 +197,8 @@ class Controller:
         window = self.p.settings.admission_window_s
         for res in db.scalars(select(Resource).where(Resource.deleted_at.is_(None), Resource.current_cu > 0,
                                                      Resource.state.in_(tuple(ACTIVE_COMPUTE)))):
+            if not self._mine(db, res.tenant_id):
+                continue
             self.p.meter(db, res)
             if res.reserved_cu_s > 0 or self._busy(db, res.id):
                 continue
@@ -170,6 +222,8 @@ class Controller:
         now = clock.now()
         for res in db.scalars(select(Resource).where(Resource.deleted_at.is_(None), Resource.state == "ready",
                                                      Resource.current_cu > 0)):
+            if not self._mine(db, res.tenant_id):
+                continue
             proj = db.get(Project, res.project_id)
             plan = project_plan(db, proj)
             may_suspend = plan.must_suspend_when_idle or res.spec.get("suspend_when_idle", True)
@@ -189,7 +243,7 @@ class Controller:
         now = clock.now()
         for res in db.scalars(select(Resource).where(Resource.deleted_at.is_(None), Resource.expires_at.is_not(None),
                                                      Resource.expires_at <= now, Resource.state != "deleting")):
-            if self._busy(db, res.id) or res.state in ("scaling", "resuming", "suspending"):
+            if not self._mine(db, res.tenant_id) or self._busy(db, res.id) or res.state in ("scaling", "resuming", "suspending"):
                 continue
             if self._submit(db, type="resource.delete", key=f"expire:{res.id}", tenant_id=res.tenant_id,
                             scope_id=res.project_id or res.workspace_id, request={"reason": "expired"},
@@ -207,7 +261,7 @@ class Controller:
         for br in db.scalars(select(Resource).where(Resource.deleted_at.is_(None), Resource.kind == "branch",
                                                     Resource.state == "ready")):
             adapter = self.p.registry.get(br.service)
-            if not adapter.manifest.backup_coverage:
+            if not adapter.manifest.backup_coverage or not self._mine(db, br.tenant_id):
                 continue
             proj = db.get(Project, br.project_id)
             plan = project_plan(db, proj)

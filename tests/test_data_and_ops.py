@@ -19,7 +19,9 @@ def test_automatic_backup_without_setup_and_retention(client, dev, run, platform
     with platform.sessions() as db:
         b = db.get(Backup, backups[0]["id"])
         raw = Path(b.artifact["path"]).read_bytes()
-    assert b"b_" not in raw[:64] and raw.startswith(b"gAAAAA")  # Fernet ciphertext at rest (CMP-01)
+    # Encrypted at rest (CMP-01): real Fernet ciphertext under the platform key, plaintext nowhere in it.
+    plain = platform.vault.decrypt(raw)
+    assert raw.startswith(b"gAAAAA") and plain and plain not in raw
     usage = client.get(f"/v1/projects/{pid}/usage", headers=dev.h).json()
     assert any(line["unit"] == "backup.byte_hour" for line in usage["lines"])
     clock.advance(24 * 3600 + 10)  # free: daily, kept one day

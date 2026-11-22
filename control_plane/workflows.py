@@ -26,7 +26,8 @@ def start_cu(spec: dict) -> float:
     return max(lo, min(hi, 1.0))
 
 
-def admit_compute(w: W, res: Resource, what: str, *, recovery: bool = False, avoid_host: str | None = None) -> None:
+def admit_compute(w: W, res: Resource, what: str, *, recovery: bool = False, avoid_host: str | None = None,
+                  avoid_zone: str | None = None) -> None:
     """Check limits and allowance, then take capacity, before any compute starts (SUB-03, FIN-02)."""
     if res.current_cu > 0 and not recovery:
         return  # already admitted by an earlier attempt of this step
@@ -36,8 +37,23 @@ def admit_compute(w: W, res: Resource, what: str, *, recovery: bool = False, avo
         w.p.admission.check(w.db, tenant=w.tenant(), project=w.db.get(Project, res.project_id),
                             region=res.region, need_cu_s=need, what=what)
     adapter = w.adapter(res)
-    w.p.capacity.allocate(w.db, res, cu, software_version=adapter.manifest.version, recovery=recovery,
-                          avoid_host=avoid_host)
+    try:
+        w.p.capacity.allocate(w.db, res, cu, software_version=adapter.manifest.version, recovery=recovery,
+                              avoid_host=avoid_host, avoid_zone=avoid_zone)
+    except errors.CapacityExhausted:
+        # SUB-04: under pressure, lower priority classes give way first, in the published order.
+        victims = [] if recovery else w.p.capacity.preemptable(w.db, res, cu)
+        if not victims:
+            raise
+        from .capacity import priority_of
+
+        mine = priority_of(w.db, res)
+        for v in victims:
+            suspend_one(w, v, f"preempted under capacity pressure: {priority_of(w.db, v)} work gives way to "
+                              f"{mine}; data is kept and the next connection resumes it when capacity returns")
+            sync_project_state(w, w.db.get(Project, v.project_id))
+        w.p.capacity.allocate(w.db, res, cu, software_version=adapter.manifest.version, recovery=recovery,
+                              avoid_host=avoid_host, avoid_zone=avoid_zone)
     if not recovery:
         w.p.admission.reserve(w.db, res, need)
     res.metered_until = clock.now()
@@ -102,6 +118,7 @@ def tear_down(w: W, res: Resource) -> None:
         w.transition(res, "deleting")
     if w.p.is_compute(res):
         release_compute(w, res)
+    _push_revocation(w, res)
     w.apply(res, "delete")
     for name, ref in res.outputs.get("secret_refs", {}).items():
         sec = w.db.get(Secret, ref.split("/")[-1].split("#")[0])
@@ -231,8 +248,26 @@ def _delete(w: W):
 workflow("resource.delete", Step("delete", _delete), on_fail=_fail_resource)
 
 
+def _push_revocation(w: W, res: Resource) -> None:
+    """HA-03: a revocation is accepted only once the data plane has it, so it holds even if the
+    control plane is impaired right afterwards."""
+    from .crypto import read_secret
+    from .gateway import sha
+
+    ref = res.outputs.get("secret_refs", {}).get("password")
+    gw = w.p.gateway
+    if not ref or gw is None:
+        return
+    try:
+        old = read_secret(w.db, w.p.vault, ref, tenant_id=res.tenant_id)
+    except errors.NotFound:
+        return
+    gw.revoke([sha(old)])  # raises Unavailable if unreachable: the step retries
+
+
 def _rotate(w: W):
     res = w.resource()
+    _push_revocation(w, res)
     w.apply(res, "rotate_credentials")
     w.emit("credentials.rotated", res)
     w.log(f"credentials rotated for {res.kind} {res.name}", res=res)
@@ -244,13 +279,16 @@ workflow("credentials.rotate", Step("rotate", _rotate))
 def _recover(w: W):
     """Failure-triggered (HA-11, API-06): restart elsewhere with the same endpoint identity."""
     res = w.resource()
-    if res.state == "ready" and res.placement.get("host") != w.op.request.get("host"):
+    if res.state == "ready" and res.placement.get("host") != w.op.request.get("host") and \
+            res.placement.get("zone") != w.op.request.get("zone"):
         return None
     lost = w.op.request.get("host")
+    lost_zone = w.op.request.get("zone")
     if res.state not in ("unavailable",):
-        w.transition(res, "unavailable", f"host failure: {w.op.request.get('reason', 'host lost')}")
+        w.transition(res, "unavailable", f"{'zone' if lost_zone else 'host'} failure: "
+                                         f"{w.op.request.get('reason', 'lost')}")
     w.p.meter(w.db, res)
-    admit_compute(w, res, "recover", recovery=True, avoid_host=lost)
+    admit_compute(w, res, "recover", recovery=True, avoid_host=lost, avoid_zone=lost_zone)
     w.apply(res, "recover", lost_host=lost)
     obs = w.observe(res)
     if not obs.ready:
@@ -430,6 +468,8 @@ def _project_finalize(w: W):
     from .crypto import new_publishable_key
 
     proj = w.project()
+    if w.p.directory is not None:
+        w.p.directory.tombstone("project", proj.id, proj.tenant_id)
     plan = project_plan(w.db, proj)
     proj.publishable_key = new_publishable_key()  # the old publishable key stops working
     for sid in w.db.scalars(select(Principal.id).where(Principal.project_id == proj.id)):
@@ -522,8 +562,14 @@ def _offboard_projects(w: W):
 
 def _offboard_report(w: W):
     from .metering import summary
+    from .offboarding import export_link
 
     t = w.tenant()
+    if w.p.directory is not None:
+        w.p.directory.tombstone("tenant", t.id, t.id)  # global: survives a regional restore
+        for pid in w.op.result.get("deleted_projects", []):
+            w.p.directory.tombstone("project", pid, t.id)
+    link = export_link(w.p, w.db, t.id)
     backups = w.db.scalars(select(Backup).where(Backup.tenant_id == t.id, Backup.deleted_at.is_(None))).all()
     retained = [{"backup_id": b.id, "until": (b.expires_at.isoformat() if b.expires_at else None),
                  "legal_hold": b.legal_hold} for b in backups]
@@ -534,6 +580,9 @@ def _offboard_report(w: W):
         "retained": {"backups": retained, "audit": "kept for the compliance retention period",
                      "usage": "kept for invoicing"},
         "settled": {"usage_summary": summary(w.db, t.id)},
+        "exports": {"audit_and_usage": link, "valid_for_days": 30},
+        "deletion_tracking": {"tombstones_recorded": w.p.directory is not None,
+                              "backups_pending_deletion": [b["backup_id"] for b in retained if not b["legal_hold"]]},
         "notice": ("Still works: audit and usage export for 30 days. Final: projects, credentials and "
                    "endpoints are deleted. Retained: backups until their retention ends (or legal hold), "
                    "audit and usage records."),
@@ -588,3 +637,129 @@ def _restore(w: W):
 
 
 workflow("backup.restore", Step("restore", _restore), on_fail=_fail_resource)
+
+
+# ---- staged change (HA-07, HA-08) ---------------------------------------------------------------------
+
+def _rollout_resources(w: W, cells: list[str], service: str) -> list[Resource]:
+    from .models import Tenant
+
+    tenants = set(w.db.scalars(select(Tenant.id).where(Tenant.cell.in_(cells))))
+    kinds = [k for k, v in w.p.registry.get(service).manifest.kinds.items() if "upgrade" in v.actions]
+    return [r for r in w.db.scalars(select(Resource).where(Resource.service == service, Resource.kind.in_(kinds),
+                                                           Resource.deleted_at.is_(None)))
+            if r.tenant_id in tenants and r.state in ("ready", "degraded")]
+
+
+def _apply_stage(w: W, ro, stage: dict) -> str | None:
+    """Apply the change to one stage. Returns why it failed validation, or None."""
+    from .models import CellConfig
+
+    if ro.kind == "config":
+        for cell in stage["cells"]:
+            cfg = w.db.get(CellConfig, cell)
+            if cfg is None:
+                cfg = CellConfig(cell=cell, version=0, config={})
+                w.db.add(cfg)
+            cfg.previous, cfg.config = dict(cfg.config), {**cfg.config, **ro.target["config"]}
+            cfg.version += 1
+        return None
+    service, to_version = ro.target["service"], ro.target["to_version"]
+    previous: dict[str, str] = {}
+    stage["previous"] = previous  # recorded before each upgrade, so rollback knows exactly what moved
+    for r in _rollout_resources(w, stage["cells"], service):
+        previous[r.id] = r.observed.get("engine_version") or r.adapter_version
+        try:
+            w.apply(r, "upgrade", to_version=to_version)
+        except errors.StepError as exc:
+            if r.state == "ready":
+                w.transition(r, "degraded", f"engine upgrade to {to_version} failed validation")
+            return f"{r.name}: {exc}"
+        r.adapter_version = to_version
+        r.placement = {**r.placement, "software_version": to_version}
+    return None
+
+
+def _stage_healthy(w: W, ro, stage: dict) -> tuple[bool, str]:
+    from datetime import datetime
+
+    from .models import Operation, Tenant
+
+    since = datetime.fromisoformat(stage["applied_at"])
+    tenants = set(w.db.scalars(select(Tenant.id).where(Tenant.cell.in_(stage["cells"]))))
+    failed = [o for o in w.db.scalars(select(Operation).where(Operation.state == "failed",
+                                                              Operation.finished_at >= since))
+              if o.tenant_id in tenants and o.failure_class not in ("admission", "quota", "validation")]
+    if failed:
+        return False, f"{len(failed)} operation(s) failed in {', '.join(stage['cells'])} since the change"
+    if ro.kind == "engine":
+        bad = [r.id for r in _rollout_resources(w, stage["cells"], ro.target["service"])
+               if r.adapter_version == ro.target["to_version"] and not w.observe(r).ready]
+        if bad:
+            return False, f"{len(bad)} upgraded resource(s) not ready"
+    return True, "healthy"
+
+
+def _rollback_stage(w: W, ro, stage: dict, why: str) -> None:
+    from .models import CellConfig
+
+    if ro.kind == "config":
+        for cell in stage["cells"]:
+            cfg = w.db.get(CellConfig, cell)
+            if cfg is not None:
+                cfg.config, cfg.version = dict(cfg.previous), cfg.version + 1
+    else:
+        for rid, version in (stage.get("previous") or {}).items():
+            r = w.db.get(Resource, rid)
+            if r is None:
+                continue
+            w.apply(r, "upgrade", to_version=version)
+            r.adapter_version = version
+            r.placement = {**r.placement, "software_version": version}
+            if r.state == "degraded":
+                w.transition(r, "ready", "rolled back to the previous engine version")
+    stage["state"] = "rolled_back"
+    ro.state = "rolled_back"
+    ro.history = [*ro.history, {"at": clock.now().isoformat(), "event": "rolled_back", "cells": stage["cells"],
+                                "reason": why}]
+
+
+def _rollout_step(w: W):
+    from .models import Rollout
+
+    ro = w.db.get(Rollout, w.op.request["rollout_id"])
+    if ro.state in ("completed", "rolled_back"):
+        return {"rollout": ro.state}
+    stages = [dict(s) for s in ro.stages]
+    stage = stages[ro.current_stage]
+    if stage.get("state", "pending") == "pending":
+        ro.state = "running"
+        failure = _apply_stage(w, ro, stage)
+        if failure:
+            return _stop(w, ro, stages, stage, f"validation failed: {failure}")
+        stage.update(state="baking", applied_at=clock.now().isoformat())
+        ro.history = [*ro.history, {"at": clock.now().isoformat(), "event": "applied", "cells": stage["cells"]}]
+        ro.stages = stages
+        return Wait(ro.target.get("bake_s", 60), f"baking {stage['cells']}")
+    healthy, why = _stage_healthy(w, ro, stage)
+    if not healthy:
+        return _stop(w, ro, stages, stage, why)
+    stage["state"] = "done"
+    ro.history = [*ro.history, {"at": clock.now().isoformat(), "event": "promoted", "cells": stage["cells"]}]
+    ro.current_stage += 1
+    ro.stages = stages
+    if ro.current_stage >= len(stages):
+        ro.state = "completed"
+        return {"rollout": "completed"}
+    return Wait(0, "next stage")
+
+
+def _stop(w: W, ro, stages: list, stage: dict, why: str) -> dict:
+    """Stop promotion: the change stays within the stage it reached, which is rolled back."""
+    _rollback_stage(w, ro, stage, why)
+    ro.stages = stages
+    w.log(f"rollout {ro.id} stopped in {stage['cells']}: {why}; rolled back", level="error")
+    return {"rollout": "rolled_back", "reason": why, "stopped_at": stage["cells"]}
+
+
+workflow("rollout.run", Step("advance", _rollout_step, max_waits=10_000))

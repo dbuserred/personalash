@@ -27,6 +27,7 @@ from .platform import Platform
 
 log = logging.getLogger(__name__)
 PROJECT_PATH = re.compile(r"^/v1/projects/(prj_[0-9a-f]{20})")
+STANDBY_PATHS = ("/healthz", "/v1/platform/failover", "/v1/platform/regional-state", "/v1/platform/degraded-modes")
 
 
 def default_adapters(settings: Settings, vault: Vault) -> list[Adapter]:
@@ -35,20 +36,45 @@ def default_adapters(settings: Settings, vault: Vault) -> list[Adapter]:
             WorkspaceAdapter()]
 
 
-def create_app(settings: Settings | None = None, adapters: list[Adapter] | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, adapters: list[Adapter] | None = None,
+               gateway=None) -> FastAPI:
     settings = settings or Settings.from_env()
     engine = make_engine(settings.database_url)
     if settings.auto_migrate:
         migrate.upgrade(engine)
     sessions = make_sessionmaker(engine)
+    replicator = directory = None
+    if settings.replica_url and not settings.standby:
+        from .replication import Replicator
+
+        replica = make_engine(settings.replica_url)
+        migrate.upgrade(replica)
+        replicator = Replicator(replica, home_region=settings.region,
+                                writer_region=settings.writer_region or settings.region)
+        replicator.bootstrap()
+        replicator.install(sessions)
+    if settings.directory_url:
+        from .directory import Directory
+
+        directory = Directory(settings.directory_url)
     vault = Vault(settings.master_key)
     registry = AdapterRegistry()
     for a in adapters if adapters is not None else default_adapters(settings, vault):
         registry.register(a)
     platform = Platform(settings=settings, sessions=sessions, registry=registry, capacity=Capacity(settings),
                         admission=Admission(settings), ledger=Ledger(settings), vault=vault,
-                        signer=Signer(vault, overlap_s=settings.token_ttl_s))
+                        signer=Signer(vault, overlap_s=settings.token_ttl_s), replicator=replicator,
+                        directory=directory, standby=settings.standby,
+                        writer_region=settings.writer_region or settings.region)
+    from .gateway import Gateway
+
+    platform.gateway = gateway if gateway is not None else Gateway(settings.region, registry)
+    if directory is not None and not settings.standby:
+        from .offboarding import enforce_tombstones
+
+        enforce_tombstones(platform)  # a restored store can't revive a deleted tenant
     controller = Controller(platform)
+    controller.on_pass = lambda: _flush_sli(app, platform)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -69,20 +95,48 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
         stop.set()
         if thread:
             thread.join(timeout=5)
+        close()
 
     app = FastAPI(title="Regional Control Plane", version="1.0.0", lifespan=lifespan,
                   description="Multi-tenant control plane: tenants, workspaces, projects, services, operations, "
                               "metering and the adapter contract. See /v1/meta.")
     app.state.platform = platform
     app.state.controller = controller
+
+    def close() -> None:
+        """Release every connection pool this control plane opened."""
+        engine.dispose()
+        if replicator is not None:
+            replicator.replica.dispose()
+        if directory is not None:
+            directory.engine.dispose()
+
+    app.state.close = close
     app.state.ratelimiter = RateLimiter(settings)
+    app.state.auth_cache = {}
+
+    from .sli import SliRecorder
+
+    sli = SliRecorder(settings.region)
+    app.state.sli = sli
 
     @app.middleware("http")
     async def request_context(request: Request, call_next):
+        import time as _t
+
+        started = _t.perf_counter()
         rid = request.headers.get("x-request-id") or __import__("uuid").uuid4().hex
         request.state.request_id = rid
+        if platform.standby and not request.url.path.startswith(STANDBY_PATHS):
+            err = errors.ControlPlaneError(
+                f"this is the standby control plane for {settings.region}; it serves nothing until promoted",
+                next_step="Use the active control plane for this region (see the global directory).",
+                retry_after=30)
+            err.status_code, err.code = 503, "standby"
+            return JSONResponse(err.body(rid), status_code=503, headers={"Retry-After": "30"})
         response = await call_next(request)
         response.headers["X-Request-ID"] = rid
+        sli.observe(request.url.path, request.method, response.status_code, (_t.perf_counter() - started) * 1000)
         m = PROJECT_PATH.match(request.url.path)
         if m:
             _log_request(platform, m.group(1), request, response.status_code, rid)
@@ -106,17 +160,30 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
         request.state.error = err.message
         return JSONResponse(err.body(getattr(request.state, "request_id", None)), status_code=422)
 
+    from .rebuild import release_digest
+
+    digest = release_digest()
+    app.state.release_digest = digest
+
     @app.get("/healthz", tags=["meta"])
     def healthz():
-        return {"status": "ok", "region": settings.region}
+        role = "standby" if platform.standby else ("fenced" if replicator is not None and replicator.fenced else "writer")
+        return {"status": "ok", "region": settings.region, "role": role, "release_digest": digest}
 
-    from .api import projects, tenancy
+    from .api import phase1, projects, tenancy
     from .mcp import router as mcp_router
 
     app.include_router(tenancy.router)
     app.include_router(projects.router)
+    app.include_router(phase1.router)
     app.include_router(mcp_router)
     return app
+
+
+def _flush_sli(app, platform: Platform) -> None:
+    with platform.sessions() as db:
+        app.state.sli.flush(db)
+        db.commit()
 
 
 def _log_request(platform: Platform, project_id: str, request: Request, status: int, rid: str) -> None:

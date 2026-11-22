@@ -41,6 +41,7 @@ MANIFEST = Manifest(
     # Different internal vocabulary from Mercury, same published states (API-08).
     state_map={"warming": "creating", "active": "ready", "parking": "suspending", "parked": "suspended",
                "waking": "resuming", "expiring": "deleting", "broken": "failed", "lost": "unavailable"},
+    workload_classes={"serving": 0.5, "ingestion": 0.3, "build": 0.2},
 )
 
 

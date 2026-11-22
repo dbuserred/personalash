@@ -1,0 +1,143 @@
+"""One test per bug found and fixed while building, named for what went wrong."""
+import dataclasses
+
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+
+from control_plane import clock, create_app
+from control_plane.models import AuditEvent, Tenant
+
+
+def test_app_shutdown_releases_its_connection_pools(tmp_path, settings):
+    """CI ran out of Postgres connection slots: apps never disposed their pools."""
+    app = create_app(dataclasses.replace(settings, database_url=f"sqlite:///{tmp_path}/cp.db",
+                                         replica_url=f"sqlite:///{tmp_path}/replica.db",
+                                         directory_url=f"sqlite:///{tmp_path}/dir.db"))
+    p = app.state.platform
+    with TestClient(app) as c:  # lifespan start and stop
+        c.post("/v1/signup", json={"email": "pool@x.example", "name": "P"})
+        engine = p.sessions.kw["bind"]
+        assert engine.pool.checkedin() >= 1  # it really held connections
+    assert engine.pool.checkedin() == 0
+    assert p.replicator.replica.pool.checkedin() == 0
+    assert p.directory.engine.pool.checkedin() == 0
+
+
+def test_replication_captures_rows_flushed_by_the_commit_itself(tmp_path, settings):
+    """before_commit runs before the commit's own flush; rows added just before commit were missed."""
+    app = create_app(dataclasses.replace(settings, database_url=f"sqlite:///{tmp_path}/cp.db",
+                                         replica_url=f"sqlite:///{tmp_path}/replica.db"))
+    with app.state.platform.sessions() as db:
+        db.add(Tenant(slug="flush-me", name="F", home_region="us-east-1", plan="free"))
+        db.commit()  # no explicit flush before commit
+    eng = create_engine(f"sqlite:///{tmp_path}/replica.db")
+    with eng.connect() as c:
+        assert c.execute(select(Tenant.__table__.c.slug)).scalars().all() == ["flush-me"]
+    eng.dispose()
+
+
+def test_reads_survive_an_unreachable_recovery_store(tmp_path, settings):
+    """last_used_at bookkeeping turned every read into a Tier 0 write, so reads failed with the store down."""
+    app = create_app(dataclasses.replace(settings, database_url=f"sqlite:///{tmp_path}/cp.db",
+                                         replica_url=f"sqlite:///{tmp_path}/replica.db"))
+    c = TestClient(app)
+    r = c.post("/v1/signup", json={"email": "read@x.example", "name": "R"}).json()
+    app.state.controller.run_until_idle()
+    app.state.platform.replicator.available = False
+    clock.advance(3600)  # well past the once-a-minute bookkeeping interval
+    h = {"Authorization": f"Bearer {r['token']}"}
+    assert c.get("/v1/workspaces", headers=h).status_code == 200
+    assert c.post("/v1/workspaces", json={"name": "x"}, headers=h).status_code == 503  # changes still fail closed
+
+
+def test_project_policy_update_does_not_clobber_the_audit_decision_field(client, dev, run):
+    """The project's policy dict was passed into the audit record's policy-decision column."""
+    pid, _ = dev.create_project(run=run)
+    assert client.patch(f"/v1/projects/{pid}", json={"idle_window_s": 600}, headers=dev.h).status_code == 200
+    with client.app.state.platform.sessions() as db:
+        ev = db.scalars(select(AuditEvent).where(AuditEvent.action == "project.update")).one()
+    assert isinstance(ev.policy, (str, type(None))) and ev.details["new_policy"]["idle_window_s"] == 600
+
+
+def test_adding_a_region_never_grants_more_than_the_cap(client, dev, platform, settings):
+    """Adding a region granted it a share without shrinking the home region: total > cap."""
+    from control_plane.metering import issue_allowances
+
+    client.patch(f"/v1/tenants/{dev.tenant_id}", json={"allowed_regions": ["us-east-1", "us-west-2"]}, headers=dev.h)
+    with platform.sessions() as db:
+        rows = issue_allowances(db, db.get(Tenant, dev.tenant_id), settings)
+        assert abs(sum(r.granted_cu_s for r in rows) - 50 * 3600) < 1e-6
+
+
+def test_default_workspaces_do_not_count_against_the_workspace_limit(client, dev):
+    """Every member's default workspace counted toward max_workspaces, blocking new workspaces."""
+    for i in range(4):
+        client.post(f"/v1/tenants/{dev.tenant_id}/members", json={"email": f"m{i}@x.example", "name": "m"},
+                    headers=dev.h)
+    assert client.post("/v1/workspaces", json={"name": "team"}, headers=dev.h).status_code == 201
+
+
+def test_cancelled_project_create_leaves_no_project(client, dev, run):
+    """Cancelling before any step ran marked the project failed, and cleanup then skipped it."""
+    op = client.post("/v1/projects", json={"workspace_id": dev.workspace_id, "name": "c"}, headers=dev.h).json()
+    client.post(f"/v1/operations/{op['operation']['id']}:cancel", headers=dev.h)
+    run()
+    assert client.get("/v1/projects", headers=dev.h).json()["items"] == []
+    assert client.post("/v1/projects", json={"workspace_id": dev.workspace_id, "name": "c"},
+                       headers=dev.h).status_code == 202  # the name is free again
+
+
+def test_break_glass_admin_can_clear_an_identity_impairment(client, admin):
+    """With identity impaired every change failed closed, including the admin's call to clear it."""
+    assert client.post("/v1/platform/impairments", json={"dependency": "identity", "impaired": True},
+                       headers=admin).status_code == 200
+    r = client.post("/v1/platform/impairments", json={"dependency": "identity", "impaired": False}, headers=admin)
+    assert r.status_code == 200 and r.json()["impaired"] == []
+
+
+def test_controller_survives_a_secrets_outage(client, dev, run, platform):
+    """The gateway sync read secrets and crashed the whole controller pass during a secrets outage."""
+    dev.create_project(run=run)
+    platform.vault.available = False
+    try:
+        run()  # must not raise
+    finally:
+        platform.vault.available = True
+
+
+def test_engine_rollback_is_not_served_from_the_failed_upgrades_cache(platform):
+    """Mercury's per-operation dedupe ignored the target version, so a rollback replayed the failed upgrade."""
+    from control_plane.adapters.base import ActionRequest, Snapshot
+
+    m = platform.registry.get("mercury")
+    m.broken_versions.add("bad")
+    snap = Snapshot("res_" + "e" * 20, "tnt_" + "a" * 20, "wsp_" + "a" * 20, "prj_" + "a" * 20, "res_" + "b" * 20,
+                    "mercury", "endpoint", "e", {}, {}, {}, "us-east-1", "shared", 1, 1, {})
+    parent = dataclasses.replace(snap, id="res_" + "b" * 20, kind="branch", parent_id="res_" + "c" * 20)
+    bad = m.apply(ActionRequest("op_r", "upgrade", snap, parent, "payg", {"to_version": "bad"}))
+    good = m.apply(ActionRequest("op_r", "upgrade", snap, parent, "payg", {"to_version": "16.0-cp1"}))
+    assert bad.internal_state == "error" and good.internal_state == "available"
+
+
+def test_platform_operations_use_the_resources_plan(platform):
+    """Rollout operations belong to no tenant; working out the plan from the operation crashed."""
+    from control_plane.models import Operation, Project
+    from control_plane.operations import W
+
+    with platform.sessions() as db:
+        t = Tenant(slug="planned", name="p", home_region="us-east-1", plan="payg", paid_opt_in=True)
+        db.add(t)
+        db.flush()
+        from control_plane.models import Resource, Workspace
+
+        w = Workspace(tenant_id=t.id, name="w", owner_id="usr_x")
+        db.add(w)
+        db.flush()
+        p = Project(tenant_id=t.id, workspace_id=w.id, name="p", region="us-east-1", publishable_key="cpp_x" + t.id)
+        db.add(p)
+        db.flush()
+        r = Resource(tenant_id=t.id, workspace_id=w.id, project_id=p.id, service="mercury", kind="endpoint", name="e",
+                     region="us-east-1")
+        db.add(r)
+        db.flush()
+        assert W(db, Operation(tenant_id=None, type="rollout.run"), platform).plan_name(r) == "payg"

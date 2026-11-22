@@ -44,15 +44,26 @@ def replay(db: Session, *, tenant_scope: str, scope_id: str, key: str | None, ty
                         headers={"Operation-Id": op.id, "Idempotent-Replayed": "true"})
 
 
+def conflict_or_replay(db: Session, conflict: errors.ControlPlaneError, *, tenant_scope: str, scope_id: str,
+                       key: str | None, type: str, request: dict) -> JSONResponse:
+    """A name conflict on create may be the same request racing itself under one idempotency key
+    (API-02). If so, return the operation that won; otherwise it really is a conflict."""
+    db.rollback()
+    won = replay(db, tenant_scope=tenant_scope, scope_id=scope_id, key=key, type=type, request=request)
+    if won is not None:
+        return won
+    raise conflict
+
+
 def accept(db: Session, ctx: Ctx, platform, *, type: str, tenant_id: str, scope_id: str, request: dict,
            key: str | None, workspace_id: str | None = None, project_id: str | None = None,
            resource_id: str | None = None, estimate: dict | None = None, requires_approval: bool = False,
-           extra: Callable[[Operation], dict] | None = None) -> JSONResponse:
+           extra: Callable[[Operation], dict] | None = None, params: dict | None = None) -> JSONResponse:
     _check_concurrency(db, tenant_id)
     op = submit(db, ctx, type=type, tenant_id=tenant_id, scope_id=scope_id, request=request,
                 ttl_hours=platform.settings.idempotency_ttl_hours, workspace_id=workspace_id,
                 project_id=project_id, resource_id=resource_id, idempotency_key=key, estimate=estimate,
-                requires_approval=requires_approval)
+                requires_approval=requires_approval, params=params)
     won = commit_or_replay(db, tenant_scope=tenant_id, scope_id=scope_id, key=key, type=type, request=request)
     if won is not None:
         return JSONResponse(mutation(db, won, True, **objects_for(db, won)), status_code=200,

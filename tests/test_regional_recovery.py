@@ -1,0 +1,283 @@
+"""Regional state and recovery: HA-05, REC-01, HA-01 (global layer), store tiers.
+
+An in-process region pair: the us-east-1 control plane writes its own store and, synchronously,
+the recovery store in us-west-2; a standby control plane in us-west-2 runs against that recovery
+store. Engines (the data plane) are shared, because they outlive a control-plane loss."""
+import dataclasses
+import os
+import time
+import uuid
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select, text
+
+from control_plane import clock, create_app
+from control_plane.app import default_adapters
+from control_plane.crypto import Vault
+from control_plane.db import Base
+from control_plane.operations import SimulatedCrash
+from control_plane.tiers import STORES, TIER0
+from tests.conftest import ADMIN, Dev, auth
+
+
+PG = os.environ.get("CP_TEST_REGION_PG", "")  # e.g. postgresql+psycopg://postgres@localhost:5432
+
+
+def _pg_db(name: str) -> str:
+    eng = create_engine(f"{PG}/postgres", isolation_level="AUTOCOMMIT")
+    with eng.connect() as c:
+        c.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+        c.execute(text(f'CREATE DATABASE "{name}"'))
+    eng.dispose()
+    return f"{PG}/{name}"
+
+
+class Pair:
+    def __init__(self, tmp_path, settings):
+        self.paths = {k: tmp_path / f"{k}.db" for k in ("primary", "replica", "directory")}
+        url = {k: f"sqlite:///{v}" for k, v in self.paths.items()}
+        if PG:  # the same pair on real Postgres stores
+            url = {k: _pg_db(f"cp_region_{k}") for k in self.paths}
+        self.adapters = default_adapters(settings, Vault(settings.master_key))
+        base = dataclasses.replace(settings, directory_url=url["directory"], recovery_region="us-west-2")
+        self.a_settings = dataclasses.replace(base, database_url=url["primary"], replica_url=url["replica"])
+        self.b_settings = dataclasses.replace(base, database_url=url["replica"], standby=True)
+        self.a = create_app(self.a_settings, adapters=self.adapters)
+        # The data plane (engines and the gateway) outlives the control plane: both share it.
+        self.b = create_app(self.b_settings, adapters=self.adapters, gateway=self.a.state.platform.gateway)
+        self.ca, self.cb = TestClient(self.a), TestClient(self.b)
+        self.url = url
+
+    def run_a(self):
+        self.a.state.controller.run_until_idle()
+
+    def run_b(self):
+        self.b.state.controller.run_until_idle()
+
+    def signup(self):
+        r = self.ca.post("/v1/signup", json={"email": f"{uuid.uuid4().hex[:6]}@x.example", "name": "D"},
+                         headers={"Idempotency-Key": uuid.uuid4().hex})
+        assert r.status_code == 202, r.text
+        self.run_a()
+        return Dev(self.ca, r.json())
+
+    def promote(self):
+        t0 = time.perf_counter()
+        r = self.cb.post("/v1/platform/failover:promote", json={"served_by": "us-west-2"}, headers=auth(ADMIN))
+        assert r.status_code == 200, r.text
+        return r.json(), time.perf_counter() - t0
+
+
+@pytest.fixture
+def pair(tmp_path, settings):
+    return Pair(tmp_path, settings)
+
+
+def _rows(url, tables):
+    eng = create_engine(url)
+    out = {}
+    with eng.connect() as c:
+        for name in tables:
+            t = Base.metadata.tables[name]
+            out[name] = {tuple(r[col.name] for col in t.primary_key.columns): dict(r)
+                         for r in c.execute(select(t)).mappings()}
+    eng.dispose()
+    return out
+
+
+def test_every_store_has_a_tier_owner_replication_and_test():
+    """HA-05: every control-plane store is assigned a recovery tier, owner, replication method and test."""
+    assert set(Base.metadata.tables) == set(STORES)
+    assert all(s.owner and s.replication and s.test for s in STORES.values())
+    assert {"tenants", "credentials", "role_bindings", "projects", "resources", "operations",
+            "idempotency_keys", "usage_events", "allowances"} <= TIER0
+
+
+def test_standby_serves_nothing_until_promoted(pair):
+    r = pair.cb.get("/v1/projects", headers=auth("anything"))
+    assert r.status_code == 503 and r.json()["error"]["code"] == "standby"
+    assert pair.cb.get("/healthz").status_code == 200
+
+
+def test_region_loss_keeps_every_confirmed_tier0_write(pair):
+    """HA-05, REC-01 + release gate 'recovery': lose a region with operations in flight. Tier 0
+    recovers within 60 s of failover starting, every confirmed write present, one writer per resource,
+    in-flight operations complete once."""
+    dev = pair.signup()
+    pid, _ = dev.create_project("shop", run=pair.run_a)
+    enable = pair.ca.post(f"/v1/projects/{pid}/services", json={"service": "auth"}, headers=dev.h)
+    assert enable.status_code == 202  # confirmed, not yet run: in flight when the region is lost
+    in_flight = enable.json()["operation"]["id"]
+    # Every committed (confirmed) Tier 0 row is already in the recovery store.
+    primary, replica = _rows(pair.url["primary"], TIER0), _rows(pair.url["replica"], TIER0)
+    for table in TIER0:
+        missing = set(primary[table]) - set(replica[table])
+        assert not missing, (table, missing)
+        for pk, row in primary[table].items():
+            assert replica[table][pk] == row, (table, pk)
+    # Lose us-east-1. Fail over to us-west-2.
+    report, seconds = pair.promote()
+    assert seconds < 60 and report["epoch"] == 2 and in_flight in report["in_flight_operations"]
+    # The same credentials work against the recovery region; state is intact.
+    p = pair.cb.get(f"/v1/projects/{pid}", headers=dev.h)
+    assert p.status_code == 200 and p.json()["state"] == "ready"
+    pair.run_b()
+    op = pair.cb.get(f"/v1/operations/{in_flight}", headers=dev.h).json()
+    assert op["state"] == "succeeded"
+    auth_creates = [c for c in pair.b.state.platform.registry.get("auth").calls if c[2] == "create"]
+    assert len(auth_creates) == 1  # one effect
+    # The old writer is fenced: it cannot confirm another write, and its controller stops.
+    r = pair.ca.post(f"/v1/projects/{pid}:suspend", headers=dev.h)
+    assert r.status_code == 503 and r.json()["error"]["code"] == "fenced"
+    assert pair.a.state.controller.run_once() == 0
+    # The global directory now points this tenant at us-west-2.
+    d = pair.cb.get(f"/v1/directory/tenants/{dev.tenant_id}", headers=dev.h).json()
+    assert d["home_region"] == "us-east-1" and d["active_region"] == "us-west-2"
+    # And the recovered region accepts new writes.
+    assert pair.cb.post(f"/v1/projects/{pid}/services", json={"service": "storage"}, headers=dev.h).status_code == 202
+
+
+def test_operation_interrupted_mid_step_completes_once_after_failover(pair):
+    """REC-01: simulate a region failure with an operation in flight: the recovery region resumes it
+    once, the old writer is fenced, and confirmed Tier 0 records survive."""
+    dev = pair.signup()
+    r = pair.ca.post("/v1/projects", json={"workspace_id": dev.workspace_id, "name": "mid"},
+                     headers=dev.headers(key="mid-1"))
+    op_id, pid = r.json()["operation"]["id"], r.json()["project"]["id"]
+    fired = []
+
+    def hook(op, name):
+        if name == "create_endpoint" and not fired:
+            fired.append(name)
+            raise SimulatedCrash(name)
+    pair.a.state.controller.engine.fault_hook = hook
+    with pytest.raises(SimulatedCrash):
+        pair.run_a()
+    pair.promote()
+    pair.run_b()
+    assert pair.cb.get(f"/v1/operations/{op_id}", headers=dev.h).json()["state"] == "succeeded"
+    eps = [x for x in pair.cb.get(f"/v1/projects/{pid}/resources", params={"kind": "endpoint"},
+                                  headers=dev.h).json()["items"]]
+    assert len(eps) == 1 and eps[0]["state"] == "ready"
+    # A retry of the original request, now against the recovery region, returns the same operation.
+    again = pair.cb.post("/v1/projects", json={"workspace_id": dev.workspace_id, "name": "mid"},
+                         headers=dev.headers(key="mid-1"))
+    assert again.json()["operation"]["id"] == op_id and again.json()["replayed"] is True
+
+
+def test_recovery_store_unreachable_fails_closed(pair):
+    """HA-05: a Tier 0 write is confirmed only once durable in the recovery region. If it can't be,
+    the change is refused and nothing is committed in the primary either."""
+    dev = pair.signup()
+    pair.a.state.platform.replicator.replica.dispose()
+    pair.a.state.platform.replicator.replica = create_engine("sqlite:////nonexistent/dir/replica.db")
+    r = pair.ca.post("/v1/workspaces", json={"name": "never"}, headers=dev.h)
+    assert r.status_code >= 500 and "not confirmed" in r.json()["error"]["message"]
+    names = [w["name"] for w in pair.ca.get("/v1/workspaces", headers=dev.h).json()["items"]]
+    assert "never" not in names
+
+
+def test_tier1_shipping_within_rpo(pair):
+    """HA-05: Tier 1 stores ship asynchronously and recover losing at most 1 minute."""
+    dev = pair.signup()
+    dev.create_project("p", run=pair.run_a)
+    pair.run_a()  # a controller pass ships Tier 1
+    a_audit = _rows(pair.url["primary"], ["audit_events"])["audit_events"]
+    b_audit = _rows(pair.url["replica"], ["audit_events"])["audit_events"]
+    assert set(a_audit) == set(b_audit)
+    state = pair.ca.get("/v1/platform/regional-state", headers=auth(ADMIN)).json()
+    assert state["role"] == "writer" and state["has_recovery_pair"]
+    assert all(lag < 60 for lag in state["shipping_lag_s"].values())
+    assert state["last_tier0_sync_ms"] is not None
+
+
+def test_tier2_rebuilt_or_shipped(pair):
+    """HA-05: Tier 2 is rebuilt from its authoritative source on promotion (ledger from usage)."""
+    dev = pair.signup()
+    pid, _ = dev.create_project("p", run=pair.run_a)
+    clock.advance(120)
+    pair.run_a()
+    usage_a = pair.ca.get(f"/v1/projects/{pid}/usage", headers=dev.h).json()
+    report, _ = pair.promote()
+    assert report["rebuilt"]["ledger_entries"] > 0
+    usage_b = pair.cb.get(f"/v1/projects/{pid}/usage", headers=dev.h).json()
+    assert usage_a["lines"] == usage_b["lines"]
+
+
+def test_global_layer_outage_does_not_affect_existing_tenants(pair):
+    """HA-01, HA-06: a global-layer outage doesn't reduce a healthy region's availability for existing
+    tenants; new sign-ups fail closed until it returns."""
+    dev = pair.signup()
+    pair.a.state.platform.directory.available = False
+    pid, _ = dev.create_project("still-works", run=pair.run_a)
+    assert pair.ca.get(f"/v1/projects/{pid}", headers=dev.h).json()["state"] == "ready"
+    r = pair.ca.post("/v1/signup", json={"email": "new@x.example", "name": "N"})
+    assert r.status_code == 503 and r.json()["error"]["retryable"]
+    assert "global directory" in r.json()["error"]["message"]
+    pair.a.state.platform.directory.available = True
+    assert pair.ca.post("/v1/signup", json={"email": "new@x.example", "name": "N"}).status_code == 202
+
+
+def test_names_are_globally_unique_across_regions(pair, settings):
+    """CX-07: a name held in another region is refused like any unavailable name."""
+    pair.ca.post("/v1/signup", json={"email": "a@x.example", "name": "A", "tenant_slug": "acme"})
+    west = create_app(dataclasses.replace(settings, region="us-west-2", database_url=f"sqlite:///{pair.paths['primary'].parent}/west.db",
+                                          directory_url=pair.url["directory"]))
+    r = TestClient(west).post("/v1/signup", json={"email": "b@x.example", "name": "B", "tenant_slug": "acme",
+                                                 "region": "us-west-2"})
+    assert r.status_code == 409 and r.json()["error"]["message"] == "that name is unavailable"
+
+
+def test_rebuild_region_from_release(tmp_path, settings):
+    """REC-02: rebuild a lost regional target and reconcile an in-flight operation and its billable
+    effect; produce the release digest, recovery time and a confirmed-write comparison."""
+    from control_plane.rebuild import rebuild, release_digest
+    from control_plane.models import LedgerEntry
+
+    lost = f"sqlite:///{tmp_path}/lost.db"
+    adapters = default_adapters(settings, Vault(settings.master_key))
+    app = create_app(dataclasses.replace(settings, database_url=lost), adapters=adapters)
+    c = TestClient(app)
+    r = c.post("/v1/signup", json={"email": "r@x.example", "name": "R"})
+    app.state.controller.run_until_idle()
+    dev = Dev(c, r.json())
+    pid, _ = dev.create_project("kept", run=app.state.controller.run_until_idle)
+    clock.advance(300)
+    app.state.controller.run_until_idle()
+    inflight = c.post(f"/v1/projects/{pid}/services", json={"service": "analytics"}, headers=dev.h).json()["operation"]["id"]
+    target = f"sqlite:///{tmp_path}/rebuilt.db"
+    report = rebuild(lost, target, settings)
+    assert report["release_digest"] == release_digest() and len(report["release_digest"]) == 64
+    assert report["confirmed_writes_match"] is True and report["recovery_time_s"] < 60
+    assert inflight in report["in_flight_operations"]
+    # Bring the rebuilt region up: the in-flight operation completes once; one billing effect per event.
+    app2 = create_app(dataclasses.replace(settings, database_url=target), adapters=adapters)
+    c2 = TestClient(app2)
+    assert c2.get("/healthz").json()["release_digest"] == report["release_digest"]
+    app2.state.controller.run_until_idle()
+    assert c2.get(f"/v1/operations/{inflight}", headers=dev.h).json()["state"] == "succeeded"
+    with app2.state.platform.sessions() as db:
+        ids = db.scalars(select(LedgerEntry.event_id).where(LedgerEntry.tenant_id == dev.tenant_id)).all()
+    assert ids and len(ids) == len(set(ids))
+    usage_before = c.get(f"/v1/projects/{pid}/usage", headers=dev.h).json()["lines"]
+    usage_after = c2.get(f"/v1/projects/{pid}/usage", headers=dev.h).json()["lines"]
+    assert usage_before == usage_after
+
+
+def test_new_revocation_after_failover_is_enforced_within_bound(pair):
+    """HA-03: after failover, a new revocation is accepted and enforced within the same bound."""
+    from control_plane.gateway import REVOCATION_BOUND_S
+
+    dev = pair.signup()
+    pid, _ = dev.create_project("p", run=pair.run_a)
+    ep = pair.ca.get(f"/v1/projects/{pid}/resources", params={"kind": "endpoint"}, headers=dev.h).json()["items"][0]["id"]
+    creds = pair.ca.post(f"/v1/projects/{pid}/resources/{ep}/credentials:reveal", headers=dev.h).json()
+    pair.run_a()  # state pushed to the shared gateway
+    gw = pair.a.state.platform.gateway
+    session = gw.connect(ep, creds["user"], creds["password"])["session_id"]
+    pair.promote()
+    t0 = clock.now()
+    assert pair.cb.post(f"/v1/projects/{pid}/resources/{ep}:rotate-credentials", headers=dev.h).status_code == 202
+    pair.run_b()
+    assert session in gw.enforce() and (clock.now() - t0).total_seconds() <= REVOCATION_BOUND_S

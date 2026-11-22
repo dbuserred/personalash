@@ -1,0 +1,77 @@
+"""Every control-plane store has a recovery tier, an owner, a replication method and a test (HA-05).
+
+Tier 0: records whose loss would break ownership, access, placement or billing. Replicated
+        synchronously: a write is confirmed only once it is durable in the recovery region.
+        Target: recover within 60 s of failover starting, losing no confirmed write.
+Tier 1: recover within 5 minutes, losing at most 1 minute. Shipped asynchronously.
+Tier 2: recover within 60 minutes, losing at most 15 minutes, or rebuilt from its
+        authoritative source.
+control: replication's own bookkeeping; never replicated.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class StoreTier:
+    tier: int | str
+    owner: str
+    replication: str
+    test: str
+    watermark: str | None = None  # column async shipping orders by
+    rpo_s: int | None = None
+
+
+SYNC = "synchronous to the recovery region, fenced by epoch"
+T0_TEST = "tests/test_regional_recovery.py::test_region_loss_keeps_every_confirmed_tier0_write"
+
+
+def _t0(owner: str) -> StoreTier:
+    return StoreTier(0, owner, SYNC, T0_TEST, rpo_s=0)
+
+
+STORES: dict[str, StoreTier] = {
+    # ownership and access
+    "tenants": _t0("identity"), "workspaces": _t0("identity"), "principals": _t0("identity"),
+    "credentials": _t0("identity"), "role_bindings": _t0("identity"), "operator_grants": _t0("identity"),
+    "delegations": _t0("identity"), "signing_keys": _t0("identity"), "secrets": _t0("secrets"),
+    # placement and desired state
+    "projects": _t0("projects"), "resources": _t0("projects"),
+    # accepted operations
+    "operations": _t0("operations"), "idempotency_keys": _t0("operations"),
+    # billing
+    "usage_events": _t0("metering"), "allowances": _t0("metering"), "budgets": _t0("metering"),
+    "billing_periods": _t0("metering"), "usage_outbox": _t0("metering"),
+    # Tier 1: shipped asynchronously, at most 1 minute behind
+    "audit_events": StoreTier(1, "audit", "asynchronous shipping", "test_tier1_shipping_within_rpo", "id", 60),
+    "alerts": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo", "updated_at", 60),
+    "backups": StoreTier(1, "data", "asynchronous shipping (artifacts are in regional object storage)",
+                         "test_tier1_shipping_within_rpo", "updated_at", 60),
+    "events": StoreTier(1, "workflows", "asynchronous shipping; replays are idempotent by event ID",
+                        "test_tier1_shipping_within_rpo", "created_at", 60),
+    "incidents": StoreTier(1, "operations", "asynchronous shipping", "test_tier1_shipping_within_rpo", "updated_at", 60),
+    "rollouts": StoreTier(1, "change", "asynchronous shipping", "test_tier1_shipping_within_rpo", "updated_at", 60),
+    "cell_configs": StoreTier(1, "change", "asynchronous shipping", "test_tier1_shipping_within_rpo", "updated_at", 60),
+    "recovery_tests": StoreTier(1, "sre", "asynchronous shipping", "test_tier1_shipping_within_rpo", "started_at", 60),
+    # Tier 2: shipped every few minutes, or rebuilt from the authoritative source
+    "log_entries": StoreTier(2, "observability", "asynchronous shipping every 5 minutes",
+                             "test_tier2_rebuilt_or_shipped", "id", 900),
+    "sli_counters": StoreTier(2, "sre", "asynchronous shipping every 5 minutes",
+                              "test_tier2_rebuilt_or_shipped", "id", 900),
+    "ledger_entries": StoreTier(2, "metering", "rebuilt from usage_events (Tier 0) on promotion",
+                                "test_tier2_rebuilt_or_shipped"),
+    "schedules": StoreTier(2, "workflows", "rebuilt from adapter manifests on promotion",
+                           "test_tier2_rebuilt_or_shipped"),
+    # bookkeeping
+    "writer_leases": StoreTier("control", "replication", "authoritative copy in the recovery store", T0_TEST),
+    "replication_watermarks": StoreTier("control", "replication", "local only", "n/a"),
+}
+
+TIER0 = frozenset(t for t, s in STORES.items() if s.tier == 0)
+SHIPPED = {t: s for t, s in STORES.items() if s.tier in (1, 2) and s.watermark}
+
+
+def published() -> list[dict]:
+    return [{"store": name, "tier": s.tier, "owner": s.owner, "replication": s.replication,
+             "test": s.test, "rpo_s": s.rpo_s} for name, s in sorted(STORES.items())]

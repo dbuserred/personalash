@@ -48,6 +48,8 @@ class Tenant(TimestampMixin, Base):
     # Tenant policy: allowed regions, isolation choices, regulated rules, limit overrides.
     policy: Mapped[dict] = mapped_column(JSON, default=dict)
     onboarding_checks: Mapped[dict] = mapped_column(JSON, default=dict)
+    # The cell that serves this tenant within its home region (HA-07).
+    cell: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
 
 
 class Workspace(TimestampMixin, Base):
@@ -465,3 +467,83 @@ class Backup(TimestampMixin, Base):
     legal_hold: Mapped[bool] = mapped_column(Boolean, default=False)
     operation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+# ---- Phase 1: regional state, availability, safe change ---------------------------------------
+
+class WriterLease(Base):
+    """Who may write a home region's records, at which epoch (REC-01, HA-05).
+
+    The authoritative copy lives in the recovery region's store. Every confirmed Tier 0 write
+    checks it there, so once failover bumps the epoch the old writer can confirm nothing more.
+    """
+    __tablename__ = "writer_leases"
+    home_region: Mapped[str] = mapped_column(String(32), primary_key=True)
+    writer_region: Mapped[str] = mapped_column(String(32))
+    epoch: Mapped[int] = mapped_column(Integer, default=1)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, onupdate=_now)
+
+
+class ReplicationWatermark(Base):
+    """How far asynchronous (Tier 1 and 2) shipping has got, per table."""
+    __tablename__ = "replication_watermarks"
+    table_name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(String(64))
+    shipped_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, onupdate=_now)
+
+
+class RecoveryTest(Base):
+    """A recovery drill and its result against the targets (HA-09)."""
+    __tablename__ = "recovery_tests"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("drl"))
+    region: Mapped[str] = mapped_column(String(32), index=True)
+    scenario: Mapped[str] = mapped_column(String(64))
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    duration_s: Mapped[float] = mapped_column(Float, default=0.0)
+    passed: Mapped[bool] = mapped_column(Boolean, default=False)
+    targets: Mapped[dict] = mapped_column(JSON, default=dict)
+    measured: Mapped[dict] = mapped_column(JSON, default=dict)
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class SliCounter(Base):
+    """Requests per region, function class and minute, and how many met their target (HA-01)."""
+    __tablename__ = "sli_counters"
+    __table_args__ = (UniqueConstraint("region", "function_class", "minute", name="uq_sli_minute"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    region: Mapped[str] = mapped_column(String(32))
+    function_class: Mapped[str] = mapped_column(String(16))  # critical | standard
+    minute: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    total: Mapped[int] = mapped_column(Integer, default=0)
+    good: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class CellConfig(TimestampMixin, Base):
+    """Configuration applied per cell, so a bad change reaches one cell first (HA-07, HA-08)."""
+    __tablename__ = "cell_configs"
+    cell: Mapped[str] = mapped_column(String(32), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, default=0)
+    config: Mapped[dict] = mapped_column(JSON, default=dict)
+    previous: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class Rollout(TimestampMixin, Base):
+    """A staged change: control-plane configuration or an engine version (HA-08)."""
+    __tablename__ = "rollouts"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("rol"))
+    kind: Mapped[str] = mapped_column(String(16))  # config | engine
+    target: Mapped[dict] = mapped_column(JSON, default=dict)
+    stages: Mapped[list] = mapped_column(JSON, default=list)
+    state: Mapped[str] = mapped_column(String(16), default="pending")  # running | completed | rolled_back
+    current_stage: Mapped[int] = mapped_column(Integer, default=0)
+    history: Mapped[list] = mapped_column(JSON, default=list)
+    operation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class UsageOutbox(Base):
+    """Usage held while the metering store is impaired; recorded once when it recovers (HA-06)."""
+    __tablename__ = "usage_outbox"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_id: Mapped[str] = mapped_column(String(200), unique=True)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)

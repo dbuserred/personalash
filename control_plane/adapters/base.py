@@ -55,6 +55,8 @@ class Manifest:
     dependencies: tuple[str, ...] = ()  # services that must be enabled first (PRJ-02)
     state_map: dict[str, str] = field(default_factory=dict)  # internal -> published
     data_retention_on_disable: str = "All data held by the service is deleted."
+    # LIM-03: classes of work and the share of a resource's capacity reserved for each.
+    workload_classes: dict[str, float] = field(default_factory=lambda: {"serving": 1.0})
 
     def published_state(self, internal: str) -> str:
         state = self.state_map.get(internal, internal)
@@ -74,6 +76,7 @@ class Manifest:
             "triggers": [{"on": t.on, "workflow": t.workflow} for t in self.triggers],
             "recovery": self.recovery, "backup_coverage": list(self.backup_coverage),
             "dependencies": list(self.dependencies), "state_map": self.state_map,
+            "workload_classes": self.workload_classes,
         }
 
 

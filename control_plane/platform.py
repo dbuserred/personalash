@@ -1,7 +1,7 @@
 """The services every API handler and workflow step shares."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 from sqlalchemy.orm import Session, sessionmaker
@@ -26,6 +26,13 @@ class Platform:
     ledger: Ledger
     vault: Vault
     signer: Signer
+    # Phase 1
+    replicator: object | None = None
+    directory: object | None = None
+    gateway: object | None = None
+    standby: bool = False
+    writer_region: str = ""
+    impaired: set = field(default_factory=set)  # dependencies currently impaired (HA-06)
 
     def compute_unit(self, res: Resource) -> str:
         meters = self.registry.get(res.service).manifest.meters

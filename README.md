@@ -39,6 +39,62 @@ tenant ─┬─ workspace (private until shared; notebooks, SQL files, datasets
 | `auth`, `data_api`, `storage` | Developer services | Real adapter contract, simulated data plane |
 | `workspace` | Workspace resources | Stored by the control plane |
 
+## Phase 1: production
+
+Phase 1 is about surviving failures. Every item below is exercised by tests and by recorded
+drills, using in-process failure injection.
+
+- **Regional recovery (HA-05, REC-01):**
+  - **Tiers:** every store has a recovery tier (`control_plane/tiers.py`).
+  - **Tier 0 (ownership, access, placement, billing):** replicated **synchronously** to the
+    recovery region. A write is confirmed only once it is durable there, and it is refused if it
+    can't be.
+  - **Fencing:** the writer lease's epoch lives in the recovery store. Once a standby is promoted
+    (`POST /v1/platform/failover:promote`), the old writer can't confirm another write.
+  - **Tier 1 and Tier 2:** Tier 1 ships every controller pass. Tier 2 ships every 5 minutes or is
+    rebuilt from its source.
+  - **Global directory:** owns tenant placement and name uniqueness, and stays off the request
+    path for existing tenants.
+- **Rebuild from code (REC-02):** `python -m control_plane rebuild <from> <to>`. It reports the
+  release digest (also on `/healthz`), the recovery time and a confirmed-write comparison.
+- **Data-plane independence (HA-03, HA-04):** the gateway (`control_plane/gateway.py`) gets endpoint
+  state, revocations and pre-issued allowances pushed to it.
+  - With the control plane down, it keeps serving connections.
+  - It cuts revoked sessions within 60 s.
+  - It resumes suspended projects from their allowance: never past a free cap, and a paid plan
+    overruns by at most a published bound. Usage is reconciled once afterwards.
+- **Capacity:**
+  - **Priority classes (SUB-04):** background, then development, standard, production. Lower
+    classes give way first under pressure.
+  - **Compute designs (SUB-08):** a workload class can move between designs with no
+    customer-visible change.
+  - **Workload classes (LIM-03):** reserved shares per class, admitted in the data plane.
+  - **Isolation (SUB-02):** enforced by tenant policy.
+  - **Zone loss (HA-11):** workloads restart in other zones with the same endpoint.
+- **Blast radius and safe change (HA-07, HA-08):**
+  - Tenants live in cells, and a controller serves only its own cells.
+  - Configuration and engine versions roll out cell by cell. Promotion stops and rolls back on a
+    failed health check or failed validation.
+  - An engine upgrade keeps the endpoint and recreates nothing.
+- **Degraded modes (HA-06):** each dependency's behaviour is published at
+  `/v1/platform/degraded-modes`.
+  - Reads stay up, and changes that need authorization fail closed.
+  - Usage waits in an outbox and is recorded once.
+- **Availability (HA-01, HA-10):**
+  - **Measurement:** every request counts per function class (critical or standard) against its
+    latency target.
+  - **Reports:** monthly availability and error budget per region (`/v1/platform/availability`).
+  - **Lower target:** a region without a recovery pair states its lower target.
+  - **Customers:** they see their plan's commitment and their region's measured availability.
+- **Recovery drills (HA-09):** `python -m control_plane drill region_loss|zone_loss|dependency_loss|data_plane_independence`.
+  Each runs in a sandbox built from this release and is recorded against its targets.
+  `/v1/platform/recovery-tests` shows the quarterly record.
+- **Offboarding (TEN-05):** a dependency listing comes first. The audit and usage export outlives
+  every credential. **Deletion tombstones** in the global layer mean a regional restore can't
+  revive a deleted tenant.
+- **Residency (CMP-03):** evidence per project.
+- **Compliance (CMP-04):** a SOC 2 and ISO 27001 control mapping, with evidence produced on request.
+
 ## What else is in it
 
 - **Identity:**
@@ -119,6 +175,10 @@ curl -X POST localhost:8080/v1/oauth/token -H 'content-type: application/json' \
 | `CP_CONTROLLER_INTERVAL` | `1.0` | Seconds between controller passes (`0` = off) |
 | `CP_CAPACITY_UNITS` | `1000` | Shared capacity per region, in compute units |
 | `CP_AUTO_MIGRATE` | on | Run migrations at startup |
+| `CP_REPLICA_URL` / `CP_RECOVERY_REGION` | (none) | The recovery region's store for this region (Tier 0 synchronous) |
+| `CP_STANDBY` / `CP_WRITER_REGION` | off / this region | Run as the standby for a region; who writes it |
+| `CP_DIRECTORY_URL` | (none) | Global directory: placement, name uniqueness, deletion tombstones |
+| `CP_CELLS` | `cell-1` | Cells in this region |
 
 Plans (`free`, `payg`, `committed`) live in `control_plane/plans.py`. Their caps, prices and
 windows are placeholders for FinOps' decisions (FIN-03).
@@ -130,6 +190,7 @@ pytest                                                    # simulated Mercury, S
 CP_TEST_MERCURY_URL=postgresql://postgres@localhost/postgres pytest          # + real Postgres engine tests
 CP_TEST_DATABASE_URL=postgresql+psycopg://postgres@localhost/cp_meta pytest  # metadata in Postgres
 CP_TEST_POSTGRES_URL=postgresql+psycopg://postgres@localhost/cp_test pytest tests/test_migrations.py
+CP_TEST_REGION_PG=postgresql+psycopg://postgres@localhost pytest tests/test_regional_recovery.py  # region pairs on Postgres
 ```
 
 Each test's docstring names the PRD requirements it proves. CI runs all of the above against
@@ -144,15 +205,17 @@ tables are dropped, so **data in a pre-PRD deployment is not carried over.**
 
 ## Not built
 
-These are infrastructure, operations or later milestones. The matrix has the full list:
+These need infrastructure, calendar time or a later milestone. The matrix has the full list:
 
-- regional failover and rebuild (HA-01 to HA-09, REC-*);
-- the compute substrate and network isolation (SUB-04, SUB-05 beyond Postgres, SUB-08);
-- workload classes (LIM-03);
-- point-in-time restore;
-- templates, environments and cross-tenant transfer;
-- customer-managed keys and the compliance program;
-- SSO and Git sign-in;
-- a web console, SDK or IaC provider;
-- billing-system integration;
-- OpenTelemetry export.
+- **Phase 1, partial:**
+  - HA-01 needs a production deployment and a 30-day burn-in.
+  - HA-02 needs the control plane itself running across zones.
+  - CMP-04 needs the SOC 2 Type II observation period and audit.
+- **Preview, partial:**
+  - SSO and Git sign-in.
+  - A web console, SDK or IaC provider.
+  - Network-level workload isolation (substrate).
+  - Rate-limit buckets shared across replicas.
+  - Engine-side log ingestion.
+- **Later milestones:** templates, environments, cross-tenant transfer, point-in-time restore,
+  OpenTelemetry export, customer-managed keys, and billing-system integration.

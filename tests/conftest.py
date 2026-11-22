@@ -27,6 +27,26 @@ def _clock():
     clock.reset()
 
 
+@pytest.fixture(autouse=True)
+def _close_apps(monkeypatch):
+    """Every app a test creates releases its connection pools afterwards, so a long run doesn't
+    exhaust the database's connection slots."""
+    import control_plane.app as app_module
+
+    made = []
+    real = app_module.create_app
+
+    def tracking(*args, **kwargs):
+        app = real(*args, **kwargs)
+        made.append(app)
+        return app
+
+    monkeypatch.setattr(app_module, "create_app", tracking)
+    yield
+    for app in made:
+        app.state.close()
+
+
 @pytest.fixture
 def settings(tmp_path):
     if DATABASE_URL:

@@ -99,13 +99,16 @@ def find_replay(db: Session, *, tenant_scope: str, scope_id: str, key: str | Non
 def submit(db: Session, ctx: Ctx, *, type: str, tenant_id: str | None, scope_id: str, request: dict,
            ttl_hours: float, workspace_id: str | None = None, project_id: str | None = None,
            resource_id: str | None = None, idempotency_key: str | None = None,
-           estimate: dict | None = None, trigger: str = "api", requires_approval: bool = False) -> Operation:
+           estimate: dict | None = None, trigger: str = "api", requires_approval: bool = False,
+           params: dict | None = None) -> Operation:
+    """`request` is what the client sent: the idempotency key's hash covers exactly that, so a retry
+    of the same request matches. `params` carries internal workflow data and is never hashed."""
     wf = WORKFLOWS[type]
     op = Operation(
         tenant_id=tenant_id, workspace_id=workspace_id, project_id=project_id, resource_id=resource_id,
         type=type, state="awaiting_approval" if requires_approval else "accepted",
         steps=[{"name": s.name, "state": "pending", "attempts": 0, "waits": 0} for s in wf.steps],
-        request=request, trigger=trigger, requester_id=ctx.principal_id,
+        request={**request, **(params or {})}, trigger=trigger, requester_id=ctx.principal_id,
         on_behalf_of=ctx.person_id if ctx.is_delegated else None, actor_id=ctx.agent_id,
         delegation_id=ctx.delegation_id, client=ctx.client,
         correlation_id=ctx.correlation_id or ctx.request_id, idempotency_key=idempotency_key,
@@ -176,11 +179,16 @@ class W:
                         res.kind, res.name, dict(res.spec), dict(res.observed), dict(res.outputs), res.region,
                         res.isolation, res.current_cu, res.generation, dict(res.placement))
 
-    def plan_name(self) -> str:
+    def plan_name(self, res: Resource | None = None) -> str:
+        """The plan governing `res` (or this operation's project). Platform operations such as
+        rollouts belong to no tenant, so the resource decides."""
         from .metering import project_plan, tenant_plan
 
-        proj = self.project()
-        return project_plan(self.db, proj).name if proj else tenant_plan(self.tenant()).name
+        proj = self.db.get(Project, res.project_id) if res is not None and res.project_id else self.project()
+        if proj is not None:
+            return project_plan(self.db, proj).name
+        tenant = self.db.get(Tenant, res.tenant_id) if res is not None else self.tenant()
+        return tenant_plan(tenant).name
 
     # -- engine calls
     def secret_seed(self, res: Resource) -> str:
@@ -190,12 +198,23 @@ class W:
     def apply(self, res: Resource, action: str, **params) -> ApplyResult:
         adapter = self.adapter(res)
         parent = self.db.get(Resource, res.parent_id) if res.parent_id else None
-        req = ActionRequest(self.op.id, action, self.snapshot(res), self.snapshot(parent), self.plan_name(),
-                            {"secret_seed": self.secret_seed(res), **params})
+        from .models import CellConfig
+
+        if self.p.impaired and f"engine:{res.service}" in self.p.impaired:
+            raise errors.Unavailable(f"{res.service} engine API is impaired", retry_after=30)
+        tenant = self.db.get(Tenant, res.tenant_id)
+        cell_cfg = self.db.get(CellConfig, tenant.cell) if tenant and tenant.cell else None
+        req = ActionRequest(self.op.id, action, self.snapshot(res), self.snapshot(parent), self.plan_name(res),
+                            {"secret_seed": self.secret_seed(res), "cell_config": dict(cell_cfg.config) if cell_cfg else {},
+                             **params})
         result = adapter.apply(req)
         if result.unsupported:
             raise errors.PermanentStepError(result.unsupported, "unsupported",
                                             next_step="This action is not available for this service.")
+        if result.internal_state and adapter.manifest.published_state(result.internal_state) == "failed":
+            res.observed = {**res.observed, **result.observed}
+            raise errors.PermanentStepError(result.observed.get("error") or f"{res.service} reported a failure",
+                                            "engine", next_step="See the resource's state reason.")
         self._store(res, adapter, result)
         res.last_operation_id = self.op.id
         return result
@@ -251,9 +270,12 @@ class W:
 
 
 class Engine:
-    def __init__(self, sessions, platform, lease_s: float = 30.0, batch: int = 50):
+    def __init__(self, sessions, platform, lease_s: float = 30.0, batch: int = 50,
+                 cells: set[str] | None = None, handles_global: bool = True):
         self.sessions = sessions
         self.p = platform
+        self.cells = cells  # HA-07: None = every cell
+        self.handles_global = handles_global
         self.lease = timedelta(seconds=lease_s)
         self.batch = batch
         self.worker_id = f"{socket.gethostname()}:{uuid.uuid4().hex[:8]}"
@@ -274,7 +296,14 @@ class Engine:
                     or_(Operation.lease_until.is_(None), Operation.lease_until < now),
                 ).order_by(Operation.created_at).limit(self.batch * 20)).all()
             by_tenant: dict[str | None, list[str]] = {}
+            served = None
+            if self.cells is not None:
+                served = set(db.scalars(select(Tenant.id).where(Tenant.cell.in_(self.cells))))
             for oid, tid in rows:
+                if tid is None and not self.handles_global:
+                    continue
+                if tid is not None and served is not None and tid not in served:
+                    continue
                 by_tenant.setdefault(tid, []).append(oid)
             weights = {}
             for tid in by_tenant:
@@ -382,7 +411,7 @@ class Engine:
         elif isinstance(exc, errors.ControlPlaneError):
             klass = {"capacity_exhausted": "capacity", "admission_denied": "admission",
                      "quota_exceeded": "quota", "illegal_transition": "conflict"}.get(exc.code, exc.code)
-            retryable = exc.code in ("capacity_exhausted", "throttled")
+            retryable = exc.code in ("capacity_exhausted", "throttled", "unavailable")
             nxt = exc.next_step
         else:
             logger.exception("step %s of %s failed", step.name, op_id)
@@ -390,6 +419,18 @@ class Engine:
         with self.sessions() as db:
             op = db.get(Operation, op_id)
             steps = [dict(s) for s in op.steps]
+            if isinstance(exc, errors.ControlPlaneError) and exc.code == "unavailable" \
+                    and steps[op.current_step]["waits"] < step.max_waits:
+                # A dependency is unreachable: wait for it rather than spend the step's failure budget.
+                steps[op.current_step]["waits"] += 1
+                steps[op.current_step]["state"] = "waiting"
+                steps[op.current_step]["last_error"] = str(exc)[:500]
+                op.steps = steps
+                op.lease_owner = op.lease_until = None
+                op.next_attempt_at = clock.now() + timedelta(
+                    seconds=min(5 * 2 ** min(steps[op.current_step]["waits"], 4), 60))
+                db.commit()
+                return
             steps[op.current_step]["attempts"] += 1
             steps[op.current_step]["state"] = "error"
             steps[op.current_step]["last_error"] = str(exc)[:500]

@@ -70,12 +70,23 @@ def project_plan(db: Session, p: Project) -> Plan:
 class Ledger:
     def __init__(self, settings: Settings):
         self.skew = timedelta(seconds=settings.clock_skew_s)
+        self.impaired = False  # HA-06: usage then waits in the outbox, never lost
 
     def record(self, db: Session, *, event_id: str, tenant_id: str, service: str, unit: str,
                quantity: float, region: str, isolation: str, occurred_at: datetime,
                workspace_id: str | None = None, project_id: str | None = None,
                resource_id: str | None = None, operation_id: str | None = None) -> bool:
         """Record usage once. Returns False for a duplicate delivery (no second billing effect)."""
+        if self.impaired:
+            from .models import UsageOutbox
+
+            if db.scalars(select(UsageOutbox.id).where(UsageOutbox.event_id == event_id)).first():
+                return False
+            db.add(UsageOutbox(event_id=event_id, payload={
+                "tenant_id": tenant_id, "service": service, "unit": unit, "quantity": quantity, "region": region,
+                "isolation": isolation, "occurred_at": occurred_at.isoformat(), "workspace_id": workspace_id,
+                "project_id": project_id, "resource_id": resource_id, "operation_id": operation_id}))
+            return True
         if db.scalars(select(UsageEvent.id).where(UsageEvent.event_id == event_id)).first():
             return False
         raw = UsageEvent(event_id=event_id, tenant_id=tenant_id, workspace_id=workspace_id,
@@ -121,6 +132,23 @@ class Ledger:
                 used = min(res.reserved_cu_s, raw.quantity)
                 res.reserved_cu_s -= used
                 al.reserved_cu_s = max(0.0, al.reserved_cu_s - used)
+
+    def drain_outbox(self, db: Session) -> int:
+        """Record usage held while metering was impaired: once each, in its own period."""
+        from datetime import datetime as _dt
+
+        from .models import UsageOutbox
+
+        if self.impaired:
+            return 0
+        n = 0
+        for row in db.scalars(select(UsageOutbox).order_by(UsageOutbox.id)):
+            p = dict(row.payload)
+            p["occurred_at"] = _dt.fromisoformat(p["occurred_at"])
+            if self.record(db, event_id=row.event_id, **p):
+                n += 1
+            db.delete(row)
+        return n
 
     def rebuild(self, db: Session, tenant_id: str) -> int:
         """Replay raw usage into a fresh ledger. Same input, same ledger."""

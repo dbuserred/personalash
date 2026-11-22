@@ -81,7 +81,8 @@ def authenticate(db: Session, signer: Signer, token: str, *, admin_token: str, c
             or (cred.expires_at is not None and cred.expires_at < now):
         raise errors.Unauthorized("invalid credentials")
     principal = _active_principal(db, cred.principal_id)
-    cred.last_used_at = now
+    if cred.last_used_at is None or (now - cred.last_used_at).total_seconds() > 60:
+        cred.last_used_at = now  # bookkeeping, at most once a minute
     if principal.kind == "agent":
         return Ctx(principal_id=principal.id, kind="agent", tenant_id=principal.tenant_id,
                    agent_id=principal.id, **base)
