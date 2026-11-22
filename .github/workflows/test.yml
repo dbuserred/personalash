@@ -158,10 +158,12 @@ jobs:
         run: pip install -e '.[dev,postgres]'
       - name: Load test
         # The 2-vCPU runner hosts Postgres, the controller, the load generator and one API worker,
-        # so 4 clients is that one worker's sized load (8 only measures queueing). Budgets are unchanged.
+        # so 4 clients is that one worker's sized load (8 only measures queueing). Traffic starts after
+        # the controller's cold pass: here both share two CPUs, where a deployment runs them on
+        # separate pods; the cold pass has its own budget. Budgets are unchanged.
         run: |
           python -m loadtest --db postgresql+psycopg://postgres:postgres@localhost:5432/cp_load \
-            --tenants 2000 --projects-per-tenant 10 --concurrency 4 --seconds 45 \
+            --tenants 2000 --projects-per-tenant 10 --concurrency 4 --seconds 45 --after-cold-pass \
             --report loadtest-report.md --json loadtest-report.json
       - name: Summary
         if: always()
