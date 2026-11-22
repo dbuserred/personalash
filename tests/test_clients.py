@@ -169,7 +169,7 @@ def test_console_creates_and_inspects_a_project_through_the_api(live):
     _ready(url, s["token"], s["tenant"]["id"])
     r = subprocess.run(["node", str(ROOT / "tests" / "console_e2e.js"), url, s["token"]], capture_output=True,
                        text=True, timeout=120)
-    assert r.returncode == 0 and "CONSOLE-OK" in r.stdout, r.stdout + r.stderr[-3000:]
+    assert r.returncode == 0 and "CONSOLE-OK" in r.stdout, r.stdout + r.stderr[:1500]
     h = auth(s["token"])
     proj = next(x for x in httpx.get(url + "/v1/projects", headers=h).json()["items"] if x["name"] == "from-console")
     ops = httpx.get(f"{url}/v1/projects/{proj['id']}/operations", headers=h).json()["items"]

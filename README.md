@@ -11,6 +11,19 @@ requirements to code and tests, marking each one built, partial or not built.
 > took about 0.5 s, and project creation to the first authorized SQL result took about 0.6 s, with
 > Mercury on real Postgres. These are single-host numbers, not evidence for the PRD's p95 targets.
 
+## Try it on a laptop
+
+With Docker Desktop or OrbStack, one command starts the whole control plane on a Mac: real Postgres,
+a Vault and a mail catcher. It then runs a guided tour from sign-up to point-in-time restore,
+customer-managed key cutoff and a control-plane outage.
+
+```bash
+demo/demo.sh          # http://localhost:8080/console while it runs
+```
+
+See [`demo/README.md`](demo/README.md) for the presenter's guide. CI runs the same demo on every
+pull request.
+
 ## The model
 
 ```
@@ -222,6 +235,7 @@ resource "cp_environment" "dev" {
 pip install -e '.[dev,postgres]'
 export CP_ADMIN_TOKEN=change-me CP_MASTER_KEY=$(python -c "from cryptography.fernet import Fernet;print(Fernet.generate_key().decode())")
 export CP_MERCURY_ADMIN_URL=postgresql://postgres@localhost:5432/postgres   # optional: real Postgres
+export CP_MERCURY_PUBLIC_ADDRESS=db.example.com:5432   # optional: the address customers connect to, if not the admin one
 python -m control_plane                       # API on :8080, docs at /docs, metadata at /v1/meta
 ```
 

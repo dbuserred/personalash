@@ -254,15 +254,15 @@ def _query(request: Request, claims: dict, ctx, args: dict) -> dict:
         return _tool_error("SQL needs the Postgres backend")
     import psycopg
 
+    backend = mercury.backend  # the server's own route to Postgres, not the address customers are given
     try:
-        with psycopg.connect(host=conn["host"], port=conn["port"], dbname=conn["database"], user=conn["user"],
-                             password=password) as c:
+        with psycopg.connect(host=backend.host, port=backend.port, dbname=conn["database"], user=conn["user"],
+                             password=password, **backend._tls()) as c:
             cur = c.execute(args["sql"])
             cols = [d.name for d in cur.description] if cur.description else []
             rows = [dict(zip(cols, r)) for r in cur.fetchall()] if cols else []
     except psycopg.Error as exc:
         return _tool_error(f"database refused: {str(exc).splitlines()[0]}")
-    del mercury
     data = {"rows": rows, "row_count": len(rows)}
     return {"content": [{"type": "text", "text": json.dumps(data, default=str)}], "structuredContent": data,
             "isError": False}

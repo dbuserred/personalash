@@ -1,4 +1,5 @@
 """Tenancy, identity and isolation: TEN-01, TEN-02, TEN-04, TEN-06, TEN-07, CX-07."""
+import pytest
 import uuid
 
 from control_plane import clock
@@ -225,3 +226,13 @@ def test_signing_keys_rotate_with_overlap_and_revoke(client, dev, admin, platfor
     assert client.get("/v1/whoami", headers=th).status_code == 401
     tok2 = client.post("/v1/oauth/token", json={"subject_token": agent["token"], "audience": "cp-management"}).json()
     assert client.get("/v1/whoami", headers=auth(tok2["access_token"])).status_code == 200
+
+
+@pytest.mark.parametrize("email", ["dana+demo@example.com", "o'brien@example.com", "x.y_z@example.com",
+                                   "++@example.com", "UPPER.Case@example.com"])
+def test_signup_accepts_any_valid_email_local_part(client, email):
+    """The tenant name is derived from the address; plus-addressing and punctuation must not refuse it."""
+    r = client.post("/v1/signup", json={"email": email, "name": "Dana"})
+    assert r.status_code == 202, r.text
+    slug = r.json()["tenant"]["slug"]
+    assert slug == slug.lower() and "+" not in slug and not slug.startswith("-")

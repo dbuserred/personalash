@@ -76,11 +76,11 @@ def connect_key(tenant_id: str, body: KeyIn, request: Request, db: DB, ctx: CTX,
     audit(db, ctx, "key.connect", tenant_id=t.id, result="ok", provider=body.provider, key_name=body.key_name)
     return accept(db, ctx, p, type="tenant.key_enable", tenant_id=t.id, scope_id=t.id,
                   request={"address": body.address, "key_name": body.key_name}, key=key,
-                  extra=lambda op: {"key": key_view(k)})
+                  extra=lambda op: {"key": key_view(k, p.settings.key_check_interval_s)})
 
 
 @router.get("/tenants/{tenant_id}/keys", tags=["security"])
-def key_status(tenant_id: str, db: DB, ctx: CTX):
+def key_status(tenant_id: str, request: Request, db: DB, ctx: CTX):
     from ..keys import key_view
 
     get_tenant(db, tenant_id)
@@ -88,4 +88,4 @@ def key_status(tenant_id: str, db: DB, ctx: CTX):
     k = db.get(TenantKey, tenant_id)
     if k is None:
         raise errors.NotFound("this tenant uses platform-managed keys")
-    return key_view(k)
+    return key_view(k, request.app.state.platform.settings.key_check_interval_s)

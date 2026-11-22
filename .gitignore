@@ -10,3 +10,5 @@ htmlcov/
 terraform-provider-cp/terraform-provider-cp
 .terraform/
 *.tfstate*
+demo/.env
+.demo-state.json

@@ -1,0 +1,138 @@
+# The whole control plane on one laptop: `demo/demo.sh` (see demo/README.md).
+#
+#   metadata    Postgres 16: the control plane's own store
+#   mercury     Postgres 16: the engine customers' databases live in (published on :15432)
+#   vault       a customer's Vault (dev mode), for customer-managed keys
+#   mailpit     catches the email the platform sends (verification, alerts) — UI on :8025
+#   api         the management API, console and MCP server (two worker processes) — :8080
+#   controller  the controller loop, as its own process (as in the Helm chart)
+#   tour        the guided demo; run on demand (`demo/demo.sh tour`)
+#
+# Images are multi-arch, so this runs natively on Apple silicon and on Intel.
+name: cp-demo
+
+x-cp-env: &cp-env
+  CP_DATABASE_URL: postgresql+psycopg://postgres:demo@metadata:5432/cp
+  CP_MERCURY_ADMIN_URL: postgresql://postgres:demo@mercury:5432/postgres
+  # What customers are told to connect to: the port published to the host.
+  CP_MERCURY_PUBLIC_ADDRESS: localhost:${DEMO_PG_PORT:-15432}
+  CP_PUBLIC_URL: http://localhost:${DEMO_API_PORT:-8080}
+  CP_ADMIN_TOKEN: ${CP_ADMIN_TOKEN:-demo-admin}
+  CP_MASTER_KEY: ${CP_MASTER_KEY:?run demo/demo.sh up, which creates demo/.env}
+  CP_SMTP_HOST: mailpit
+  CP_SMTP_PORT: "1025"
+  CP_SMTP_FROM: no-reply@cp.localhost
+  # Local-only conveniences: the customer's Vault and webhooks live on this machine's network, and
+  # periodic work runs more often so it shows up while you watch.
+  CP_ALLOW_PRIVATE_WEBHOOKS: "1"
+  CP_KEY_CHECK_INTERVAL_S: "10"
+  CP_SWEEP_EVERY_S: "10"
+  CP_METER_EVERY_S: "15"
+
+x-postgres: &postgres
+  image: postgres:16
+  environment:
+    POSTGRES_PASSWORD: demo
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U postgres"]
+    interval: 2s
+    timeout: 3s
+    retries: 30
+
+services:
+  metadata:
+    <<: *postgres
+    environment:
+      POSTGRES_PASSWORD: demo
+      POSTGRES_DB: cp
+    volumes:
+      - metadata:/var/lib/postgresql/data
+
+  mercury:
+    <<: *postgres
+    ports:
+      - "${DEMO_PG_PORT:-15432}:5432"
+    volumes:
+      - mercury:/var/lib/postgresql/data
+
+  vault:
+    image: hashicorp/vault:1.21
+    command: ["server", "-dev"]
+    cap_add: [IPC_LOCK]
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: demo-root
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+      SKIP_SETCAP: "true"
+    ports:
+      - "${DEMO_VAULT_PORT:-8200}:8200"
+    healthcheck:
+      test: ["CMD", "vault", "status", "-address=http://127.0.0.1:8200"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  mailpit:
+    image: axllent/mailpit:v1.34
+    ports:
+      - "${DEMO_MAIL_PORT:-8025}:8025"
+
+  api:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: control-plane:demo
+    environment:
+      <<: *cp-env
+      CP_CONTROLLER_INTERVAL: "0"  # the controller runs in its own container
+      CP_WORKERS: "2"
+    ports:
+      - "${DEMO_API_PORT:-8080}:8080"
+    volumes:
+      - data:/data
+    depends_on:
+      metadata: {condition: service_healthy}
+      mercury: {condition: service_healthy}
+      vault: {condition: service_healthy}
+      mailpit: {condition: service_started}
+    restart: unless-stopped
+
+  controller:
+    image: control-plane:demo
+    command: ["controller"]
+    environment:
+      <<: *cp-env
+      CP_CONTROLLER_INTERVAL: "1"
+    volumes:
+      - data:/data
+    healthcheck:
+      disable: true
+    depends_on:
+      api: {condition: service_healthy}  # the API runs the migrations first
+    restart: unless-stopped
+
+  tour:
+    image: control-plane:demo
+    profiles: [tour]
+    user: "0:0"  # a client only; it keeps its notes in the fresh `state` volume
+    entrypoint: ["python", "/demo/tour.py"]
+    environment:
+      CP_URL: http://api:8080
+      CP_ADMIN_TOKEN: ${CP_ADMIN_TOKEN:-demo-admin}
+      DEMO_PUBLIC_URL: http://localhost:${DEMO_API_PORT:-8080}
+      DEMO_PG_ADDR: mercury:5432
+      VAULT_ADDR: http://vault:8200
+      VAULT_TOKEN: demo-root
+      DEMO_MAILPIT_URL: http://mailpit:8025
+      DEMO_STATE: /state/tour.json
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ./tour.py:/demo/tour.py:ro
+      - state:/state
+    healthcheck:
+      disable: true
+
+volumes:
+  metadata:
+  mercury:
+  data:
+  state:
