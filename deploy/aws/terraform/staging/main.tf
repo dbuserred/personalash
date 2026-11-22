@@ -126,10 +126,10 @@ locals {
     CP_ADMIN_TOKEN = random_password.admin_token.result
     CP_MASTER_KEY  = replace(replace(random_bytes.master_key.base64, "+", "-"), "/", "_")
     # Which of these each control plane gets is decided by deploy.sh (primary or standby).
-    PRIMARY_STORE_URL   = "postgresql+psycopg://${local.store.primary}/cp"
-    RECOVERY_STORE_URL  = "postgresql+psycopg://${local.store.recovery}/cp_replica"
-    DIRECTORY_URL       = "postgresql+psycopg://${local.store.recovery}/cp_directory"
-    RECOVERY_ADMIN_URL  = "postgresql://${local.store.recovery}/postgres"
+    PRIMARY_STORE_URL  = "postgresql+psycopg://${local.store.primary}/cp"
+    RECOVERY_STORE_URL = "postgresql+psycopg://${local.store.recovery}/cp_replica"
+    DIRECTORY_URL      = "postgresql+psycopg://${local.store.recovery}/cp_directory"
+    RECOVERY_ADMIN_URL = "postgresql://${local.store.recovery}/postgres"
   }
 }
 
@@ -184,7 +184,7 @@ resource "aws_ecr_replication_configuration" "control_plane" {
   replication_configuration {
     rule {
       destination {
-        region      = var.recovery_region
+        region        = var.recovery_region
         registry_id = data.aws_caller_identity.current.account_id
       }
       repository_filter {
@@ -205,20 +205,20 @@ locals {
     image_repo  = aws_ecr_repository.control_plane.name
     regions = {
       primary = {
-        region         = var.primary_region
-        cluster        = module.primary.cluster_name
-        efs_id         = module.primary.efs_id
-        kms_key_arn    = module.primary.kms_key_arn
-        engine_bucket  = module.primary.engine_backup_bucket
-        engine_role    = module.primary.engine_role_arn
+        region        = var.primary_region
+        cluster       = module.primary.cluster_name
+        efs_id        = module.primary.efs_id
+        kms_key_arn   = module.primary.kms_key_arn
+        engine_bucket = module.primary.engine_backup_bucket
+        engine_role   = module.primary.engine_role_arn
       }
       recovery = {
-        region         = var.recovery_region
-        cluster        = module.recovery.cluster_name
-        efs_id         = module.recovery.efs_id
-        kms_key_arn    = module.recovery.kms_key_arn
-        engine_bucket  = module.recovery.engine_backup_bucket
-        engine_role    = module.recovery.engine_role_arn
+        region        = var.recovery_region
+        cluster       = module.recovery.cluster_name
+        efs_id        = module.recovery.efs_id
+        kms_key_arn   = module.recovery.kms_key_arn
+        engine_bucket = module.recovery.engine_backup_bucket
+        engine_role   = module.recovery.engine_role_arn
       }
     }
   }
