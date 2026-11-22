@@ -293,3 +293,5 @@ jobs:
           kubectl logs -n cp -l app.kubernetes.io/component=api --tail=80 --prefix || true
           kubectl logs -n cp -l app.kubernetes.io/component=controller --tail=80 --prefix || true
           kubectl logs -n cnpg-system deploy/cnpg-cloudnative-pg --tail=80 || true
+          # The recovery drills' own records (errors included), asked from inside an API pod.
+          kubectl exec -n cp deploy/cp-control-plane-api -c api -- python -c "import json,os,urllib.request as u; r=u.Request('http://127.0.0.1:8080/v1/platform/recovery-tests', headers={'Authorization': 'Bearer '+os.environ['CP_ADMIN_TOKEN']}); [print(i['scenario'], i['passed'], json.dumps(i['details'])[:800]) for i in json.load(u.urlopen(r))['items'][:8]]" || true

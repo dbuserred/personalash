@@ -600,6 +600,8 @@ def ch_operator() -> None:
             "data_plane_independence": lambda: "new connections served and suspended projects resumed with the "
                                                "control plane down",
         }[scenario]()
+        if not d["passed"]:  # say why: the drill records its own failure
+            detail = f"{d.get('details', {}).get('error') or d.get('measured')}"
         check(d["passed"], f"{scenario:24} {detail}")
     rec = a.get("/v1/platform/recovery-tests")["record"]
     check(rec["launch_ready"], "every drill current: the region's recovery record says launch-ready")
