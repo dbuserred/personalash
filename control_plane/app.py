@@ -13,7 +13,8 @@ from . import errors, migrate, services
 from .config import Settings
 from .db import make_engine, make_sessionmaker
 from .models import ApiKey, Tenant, TenantStatus, utcnow
-from .provisioner import InMemoryProvisioner, Provisioner
+from .duckdb_provisioner import DuckDBProvisioner
+from .provisioner import InMemoryProvisioner, KindRouter, Provisioner
 from .reconciler import Reconciler
 from .schemas import (
     ApiKeyCreate, ApiKeyCreated, ApiKeyOut, AuditEventOut, Page, ResourceCreate, ResourceOut,
@@ -30,7 +31,12 @@ def create_app(settings: Settings | None = None, provisioner: Provisioner | None
     if settings.auto_migrate:
         migrate.upgrade(engine)
     sessions = make_sessionmaker(engine)
-    reconciler = Reconciler(sessions, provisioner or InMemoryProvisioner(), settings)
+    if provisioner is None:
+        # `duckdb` resources are real files; other kinds are simulated until a real
+        # data plane is plugged in.
+        provisioner = KindRouter({"duckdb": DuckDBProvisioner(settings.duckdb_dir)},
+                                 default=InMemoryProvisioner())
+    reconciler = Reconciler(sessions, provisioner, settings)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):

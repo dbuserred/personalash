@@ -35,7 +35,7 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install
-        run: pip install -e '.[dev,postgres]'
+        run: pip install -e '.[dev,postgres,duckdb]'
       - name: Check migrations match models
         run: alembic upgrade head && alembic check
         env:
