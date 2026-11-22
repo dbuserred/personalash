@@ -660,6 +660,10 @@ def create_channel(tenant_id: str, body: ChannelIn, request: Request, db: DB, ct
     t = get_tenant(db, tenant_id)
     require_tenant_admin(db, ctx, tenant_id, "notification_channel.create")
     validate_target(body.kind, body.target, p.settings)
+    if body.kind == "webhook":
+        from ..verification import require_verified
+
+        require_verified(t, "sending alerts to a webhook")
     if body.project_id:
         proj = get_project(db, body.project_id)
         if proj.tenant_id != t.id:
@@ -821,6 +825,9 @@ def create_export(project_id: str, body: ExportIn, request: Request, db: DB, ctx
     p = _p(request)
     proj = _project_for(db, ctx, project_id, OWNER, "telemetry_export.create")
     validate_target("webhook", body.endpoint, p.settings)
+    from ..verification import require_verified
+
+    require_verified(get_tenant(db, proj.tenant_id), "exporting telemetry to an external collector")
     exp = TelemetryExport(tenant_id=proj.tenant_id, project_id=proj.id, endpoint=body.endpoint,
                           signals=list(dict.fromkeys(body.signals)))
     if body.headers:

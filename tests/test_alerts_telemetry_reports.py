@@ -34,6 +34,7 @@ def settings(settings, smtp):
 
 
 def _channels(client, dev, receiver):
+    dev.verify(client.app.state.platform)
     hook = client.post(f"/v1/tenants/{dev.tenant_id}/notification-channels", headers=dev.h,
                        json={"kind": "webhook", "target": receiver.url + "/alerts"})
     mail = client.post(f"/v1/tenants/{dev.tenant_id}/notification-channels", headers=dev.h,
@@ -187,6 +188,7 @@ def test_telemetry_exports_to_an_otlp_collector_and_matches_the_console(client, 
     console view."""
     pid, _ = dev.create_project(run=run)
     client.get(f"/v1/projects/{pid}/resources/res_00000000000000000000", headers=dev.h)  # a 404 in the logs
+    dev.verify(client.app.state.platform)
     exp = client.post(f"/v1/projects/{pid}/telemetry-exports", headers=dev.h, json={
         "endpoint": receiver.url, "headers": {"x-api-key": "collector-secret"}})
     assert exp.status_code == 201, exp.text
@@ -235,6 +237,7 @@ def test_telemetry_exports_to_an_otlp_collector_and_matches_the_console(client, 
 
 def test_collector_outage_delays_export_and_loses_nothing(client, dev, run, receiver):
     pid, _ = dev.create_project(run=run)
+    dev.verify(client.app.state.platform)
     exp = client.post(f"/v1/projects/{pid}/telemetry-exports", headers=dev.h,
                       json={"endpoint": receiver.url, "signals": ["logs"]}).json()
     receiver.fail_next = 100

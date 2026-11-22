@@ -6,6 +6,7 @@
     python -m control_plane rebuild <source-url> <target-url>   # REC-02
     python -m control_plane digest                                # release digest
     python -m control_plane drill <scenario>                      # HA-09 recovery drill
+    python -m control_plane ship-logs <csvlog> --url U --token T [--follow]   # OBS-02 database logs
 """
 import sys
 
@@ -24,7 +25,12 @@ def main(argv: list[str]) -> None:
 
         if not settings.admin_token:
             raise SystemExit("CP_ADMIN_TOKEN must be set")
-        uvicorn.run(create_app(settings), host="0.0.0.0", port=8080)
+        tls = {}
+        if settings.tls_cert_file or settings.tls_key_file:
+            if not (settings.tls_cert_file and settings.tls_key_file):
+                raise SystemExit("set both CP_TLS_CERT and CP_TLS_KEY")
+            tls = {"ssl_certfile": settings.tls_cert_file, "ssl_keyfile": settings.tls_key_file}
+        uvicorn.run(create_app(settings), host=settings.host, port=settings.port, **tls)
     elif cmd in ("migrate", "downgrade"):
         from alembic import command
 
@@ -62,6 +68,18 @@ def main(argv: list[str]) -> None:
         print(json.dumps({"scenario": rec.scenario, "passed": rec.passed, "measured": rec.measured,
                           "targets": rec.targets, "details": rec.details}, indent=2, default=str))
         raise SystemExit(0 if rec.passed else 1)
+    elif cmd == "ship-logs":
+        import argparse
+
+        from .logship import ship
+
+        ap = argparse.ArgumentParser(prog="python -m control_plane ship-logs")
+        ap.add_argument("path")
+        ap.add_argument("--url", required=True)
+        ap.add_argument("--token", required=True)
+        ap.add_argument("--follow", action="store_true")
+        a = ap.parse_args(argv[1:])
+        print(f"shipped {ship(a.path, a.url, a.token, a.follow)} entries")
     elif cmd == "digest":
         from .rebuild import release_digest
 

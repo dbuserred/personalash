@@ -41,8 +41,8 @@ class Deletion(_Base):
 
 
 class Directory:
-    def __init__(self, url: str):
-        self.engine = make_engine(url)
+    def __init__(self, url: str, require_tls: bool = False):
+        self.engine = make_engine(url, require_tls=require_tls)
         _Base.metadata.create_all(self.engine)
         self.sessions = make_sessionmaker(self.engine)
         self.available = True  # tests and drills impair the global layer

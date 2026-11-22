@@ -125,6 +125,53 @@ Everything a self-serve developer needs once there are paying customers and team
 - **Compliance reports (CMP-06):** tenant administrators download the current SOC 2 and other
   reports, a control mapping and their own audit export.
 
+## Clients and sign-in
+
+- **Every client uses one API (API-01):**
+  - Clients: the web console at `/console`, `cpctl`, the Python SDK (`control_plane.sdk.Client`),
+    the Terraform provider in `terraform-provider-cp/`, and the MCP server.
+  - A client can pin an API revision with `CP-API-Version`, and responses keep that revision's shape.
+  - Requests from `CP_PRIVATE_NETWORKS` come through the private endpoint, under the same rules.
+    A tenant can require that endpoint.
+- **Sign-in (TEN-02):**
+  - SSO through the tenant's own OIDC provider (code flow with PKCE; the ID token is verified
+    here). A tenant can require SSO for its members.
+  - Developers can sign up and sign in with GitHub.
+- **Fair use across replicas (LIM-01):** rate-limit buckets live in the regional store, so
+  replicas share them.
+- **Unverified accounts (FIN-03):** email sign-ups have restricted egress until they verify.
+- **Engine logs and performance (OBS-02, OBS-03):**
+  - Database, Data API and auth logs reach each project's logs. Postgres csvlog is shipped with
+    `python -m control_plane ship-logs`.
+  - Per-minute request rate, errors and p50/p95/p99 latency, within a published tolerance.
+- **TLS (CMP-01):** the API serves TLS, and every Postgres connection can be required to use TLS.
+
+```bash
+# Terraform: build the provider and point Terraform at it
+(cd terraform-provider-cp && go build -o ~/.terraform.d/dev/terraform-provider-cp .)
+cat > ~/.terraformrc <<'RC'
+provider_installation {
+  dev_overrides { "registry.terraform.io/personalash/cp" = "/home/you/.terraform.d/dev" }
+  direct {}
+}
+RC
+export CP_URL=http://localhost:8080 CP_TOKEN=cpk_...
+```
+
+```hcl
+data "cp_workspace" "default" {}
+resource "cp_project" "app" {
+  workspace_id = data.cp_workspace.default.id
+  name         = "app"
+  template     = "web-app"
+}
+resource "cp_environment" "dev" {
+  project_id       = cp_project.app.id
+  name             = "development"
+  from_environment = "production"
+}
+```
+
 ## What else is in it
 
 - **Identity:**
@@ -210,7 +257,12 @@ curl -X POST localhost:8080/v1/oauth/token -H 'content-type: application/json' \
 | `CP_DIRECTORY_URL` | (none) | Global directory: placement, name uniqueness, deletion tombstones |
 | `CP_CELLS` | `cell-1` | Cells in this region |
 | `CP_SMTP_HOST` / `CP_SMTP_PORT` / `CP_SMTP_FROM` | (none) / `25` | SMTP relay for alert email |
-| `CP_ALLOW_PRIVATE_WEBHOOKS` | off | Let webhooks and OTLP collectors use http and private addresses (development only) |
+| `CP_ALLOW_PRIVATE_WEBHOOKS` | off | Let webhooks, OTLP collectors, OIDC issuers and sign-in redirects use http and private addresses (development only) |
+| `CP_GITHUB_CLIENT_ID` / `CP_GITHUB_CLIENT_SECRET` | (none) | GitHub OAuth app for Git sign-in (`CP_GITHUB_OAUTH_URL` / `CP_GITHUB_API_URL` for GitHub Enterprise) |
+| `CP_TLS_CERT` / `CP_TLS_KEY` | (none) | Serve the API over TLS |
+| `CP_REQUIRE_DB_TLS` | off | Require TLS on every Postgres connection |
+| `CP_PRIVATE_NETWORKS` | (none) | CIDRs whose requests arrive through the private endpoint |
+| `CP_HOST` / `CP_PORT` | `0.0.0.0` / `8080` | Where the API listens |
 
 Plans (`free`, `payg`, `committed`) live in `control_plane/plans.py`. Their caps, prices and
 windows are placeholders for FinOps' decisions (FIN-03).
@@ -223,34 +275,36 @@ CP_TEST_MERCURY_URL=postgresql://postgres@localhost/postgres pytest          # +
 CP_TEST_DATABASE_URL=postgresql+psycopg://postgres@localhost/cp_meta pytest  # metadata in Postgres
 CP_TEST_POSTGRES_URL=postgresql+psycopg://postgres@localhost/cp_test pytest tests/test_migrations.py
 CP_TEST_REGION_PG=postgresql+psycopg://postgres@localhost pytest tests/test_regional_recovery.py  # region pairs on Postgres
+pytest tests/test_clients.py      # console (needs node + playwright) and Terraform (needs go + terraform)
+(cd terraform-provider-cp && go test ./...)
 ```
 
 Each test's docstring names the PRD requirements it proves. CI runs all of the above against
-Postgres 16 on Python 3.11 to 3.13.
+Postgres 16 on Python 3.11 to 3.13. A separate `clients` job installs Go, Terraform and Chromium,
+and runs the provider and console end to end.
 
 ## Migrations
 
 Alembic, shipped in the package (`python -m control_plane migrate | downgrade <rev>`). Revision
 `0002` replaces the pre-PRD schema from `0001` (tenants with API keys and flat resources): its
-tables are dropped, so **data in a pre-PRD deployment is not carried over.** `0003` adds Phase 1
-and `0004` the public free tier; both keep existing data.
+tables are dropped, so **data in a pre-PRD deployment is not carried over.** `0003` adds Phase 1,
+`0004` the public free tier and `0005` sign-in, shared limits, verification and metric series;
+all three keep existing data.
 `tests/test_migrations.py` fails on any drift between models and migrations.
 
 ## Not built
 
 These need infrastructure, calendar time or a later milestone. The matrix has the full list:
 
-- **Phase 1, partial:**
+- **Partial, beyond software:**
   - HA-01 needs a production deployment and a 30-day burn-in.
   - HA-02 needs the control plane itself running across zones.
   - CMP-04 needs the SOC 2 Type II observation period and audit.
-- **Preview, partial:**
-  - SSO and Git sign-in.
-  - A web console, SDK or IaC provider.
-  - Network-level workload isolation (substrate).
-  - Rate-limit buckets shared across replicas.
-  - Engine-side log ingestion.
-- **Free tier, stand-ins:** the billing provider is a local implementation of the
-  `BillingProvider` interface (binding a real billing system means implementing it), and alert
-  email addresses are not verified before use.
-- **Later milestones:** customer-managed keys (CMP-02).
+  - SUB-05 needs compute, network and host isolation from the substrate.
+  - CMP-01 needs at-rest encryption of the metadata store, logs and DuckDB files from the storage
+    they live on. Encryption in transit and the platform's own at-rest encryption are built.
+- **Stand-ins:** the billing provider is a local implementation of the `BillingProvider` interface
+  (binding a real billing system means implementing it), and alert email addresses are not
+  verified before use.
+- **Not built:** DAT-06 (a storage-engine durability property) and customer-managed keys (CMP-02,
+  Expansion).

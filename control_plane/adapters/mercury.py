@@ -97,10 +97,10 @@ class MercuryAdapter(Adapter):
 
     supports_pitr = True
 
-    def __init__(self, vault: Vault, data_dir: str, admin_url: str = ""):
+    def __init__(self, vault: Vault, data_dir: str, admin_url: str = "", require_tls: bool = False):
         self.vault = vault
         self.backup_dir = Path(data_dir) / "backups" / "mercury"
-        self.backend = RealPostgres(admin_url) if admin_url else SimulatedPostgres()
+        self.backend = RealPostgres(admin_url, require_tls=require_tls) if admin_url else SimulatedPostgres()
         self.applied: dict[tuple, dict] = {}  # (op, resource, action, target) -> result
         self.broken_versions: set[str] = set()  # test hook: versions that fail validation
         self._lock = threading.Lock()
@@ -420,13 +420,20 @@ class SimulatedPostgres:
 
 
 class RealPostgres:
-    def __init__(self, admin_url: str):
+    def __init__(self, admin_url: str, require_tls: bool = False):
         import psycopg  # noqa: F401  (fail fast if the driver is missing)
 
         self.url = admin_url.replace("postgresql+psycopg://", "postgresql://")
+        if require_tls:
+            # CMP-01: admin, endpoint and replay connections, and pg_dump/pg_restore, all use TLS.
+            self.url += ("&" if "?" in self.url else "?") + "sslmode=require"
+        self.sslmode = "require" if require_tls else None
         parsed = urlparse(self.url)
         self.host, self.port = parsed.hostname or "localhost", parsed.port or 5432
         self._bin: Path | None = None
+
+    def _tls(self) -> dict:
+        return {"sslmode": self.sslmode} if self.sslmode else {}
 
     @property
     def bin(self) -> Path:
@@ -507,7 +514,8 @@ class RealPostgres:
         # Query-ready, not merely created (CX-04).
         import psycopg
 
-        with psycopg.connect(host=self.host, port=self.port, dbname=database, user=role, password=password) as c:
+        with psycopg.connect(host=self.host, port=self.port, dbname=database, user=role, password=password,
+                             **self._tls()) as c:
             c.execute("SELECT 1")
 
     def drop_role(self, role: str, database: str | None = None) -> None:
@@ -543,7 +551,10 @@ class RealPostgres:
         return int(self._run("SELECT pg_database_size(%s)", (name,), fetch=True)[0][0])
 
     def connection_info(self, database: str, role: str) -> dict:
-        return {"driver": "postgres", "host": self.host, "port": self.port, "database": database, "user": role}
+        info = {"driver": "postgres", "host": self.host, "port": self.port, "database": database, "user": role}
+        if self.sslmode:
+            info["sslmode"] = self.sslmode  # CMP-01: customer connections are encrypted too
+        return info
 
     def dump(self, name: str) -> bytes:
         return self.dump_point(name)[0]
@@ -620,7 +631,8 @@ class RealPostgres:
         if replica:
             self._run(sql.SQL("GRANT SET ON PARAMETER session_replication_role TO {}").format(sql.Identifier(tmp)))
         try:
-            with psycopg.connect(host=self.host, port=self.port, dbname=target, user=tmp, password=pw) as conn:
+            with psycopg.connect(host=self.host, port=self.port, dbname=target, user=tmp, password=pw,
+                                 **self._tls()) as conn:
                 if replica:
                     # The target's own triggers stay quiet: their effects are in the journal already.
                     conn.execute("SET session_replication_role = replica")
@@ -768,6 +780,8 @@ def _pg_env(url: str) -> dict:
     env = {"PGHOST": p.hostname or "localhost", "PGPORT": str(p.port or 5432), "PGUSER": p.username or "postgres"}
     if p.password:
         env["PGPASSWORD"] = p.password
+    if "sslmode=" in (p.query or ""):
+        env["PGSSLMODE"] = dict(kv.split("=", 1) for kv in p.query.split("&") if "=" in kv)["sslmode"]
     return env
 
 

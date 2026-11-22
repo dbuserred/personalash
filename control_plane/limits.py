@@ -46,6 +46,77 @@ class RateLimiter:
             self._b[key] = (tokens - 1, now)
 
 
+class SharedRateLimiter(RateLimiter):
+    """The same buckets, held in the regional metadata store so every replica draws on one bucket
+    per tenant, region and class (LIM-01). Taking a token is one conditional UPDATE: the refill and
+    the decrement happen in the database, atomically, so concurrent requests on any replica can't
+    both spend the last token. If the store can't be reached, the replica falls back to its own
+    bucket rather than failing the request."""
+
+    def __init__(self, settings: Settings, sessions):
+        super().__init__(settings)
+        self.sessions = sessions
+
+    @staticmethod
+    def _refilled(burst: int, refill: float, now: float):
+        from sqlalchemy import case, literal
+
+        from .models import RateBucket
+
+        elapsed = case((RateBucket.updated_at < now, literal(now) - RateBucket.updated_at), else_=literal(0.0))
+        grown = RateBucket.tokens + elapsed * refill
+        return case((grown > burst, literal(float(burst))), else_=grown)
+
+    def take(self, tenant: Tenant, region: str, cls: str) -> None:
+        import logging
+
+        from sqlalchemy import case, literal, update
+
+        from .models import RateBucket
+
+        burst, refill = self.limits(tenant, cls)
+        now = clock.now().timestamp()
+        key = f"{tenant.id}|{region}|{cls}"
+        try:
+            with self.sessions() as db:
+                if db.get(RateBucket, key) is None:
+                    db.add(RateBucket(key=key, tokens=float(burst), updated_at=now))
+                    try:
+                        db.commit()
+                    except Exception:  # noqa: BLE001 - another replica created it first
+                        db.rollback()
+                level = self._refilled(burst, refill, now)
+                taken = db.execute(update(RateBucket).where(RateBucket.key == key, level >= 1).values(
+                    tokens=level - 1,
+                    updated_at=case((RateBucket.updated_at < now, literal(now)), else_=RateBucket.updated_at)))
+                db.commit()
+                if taken.rowcount == 1:
+                    return
+                left = float(db.scalar(select(self._refilled(burst, refill, now)).where(RateBucket.key == key)) or 0)
+        except errors.ControlPlaneError:
+            raise
+        except Exception:  # noqa: BLE001 - never fail a request because the limiter's store is busy
+            logging.getLogger(__name__).warning("shared rate limit store unavailable; using this replica's bucket",
+                                                exc_info=True)
+            return super().take(tenant, region, cls)
+        wait = (1 - left) / refill
+        raise errors.Throttled(
+            f"{cls} rate limit reached: burst {burst}, refill {refill:g}/s",
+            scope=f"tenant:{tenant.id}/region:{region}/{cls}", retry_after=round(wait, 3),
+            next_step=f"Retry after {wait:.2f}s with the same idempotency key, or request higher limits.",
+            limit={"burst": burst, "refill_per_s": refill})
+
+    def available(self, tenant: Tenant, region: str, cls: str) -> float:
+        from .models import RateBucket
+
+        burst, refill = self.limits(tenant, cls)
+        with self.sessions() as db:
+            b = db.get(RateBucket, f"{tenant.id}|{region}|{cls}")
+            if b is None:
+                return float(burst)
+            return min(float(burst), b.tokens + max(0.0, clock.now().timestamp() - b.updated_at) * refill)
+
+
 def count_live(db: Session, model, *conds) -> int:
     return int(db.scalar(select(func.count()).select_from(model).where(*conds)) or 0)
 
@@ -80,8 +151,11 @@ def tenant_limits(db: Session, t: Tenant, settings: Settings, rl: RateLimiter) -
     ]
     for cls in ("read", "change"):
         burst, refill = rl.limits(t, cls)
-        rows.append({"scope": f"tenant:{t.id}/region:*", "name": f"{cls}_requests", "limit": burst,
-                     "refill_per_s": refill, "used": None, "headroom": None})
+        left = rl.available(t, settings.region, cls) if hasattr(rl, "available") else None
+        rows.append({"scope": f"tenant:{t.id}/region:{settings.region}", "name": f"{cls}_requests", "limit": burst,
+                     "refill_per_s": refill, "shared_across_replicas": hasattr(rl, "available"),
+                     "used": None if left is None else round(burst - left, 3),
+                     "headroom": None if left is None else round(left, 3)})
     issue_allowances(db, t, settings)
     period = period_of(clock.now())
     for region in t.policy.get("allowed_regions") or [t.home_region]:

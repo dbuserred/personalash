@@ -60,3 +60,38 @@ jobs:
             export CP_TEST_REGION_PG=postgresql+psycopg://postgres:postgres@localhost:5432
           fi
           pytest -q
+
+  clients:
+    # API-01: the Terraform provider and the web console, end to end against a live control plane.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: terraform-provider-cp/go.sum
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install
+        run: |
+          pip install -e '.[dev]'
+          npm install --no-save --prefix "$RUNNER_TEMP/pw" playwright@1.48.2
+          "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium
+          echo "NODE_PATH=$RUNNER_TEMP/pw/node_modules" >> "$GITHUB_ENV"
+      - name: Provider unit tests
+        working-directory: terraform-provider-cp
+        run: go vet ./... && go test ./...
+      - name: Terraform and console end to end
+        run: pytest -q tests/test_clients.py -rs
+        env:
+          CP_REQUIRE_CLIENT_TOOLS: "1"

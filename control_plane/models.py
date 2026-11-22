@@ -149,6 +149,10 @@ class Principal(TimestampMixin, Base):
     auth_source: Mapped[str] = mapped_column(String(16), default="email")  # email | sso | git | token
     # A service identity may be bound to one environment of its project (PRJ-06).
     environment_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # The identity at an external provider: "<issuer>|<subject>" for SSO, "github|<id>" for Git
+    # sign-in (TEN-02). Unique, so one external identity is one principal.
+    external_id: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    __table_args__ = (UniqueConstraint("external_id", name="uq_principal_external_id"),)
 
 
 class Credential(TimestampMixin, Base):
@@ -739,3 +743,73 @@ class ComplianceReport(TimestampMixin, Base):
     size_bytes: Mapped[int] = mapped_column(Integer, default=0)
     published_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
     superseded_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+# ---- sign-in (TEN-02) ------------------------------------------------------------------------------
+
+class IdentityProvider(TimestampMixin, Base):
+    """A tenant's OIDC identity provider for SSO."""
+    __tablename__ = "identity_providers"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("idp"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True, unique=True)
+    issuer: Mapped[str] = mapped_column(String(500))
+    client_id: Mapped[str] = mapped_column(String(200))
+    client_secret_ref: Mapped[str] = mapped_column(String(200))
+    authorization_endpoint: Mapped[str] = mapped_column(String(500))
+    token_endpoint: Mapped[str] = mapped_column(String(500))
+    jwks_uri: Mapped[str] = mapped_column(String(500))
+    allowed_domains: Mapped[list] = mapped_column(JSON, default=list)
+    default_role: Mapped[str] = mapped_column(String(16), default="member")
+    jit: Mapped[bool] = mapped_column(Boolean, default=True)  # create members on first sign-in
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class LoginState(Base):
+    """One sign-in in progress: state, nonce and PKCE verifier, used once."""
+    __tablename__ = "login_states"
+    state: Mapped[str] = mapped_column(String(64), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16))  # sso | git
+    tenant_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    nonce: Mapped[str] = mapped_column(String(64))
+    code_verifier: Mapped[str] = mapped_column(String(128))
+    redirect_uri: Mapped[str] = mapped_column(String(500))
+    region: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    consumed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class RateBucket(Base):
+    """A management-API token bucket, shared by every replica of this regional control plane (LIM-01)."""
+    __tablename__ = "rate_buckets"
+    key: Mapped[str] = mapped_column(String(120), primary_key=True)  # tenant | region | class
+    tokens: Mapped[float] = mapped_column(Float)
+    updated_at: Mapped[float] = mapped_column(Float)  # epoch seconds, at sub-millisecond precision
+
+
+class EmailVerification(Base):
+    """A pending email verification (FIN-03: unverified accounts have restricted egress)."""
+    __tablename__ = "email_verifications"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    principal_id: Mapped[str] = mapped_column(String(32), index=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    email: Mapped[str] = mapped_column(String(200))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class MetricPoint(Base):
+    """One minute of one performance metric for one project (OBS-03)."""
+    __tablename__ = "metric_points"
+    __table_args__ = (UniqueConstraint("project_id", "metric", "minute", name="uq_metric_minute"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32))
+    metric: Mapped[str] = mapped_column(String(64))
+    minute: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    count: Mapped[int] = mapped_column(Integer, default=0)
+    errors: Mapped[int] = mapped_column(Integer, default=0)
+    sum_ms: Mapped[float] = mapped_column(Float, default=0.0)
+    max_ms: Mapped[float] = mapped_column(Float, default=0.0)
+    histogram: Mapped[dict] = mapped_column(JSON, default=dict)  # bucket index -> count

@@ -666,7 +666,7 @@ def reveal_credentials(project_id: str, resource_id: str, request: Request, db: 
     conn = res.outputs.get("connect", {})
     if conn.get("driver") == "postgres" and "password" in values:
         out["connection_uri"] = (f"postgresql://{conn['user']}:{values['password']}@{conn['host']}:{conn['port']}/"
-                                 f"{conn['database']}")
+                                 f"{conn['database']}" + (f"?sslmode={conn['sslmode']}" if conn.get("sslmode") else ""))
     audit(db, ctx, "credentials.reveal", tenant_id=proj.tenant_id, project_id=proj.id, resource_id=res.id, result="ok")
     db.commit()
     return out
@@ -900,6 +900,19 @@ def metrics(project_id: str, request: Request, db: DB, ctx: CTX):
     return console_metrics(db, proj, _p(request).registry)
 
 
+@router.get("/projects/{project_id}/metrics/series", tags=["observability"])
+def metric_series(project_id: str, db: DB, ctx: CTX, metric: str = "management.requests", minutes: int = 60,
+                  step_s: int = 60):
+    """Request rate, latency percentiles and errors over time (OBS-03). Percentiles are within the
+    published tolerance of the exact values."""
+    from ..series import TOLERANCE, query
+
+    proj = _project_for(db, ctx, project_id, VIEWER, "metrics.read")
+    now = clock.now()
+    return {"metric": metric, "tolerance": TOLERANCE,
+            "points": query(db, proj.id, metric, now - timedelta(minutes=min(minutes, 7 * 1440)), now, step_s)}
+
+
 @router.get("/projects/{project_id}/usage", tags=["billing"])
 def project_usage(project_id: str, db: DB, ctx: CTX, period: str | None = None):
     proj = _project_for(db, ctx, project_id, VIEWER, "usage.read")
@@ -1039,6 +1052,9 @@ def connect(body: ConnectIn, request: Request, db: DB):
     from ..crypto import eq
     from ..operations import submit
 
+    import time as _time
+
+    started = _time.perf_counter()
     p = _p(request)
     res = db.get(Resource, body.endpoint_id)
     if res is None or res.deleted_at is not None or res.kind not in ("endpoint", "session"):
@@ -1046,10 +1062,14 @@ def connect(body: ConnectIn, request: Request, db: DB):
     ref = res.outputs.get("secret_refs", {}).get("password")
     if not ref or res.outputs.get("user") != body.user or \
             not eq(read_secret(db, p.vault, ref, tenant_id=res.tenant_id), body.password):
+        _data_path_event(db, res, started, ok=False, level="warn",
+                         message=f"connection refused: authentication failed for user {body.user[:63]!r}")
+        db.commit()
         raise errors.Unauthorized("authentication failed")
     proj = db.get(Project, res.project_id)
     res.last_activity_at = clock.now()
     if res.state in ACTIVE_COMPUTE:
+        _data_path_event(db, res, started, ok=True)
         db.commit()
         return {"status": "ready", "endpoint": res.outputs.get("host"), "connect": res.outputs.get("connect")}
     if res.state != "suspended":
@@ -1066,6 +1086,7 @@ def connect(body: ConnectIn, request: Request, db: DB):
     from ..states import transition
 
     transition(res, "resuming")
+    _data_path_event(db, res, started, ok=True, message=f"connection to suspended {res.kind} {res.name}: resuming")
     op = submit(db, SYSTEM, type="resource.resume", tenant_id=res.tenant_id, scope_id=res.project_id,
                 request={"resource_id": res.id, "trigger": "connection"},
                 ttl_hours=p.settings.idempotency_ttl_hours, workspace_id=res.workspace_id, project_id=res.project_id,
@@ -1073,6 +1094,22 @@ def connect(body: ConnectIn, request: Request, db: DB):
     db.commit()
     return JSONResponse({"status": "resuming", "operation_id": op.id,
                          "resume_target_s": p.registry.get(res.service).manifest.resume_target_s}, status_code=202)
+
+
+def _data_path_event(db, res: Resource, started: float, *, ok: bool, message: str | None = None,
+                     level: str = "info") -> None:
+    """Connection decisions are part of the database's logs (OBS-02) and its connection series (OBS-03)."""
+    import time as _time
+
+    from ..observability import log as write_log
+    from ..series import record
+
+    ms = (_time.perf_counter() - started) * 1000
+    record(db, tenant_id=res.tenant_id, project_id=res.project_id, metric="data.connections", latencies_ms=[ms],
+           errors=0 if ok else 1, environment_id=res.environment_id)
+    if message:
+        write_log(db, tenant_id=res.tenant_id, project_id=res.project_id, region=res.region, service=res.service,
+                  resource_id=res.id, level=level, message=message, source="data-path")
 
 
 class ActivityIn(BaseModel):
@@ -1378,8 +1415,11 @@ def meta(request: Request):
     from ..tiers import published as published_tiers
 
     p = _p(request)
+    from ..versions import published as versions
+
     return {"api_version": "v1", "deprecation_policy": "Breaking changes ship only in a new version; the previous "
-            "version stays supported for 12 months after its successor ships.",
+            "version stays supported for 12 months after its successor ships.", "versions": versions(),
+            "endpoints": {"public": True, "private": bool(p.settings.private_networks)},
             "resource_states": published(),
             "adapters": [a.manifest.public() for a in p.registry.all()],
             "plans": {n: {"paid": pl.paid, "availability": pl.availability, "compute_cap_cu_s": pl.compute_cap_cu_s,

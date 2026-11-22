@@ -165,9 +165,21 @@ def signup(body: SignUp, request: Request, db: DB, key: IdemKey = None):
         return r
     ctx = Ctx(principal_id=None, kind="system", tenant_id=None, client=request.headers.get("x-client", "api"),
               request_id=request.state.request_id)
-    return _new_tenant(db, request, ctx, slug=slug, name=body.name + "'s tenant", region=region, plan="free",
+    resp = _new_tenant(db, request, ctx, slug=slug, name=body.name + "'s tenant", region=region, plan="free",
                        admin_email=body.email, admin_name=body.name, billing_ref=None,
                        auth_source=body.auth_source, key=key)
+    # FIN-03: an email sign-up starts unverified, with restricted egress, until the link is followed.
+    from ..verification import send
+
+    out = json.loads(resp.body)
+    try:
+        out["verification"] = send(db, p.settings, db.get(Principal, out["user"]["id"]),
+                                   base_url=str(request.base_url).rstrip("/"))
+        db.commit()
+    except Exception as exc:  # noqa: BLE001 - sign-up never fails for want of an email
+        db.rollback()
+        out["verification"] = {"sent": False, "reason": f"{type(exc).__name__}: {exc}"[:200]}
+    return JSONResponse(out, status_code=resp.status_code, headers={"Operation-Id": resp.headers["Operation-Id"]})
 
 
 class TenantCreate(BaseModel):
@@ -199,6 +211,7 @@ def create_tenant(body: TenantCreate, request: Request, db: DB, ctx: CTX, key: I
                        auth_source="sso", key=key, allowed_regions=body.allowed_regions)
     t = db.scalars(select(Tenant).where(Tenant.slug == body.slug)).one()
     t.paid_opt_in = body.paid_opt_in and PLANS[body.plan].paid
+    t.verified = True  # contracted onboarding: the account team has verified the customer
     db.commit()
     del request_
     return resp
@@ -236,6 +249,8 @@ class TenantPatch(BaseModel):
     forbid_logical_sharing: bool | None = None
     regulated_regions: list[str] | None = None
     regulated_isolation: list[Literal["shared", "dedicated"]] | None = None
+    enforce_sso: bool | None = None  # members must sign in through the tenant's SSO (TEN-02)
+    management_access: Literal["public_and_private", "private_only"] | None = None  # API-01
     # platform only
     state: Literal["ready", "suspended"] | None = None
     state_reason: str | None = None
@@ -254,7 +269,15 @@ def patch_tenant(tenant_id: str, body: TenantPatch, request: Request, db: DB, ct
     if tenant_fields and not ctx.is_platform:
         require_tenant_admin(db, ctx, tenant_id, "tenant.update")
     policy = dict(t.policy)
-    for k in ("allowed_regions", "isolation", "forbid_logical_sharing", "regulated_regions", "regulated_isolation"):
+    if changes.get("enforce_sso"):
+        from ..models import IdentityProvider
+
+        if db.scalars(select(IdentityProvider).where(IdentityProvider.tenant_id == t.id,
+                                                     IdentityProvider.enabled.is_(True))).first() is None:
+            raise errors.PreconditionFailed("configure an SSO identity provider before requiring SSO", scope=t.id,
+                                            next_step=f"PUT /v1/tenants/{t.id}/sso")
+    for k in ("allowed_regions", "isolation", "forbid_logical_sharing", "regulated_regions", "regulated_isolation",
+              "enforce_sso", "management_access"):
         if k in changes:
             policy[k] = changes[k]
     if "limit_overrides" in changes:
@@ -502,7 +525,8 @@ def add_member(tenant_id: str, body: MemberIn, db: DB, ctx: CTX):
 @router.get("/tenants/{tenant_id}/members", tags=["identity"])
 def list_members(tenant_id: str, db: DB, ctx: CTX):
     _tenant_member(db, ctx, tenant_id)
-    return {"items": [_principal_view(p) for p in db.scalars(select(Principal).where(Principal.tenant_id == tenant_id))]}
+    return {"items": [{**_principal_view(p), "role": tenant_role(db, p.id, tenant_id)}
+                      for p in db.scalars(select(Principal).where(Principal.tenant_id == tenant_id))]}
 
 
 @router.delete("/tenants/{tenant_id}/members/{principal_id}", tags=["identity"])
@@ -731,11 +755,19 @@ class TokenIn(BaseModel):
 
 
 @router.post("/me/tokens", status_code=201, tags=["identity"])
-def new_token(body: TokenIn, db: DB, ctx: CTX):
+def new_token(body: TokenIn, request: Request, db: DB, ctx: CTX):
     if ctx.kind not in ("user", "agent", "service", "operator") or ctx.is_delegated:
         raise errors.Forbidden("tokens are issued to principals, not to delegated sessions")
     p = db.get(Principal, ctx.principal_id)
-    token = _token_for(db, p, body.name, body.ttl_s)
+    name, ttl = body.name, body.ttl_s
+    t = db.get(Tenant, p.tenant_id) if p.tenant_id else None
+    if t is not None and t.policy.get("enforce_sso") and p.kind == "user" and tenant_role(db, p.id, t.id) != "owner":
+        # Under SSO, a member's tokens last no longer than their SSO session (TEN-02).
+        from ..sso import SSO_CREDENTIAL
+
+        cap = request.app.state.platform.settings.session_token_ttl_s
+        name, ttl = SSO_CREDENTIAL, min(ttl or cap, cap)
+    token = _token_for(db, p, name, ttl)
     audit(db, ctx, "token.create", result="ok", name=body.name)
     db.commit()
     return {"token": token}

@@ -47,7 +47,7 @@ def get_ctx(request: Request, db: Annotated[Session, Depends(get_db)],
         if hit is None or (clock.now() - hit[1]).total_seconds() > 60:
             raise errors.Unavailable("identity is impaired and this caller has no recent authentication",
                                      retry_after=30)
-        return replace(hit[0], request_id=request.state.request_id, client=client)
+        return replace(hit[0], request_id=request.state.request_id, client=client, network=request.state.network)
     ctx = authenticate(db, platform.signer, authorization[7:].strip(), admin_token=platform.settings.admin_token,
                        client=client, request_id=request.state.request_id, correlation_id=x_correlation_id)
     try:
@@ -59,8 +59,13 @@ def get_ctx(request: Request, db: Annotated[Session, Depends(get_db)],
         if exc.code == "fenced":
             raise
     cache[_key(token)] = (ctx, clock.now())
+    ctx = replace(ctx, network=request.state.network)
     if ctx.tenant_id:
         tenant = db.get(Tenant, ctx.tenant_id)
+        if tenant is not None and tenant.policy.get("management_access") == "private_only" \
+                and ctx.network != "private":
+            raise errors.Forbidden("this tenant accepts management requests only through its private endpoint",
+                                   scope=tenant.id, next_step="Connect through the private endpoint.")
         cls = "read" if request.method in ("GET", "HEAD", "OPTIONS") else "change"
         request.app.state.ratelimiter.take(tenant, platform.settings.region, cls)
     return ctx

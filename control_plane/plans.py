@@ -38,6 +38,10 @@ class Plan:
     availability: str  # HA-10: every plan states its commitment
     price_multiplier: float  # 0 for free: usage is recorded, never charged
     extra: dict = field(default_factory=dict)
+    # Egress per billing period, in bytes (FIN-03). None = not capped. Unverified accounts get the
+    # smaller allowance until their email is verified.
+    egress_cap_bytes: int | None = None
+    unverified_egress_cap_bytes: int | None = None
 
 
 ALL_SERVICES = frozenset({"mercury", "auth", "data_api", "storage", "analytics"})
@@ -52,7 +56,7 @@ PLANS: dict[str, Plan] = {
         log_retention_s=DAY, pitr_window_s=0, isolation=frozenset({"shared"}),
         services=ALL_SERVICES, restricted_egress=True,
         availability="No availability commitment. Developer private preview; free plans carry no SLA.",
-        price_multiplier=0.0,
+        price_multiplier=0.0, egress_cap_bytes=5 * 1024 ** 3, unverified_egress_cap_bytes=100 * 1024 ** 2,
     ),
     "payg": Plan(
         "payg", paid=True, compute_cap_cu_s=None, storage_cap_bytes=None,
