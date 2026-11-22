@@ -1,0 +1,107 @@
+# One release is one regional control plane. Run a second release with values-standby.yaml in the
+# recovery region (HA-05).
+
+image:
+  repository: ghcr.io/personalash/control-plane
+  tag: ""            # defaults to the chart's appVersion
+  pullPolicy: IfNotPresent
+
+region: us-east-1
+regions: [us-east-1, us-west-2]
+cells: [cell-1]
+
+api:
+  replicas: 3                 # at least one per zone (HA-02)
+  workers: 2                  # API processes per pod
+  resources:
+    requests: {cpu: 500m, memory: 512Mi}
+    limits: {memory: 1Gi}
+  pdb:
+    minAvailable: 2           # voluntary disruptions (drains, upgrades) never take more than one at a time
+  autoscaling:
+    enabled: false
+    minReplicas: 3
+    maxReplicas: 12
+    targetCPUUtilizationPercentage: 65
+
+controller:
+  replicas: 2                 # replicas share work through operation leases; one per zone is enough
+  intervalSeconds: 1
+  resources:
+    requests: {cpu: 500m, memory: 512Mi}
+    limits: {memory: 1Gi}
+  pdb:
+    minAvailable: 1
+
+# Spread every component across zones and hosts (HA-02).
+topologySpread:
+  zoneKey: topology.kubernetes.io/zone
+  hostKey: kubernetes.io/hostname
+  whenUnsatisfiable: DoNotSchedule
+
+# Settings passed as environment (see README: Configuration). Secrets are below.
+config:
+  CP_SWEEP_EVERY_S: "30"
+  CP_METER_EVERY_S: "60"
+  CP_DB_POOL_SIZE: "20"
+  CP_DB_MAX_OVERFLOW: "30"
+  CP_REQUIRE_DB_TLS: "1"
+  # CP_RECOVERY_REGION: us-west-2
+  # CP_PRIVATE_NETWORKS: 10.0.0.0/8
+  # CP_SMTP_HOST: smtp.internal
+
+# Credentials. Point at an existing Secret (recommended) or let the chart create one.
+secrets:
+  existingSecret: ""
+  # keys used: CP_ADMIN_TOKEN, CP_MASTER_KEY, CP_DATABASE_URL, and optionally CP_MERCURY_ADMIN_URL,
+  # CP_REPLICA_URL, CP_DIRECTORY_URL, CP_GITHUB_CLIENT_SECRET
+  values: {}
+
+# Backup artifacts, sealed data and analytics sessions. Every pod must see the same files, so the
+# volume is ReadWriteMany (or replace with object storage).
+persistence:
+  enabled: true
+  storageClass: ""
+  accessMode: ReadWriteMany
+  size: 100Gi
+
+service:
+  type: ClusterIP
+  port: 8080
+
+ingress:
+  enabled: false
+  className: ""
+  host: cp.example.com
+  tlsSecret: cp-tls
+  annotations: {}
+
+tls:
+  # Serve TLS from the pods themselves (CMP-01) from a Secret with tls.crt / tls.key.
+  secretName: ""
+
+networkPolicy:
+  enabled: true
+  # Who may reach the API; the controller accepts no connections at all.
+  apiIngressFrom: []   # e.g. [{namespaceSelector: {matchLabels: {name: ingress-nginx}}}]
+
+migrations:
+  enabled: true        # run `migrate` as a pre-install / pre-upgrade hook
+
+podAnnotations: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  fsGroup: 10001
+  seccompProfile: {type: RuntimeDefault}
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: {drop: [ALL]}
+
+serviceAccount:
+  create: true
+  name: ""
+
+nodeSelector: {}
+tolerations: []

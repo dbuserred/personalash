@@ -1,0 +1,97 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "cp.name" . }}-api
+  labels:
+    {{- include "cp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  {{- if not .Values.api.autoscaling.enabled }}
+  replicas: {{ .Values.api.replicas }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0        # a new pod is ready before an old one stops (HA-02)
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "cp.selector" . | nindent 6 }}
+      app.kubernetes.io/component: api
+  template:
+    metadata:
+      labels:
+        {{- include "cp.selector" . | nindent 8 }}
+        app.kubernetes.io/component: api
+      annotations:
+        checksum/config: {{ toJson .Values.config | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "cp.serviceAccount" . }}
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: 40
+      {{- include "cp.spread" (dict "root" . "component" "api") | nindent 6 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: api
+          image: {{ include "cp.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["serve"]
+          env:
+            {{- include "cp.env" . | nindent 12 }}
+            - name: CP_CONTROLLER_INTERVAL
+              value: "0"           # the controller runs in its own Deployment
+            - name: CP_WORKERS
+              value: {{ .Values.api.workers | quote }}
+            {{- if .Values.tls.secretName }}
+            - name: CP_TLS_CERT
+              value: /etc/cp-tls/tls.crt
+            - name: CP_TLS_KEY
+              value: /etc/cp-tls/tls.key
+            {{- end }}
+          envFrom:
+            - secretRef:
+                name: {{ include "cp.secret" . }}
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+              scheme: {{ if .Values.tls.secretName }}HTTPS{{ else }}HTTP{{ end }}
+            periodSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+              scheme: {{ if .Values.tls.secretName }}HTTPS{{ else }}HTTP{{ end }}
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              # Stay up while the endpoint is removed from every load balancer, then drain.
+              exec:
+                command: ["python", "-c", "import time; time.sleep(8)"]
+          resources:
+            {{- toYaml .Values.api.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            {{- include "cp.mounts" . | nindent 12 }}
+      volumes:
+        {{- include "cp.volumes" . | nindent 8 }}

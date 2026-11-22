@@ -1,0 +1,12 @@
+# Three worker nodes in three zones, plus the control-plane node, which also runs Postgres (standing
+# in for a managed database outside the zones) and the probe.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: worker
+    labels: {topology.kubernetes.io/zone: zone-a}
+  - role: worker
+    labels: {topology.kubernetes.io/zone: zone-b}
+  - role: worker
+    labels: {topology.kubernetes.io/zone: zone-c}

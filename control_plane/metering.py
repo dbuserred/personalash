@@ -221,12 +221,39 @@ def tenant_regions(t: Tenant, settings: Settings) -> list[str]:
     return [r for r in settings.regions if r in allowed] or [t.home_region]
 
 
-def _cap_cu_s(db: Session, t: Tenant) -> float:
+class AllowanceBook:
+    """A period's allowances and budgets for every tenant, loaded in two queries, so per-tenant
+    loops at scale (rebalancing, cap alerts, the gateway's allowance slices) don't query per tenant."""
+
+    def __init__(self, db: Session, period: str):
+        self.period = period
+        self.rows: dict[tuple[str, str], Allowance] = {}
+        self.by_tenant: dict[str, list[Allowance]] = {}
+        for a in db.scalars(select(Allowance).where(Allowance.period == period)):
+            self.rows[(a.tenant_id, a.region)] = a
+            self.by_tenant.setdefault(a.tenant_id, []).append(a)
+        self.budgets: dict[str, list[Budget]] = {}
+        for b in db.scalars(select(Budget)):
+            self.budgets.setdefault(b.tenant_id, []).append(b)
+
+    def row(self, db: Session, tenant_id: str, region: str) -> Allowance:
+        a = self.rows.get((tenant_id, region))
+        if a is None:
+            a = allowance_row(db, tenant_id, region, self.period)
+            self.rows[(tenant_id, region)] = a
+            self.by_tenant.setdefault(tenant_id, []).append(a)
+        return a
+
+
+def _cap_cu_s(db: Session, t: Tenant, book: AllowanceBook | None = None) -> float:
     plan = tenant_plan(t)
     if plan.compute_cap_cu_s is not None:
         return plan.compute_cap_cu_s
-    blocking = db.scalars(select(Budget).where(Budget.tenant_id == t.id, Budget.project_id.is_(None),
-                                               Budget.block.is_(True))).first()
+    if book is not None:
+        blocking = next((b for b in book.budgets.get(t.id, []) if b.project_id is None and b.block), None)
+    else:
+        blocking = db.scalars(select(Budget).where(Budget.tenant_id == t.id, Budget.project_id.is_(None),
+                                                   Budget.block.is_(True))).first()
     if blocking:
         price = PRICE_BOOK[-1].prices["compute.cu_s"] * plan.price_multiplier
         return blocking.amount / price if price else UNLIMITED
@@ -243,15 +270,23 @@ def allowance_row(db: Session, tenant_id: str, region: str, period: str) -> Allo
     return al
 
 
-def issue_allowances(db: Session, t: Tenant, settings: Settings, period: str | None = None) -> list[Allowance]:
+def issue_allowances(db: Session, t: Tenant, settings: Settings, period: str | None = None,
+                     book: AllowanceBook | None = None) -> list[Allowance]:
     """Divide the tenant's cap among its regions in advance (FIN-02). Grants always sum to the cap;
     no region's grant drops below what it has already consumed or reserved."""
     period = period or period_of(clock.now())
-    cap = _cap_cu_s(db, t)
+    if book is not None and book.period != period:
+        book = None
+    cap = _cap_cu_s(db, t, book)
     regions = tenant_regions(t, settings)
-    rows = {r: allowance_row(db, t.id, r, period) for r in regions}
-    stale = [a for a in db.scalars(select(Allowance).where(Allowance.tenant_id == t.id, Allowance.period == period))
-             if a.region not in rows]
+    if book is not None:
+        rows = {r: book.row(db, t.id, r) for r in regions}
+        stale = [a for a in book.by_tenant.get(t.id, []) if a.region not in rows]
+    else:
+        rows = {r: allowance_row(db, t.id, r, period) for r in regions}
+        stale = [a for a in db.scalars(select(Allowance).where(Allowance.tenant_id == t.id,
+                                                               Allowance.period == period))
+                 if a.region not in rows]
     if cap >= UNLIMITED:
         for a in rows.values():
             a.granted_cu_s = UNLIMITED
@@ -284,9 +319,9 @@ def issue_allowances(db: Session, t: Tenant, settings: Settings, period: str | N
     return list(rows.values())
 
 
-def rebalance(db: Session, t: Tenant, settings: Settings) -> None:
+def rebalance(db: Session, t: Tenant, settings: Settings, book: AllowanceBook | None = None) -> None:
     """Move unused allowance to the regions using it. Runs outside any request path."""
-    rows = issue_allowances(db, t, settings)
+    rows = issue_allowances(db, t, settings, book=book)
     if len(rows) < 2 or rows[0].granted_cu_s >= UNLIMITED:
         return
     total = sum(r.granted_cu_s for r in rows)
@@ -371,20 +406,25 @@ def spend(db: Session, tenant_id: str, period: str, project_id: str | None = Non
     return float(db.scalar(stmt))
 
 
-def cap_alerts(db: Session, t: Tenant, settings: Settings) -> None:
+def cap_alerts(db: Session, t: Tenant, settings: Settings, book: AllowanceBook | None = None) -> None:
     """Fire an alert at 80% and 100% of a hard cap (CX-09), and at budget thresholds (FIN-06)."""
     period = period_of(clock.now())
     plan = tenant_plan(t)
+    if book is not None and book.period != period:
+        book = None
     if plan.compute_cap_cu_s:
-        used = sum(a.consumed_cu_s for a in db.scalars(select(Allowance).where(
-            Allowance.tenant_id == t.id, Allowance.period == period)))
+        allowances = book.by_tenant.get(t.id, []) if book is not None else db.scalars(select(Allowance).where(
+            Allowance.tenant_id == t.id, Allowance.period == period))
+        used = sum(a.consumed_cu_s for a in allowances)
         for th in (0.8, 1.0):
             if used >= plan.compute_cap_cu_s * th:
                 raise_alert(db, tenant_id=t.id, kind="cap", severity="warning" if th < 1 else "critical",
                             reason=f"compute usage at {int(th * 100)}% of the {plan.name} cap for {period}",
                             action_required="Opt in to paid use, or let projects suspend until next period.",
                             dedupe_key=f"cap:{t.id}:{period}:{th}")
-    for b in db.scalars(select(Budget).where(Budget.tenant_id == t.id)):
+    budgets = book.budgets.get(t.id, []) if book is not None else db.scalars(select(Budget).where(
+        Budget.tenant_id == t.id))
+    for b in budgets:
         spent = spend(db, t.id, period, b.project_id)
         for th in b.thresholds:
             if b.amount and spent >= b.amount * th:

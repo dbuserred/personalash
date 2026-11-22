@@ -95,3 +95,77 @@ jobs:
         run: pytest -q tests/test_clients.py -rs
         env:
           CP_REQUIRE_CLIENT_TOOLS: "1"
+
+  deploy:
+    # HA-02 on Kubernetes: the Helm chart on a three-zone kind cluster, then a rolling upgrade and a
+    # zone loss under continuous client load, with no failed request and no lost operation.
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.3
+      - name: Lint and render the chart
+        run: |
+          helm lint deploy/helm/control-plane -f deploy/helm/control-plane/values-kind.yaml \
+            --set-string secrets.values.CP_MASTER_KEY=x
+          for v in values-primary.yaml values-standby.yaml values-kind.yaml; do
+            helm template cp deploy/helm/control-plane -f "deploy/helm/control-plane/$v" \
+              --set-string secrets.values.CP_MASTER_KEY=x > "/tmp/render-$v"
+          done
+      - name: Build the image
+        run: docker build -t control-plane:ci .
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: cp
+          config: deploy/ci/kind.yaml
+          wait: 180s
+      - name: Load the image
+        run: kind load docker-image control-plane:ci --name cp
+      - name: Rolling upgrade and zone loss under load
+        run: bash deploy/ci/ha02.sh
+      - name: Diagnostics
+        if: failure()
+        run: |
+          kubectl get pods -o wide || true
+          kubectl get events --sort-by=.lastTimestamp | tail -50 || true
+          kubectl logs -l app.kubernetes.io/component=api --tail=100 --prefix || true
+          kubectl logs -l app.kubernetes.io/component=controller --tail=100 --prefix || true
+          kubectl logs job/probe --tail=50 || true
+
+  loadtest:
+    # The load-test harness at 20,000 projects: controller pass and API latency against budgets.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: cp_load
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: pip install -e '.[dev,postgres]'
+      - name: Load test
+        run: |
+          python -m loadtest --db postgresql+psycopg://postgres:postgres@localhost:5432/cp_load \
+            --tenants 2000 --projects-per-tenant 10 --concurrency 8 --seconds 45 \
+            --report loadtest-report.md --json loadtest-report.json
+      - name: Summary
+        if: always()
+        run: cat loadtest-report.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: loadtest-report
+          path: loadtest-report.*

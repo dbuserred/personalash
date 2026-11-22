@@ -139,8 +139,10 @@ def list_projects(db: DB, ctx: CTX, workspace_id: str | None = None):
     stmt = select(Project).where(Project.tenant_id == ctx.tenant_id, Project.deleted_at.is_(None))
     if workspace_id:
         stmt = stmt.where(Project.workspace_id == workspace_id)
+    # A tenant-wide grant covers every project, so it is checked once, not per project.
+    whole_tenant = effective_level(db, ctx, ctx.tenant_id)[0] >= VIEWER
     items = [project_view(db, pr) for pr in db.scalars(stmt.order_by(Project.created_at))
-             if effective_level(db, ctx, pr.tenant_id, pr.workspace_id, pr.id)[0] >= VIEWER]
+             if whole_tenant or effective_level(db, ctx, pr.tenant_id, pr.workspace_id, pr.id)[0] >= VIEWER]
     return {"items": items}
 
 

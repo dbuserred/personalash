@@ -32,10 +32,13 @@ def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:20]}"
 
 
-def make_engine(url: str, require_tls: bool = False) -> Engine:
+def make_engine(url: str, require_tls: bool = False, pool_size: int = 20, max_overflow: int = 30) -> Engine:
     """`require_tls`: Postgres connections must be encrypted (CMP-01); a server that offers no TLS
-    is refused rather than used in the clear."""
+    is refused rather than used in the clear. The pool must cover the API's worker threads (40 by
+    default) plus the controller, or requests queue for connections under load."""
     kwargs: dict = {}
+    if url.startswith("postgresql"):
+        kwargs.update(pool_size=pool_size, max_overflow=max_overflow, pool_pre_ping=True, pool_timeout=10)
     if require_tls and url.startswith("postgresql"):
         kwargs["connect_args"] = {"sslmode": "require"}
     if url.startswith("sqlite"):

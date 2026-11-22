@@ -258,12 +258,37 @@ def issue_slice(plan) -> float:
     return 3600.0 if not plan.paid else 4 * 3600.0
 
 
+_HASHES: dict[int, dict] = {}  # per platform: (tenant, secret ref with version) -> password hash
+_VIEWS: dict[int, dict] = {}  # per platform: endpoint id -> (updated_at, EndpointView)
+
+
+def _prime(db, platform, cache: dict, endpoints: list) -> None:
+    """Load the secrets not yet hashed in batches, not one query each."""
+    from sqlalchemy import select
+
+    from .models import Secret
+
+    if not platform.vault.available:
+        return  # read_secret below reports the impairment
+    want = {}
+    for r in endpoints:
+        ref = r.outputs.get("secret_refs", {}).get("password")
+        if ref and (r.tenant_id, ref) not in cache and r.state in ("ready", "suspended"):
+            want[ref.split("/")[-1].split("#")[0]] = (r.tenant_id, ref)
+    ids = list(want)
+    for i in range(0, len(ids), 1000):
+        for sec in db.scalars(select(Secret).where(Secret.id.in_(ids[i:i + 1000]))):
+            tid, ref = want[sec.id]
+            if sec.deleted_at is None and sec.tenant_id == tid:
+                cache[(tid, ref)] = sha(platform.vault.decrypt_str(sec.value_enc))
+
+
 def sync(platform) -> None:
     """Push endpoint state and allowances to the gateway. Runs on every controller pass."""
     from sqlalchemy import select
 
     from .crypto import read_secret
-    from .metering import allowance_row, issue_allowances, period_of, tenant_plan
+    from .metering import issue_allowances, period_of, tenant_plan
     from .models import Resource, Tenant
     from .operations import W
     from .workflows import start_cu
@@ -272,32 +297,71 @@ def sync(platform) -> None:
     if gw is None:
         return
     with platform.sessions() as db:
-        eps = []
-        for r in db.scalars(select(Resource).where(Resource.deleted_at.is_(None), Resource.kind == "endpoint")):
-            ref = r.outputs.get("secret_refs", {}).get("password")
-            if not ref or r.state not in ("ready", "suspended"):
+        cache = _HASHES.setdefault(id(platform), {})
+        views = _VIEWS.setdefault(id(platform), {})
+        # Incremental: only endpoints changed since the last sync are loaded and rebuilt (at 100,000
+        # endpoints a full rebuild costs seconds); unchanged views are reused.
+        live: dict[str, EndpointView] = {}
+        changed = []
+        for rid, upd, state in db.execute(select(Resource.id, Resource.updated_at, Resource.state).where(
+                Resource.deleted_at.is_(None), Resource.kind == "endpoint")):
+            if state not in ("ready", "suspended"):
                 continue
-            try:
-                pw = read_secret(db, platform.vault, ref, tenant_id=r.tenant_id)
-            except errors.ControlPlaneError:
-                return  # secret store impaired: the gateway keeps its last pushed state (HA-06)
+            hit = views.get(rid)
+            if hit is not None and hit[0] == upd:
+                live[rid] = hit[1]
+            else:
+                changed.append(rid)
+        endpoints = []
+        for i in range(0, len(changed), 1000):
+            endpoints.extend(db.scalars(select(Resource).where(Resource.id.in_(changed[i:i + 1000]))))
+        _prime(db, platform, cache, endpoints)
+        parent_ids = list({r.parent_id for r in endpoints if r.parent_id})
+        parents = {}
+        for i in range(0, len(parent_ids), 1000):
+            parents.update({x.id: x for x in db.scalars(select(Resource).where(Resource.id.in_(parent_ids[i:i + 1000])))})
+        for r in endpoints:
+            ref = r.outputs.get("secret_refs", {}).get("password")
+            if not ref:
+                continue
+            # The ref names the secret's version, so a rotation is a new key: unchanged secrets are not
+            # decrypted again on every sync.
+            hashed = cache.get((r.tenant_id, ref))
+            if hashed is None:
+                try:
+                    hashed = sha(read_secret(db, platform.vault, ref, tenant_id=r.tenant_id))
+                except errors.ControlPlaneError:
+                    return  # secret store impaired: the gateway keeps its last pushed state (HA-06)
+                cache[(r.tenant_id, ref)] = hashed
             w = W(db, None, platform)
-            eps.append(EndpointView(r.id, r.tenant_id, r.project_id, r.workspace_id, r.service, r.region, r.isolation,
-                                    r.outputs.get("user", ""), sha(pw), r.state, start_cu(r.spec), w.snapshot(r),
-                                    w.snapshot(db.get(Resource, r.parent_id)) if r.parent_id else None,
-                                    max(r.current_cu, float(r.spec.get("max_cu", 1)))))
+            view = EndpointView(r.id, r.tenant_id, r.project_id, r.workspace_id, r.service, r.region, r.isolation,
+                                r.outputs.get("user", ""), hashed, r.state, start_cu(r.spec), w.snapshot(r),
+                                w.snapshot(parents.get(r.parent_id)) if r.parent_id else None,
+                                max(r.current_cu, float(r.spec.get("max_cu", 1))))
+            views[r.id] = (r.updated_at, view)
+            live[r.id] = view
+        for rid in [k for k in views if k not in live]:
+            views.pop(rid)
+        # Each view is pushed as a copy: the gateway changes its own (an offline resume marks it ready).
+        import copy
+
+        eps = [copy.copy(v) for v in live.values()]
         period = period_of(clock.now())
         allowances = []
+        from .metering import AllowanceBook
+
+        book = AllowanceBook(db, period)
         for t in db.scalars(select(Tenant).where(Tenant.state == "ready")):
             plan = tenant_plan(t)
-            issue_allowances(db, t, platform.settings, period)
-            al = allowance_row(db, t.id, t.home_region, period)
+            issue_allowances(db, t, platform.settings, period, book=book)
+            al = book.row(db, t.id, t.home_region)
             held = dict(t.policy.get("dp_allowance") or {})
             prev = held.get("issued_cu_s", 0.0) if held.get("period") == period else 0.0
             free = al.granted_cu_s - al.consumed_cu_s - (al.reserved_cu_s - prev)
             target = max(0.0, min(issue_slice(plan), free))
-            al.reserved_cu_s += target - prev  # carved out, so the control plane can't spend it twice
-            t.policy = {**t.policy, "dp_allowance": {"period": period, "issued_cu_s": target}}
+            if abs(target - prev) > 1e-9 or held.get("period") != period:  # write only what changed
+                al.reserved_cu_s += target - prev  # carved out, so the control plane can't spend it twice
+                t.policy = {**t.policy, "dp_allowance": {"period": period, "issued_cu_s": target}}
             allowances.append(TenantAllowance(t.id, target, plan.paid, period=period))
         from .models import TenantKey
 

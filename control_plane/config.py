@@ -78,6 +78,18 @@ class Settings:
     require_db_tls: bool = False
     host: str = "0.0.0.0"
     port: int = 8080
+    # Scale: sweeps whose work is periodic (backups, journaling, retention, per-tenant allowance
+    # rebalancing and cap alerts, the full gateway sync) run at most this often rather than on every
+    # controller pass. 0 = every pass (tests).
+    sweep_every_s: float = 30.0
+    workers: int = 1  # API processes
+    # An API process without a controller flushes its SLI counters this often (0 = only at exit).
+    flush_interval_s: float = 10.0
+    db_pool_size: int = 20
+    db_max_overflow: int = 30
+    # Running compute is metered at most this often (usage between is metered at the next read, so
+    # nothing is lost; it only sets the granularity). 0 = every pass.
+    meter_every_s: float = 60.0
     # API-01: requests from these networks arrive through the private endpoint.
     private_networks: tuple[str, ...] = ()
     extra: dict = field(default_factory=dict)
@@ -118,5 +130,11 @@ class Settings:
             require_db_tls=_bool(e("CP_REQUIRE_DB_TLS", "0")),
             host=e("CP_HOST", cls.host),
             port=int(e("CP_PORT", str(cls.port))),
+            sweep_every_s=float(e("CP_SWEEP_EVERY_S", "30")),
+            workers=int(e("CP_WORKERS", "1")),
+            flush_interval_s=float(e("CP_FLUSH_INTERVAL_S", "10")),
+            db_pool_size=int(e("CP_DB_POOL_SIZE", "20")),
+            db_max_overflow=int(e("CP_DB_MAX_OVERFLOW", "30")),
+            meter_every_s=float(e("CP_METER_EVERY_S", "60")),
             private_networks=tuple(n.strip() for n in e("CP_PRIVATE_NETWORKS", "").split(",") if n.strip()),
         )

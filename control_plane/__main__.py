@@ -1,6 +1,7 @@
 """Usage:
     python -m control_plane            # run the API server on :8080
-    python -m control_plane serve
+    python -m control_plane serve                       # API (CP_WORKERS processes; CP_CONTROLLER_INTERVAL=0 to serve only)
+    python -m control_plane controller                  # the controller loop alone, no HTTP
     python -m control_plane migrate [revision]          # default: head
     python -m control_plane downgrade <revision>
     python -m control_plane rebuild <source-url> <target-url>   # REC-02
@@ -30,7 +31,40 @@ def main(argv: list[str]) -> None:
             if not (settings.tls_cert_file and settings.tls_key_file):
                 raise SystemExit("set both CP_TLS_CERT and CP_TLS_KEY")
             tls = {"ssl_certfile": settings.tls_cert_file, "ssl_keyfile": settings.tls_key_file}
-        uvicorn.run(create_app(settings), host=settings.host, port=settings.port, **tls)
+        if settings.workers > 1:
+            # Several API processes: each builds its app from the environment.
+            uvicorn.run("control_plane.app:create_app", factory=True, host=settings.host, port=settings.port,
+                        workers=settings.workers, **tls)
+        else:
+            uvicorn.run(create_app(settings), host=settings.host, port=settings.port, **tls)
+    elif cmd == "controller":
+        import dataclasses
+        import logging
+        import signal
+        import threading
+
+        from . import create_app
+
+        logging.basicConfig(level=logging.INFO)
+        interval = settings.controller_interval or 1.0
+        app = create_app(dataclasses.replace(settings, controller_interval=0))
+        ctl, stop = app.state.controller, threading.Event()
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
+        signal.signal(signal.SIGINT, lambda *_: stop.set())
+        logging.info("controller running, a pass every %.1fs", interval)
+        import os
+        from pathlib import Path
+
+        heartbeat = os.environ.get("CP_HEARTBEAT_FILE")  # a liveness probe checks it is recent
+        while not stop.is_set():
+            try:
+                ctl.run_once()
+                if heartbeat:
+                    Path(heartbeat).touch()
+            except Exception:  # noqa: BLE001 - keep the controller alive; the pass is retried
+                logging.exception("controller pass failed")
+            stop.wait(interval)
+        app.state.close()
     elif cmd in ("migrate", "downgrade"):
         from alembic import command
 

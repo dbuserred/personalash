@@ -38,7 +38,8 @@ def default_adapters(settings: Settings, vault: Vault) -> list[Adapter]:
 def create_app(settings: Settings | None = None, adapters: list[Adapter] | None = None,
                gateway=None, billing=None) -> FastAPI:
     settings = settings or Settings.from_env()
-    engine = make_engine(settings.database_url, require_tls=settings.require_db_tls)
+    engine = make_engine(settings.database_url, require_tls=settings.require_db_tls,
+                         pool_size=settings.db_pool_size, max_overflow=settings.db_max_overflow)
     if settings.auto_migrate:
         migrate.upgrade(engine)
     sessions = make_sessionmaker(engine)
@@ -99,7 +100,23 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
 
             thread = threading.Thread(target=loop, name="controller", daemon=True)
             thread.start()
+        elif settings.flush_interval_s > 0:
+            # An API-only process (the controller runs elsewhere) still records its SLI counters.
+            def flush_loop():
+                while not stop.wait(settings.flush_interval_s):
+                    try:
+                        _flush_sli(app, platform)
+                    except Exception:  # noqa: BLE001
+                        log.exception("SLI flush failed")
+
+            thread = threading.Thread(target=flush_loop, name="sli-flush", daemon=True)
+            thread.start()
         yield
+        if thread is None or settings.controller_interval <= 0:
+            try:
+                _flush_sli(app, platform)  # the last counters before exit
+            except Exception:  # noqa: BLE001
+                log.exception("SLI flush failed")
         stop.set()
         if thread:
             thread.join(timeout=5)

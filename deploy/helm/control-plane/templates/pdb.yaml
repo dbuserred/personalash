@@ -1,0 +1,15 @@
+{{- range $component := list "api" "controller" }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "cp.name" $ }}-{{ $component }}
+  labels:
+    {{- include "cp.labels" $ | nindent 4 }}
+spec:
+  minAvailable: {{ (index $.Values $component).pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "cp.selector" $ | nindent 6 }}
+      app.kubernetes.io/component: {{ $component }}
+{{- end }}
