@@ -64,6 +64,22 @@ class Settings:
     smtp_from: str = "alerts@control-plane.invalid"
     allow_private_webhooks: bool = False
     notification_target_s: int = 60
+    # Git-provider sign-in (TEN-02): a GitHub OAuth app. The URLs point at GitHub by default and
+    # can point at GitHub Enterprise.
+    github_client_id: str = ""
+    github_client_secret: str = ""
+    github_oauth_url: str = "https://github.com"
+    github_api_url: str = "https://api.github.com"
+    session_token_ttl_s: int = 12 * 3600
+    # Encryption in transit (CMP-01): the API serves TLS when given a certificate and key, and
+    # every Postgres connection (metadata, replica, directory, Mercury) can be required to use TLS.
+    tls_cert_file: str = ""
+    tls_key_file: str = ""
+    require_db_tls: bool = False
+    host: str = "0.0.0.0"
+    port: int = 8080
+    # API-01: requests from these networks arrive through the private endpoint.
+    private_networks: tuple[str, ...] = ()
     extra: dict = field(default_factory=dict)
 
     @classmethod
@@ -93,4 +109,14 @@ class Settings:
             smtp_port=int(e("CP_SMTP_PORT", "25")),
             smtp_from=e("CP_SMTP_FROM", cls.smtp_from),
             allow_private_webhooks=_bool(e("CP_ALLOW_PRIVATE_WEBHOOKS", "0")),
+            github_client_id=e("CP_GITHUB_CLIENT_ID", ""),
+            github_client_secret=e("CP_GITHUB_CLIENT_SECRET", ""),
+            github_oauth_url=e("CP_GITHUB_OAUTH_URL", cls.github_oauth_url),
+            github_api_url=e("CP_GITHUB_API_URL", cls.github_api_url),
+            tls_cert_file=e("CP_TLS_CERT", ""),
+            tls_key_file=e("CP_TLS_KEY", ""),
+            require_db_tls=_bool(e("CP_REQUIRE_DB_TLS", "0")),
+            host=e("CP_HOST", cls.host),
+            port=int(e("CP_PORT", str(cls.port))),
+            private_networks=tuple(n.strip() for n in e("CP_PRIVATE_NETWORKS", "").split(",") if n.strip()),
         )

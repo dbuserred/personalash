@@ -102,3 +102,168 @@ class Smtp:
     def close(self):
         self.server.shutdown()
         self.server.server_close()
+
+
+def _b64u(b: bytes) -> str:
+    import base64
+
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+class FakeIdP:
+    """An OIDC provider: discovery, authorize (users are logged in by query parameter), token with
+    PKCE and client authentication, and JWKS. `mode` tampers with the next ID token:
+    wrong_aud | expired | bad_signature | alg_none | wrong_nonce | unverified_email."""
+
+    def __init__(self, client_id="cp-client", client_secret="cp-secret"):
+        import hashlib
+        import secrets
+        import time
+        from urllib.parse import parse_qs, urlencode, urlparse
+
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+        self.client_id, self.client_secret = client_id, client_secret
+        self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        self.codes: dict[str, dict] = {}
+        self.mode = None
+        outer = self
+
+        def sign(claims: dict, alg="RS256") -> str:
+            header = {"alg": alg, "kid": "k1", "typ": "JWT"}
+            h = _b64u(json.dumps(header).encode())
+            p = _b64u(json.dumps(claims).encode())
+            if alg == "none":
+                return f"{h}.{p}."
+            sig = outer.key.sign(f"{h}.{p}".encode(), padding.PKCS1v15(), hashes.SHA256())
+            if outer.mode == "bad_signature":
+                sig = bytes([sig[0] ^ 1]) + sig[1:]
+            return f"{h}.{p}.{_b64u(sig)}"
+
+        class Handler(BaseHTTPRequestHandler):
+            def _json(self, code, body):
+                raw = json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):  # noqa: N802
+                u = urlparse(self.path)
+                q = {k: v[0] for k, v in parse_qs(u.query).items()}
+                if u.path == "/.well-known/openid-configuration":
+                    return self._json(200, {"issuer": outer.url, "authorization_endpoint": outer.url + "/authorize",
+                                            "token_endpoint": outer.url + "/token", "jwks_uri": outer.url + "/jwks"})
+                if u.path == "/jwks":
+                    n = outer.key.public_key().public_numbers()
+                    return self._json(200, {"keys": [{"kty": "RSA", "kid": "k1", "alg": "RS256", "use": "sig",
+                                                      "n": _b64u(n.n.to_bytes(256, "big")),
+                                                      "e": _b64u(n.e.to_bytes(3, "big"))}]})
+                if u.path == "/authorize":
+                    code = secrets.token_urlsafe(16)
+                    outer.codes[code] = q
+                    self.send_response(302)
+                    self.send_header("Location", q["redirect_uri"] + "?" + urlencode({"code": code,
+                                                                                       "state": q["state"]}))
+                    self.end_headers()
+                    return
+                self._json(404, {})
+
+            def do_POST(self):  # noqa: N802
+                form = {k: v[0] for k, v in parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode()).items()}
+                req = outer.codes.pop(form.get("code"), None)
+                challenge = _b64u(hashlib.sha256(form.get("code_verifier", "").encode()).digest())
+                if req is None or form.get("client_secret") != outer.client_secret or \
+                        form.get("client_id") != outer.client_id or challenge != req.get("code_challenge") or \
+                        form.get("redirect_uri") != req.get("redirect_uri"):
+                    return self._json(400, {"error": "invalid_grant"})
+                now = int(time.time())
+                claims = {"iss": outer.url, "aud": outer.client_id, "sub": req["sub"], "email": req["email"],
+                          "email_verified": outer.mode != "unverified_email", "name": req.get("name", "SSO User"),
+                          "nonce": req["nonce"], "iat": now, "exp": now + 300}
+                if outer.mode == "wrong_aud":
+                    claims["aud"] = "someone-else"
+                if outer.mode == "expired":
+                    claims["exp"] = now - 3600
+                if outer.mode == "wrong_nonce":
+                    claims["nonce"] = "x"
+                self._json(200, {"id_token": sign(claims, "none" if outer.mode == "alg_none" else "RS256"),
+                                 "access_token": "at", "token_type": "Bearer"})
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class FakeGitHub:
+    """GitHub's OAuth web flow and the two user endpoints sign-in needs."""
+
+    def __init__(self, client_id="gh-client", client_secret="gh-secret"):
+        import hashlib
+        import secrets
+        from urllib.parse import parse_qs, urlencode, urlparse
+
+        self.client_id, self.client_secret = client_id, client_secret
+        self.users: dict[str, dict] = {}  # access token -> user
+        self.codes: dict[str, dict] = {}
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _json(self, code, body):
+                raw = json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):  # noqa: N802
+                u = urlparse(self.path)
+                q = {k: v[0] for k, v in parse_qs(u.query).items()}
+                if u.path == "/login/oauth/authorize":
+                    code = secrets.token_urlsafe(16)
+                    outer.codes[code] = q
+                    self.send_response(302)
+                    self.send_header("Location", q["redirect_uri"] + "?" + urlencode({"code": code,
+                                                                                       "state": q["state"]}))
+                    self.end_headers()
+                    return
+                user = outer.users.get(self.headers.get("Authorization", "")[7:])
+                if user is None:
+                    return self._json(401, {})
+                if u.path == "/user":
+                    return self._json(200, {"id": user["id"], "login": user["login"], "name": user.get("name")})
+                if u.path == "/user/emails":
+                    return self._json(200, user["emails"])
+                self._json(404, {})
+
+            def do_POST(self):  # noqa: N802
+                form = {k: v[0] for k, v in parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode()).items()}
+                req = outer.codes.pop(form.get("code"), None)
+                challenge = _b64u(hashlib.sha256(form.get("code_verifier", "").encode()).digest())
+                if req is None or form.get("client_secret") != outer.client_secret or \
+                        challenge != req.get("code_challenge"):
+                    return self._json(200, {"error": "bad_verification_code"})
+                token = secrets.token_urlsafe(16)
+                outer.users[token] = req["user"]
+                self._json(200, {"access_token": token, "token_type": "bearer"})
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()

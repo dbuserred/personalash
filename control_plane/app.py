@@ -5,7 +5,7 @@ import re
 import threading
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
@@ -19,7 +19,6 @@ from .config import Settings
 from .controller import Controller
 from .crypto import Signer, Vault
 from .db import make_engine, make_sessionmaker
-from .limits import RateLimiter
 from .metering import Admission, Ledger
 from .models import Project
 from .observability import log as write_log
@@ -31,7 +30,7 @@ STANDBY_PATHS = ("/healthz", "/v1/platform/failover", "/v1/platform/regional-sta
 
 
 def default_adapters(settings: Settings, vault: Vault) -> list[Adapter]:
-    return [MercuryAdapter(vault, settings.data_dir, settings.mercury_admin_url),
+    return [MercuryAdapter(vault, settings.data_dir, settings.mercury_admin_url, require_tls=settings.require_db_tls),
             AnalyticsAdapter(vault, settings.data_dir), auth_adapter(), data_api_adapter(), storage_adapter(),
             WorkspaceAdapter()]
 
@@ -39,7 +38,7 @@ def default_adapters(settings: Settings, vault: Vault) -> list[Adapter]:
 def create_app(settings: Settings | None = None, adapters: list[Adapter] | None = None,
                gateway=None, billing=None) -> FastAPI:
     settings = settings or Settings.from_env()
-    engine = make_engine(settings.database_url)
+    engine = make_engine(settings.database_url, require_tls=settings.require_db_tls)
     if settings.auto_migrate:
         migrate.upgrade(engine)
     sessions = make_sessionmaker(engine)
@@ -47,7 +46,7 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     if settings.replica_url and not settings.standby:
         from .replication import Replicator
 
-        replica = make_engine(settings.replica_url)
+        replica = make_engine(settings.replica_url, require_tls=settings.require_db_tls)
         migrate.upgrade(replica)
         replicator = Replicator(replica, home_region=settings.region,
                                 writer_region=settings.writer_region or settings.region)
@@ -56,7 +55,7 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     if settings.directory_url:
         from .directory import Directory
 
-        directory = Directory(settings.directory_url)
+        directory = Directory(settings.directory_url, require_tls=settings.require_db_tls)
     vault = Vault(settings.master_key)
     registry = AdapterRegistry()
     for a in adapters if adapters is not None else default_adapters(settings, vault):
@@ -117,13 +116,18 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
             directory.engine.dispose()
 
     app.state.close = close
-    app.state.ratelimiter = RateLimiter(settings)
+    # LIM-01: buckets live in the regional store, so every replica draws on the same ones.
+    from .limits import SharedRateLimiter
+
+    app.state.ratelimiter = SharedRateLimiter(settings, sessions)
     app.state.auth_cache = {}
 
     from .sli import SliRecorder
 
     sli = SliRecorder(settings.region)
     app.state.sli = sli
+
+    from .versions import CURRENT as versions_current
 
     @app.middleware("http")
     async def request_context(request: Request, call_next):
@@ -132,6 +136,14 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
         started = _t.perf_counter()
         rid = request.headers.get("x-request-id") or __import__("uuid").uuid4().hex
         request.state.request_id = rid
+        from .versions import network_of, resolve, shape
+
+        request.state.network = network_of(request.client.host if request.client else None,
+                                           settings.private_networks)
+        try:
+            version = resolve(request.headers.get("cp-api-version"))
+        except errors.ControlPlaneError as exc:
+            return JSONResponse(exc.body(rid), status_code=exc.status_code)
         if platform.standby and not request.url.path.startswith(STANDBY_PATHS):
             err = errors.ControlPlaneError(
                 f"this is the standby control plane for {settings.region}; it serves nothing until promoted",
@@ -140,11 +152,19 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
             err.status_code, err.code = 503, "standby"
             return JSONResponse(err.body(rid), status_code=503, headers={"Retry-After": "30"})
         response = await call_next(request)
+        if version != versions_current and response.headers.get("content-type", "").startswith("application/json"):
+            # API-01: a client pinned to an earlier revision gets that revision's shape.
+            raw = b"".join([chunk async for chunk in response.body_iterator])
+            headers = {k: v for k, v in response.headers.items() if k.lower() != "content-length"}
+            response = Response(shape(raw, version), status_code=response.status_code, headers=headers,
+                                media_type="application/json")
+        response.headers["CP-API-Version"] = version
         response.headers["X-Request-ID"] = rid
-        sli.observe(request.url.path, request.method, response.status_code, (_t.perf_counter() - started) * 1000)
+        elapsed_ms = (_t.perf_counter() - started) * 1000
+        sli.observe(request.url.path, request.method, response.status_code, elapsed_ms)
         m = PROJECT_PATH.match(request.url.path)
         if m:
-            _log_request(platform, m.group(1), request, response.status_code, rid)
+            _log_request(platform, m.group(1), request, response.status_code, rid, elapsed_ms)
         return response
 
     @app.exception_handler(errors.ControlPlaneError)
@@ -170,18 +190,32 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     digest = release_digest()
     app.state.release_digest = digest
 
+    @app.get("/console", include_in_schema=False)
+    def console():
+        """The web console (API-01): a static page that is just another client of /v1."""
+        from pathlib import Path
+
+        from fastapi.responses import HTMLResponse
+
+        html = (Path(__file__).parent / "static" / "console.html").read_text()
+        return HTMLResponse(html, headers={"Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline' "
+                                                                       "'self'; style-src 'unsafe-inline' 'self'",
+                                           "X-Frame-Options": "DENY"})
+
     @app.get("/healthz", tags=["meta"])
     def healthz():
         role = "standby" if platform.standby else ("fenced" if replicator is not None and replicator.fenced else "writer")
         return {"status": "ok", "region": settings.region, "role": role, "release_digest": digest}
 
-    from .api import freetier, phase1, projects, tenancy
+    from .api import freetier, ingest, phase1, projects, signin, tenancy
     from .mcp import router as mcp_router
 
     app.include_router(tenancy.router)
     app.include_router(projects.router)
     app.include_router(phase1.router)
     app.include_router(freetier.router)
+    app.include_router(signin.router)
+    app.include_router(ingest.router)
     app.include_router(mcp_router)
     return app
 
@@ -192,8 +226,10 @@ def _flush_sli(app, platform: Platform) -> None:
         db.commit()
 
 
-def _log_request(platform: Platform, project_id: str, request: Request, status: int, rid: str) -> None:
-    """Every management request against a project lands in that project's logs (OBS-02)."""
+def _log_request(platform: Platform, project_id: str, request: Request, status: int, rid: str,
+                 elapsed_ms: float = 0.0) -> None:
+    """Every management request against a project lands in that project's logs (OBS-02) and in its
+    request rate and latency series (OBS-03)."""
     try:
         with platform.sessions() as db:
             proj = db.get(Project, project_id)
@@ -203,7 +239,12 @@ def _log_request(platform: Platform, project_id: str, request: Request, status: 
             write_log(db, tenant_id=proj.tenant_id, project_id=proj.id, region=proj.region, service="management-api",
                       request_id=rid, level="error" if status >= 500 else ("warn" if status >= 400 else "info"),
                       message=f"{request.method} {request.url.path} -> {status}" + (f": {err}" if err else ""),
-                      method=request.method, status=status, query=str(request.url.query))
+                      method=request.method, status=status, query=str(request.url.query),
+                      latency_ms=round(elapsed_ms, 3))
+            from .series import record
+
+            record(db, tenant_id=proj.tenant_id, project_id=proj.id, metric="management.requests",
+                   latencies_ms=[elapsed_ms], errors=1 if status >= 500 else 0)
             db.commit()
     except Exception:  # noqa: BLE001 - logging must never break a request
         log.exception("request log failed")

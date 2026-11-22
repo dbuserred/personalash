@@ -126,6 +126,15 @@ class Dev:
         assert items, f"no {kind} {name}"
         return items[0]
 
+    def verify(self, platform):
+        """Mark the account's email verified, as following the emailed link does (FIN-03)."""
+        from control_plane.models import Tenant
+
+        with platform.sessions() as db:
+            db.get(Tenant, self.tenant_id).verified = True
+            db.commit()
+        return self
+
     def op(self, op_id):
         return self.client.get(f"/v1/operations/{op_id}", headers=self.h).json()
 

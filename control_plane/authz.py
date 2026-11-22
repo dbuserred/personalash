@@ -41,6 +41,7 @@ class Ctx:
     publishable_project: str | None = None
     # A service identity bound to one project environment (PRJ-06).
     environment_id: str | None = None
+    network: str = "public"  # public | private: which endpoint the request came through (API-01)
 
     @property
     def is_platform(self) -> bool:
@@ -83,6 +84,11 @@ def authenticate(db: Session, signer: Signer, token: str, *, admin_token: str, c
             or (cred.expires_at is not None and cred.expires_at < now):
         raise errors.Unauthorized("invalid credentials")
     principal = _active_principal(db, cred.principal_id)
+    from .sso import sso_required
+
+    if sso_required(db, principal, cred):
+        raise errors.Unauthorized("this tenant requires SSO sign-in for members",
+                                  next_step="Sign in through your organisation's SSO (GET /v1/auth/sso/<tenant>/start).")
     if cred.last_used_at is None or (now - cred.last_used_at).total_seconds() > 60:
         cred.last_used_at = now  # bookkeeping, at most once a minute
     if principal.kind == "agent":
@@ -267,7 +273,8 @@ def audit(db: Session, ctx: Ctx, action: str, *, decision: str = "allow", policy
         requester_id=ctx.principal_id, on_behalf_of=ctx.person_id if ctx.is_delegated else None,
         actor_id=ctx.agent_id, action=action, resource_id=resource_id, operation_id=operation_id,
         decision=decision, policy=policy, result=result, client=ctx.client,
-        correlation_id=ctx.correlation_id or ctx.request_id, details=details))
+        correlation_id=ctx.correlation_id or ctx.request_id,
+        details={**details, "endpoint": ctx.network} if ctx.network != "public" else details))
 
 
 def deny(db: Session, ctx: Ctx, action: str, policy: str, tenant_id: str | None,

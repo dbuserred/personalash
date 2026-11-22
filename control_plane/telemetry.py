@@ -88,6 +88,13 @@ def metric_points(console: dict) -> list[dict]:
                 "gauge": {"dataPoints": [{"timeUnixNano": now, "asInt": str(console["management_requests_5m"])}]}})
     out.append({"name": "cp.errors_5m", "unit": "1",
                 "gauge": {"dataPoints": [{"timeUnixNano": now, "asInt": str(console["errors_5m"])}]}})
+    for name, perf in (console.get("performance_5m") or {}).items():
+        attrs = [_attr("cp.metric", name), _attr("cp.window", "5m")]
+        for field_, unit in (("rate_per_s", "1/s"), ("p50_ms", "ms"), ("p95_ms", "ms"), ("p99_ms", "ms")):
+            if perf.get(field_) is not None:
+                out.append({"name": f"cp.performance.{field_}", "unit": unit,
+                            "gauge": {"dataPoints": [{"timeUnixNano": now, "asDouble": float(perf[field_]),
+                                                      "attributes": attrs}]}})
     usage = [{"timeUnixNano": now, "asDouble": float(line["quantity"]),
               "attributes": [_attr("cp.service", line["service"]), _attr("cp.unit", line["unit"]),
                              _attr("cp.period", console["usage"]["period"])]}
@@ -146,7 +153,13 @@ def console_metrics(db: Session, proj: Project, registry) -> dict:
         L.project_id == proj.id, L.service == "management-api", L.created_at >= since)) or 0
     errs = db.scalar(select(func.count()).select_from(L).where(
         L.project_id == proj.id, L.level == "error", L.created_at >= since)) or 0
+    from .models import MetricPoint
+    from .series import summary as perf
+
+    names = sorted(set(db.scalars(select(MetricPoint.metric).where(
+        MetricPoint.project_id == proj.id, MetricPoint.minute >= since.replace(second=0, microsecond=0)))))
     return {"resources": resources, "management_requests_5m": req_count, "errors_5m": errs,
+            "performance_5m": {n: perf(db, proj.id, n) for n in names},
             "usage": summary(db, proj.tenant_id, period_of(clock.now()), proj.id),
             "limits": project_limits(db, proj, registry) if registry is not None else None}
 

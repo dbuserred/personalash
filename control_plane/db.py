@@ -32,8 +32,12 @@ def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:20]}"
 
 
-def make_engine(url: str) -> Engine:
+def make_engine(url: str, require_tls: bool = False) -> Engine:
+    """`require_tls`: Postgres connections must be encrypted (CMP-01); a server that offers no TLS
+    is refused rather than used in the clear."""
     kwargs: dict = {}
+    if require_tls and url.startswith("postgresql"):
+        kwargs["connect_args"] = {"sslmode": "require"}
     if url.startswith("sqlite"):
         kwargs["connect_args"] = {"check_same_thread": False}
         if ":memory:" in url or url == "sqlite://":

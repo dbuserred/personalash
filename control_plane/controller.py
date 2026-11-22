@@ -364,4 +364,8 @@ class Controller:
             keep = tenant_plan(t).log_retention_s
             db.execute(delete(LogEntry).where(LogEntry.tenant_id == t.id,
                                               LogEntry.created_at < now - timedelta(seconds=keep)))
+            from .models import MetricPoint
+
+            db.execute(delete(MetricPoint).where(MetricPoint.tenant_id == t.id,
+                                                 MetricPoint.minute < now - timedelta(seconds=max(keep, 86400))))
 

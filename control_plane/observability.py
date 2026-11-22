@@ -16,6 +16,8 @@ _REDACTIONS = [
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9_\-.=]+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)(password|passwd|secret|token|api[_-]?key)(\s*[=:]\s*)([^\s,;&'\"]+)"), r"\1\2[REDACTED]"),
     (re.compile(r"(postgres(?:ql)?(?:\+\w+)?://[^:/@\s]+:)[^@\s]+@"), r"\1[REDACTED]@"),
+    # SQL that sets a password: ALTER ROLE x PASSWORD 'secret' (database logs, OBS-02)
+    (re.compile(r"(?i)(password\s+)'(?:[^']|'')*'"), r"\1'[REDACTED]'"),
 ]
 
 

@@ -46,6 +46,7 @@ STORES: dict[str, StoreTier] = {
     "plan_changes": _t0("metering"), "billing_accounts": _t0("billing"), "invoices": _t0("billing"),
     # public free tier: environments and transfers are ownership and access
     "environments": _t0("projects"), "project_transfers": _t0("projects"),
+    "identity_providers": _t0("identity"), "email_verifications": _t0("identity"),
     # Tier 1: shipped asynchronously, at most 1 minute behind
     "audit_events": StoreTier(1, "audit", "asynchronous shipping", "test_tier1_shipping_within_rpo", "id", 60),
     "alerts": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo", "updated_at", 60),
@@ -71,6 +72,8 @@ STORES: dict[str, StoreTier] = {
     # Tier 2: shipped every few minutes, or rebuilt from the authoritative source
     "log_entries": StoreTier(2, "observability", "asynchronous shipping every 5 minutes",
                              "test_tier2_rebuilt_or_shipped", "id", 900),
+    "metric_points": StoreTier(2, "observability", "asynchronous shipping every 5 minutes",
+                               "test_tier2_rebuilt_or_shipped", "id", 900),
     "sli_counters": StoreTier(2, "sre", "asynchronous shipping every 5 minutes",
                               "test_tier2_rebuilt_or_shipped", "id", 900),
     "ledger_entries": StoreTier(2, "metering", "rebuilt from usage_events (Tier 0) on promotion",
@@ -80,6 +83,10 @@ STORES: dict[str, StoreTier] = {
     # bookkeeping
     "writer_leases": StoreTier("control", "replication", "authoritative copy in the recovery store", T0_TEST),
     "replication_watermarks": StoreTier("control", "replication", "local only", "n/a"),
+    "rate_buckets": StoreTier("control", "limits", "local only: buckets refill from full after a failover",
+                              "n/a"),
+    "login_states": StoreTier("control", "identity", "local only: a sign-in in flight during failover restarts",
+                              "n/a"),
 }
 
 TIER0 = frozenset(t for t, s in STORES.items() if s.tier == 0)
