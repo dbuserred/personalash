@@ -1,0 +1,129 @@
+"""Mercury against real Postgres (skipped without CP_TEST_MERCURY_URL): PRJ-03, PRJ-04, SUB-05,
+DAT-03, CX-04, TEN-06."""
+import pytest
+
+psycopg = pytest.importorskip("psycopg")
+
+
+@pytest.fixture(autouse=True)
+def _need_postgres(platform):
+    if not platform.registry.get("mercury").real:
+        pytest.skip("needs the Postgres backend (set CP_TEST_MERCURY_URL)")
+
+
+def _uri(client, dev, pid, ep_id):
+    return client.post(f"/v1/projects/{pid}/resources/{ep_id}/credentials:reveal", headers=dev.h).json()["connection_uri"]
+
+
+def _endpoint(client, dev, pid, branch_id, name, mode="read_write", run=None):
+    r = client.post(f"/v1/projects/{pid}/resources", headers=dev.h, json={
+        "service": "mercury", "kind": "endpoint", "name": name, "parent_id": branch_id,
+        "spec": {"mode": mode, "max_cu": 1}})
+    assert r.status_code == 202, r.text
+    run()
+    return r.json()["resource"]["id"]
+
+
+def test_query_ready_and_branch_copy(client, dev, run):
+    """PRJ-01, PRJ-04, CX-04: Ready means query-ready; a branch starts as a copy and then diverges."""
+    pid, _ = dev.create_project(run=run)
+    main_ep = dev.one(pid, "endpoint")
+    with psycopg.connect(_uri(client, dev, pid, main_ep["id"])) as c:
+        c.execute("CREATE TABLE items (id int primary key, name text)")
+        c.execute("INSERT INTO items VALUES (1, 'on main')")
+    db_ = dev.one(pid, "database")
+    main = dev.one(pid, "branch", "main")
+    br = client.post(f"/v1/projects/{pid}/resources", headers=dev.h, json={
+        "service": "mercury", "kind": "branch", "name": "dev", "parent_id": db_["id"],
+        "spec": {"from_branch": main["id"], "ttl_s": 3600}}).json()["resource"]
+    run()
+    ep = _endpoint(client, dev, pid, br["id"], "dev-rw", run=run)
+    with psycopg.connect(_uri(client, dev, pid, ep)) as c:
+        assert c.execute("SELECT name FROM items").fetchall() == [("on main",)]
+        c.execute("INSERT INTO items VALUES (2, 'on dev')")  # objects owned by the database owner role
+    with psycopg.connect(_uri(client, dev, pid, main_ep["id"])) as c:
+        assert c.execute("SELECT count(*) FROM items").fetchone() == (1,)
+
+
+def test_read_only_endpoint_is_enforced_by_postgres(client, dev, run):
+    """PRJ-03: read-write and read-only endpoints on one branch serve independently."""
+    pid, _ = dev.create_project(run=run)
+    rw = dev.one(pid, "endpoint")["id"]
+    with psycopg.connect(_uri(client, dev, pid, rw)) as c:
+        c.execute("CREATE TABLE t (x int)")
+        c.execute("INSERT INTO t VALUES (1)")
+    ro = _endpoint(client, dev, pid, dev.one(pid, "branch")["id"], "ro", mode="read_only", run=run)
+    with psycopg.connect(_uri(client, dev, pid, ro)) as c:
+        assert c.execute("SELECT x FROM t").fetchall() == [(1,)]
+        with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+            c.execute("INSERT INTO t VALUES (2)")
+
+
+def test_one_tenant_cannot_reach_another_tenants_database(client, signup, run):
+    """SUB-05, TEN-01: credentials scoped to one tenant cannot reach another tenant's data."""
+    a, b = signup(), signup()
+    pa, _ = a.create_project(run=run)
+    pb, _ = b.create_project(run=run)
+    ua = _uri(client, a, pa, a.one(pa, "endpoint")["id"])
+    ub = _uri(client, b, pb, b.one(pb, "endpoint")["id"])
+    db_a = ua.rsplit("/", 1)[1]
+    with pytest.raises(psycopg.OperationalError) as e:
+        psycopg.connect(ub.rsplit("/", 1)[0] + "/" + db_a)
+    assert "permission denied" in str(e.value)
+
+
+def test_suspend_cuts_sessions_and_logins_resume_restores(client, dev, run):
+    """SUB-03: suspending releases compute (no logins, sessions ended); resume restores the same endpoint."""
+    pid, _ = dev.create_project(run=run)
+    ep = dev.one(pid, "endpoint")["id"]
+    uri = _uri(client, dev, pid, ep)
+    live = psycopg.connect(uri)
+    client.post(f"/v1/projects/{pid}/resources/{ep}:suspend", headers=dev.h)
+    run()
+    with pytest.raises(psycopg.OperationalError):
+        live.execute("SELECT 1")
+    with pytest.raises(psycopg.OperationalError):
+        psycopg.connect(uri)
+    client.post(f"/v1/projects/{pid}/resources/{ep}:resume", headers=dev.h)
+    run()
+    with psycopg.connect(uri) as c:
+        assert c.execute("SELECT 1").fetchone() == (1,)
+
+
+def test_removing_an_endpoint_keeps_the_data(client, dev, run):
+    """PRJ-03: removing an endpoint never removes the durable state behind it."""
+    pid, _ = dev.create_project(run=run)
+    ep = dev.one(pid, "endpoint")["id"]
+    with psycopg.connect(_uri(client, dev, pid, ep)) as c:
+        c.execute("CREATE TABLE keep (v text)")
+        c.execute("INSERT INTO keep VALUES ('still here')")
+    client.delete(f"/v1/projects/{pid}/resources/{ep}", headers=dev.h)
+    run()
+    new = _endpoint(client, dev, pid, dev.one(pid, "branch")["id"], "again", run=run)
+    with psycopg.connect(_uri(client, dev, pid, new)) as c:
+        assert c.execute("SELECT v FROM keep").fetchone() == ("still here",)
+
+
+def test_backup_restore_marker_row(client, dev, run):
+    """DAT-03 (and the marker idea from DAT-02): restore a backup into a new branch; rows written after
+    the backup are absent there and still present on the source."""
+    pid, _ = dev.create_project(run=run)
+    ep = dev.one(pid, "endpoint")["id"]
+    br = dev.one(pid, "branch")
+    with psycopg.connect(_uri(client, dev, pid, ep)) as c:
+        c.execute("CREATE TABLE marks (m text)")
+        c.execute("INSERT INTO marks VALUES ('before')")
+    b = client.post(f"/v1/projects/{pid}/backups", json={"resource_id": br["id"]}, headers=dev.h).json()["backup"]
+    run()
+    with psycopg.connect(_uri(client, dev, pid, ep)) as c:
+        c.execute("INSERT INTO marks VALUES ('after')")
+    client.post(f"/v1/projects/{pid}/backups/{b['id']}:restore", json={"name": "at-backup"}, headers=dev.h)
+    run()
+    restored = dev.one(pid, "branch", "at-backup")
+    rep = _endpoint(client, dev, pid, restored["id"], "at-backup-rw", run=run)
+    with psycopg.connect(_uri(client, dev, pid, rep)) as c:
+        assert c.execute("SELECT m FROM marks ORDER BY m").fetchall() == [("before",)]
+        c.execute("INSERT INTO marks VALUES ('writable')")  # restored objects belong to the owner role
+    with psycopg.connect(_uri(client, dev, pid, ep)) as c:
+        assert c.execute("SELECT count(*) FROM marks").fetchone() == (2,)
+

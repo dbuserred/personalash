@@ -1,0 +1,1338 @@
+"""Projects, services, entities/branches/endpoints, backups, observability, operations, data path."""
+from __future__ import annotations
+
+from datetime import timedelta
+from typing import Annotated, Any, Literal
+
+from fastapi import APIRouter, Header, Query, Request, Response
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+
+from .. import clock, errors
+from ..adapters.base import ActionRequest, Snapshot
+from ..authz import EDITOR, OWNER, SYSTEM, VIEWER, audit, authorize, effective_level, require_platform
+from ..crypto import new_api_token, new_publishable_key, read_secret
+from ..limits import check, count_live, override, project_limits
+from ..metering import estimate, period_of, project_plan, summary, tenant_plan
+from ..models import (Backup, Event, Incident, LogEntry, OperatorGrant, Operation, Principal, Project, Resource,
+                      Tenant, Workspace)
+from ..states import ACTIVE_COMPUTE, published
+from ..workflows import start_cu, uniq_key
+from .common import (accept, check_name, get_project, get_resource, get_tenant, get_workspace, needs_approval,
+                     replay, require_tenant_ready)
+from .deps import CTX, DB, IdemKey
+from .views import backup_view, operation_view, project_view, resource_view
+
+router = APIRouter(prefix="/v1")
+DryRun = Annotated[bool, Query()]
+
+
+def _p(request: Request):
+    return request.app.state.platform
+
+
+def _admission_preview(db, platform, *, tenant: Tenant, project: Project, region: str, cu: float, what: str) -> dict:
+    """CX-05: the admission outcome, shown before a chargeable action starts."""
+    try:
+        platform.admission.check(db, tenant=tenant, project=project, region=region,
+                                 need_cu_s=cu * platform.settings.admission_window_s, what=what)
+        platform.capacity.available(db, region)
+        return {"allowed": True}
+    except errors.ControlPlaneError as exc:
+        return {"allowed": False, "code": exc.code, "reason": exc.message, "scope": exc.scope,
+                "next_step": exc.next_step}
+
+
+def _require_admitted(preview: dict) -> None:
+    if not preview["allowed"]:
+        cls = {"admission_denied": errors.AdmissionDenied, "quota_exceeded": errors.QuotaExceeded}.get(
+            preview["code"], errors.AdmissionDenied)
+        raise cls(preview["reason"], scope=preview["scope"], next_step=preview["next_step"])
+
+
+# ---- projects (PRJ-01) ---------------------------------------------------------------------------------
+
+class ProjectIn(BaseModel):
+    workspace_id: str
+    name: str
+    region: str | None = None
+    isolation: Literal["shared", "dedicated"] = "shared"
+    plan: str | None = None
+    regulated: bool = False
+
+
+@router.post("/projects", status_code=202, tags=["projects"])
+def create_project(body: ProjectIn, request: Request, db: DB, ctx: CTX, key: IdemKey = None, dry_run: DryRun = False):
+    """Create a project. Postgres is provisioned first; other services are enabled one at a time."""
+    p = _p(request)
+    w = get_workspace(db, body.workspace_id)
+    authorize(db, ctx, "project.create", EDITOR, tenant_id=w.tenant_id, workspace_id=w.id)
+    t = get_tenant(db, w.tenant_id)
+    request_ = body.model_dump()
+    r = replay(db, tenant_scope=t.id, scope_id=w.id, key=key, type="project.create", request=request_)
+    if r:
+        return r
+    require_tenant_ready(t)
+    check_name(body.name, "project name")
+    region = body.region or t.home_region
+    allowed = t.policy.get("allowed_regions") or [t.home_region]
+    if region not in allowed or region not in p.settings.regions:
+        raise errors.InvalidRequest(f"region {region} is not allowed for this tenant", scope=t.id,
+                                    next_step=f"Use one of {allowed}, or ask an administrator to allow it.")
+    plan = tenant_plan(t) if not body.plan else project_plan(db, Project(tenant_id=t.id, plan=body.plan))
+    iso_allowed = set(plan.isolation) & set(t.policy.get("isolation") or plan.isolation)
+    if body.isolation not in iso_allowed:
+        raise errors.InvalidRequest(f"isolation '{body.isolation}' is not available", scope=t.id,
+                                    next_step=f"Choose one of {sorted(iso_allowed)}"
+                                              + (" or upgrade for dedicated infrastructure." if plan.name == "free" else "."))
+    if body.regulated:
+        # CMP-05: a regulated project is restricted to the regions and isolation approved for it.
+        if region not in (t.policy.get("regulated_regions") or []) or \
+                body.isolation not in (t.policy.get("regulated_isolation") or []):
+            raise errors.InvalidRequest("this region or isolation is not approved for regulated projects",
+                                        scope=t.id, next_step="Use an approved region and isolation.")
+    check(count_live(db, Project, Project.tenant_id == t.id, Project.deleted_at.is_(None)),
+          override(t, "max_projects", plan.max_projects), name="projects", scope=f"tenant:{t.id}", plan=plan.name)
+    proj = Project(tenant_id=t.id, workspace_id=w.id, name=body.name, region=region, isolation=body.isolation,
+                   plan=body.plan, regulated=body.regulated, publishable_key=new_publishable_key(),
+                   uniq_key=body.name)
+    est = estimate({"compute.cu_s": 3600.0}, plan)
+    preview = _admission_preview(db, p, tenant=t, project=proj, region=region, cu=1.0, what="create")
+    if dry_run:
+        db.rollback()
+        return {"estimate": est, "admission": preview}
+    _require_admitted(preview)
+    db.add(proj)
+    try:
+        db.flush()
+    except Exception:
+        db.rollback()
+        raise errors.Conflict("a project with that name already exists in this tenant", scope=w.id,
+                              next_step="Choose another name.")
+    return accept(db, ctx, p, type="project.create", tenant_id=t.id, scope_id=w.id, request=request_, key=key,
+                  workspace_id=w.id, project_id=proj.id, estimate=est,
+                  extra=lambda op: {"admission": preview})
+
+
+@router.get("/projects", tags=["projects"])
+def list_projects(db: DB, ctx: CTX, workspace_id: str | None = None):
+    if not ctx.tenant_id:
+        return {"items": []}
+    stmt = select(Project).where(Project.tenant_id == ctx.tenant_id, Project.deleted_at.is_(None))
+    if workspace_id:
+        stmt = stmt.where(Project.workspace_id == workspace_id)
+    items = [project_view(db, pr) for pr in db.scalars(stmt.order_by(Project.created_at))
+             if effective_level(db, ctx, pr.tenant_id, pr.workspace_id, pr.id)[0] >= VIEWER]
+    return {"items": items}
+
+
+def _project_for(db, ctx, project_id: str, level: int, action: str) -> Project:
+    proj = get_project(db, project_id)
+    authorize(db, ctx, action, level, tenant_id=proj.tenant_id, workspace_id=proj.workspace_id, project_id=proj.id)
+    return proj
+
+
+@router.get("/projects/{project_id}", tags=["projects"])
+def get_project_(project_id: str, db: DB, ctx: CTX):
+    return project_view(db, _project_for(db, ctx, project_id, VIEWER, "project.read"))
+
+
+class ProjectPatch(BaseModel):
+    require_approval: list[str] | None = None
+    idle_window_s: int | None = Field(default=None, ge=60)
+
+
+@router.patch("/projects/{project_id}", tags=["projects"])
+def patch_project(project_id: str, body: ProjectPatch, db: DB, ctx: CTX):
+    proj = _project_for(db, ctx, project_id, OWNER, "project.update")
+    pol = dict(proj.policy)
+    pol.update(body.model_dump(exclude_none=True))
+    proj.policy = pol
+    audit(db, ctx, "project.update", tenant_id=proj.tenant_id, project_id=proj.id, result="ok", new_policy=pol)
+    db.commit()
+    return project_view(db, proj)
+
+
+@router.delete("/projects/{project_id}", status_code=202, tags=["projects"])
+def delete_project(project_id: str, request: Request, db: DB, ctx: CTX, key: IdemKey = None):
+    proj = _project_for(db, ctx, project_id, OWNER, "project.delete")
+    r = replay(db, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="project.delete", request={})
+    if r:
+        return r
+    approval = needs_approval(ctx, proj, "project.delete")
+    if not approval and proj.state not in ("deleting",):
+        from ..states import can_transition, transition
+
+        if can_transition(proj.state, "deleting"):
+            transition(proj, "deleting")
+        else:
+            raise errors.Conflict(f"project is {proj.state}", scope=proj.id,
+                                  next_step="Wait for the current operation to finish.")
+    return accept(db, ctx, _p(request), type="project.delete", tenant_id=proj.tenant_id, scope_id=proj.id,
+                  request={}, key=key, workspace_id=proj.workspace_id, project_id=proj.id, requires_approval=approval)
+
+
+def _project_compute(db, proj: Project, p) -> list[Resource]:
+    return [r for r in db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.deleted_at.is_(None)))
+            if p.is_compute(r)]
+
+
+@router.post("/projects/{project_id}:suspend", status_code=202, tags=["projects"])
+def suspend_project(project_id: str, request: Request, db: DB, ctx: CTX, key: IdemKey = None):
+    proj = _project_for(db, ctx, project_id, EDITOR, "project.suspend")
+    r = replay(db, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="project.suspend", request={})
+    if r:
+        return r
+    return accept(db, ctx, _p(request), type="project.suspend", tenant_id=proj.tenant_id, scope_id=proj.id,
+                  request={"reason": "suspended on request; the next connection resumes it"}, key=key,
+                  workspace_id=proj.workspace_id, project_id=proj.id,
+                  requires_approval=needs_approval(ctx, proj, "project.suspend"))
+
+
+@router.post("/projects/{project_id}:resume", status_code=202, tags=["projects"])
+def resume_project(project_id: str, request: Request, db: DB, ctx: CTX, key: IdemKey = None, dry_run: DryRun = False):
+    """Resume is admitted against limits and budget before any compute starts (SUB-03, FIN-02)."""
+    p = _p(request)
+    proj = _project_for(db, ctx, project_id, EDITOR, "project.resume")
+    r = replay(db, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="project.resume", request={})
+    if r:
+        return r
+    compute = [c for c in _project_compute(db, proj, p) if c.state == "suspended"]
+    cu = sum(start_cu(c.spec) for c in compute) or 0.0
+    plan = project_plan(db, proj)
+    est = estimate({"compute.cu_s": cu * 3600}, plan)
+    preview = _admission_preview(db, p, tenant=get_tenant(db, proj.tenant_id), project=proj, region=proj.region,
+                                 cu=cu, what="resume") if cu else {"allowed": True}
+    if dry_run:
+        return {"estimate": est, "admission": preview}
+    _require_admitted(preview)
+    for c in compute:
+        from ..states import transition
+
+        transition(c, "resuming")
+    if proj.state == "suspended":
+        from ..states import transition
+
+        transition(proj, "resuming")
+    return accept(db, ctx, p, type="project.resume", tenant_id=proj.tenant_id, scope_id=proj.id, request={},
+                  key=key, workspace_id=proj.workspace_id, project_id=proj.id, estimate=est,
+                  requires_approval=needs_approval(ctx, proj, "project.resume"), extra=lambda op: {"admission": preview})
+
+
+class TransferIn(BaseModel):
+    workspace_id: str
+
+
+@router.post("/projects/{project_id}:transfer", tags=["projects"])
+def transfer_project(project_id: str, body: TransferIn, db: DB, ctx: CTX):
+    """Move a project between workspaces (PRJ-07): only workspace-granted reach changes."""
+    proj = _project_for(db, ctx, project_id, OWNER, "project.transfer")
+    dest = get_workspace(db, body.workspace_id)
+    authorize(db, ctx, "project.transfer", EDITOR, tenant_id=dest.tenant_id, workspace_id=dest.id)
+    old = proj.workspace_id
+    proj.workspace_id = dest.id
+    for r in db.scalars(select(Resource).where(Resource.project_id == proj.id)):
+        r.workspace_id = dest.id
+    audit(db, ctx, "project.transfer", tenant_id=proj.tenant_id, project_id=proj.id, result="ok",
+          from_workspace=old, to_workspace=dest.id)
+    db.commit()
+    return project_view(db, proj)
+
+
+# ---- services (PRJ-02) -------------------------------------------------------------------------------------
+
+@router.get("/projects/{project_id}/services", tags=["services"])
+def list_services(project_id: str, request: Request, db: DB, ctx: CTX):
+    proj = _project_for(db, ctx, project_id, VIEWER, "service.list")
+    p = _p(request)
+    plan = project_plan(db, proj)
+    enabled = {r.service: resource_view(r) for r in db.scalars(select(Resource).where(
+        Resource.project_id == proj.id, Resource.kind == "service", Resource.deleted_at.is_(None)))}
+    catalog = [{"service": a.manifest.service, "display_name": a.manifest.display_name,
+                "entitled": a.manifest.service in plan.services, "dependencies": list(a.manifest.dependencies),
+                "limits": a.manifest.limits.get(plan.name, {}), "enabled": a.manifest.service in enabled}
+               for a in p.registry.all() if a.manifest.service != "workspace"]
+    return {"items": list(enabled.values()), "catalog": catalog}
+
+
+class ServiceIn(BaseModel):
+    service: str
+
+
+@router.post("/projects/{project_id}/services", status_code=202, tags=["services"])
+def enable_service(project_id: str, body: ServiceIn, request: Request, db: DB, ctx: CTX, key: IdemKey = None):
+    p = _p(request)
+    proj = _project_for(db, ctx, project_id, EDITOR, "service.enable")
+    request_ = body.model_dump()
+    r = replay(db, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="service.enable", request=request_)
+    if r:
+        return r
+    t = get_tenant(db, proj.tenant_id)
+    require_tenant_ready(t)
+    adapter = p.registry.get(body.service)
+    if body.service == "workspace":
+        raise errors.InvalidRequest("workspace resources are not a project service")
+    plan = project_plan(db, proj)
+    if body.service not in plan.services:
+        raise errors.Forbidden(f"{body.service} is not included in the {plan.name} plan", scope=proj.id,
+                               next_step="Upgrade the plan to enable it.")
+    tiers = set(adapter.manifest.isolation_tiers)
+    if t.policy.get("forbid_logical_sharing") and not (tiers - {"shared-logical"}):
+        raise errors.Forbidden(f"{body.service} is offered only as logically shared, which tenant policy forbids",
+                               scope=t.id, next_step="Ask a tenant administrator to review the isolation policy.")
+    for dep in adapter.manifest.dependencies:
+        dep_res = db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.kind == "service",
+                                                    Resource.service == dep, Resource.deleted_at.is_(None))).first()
+        if dep_res is None:
+            raise errors.Conflict(f"{body.service} needs {dep} enabled first", scope=proj.id,
+                                  next_step=f"Enable {dep}, then retry.")
+    key_ = uniq_key(proj.id, None, "service", body.service)
+    existing = db.scalars(select(Resource).where(Resource.tenant_id == proj.tenant_id, Resource.uniq_key == key_)).first()
+    if existing is not None:
+        # Two concurrent enables yield one service.
+        raise errors.Conflict(f"{body.service} is already enabled or being enabled", scope=proj.id,
+                              next_step="Check the existing operation.", resource_id=existing.id,
+                              operation_id=existing.last_operation_id)
+    res = Resource(tenant_id=proj.tenant_id, workspace_id=proj.workspace_id, project_id=proj.id, service=body.service,
+                   kind="service", name=body.service, region=proj.region, isolation=proj.isolation, uniq_key=key_,
+                   adapter_version=adapter.manifest.version)
+    db.add(res)
+    try:
+        db.flush()
+    except Exception:
+        db.rollback()
+        raise errors.Conflict(f"{body.service} is already enabled or being enabled", scope=proj.id)
+    resp = accept(db, ctx, p, type="service.enable", tenant_id=proj.tenant_id, scope_id=proj.id, request=request_,
+                  key=key, workspace_id=proj.workspace_id, project_id=proj.id, resource_id=res.id,
+                  requires_approval=needs_approval(ctx, proj, "service.enable"))
+    res.last_operation_id = resp.headers.get("Operation-Id")
+    db.commit()
+    return resp
+
+
+@router.delete("/projects/{project_id}/services/{service}", status_code=202, tags=["services"])
+def disable_service(project_id: str, service: str, request: Request, db: DB, ctx: CTX, key: IdemKey = None,
+                    confirm: bool = False):
+    """Disabling lists dependents and the data-retention effect before it proceeds."""
+    p = _p(request)
+    proj = _project_for(db, ctx, project_id, OWNER, "service.disable")
+    res = db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.kind == "service",
+                                            Resource.service == service, Resource.deleted_at.is_(None))).first()
+    if res is None:
+        raise errors.NotFound("service not enabled")
+    r = replay(db, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="service.disable",
+               request={"service": service})
+    if r:
+        return r
+    entities = [resource_view(x) for x in db.scalars(select(Resource).where(Resource.parent_id == res.id,
+                                                                             Resource.deleted_at.is_(None)))]
+    dependents = [a.manifest.service for a in p.registry.all() if service in a.manifest.dependencies
+                  and db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.kind == "service",
+                                                        Resource.service == a.manifest.service,
+                                                        Resource.deleted_at.is_(None))).first()]
+    impact = {"entities": [{"id": e["id"], "kind": e["kind"], "name": e["name"]} for e in entities],
+              "dependent_services": dependents,
+              "data_retention": p.registry.get(service).manifest.data_retention_on_disable}
+    if dependents:
+        raise errors.Conflict(f"disable {', '.join(dependents)} first", scope=proj.id,
+                              next_step="Disable dependent services, then retry.", impact=impact)
+    if not confirm:
+        return JSONResponse({"confirm_required": True, "impact": impact,
+                             "next_step": "Repeat with ?confirm=true to proceed."}, status_code=409)
+    from ..states import transition
+
+    if res.state not in ("deleting",):
+        transition(res, "deleting")
+    return accept(db, ctx, p, type="service.disable", tenant_id=proj.tenant_id, scope_id=proj.id,
+                  request={"service": service}, key=key, workspace_id=proj.workspace_id, project_id=proj.id,
+                  resource_id=res.id, extra=lambda op: {"impact": impact})
+
+
+# ---- entities, branches, endpoints (PRJ-03, PRJ-04, SUB-09) -------------------------------------------------
+
+class ResourceIn(BaseModel):
+    service: str
+    kind: str
+    name: str
+    parent_id: str | None = None
+    spec: dict[str, Any] = {}
+
+
+def _validate_capacity(spec: dict, plan) -> None:
+    """SUB-09: bounds in product units, validated before anything is applied. Customers never set
+    scaling thresholds."""
+    lo, hi = spec.get("min_cu", 0), spec.get("max_cu", 1)
+    if not isinstance(lo, (int, float)) or not isinstance(hi, (int, float)) or lo < 0 or hi <= 0:
+        raise errors.InvalidRequest("min_cu must be >= 0 and max_cu > 0")
+    if lo > hi:
+        raise errors.InvalidRequest(f"min_cu ({lo}) is above max_cu ({hi})", next_step="Set min_cu <= max_cu.")
+    if hi > plan.max_cu:
+        raise errors.InvalidRequest(f"max_cu {hi} exceeds the {plan.name} plan limit of {plan.max_cu}",
+                                    next_step="Lower max_cu or upgrade.")
+    if lo > plan.max_min_cu:
+        raise errors.InvalidRequest(f"an always-ready floor of {lo} CU is above the {plan.name} plan's "
+                                    f"{plan.max_min_cu}", next_step="Lower min_cu or upgrade.")
+    if spec.get("suspend_when_idle") is False and plan.must_suspend_when_idle:
+        raise errors.InvalidRequest(f"the {plan.name} plan suspends idle resources", next_step="Upgrade to hold "
+                                    "resources resident.")
+    if any("threshold" in k or k in ("cpu", "memory", "queue_depth") for k in spec):
+        raise errors.InvalidRequest("scaling thresholds are not customer settings; set min_cu and max_cu only")
+
+
+def _adapter_validate(adapter, proj: Project, res: Resource, parent: Resource | None, plan_name: str) -> None:
+    snap = Snapshot(res.id or "res_" + "0" * 20, proj.tenant_id, proj.workspace_id, proj.id, res.parent_id, res.service,
+                    res.kind, res.name, res.spec, {}, {}, proj.region, proj.isolation, 0.0, res.generation or 1, {})
+    psnap = None
+    if parent is not None:
+        psnap = Snapshot(parent.id, parent.tenant_id, parent.workspace_id, parent.project_id, parent.parent_id,
+                         parent.service, parent.kind, parent.name, parent.spec, parent.observed, parent.outputs,
+                         parent.region, parent.isolation, parent.current_cu, parent.generation, {})
+    problems = adapter.validate(ActionRequest("validate", "create", snap, psnap, plan_name))
+    if problems:
+        raise errors.InvalidRequest("; ".join(problems), next_step="Correct the request and retry.")
+
+
+@router.post("/projects/{project_id}/resources", status_code=202, tags=["resources"])
+def create_resource(project_id: str, body: ResourceIn, request: Request, db: DB, ctx: CTX, key: IdemKey = None,
+                    dry_run: DryRun = False):
+    p = _p(request)
+    proj = _project_for(db, ctx, project_id, EDITOR, "resource.create")
+    request_ = body.model_dump()
+    r = replay(db, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="resource.create", request=request_)
+    if r:
+        return r
+    t = get_tenant(db, proj.tenant_id)
+    require_tenant_ready(t)
+    if proj.state not in ("ready", "suspended"):
+        raise errors.Conflict(f"project is {proj.state}", scope=proj.id, next_step="Wait until the project is ready.")
+    check_name(body.name)
+    adapter = p.registry.get(body.service)
+    kind = adapter.manifest.kinds.get(body.kind)
+    if kind is None or body.kind == "service":
+        raise errors.InvalidRequest(f"{body.service} has no entity kind '{body.kind}'",
+                                    next_step=f"One of {[k for k in adapter.manifest.kinds if k != 'service']}.")
+    plan = project_plan(db, proj)
+    if kind.parent == "service":
+        parent = db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.kind == "service",
+                                                   Resource.service == body.service, Resource.deleted_at.is_(None))).first()
+        if parent is None or parent.state != "ready":
+            raise errors.Conflict(f"enable {body.service} first", scope=proj.id,
+                                  next_step=f"POST /v1/projects/{proj.id}/services {{\"service\": \"{body.service}\"}}")
+    else:
+        parent = db.get(Resource, body.parent_id) if body.parent_id else None
+        if parent is None or parent.project_id != proj.id or parent.kind != kind.parent or parent.deleted_at:
+            raise errors.InvalidRequest(f"a {body.kind} needs parent_id of a {kind.parent} in this project")
+    siblings = count_live(db, Resource, Resource.parent_id == parent.id, Resource.deleted_at.is_(None))
+    if body.kind == "branch":
+        check(siblings, override(t, "max_branches_per_database", plan.max_branches_per_database), name="branches",
+              scope=f"database:{parent.id}", plan=plan.name)
+    elif body.kind == "endpoint":
+        check(siblings, override(t, "max_endpoints_per_branch", plan.max_endpoints_per_branch), name="endpoints",
+              scope=f"branch:{parent.id}", plan=plan.name)
+    else:
+        check(siblings, override(t, "max_entities_per_service", plan.max_entities_per_service), name="entities",
+              scope=f"service:{parent.id}", plan=plan.name)
+        declared = adapter.manifest.limits.get(plan.name, {})
+        for lname in ("databases_per_service", "concurrent_sessions", "buckets"):
+            if declared.get(lname) and body.kind in {"databases_per_service": "database",
+                                                    "concurrent_sessions": "session", "buckets": "bucket"}[lname]:
+                check(siblings, declared[lname], name=lname, scope=f"project:{proj.id}/service:{body.service}",
+                      plan=plan.name)
+    spec = dict(body.spec)
+    if body.kind == "branch" and spec.get("from_branch"):
+        src = db.get(Resource, spec["from_branch"])
+        if src is None or src.kind != "branch" or src.parent_id != parent.id or src.deleted_at:
+            raise errors.InvalidRequest("from_branch must be a live branch of the same database")
+    if kind.compute:
+        _validate_capacity(spec, plan)
+    res = Resource(tenant_id=proj.tenant_id, workspace_id=proj.workspace_id, project_id=proj.id, parent_id=parent.id,
+                   service=body.service, kind=body.kind, name=body.name, spec=spec, region=proj.region,
+                   isolation=proj.isolation, uniq_key=uniq_key(proj.id, parent.id, body.kind, body.name),
+                   adapter_version=adapter.manifest.version, generation=1)
+    ttl = spec.get("ttl_s") or (plan.branch_max_ttl_s if body.kind == "branch" and plan.branch_max_ttl_s else None)
+    if kind.expires and ttl:
+        res.expires_at = clock.now() + timedelta(seconds=int(ttl))
+    _adapter_validate(adapter, proj, res, parent, plan.name)
+    est, preview = None, {"allowed": True}
+    if kind.compute:
+        cu = start_cu(spec)
+        planned = adapter.plan(ActionRequest("plan", "create", Snapshot(
+            "res_" + "0" * 20, proj.tenant_id, proj.workspace_id, proj.id, parent.id, body.service, body.kind,
+            body.name, spec, {}, {}, proj.region, proj.isolation, 0.0, 1, {}), None, plan.name))
+        est = estimate(planned.estimate or {p.compute_unit(res): cu * 3600}, plan)
+        preview = _admission_preview(db, p, tenant=t, project=proj, region=proj.region, cu=cu, what="create")
+    if dry_run:
+        db.rollback()
+        return {"estimate": est, "admission": preview}
+    _require_admitted(preview)
+    db.add(res)
+    try:
+        db.flush()
+    except Exception:
+        db.rollback()
+        raise errors.Conflict(f"a {body.kind} named {body.name} already exists here", scope=proj.id,
+                              next_step="Choose another name.")
+    return accept(db, ctx, p, type="resource.create", tenant_id=proj.tenant_id, scope_id=proj.id, request=request_,
+                  key=key, workspace_id=proj.workspace_id, project_id=proj.id, resource_id=res.id, estimate=est,
+                  requires_approval=needs_approval(ctx, proj, "resource.create"),
+                  extra=(lambda op: {"admission": preview}) if kind.compute else None)
+
+
+@router.get("/projects/{project_id}/resources", tags=["resources"])
+def list_resources(project_id: str, db: DB, ctx: CTX, kind: str | None = None, service: str | None = None,
+                   parent_id: str | None = None, include_deleted: bool = False):
+    proj = _project_for(db, ctx, project_id, VIEWER, "resource.list")
+    stmt = select(Resource).where(Resource.project_id == proj.id)
+    if not include_deleted:
+        stmt = stmt.where(Resource.deleted_at.is_(None))
+    for col, val in ((Resource.kind, kind), (Resource.service, service), (Resource.parent_id, parent_id)):
+        if val:
+            stmt = stmt.where(col == val)
+    return {"items": [resource_view(r) for r in db.scalars(stmt.order_by(Resource.created_at))]}
+
+
+@router.get("/projects/{project_id}/resources/{resource_id}", tags=["resources"])
+def get_resource_(project_id: str, resource_id: str, response: Response, db: DB, ctx: CTX):
+    proj = _project_for(db, ctx, project_id, VIEWER, "resource.read")
+    r = get_resource(db, proj, resource_id, include_deleted=True)  # lineage stays queryable
+    response.headers["ETag"] = str(r.generation)
+    return resource_view(r)
+
+
+class ResourcePatch(BaseModel):
+    spec: dict[str, Any]
+
+
+@router.patch("/projects/{project_id}/resources/{resource_id}", status_code=202, tags=["resources"])
+def update_resource(project_id: str, resource_id: str, body: ResourcePatch, request: Request, db: DB, ctx: CTX,
+                    key: IdemKey = None, if_match: Annotated[str | None, Header()] = None):
+    p = _p(request)
+    proj = _project_for(db, ctx, project_id, EDITOR, "resource.update")
+    request_ = {"resource_id": resource_id, **body.model_dump()}
+    r = replay(db, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="resource.update", request=request_)
+    if r:
+        return r
+    res = get_resource(db, proj, resource_id)
+    if if_match is not None and if_match.strip('"W/ ') != str(res.generation):
+        raise errors.PreconditionFailed("resource changed since you read it", scope=res.id,
+                                        next_step="Re-read the resource and retry.", generation=res.generation)
+    adapter = p.registry.get(res.service)
+    kind = adapter.manifest.kinds[res.kind]
+    if "update" not in kind.actions:
+        raise errors.Unsupported(f"{res.service} {res.kind} cannot be updated")
+    new_spec = {**res.spec, **body.spec}
+    plan = project_plan(db, proj)
+    if kind.compute:
+        _validate_capacity(new_spec, plan)
+    probe = Resource(id=res.id, parent_id=res.parent_id, service=res.service, kind=res.kind, name=res.name,
+                     spec=new_spec, generation=res.generation + 1)
+    _adapter_validate(adapter, proj, probe, db.get(Resource, res.parent_id) if res.parent_id else None, plan.name)
+    if res.state not in ("ready", "suspended", "failed", "degraded"):
+        raise errors.Conflict(f"{res.kind} is {res.state}", scope=res.id, next_step="Retry once the change in flight finishes.")
+    from ..states import transition
+
+    return_to = "suspended" if res.state == "suspended" else "ready"
+    only_capacity = set(body.spec) <= {"min_cu", "max_cu"} and res.state == "ready" and kind.compute
+    transition(res, "scaling" if only_capacity else "updating")
+    res.spec = new_spec
+    res.generation += 1
+    request_["return_to"] = return_to
+    return accept(db, ctx, p, type="resource.update", tenant_id=proj.tenant_id, scope_id=proj.id, request=request_,
+                  key=key, workspace_id=proj.workspace_id, project_id=proj.id, resource_id=res.id,
+                  requires_approval=needs_approval(ctx, proj, "resource.update"))
+
+
+@router.delete("/projects/{project_id}/resources/{resource_id}", status_code=202, tags=["resources"])
+def delete_resource(project_id: str, resource_id: str, request: Request, db: DB, ctx: CTX, key: IdemKey = None):
+    p = _p(request)
+    proj = _project_for(db, ctx, project_id, EDITOR, "resource.delete")
+    r = replay(db, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="resource.delete",
+               request={"resource_id": resource_id})
+    if r:
+        return r
+    res = get_resource(db, proj, resource_id)
+    if res.kind == "service":
+        raise errors.InvalidRequest("disable a service with DELETE /projects/{id}/services/{service}")
+    approval = needs_approval(ctx, proj, "resource.delete")
+    if not approval:
+        from ..states import can_transition, transition
+
+        if not can_transition(res.state, "deleting"):
+            raise errors.Conflict(f"{res.kind} is {res.state}", scope=res.id, next_step="Retry shortly.")
+        transition(res, "deleting")
+    return accept(db, ctx, p, type="resource.delete", tenant_id=proj.tenant_id, scope_id=proj.id,
+                  request={"resource_id": resource_id}, key=key, workspace_id=proj.workspace_id, project_id=proj.id,
+                  resource_id=res.id, requires_approval=approval)
+
+
+def _compute_action(project_id, resource_id, request, db, ctx, key, action: str, dry_run: bool = False):
+    p = _p(request)
+    proj = _project_for(db, ctx, project_id, EDITOR, f"resource.{action}")
+    type_ = f"resource.{action}" if action != "rotate_credentials" else "credentials.rotate"
+    request_ = {"resource_id": resource_id}
+    r = replay(db, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type=type_, request=request_)
+    if r:
+        return r
+    res = get_resource(db, proj, resource_id)
+    kind = p.registry.get(res.service).manifest.kinds[res.kind]
+    if action not in kind.actions:
+        raise errors.Unsupported(f"{res.service} {res.kind} does not support {action}",
+                                 next_step="See /v1/meta for each kind's actions.")
+    from ..states import transition
+
+    est, preview = None, None
+    if action == "resume":
+        if res.state == "ready":
+            raise errors.Conflict("already running", scope=res.id)
+        cu = start_cu(res.spec)
+        est = estimate({p.compute_unit(res): cu * 3600}, project_plan(db, proj))
+        preview = _admission_preview(db, p, tenant=get_tenant(db, proj.tenant_id), project=proj, region=res.region,
+                                     cu=cu, what="resume")
+        if dry_run:
+            return {"estimate": est, "admission": preview}
+        _require_admitted(preview)
+        transition(res, "resuming")
+    elif action == "suspend":
+        if res.state not in ("ready", "degraded"):
+            raise errors.Conflict(f"{res.kind} is {res.state}", scope=res.id)
+    return accept(db, ctx, p, type=type_, tenant_id=proj.tenant_id, scope_id=proj.id,
+                  request={**request_, "reason": "suspended on request; the next connection resumes it"}
+                  if action == "suspend" else request_,
+                  key=key, workspace_id=proj.workspace_id, project_id=proj.id, resource_id=res.id, estimate=est,
+                  requires_approval=needs_approval(ctx, proj, type_),
+                  extra=(lambda op: {"admission": preview}) if preview else None)
+
+
+@router.post("/projects/{project_id}/resources/{resource_id}:suspend", status_code=202, tags=["resources"])
+def suspend_resource(project_id: str, resource_id: str, request: Request, db: DB, ctx: CTX, key: IdemKey = None):
+    return _compute_action(project_id, resource_id, request, db, ctx, key, "suspend")
+
+
+@router.post("/projects/{project_id}/resources/{resource_id}:resume", status_code=202, tags=["resources"])
+def resume_resource(project_id: str, resource_id: str, request: Request, db: DB, ctx: CTX, key: IdemKey = None,
+                    dry_run: DryRun = False):
+    return _compute_action(project_id, resource_id, request, db, ctx, key, "resume", dry_run)
+
+
+@router.post("/projects/{project_id}/resources/{resource_id}:rotate-credentials", status_code=202, tags=["resources"])
+def rotate_credentials(project_id: str, resource_id: str, request: Request, db: DB, ctx: CTX, key: IdemKey = None):
+    return _compute_action(project_id, resource_id, request, db, ctx, key, "rotate_credentials")
+
+
+@router.post("/projects/{project_id}/resources/{resource_id}/credentials:reveal", tags=["resources"])
+def reveal_credentials(project_id: str, resource_id: str, request: Request, db: DB, ctx: CTX):
+    """Server-side secrets are held as references; revealing one is an audited editor action."""
+    p = _p(request)
+    proj = _project_for(db, ctx, project_id, EDITOR, "credentials.reveal")
+    res = get_resource(db, proj, resource_id)
+    refs = res.outputs.get("secret_refs", {})
+    if not refs:
+        raise errors.NotFound("this resource has no credentials")
+    values = {name: read_secret(db, p.vault, ref, tenant_id=proj.tenant_id) for name, ref in refs.items()}
+    out = {"user": res.outputs.get("user"), "database": res.outputs.get("database"), **values}
+    conn = res.outputs.get("connect", {})
+    if conn.get("driver") == "postgres" and "password" in values:
+        out["connection_uri"] = (f"postgresql://{conn['user']}:{values['password']}@{conn['host']}:{conn['port']}/"
+                                 f"{conn['database']}")
+    audit(db, ctx, "credentials.reveal", tenant_id=proj.tenant_id, project_id=proj.id, resource_id=res.id, result="ok")
+    db.commit()
+    return out
+
+
+class DataGrantIn(BaseModel):
+    principal_id: str
+
+
+@router.post("/projects/{project_id}/resources/{resource_id}/data-grants", status_code=201, tags=["resources"])
+def grant_data(project_id: str, resource_id: str, body: DataGrantIn, db: DB, ctx: CTX):
+    """Data access is granted separately from management access (TEN-02): a data grant lets a
+    principal read through one read-only endpoint as that endpoint's database role."""
+    from ..models import RoleBinding
+
+    proj = _project_for(db, ctx, project_id, OWNER, "data_grant.create")
+    ep = get_resource(db, proj, resource_id)
+    if ep.kind != "endpoint" or ep.spec.get("mode") != "read_only":
+        raise errors.InvalidRequest("data grants apply to read-only endpoints")
+    target = db.get(Principal, body.principal_id)
+    if target is None or target.tenant_id != proj.tenant_id:
+        raise errors.NotFound("principal not found")
+    exists = db.scalars(select(RoleBinding).where(RoleBinding.principal_id == target.id,
+                                                  RoleBinding.scope_type == "data_endpoint",
+                                                  RoleBinding.scope_id == ep.id)).first()
+    if exists is None:
+        db.add(RoleBinding(tenant_id=proj.tenant_id, principal_id=target.id, scope_type="data_endpoint",
+                           scope_id=ep.id, role="reader", granted_by=ctx.principal_id))
+    audit(db, ctx, "data_grant.create", tenant_id=proj.tenant_id, project_id=proj.id, resource_id=ep.id,
+          result="ok", principal_id=target.id)
+    db.commit()
+    return {"principal_id": target.id, "endpoint_id": ep.id, "role": "reader"}
+
+
+# ---- backups and restore (DAT-01, DAT-03, DAT-04) -------------------------------------------------------------
+
+@router.get("/projects/{project_id}/backups", tags=["backups"])
+def list_backups(project_id: str, db: DB, ctx: CTX, resource_id: str | None = None):
+    proj = _project_for(db, ctx, project_id, VIEWER, "backup.list")
+    stmt = select(Backup).where(Backup.project_id == proj.id, Backup.deleted_at.is_(None))
+    if resource_id:
+        stmt = stmt.where(Backup.resource_id == resource_id)
+    return {"items": [backup_view(b) for b in db.scalars(stmt.order_by(Backup.created_at))]}
+
+
+@router.get("/projects/{project_id}/backup-coverage", tags=["backups"])
+def backup_coverage(project_id: str, request: Request, db: DB, ctx: CTX):
+    p = _p(request)
+    proj = _project_for(db, ctx, project_id, VIEWER, "backup.coverage")
+    plan = project_plan(db, proj)
+    items = []
+    for svc in db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.kind == "service",
+                                                 Resource.deleted_at.is_(None))):
+        m = p.registry.get(svc.service).manifest
+        items.append({"service": svc.service, "covers": list(m.backup_coverage) or ["nothing: not backed up"],
+                      "recovery_point_s": m.recovery.get("rpo_s"), "interval_s": plan.backup_interval_s,
+                      "retention_s": plan.backup_retention_s, "point_in_time_window_s": plan.pitr_window_s})
+    return {"items": items}
+
+
+class BackupIn(BaseModel):
+    resource_id: str
+
+
+@router.post("/projects/{project_id}/backups", status_code=202, tags=["backups"])
+def create_backup(project_id: str, body: BackupIn, request: Request, db: DB, ctx: CTX, key: IdemKey = None):
+    """A manual backup. Allowed even when a cap stops chargeable work, so data can be exported."""
+    p = _p(request)
+    proj = _project_for(db, ctx, project_id, EDITOR, "backup.create")
+    request_ = body.model_dump()
+    r = replay(db, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="backup.create", request=request_)
+    if r:
+        return r
+    res = get_resource(db, proj, body.resource_id)
+    kind = p.registry.get(res.service).manifest.kinds[res.kind]
+    if "backup" not in kind.actions:
+        raise errors.Unsupported(f"{res.service} {res.kind} cannot be backed up")
+    plan = project_plan(db, proj)
+    b = Backup(tenant_id=proj.tenant_id, workspace_id=proj.workspace_id, project_id=proj.id, resource_id=res.id,
+               service=res.service, kind="manual", region=proj.region,
+               expires_at=clock.now() + timedelta(seconds=plan.backup_retention_s))
+    db.add(b)
+    db.flush()
+    request_["backup_id"] = b.id
+    resp = accept(db, ctx, p, type="backup.create", tenant_id=proj.tenant_id, scope_id=proj.id, request=request_,
+                  key=key, workspace_id=proj.workspace_id, project_id=proj.id, resource_id=res.id,
+                  extra=lambda op: {"backup": backup_view(b)})
+    b.operation_id = resp.headers.get("Operation-Id")
+    db.commit()
+    return resp
+
+
+class RestoreIn(BaseModel):
+    target: Literal["new_branch", "overwrite"] = "new_branch"
+    name: str | None = None
+    confirm: bool = False
+
+
+@router.post("/projects/{project_id}/backups/{backup_id}:restore", status_code=202, tags=["backups"])
+def restore_backup(project_id: str, backup_id: str, body: RestoreIn, request: Request, db: DB, ctx: CTX,
+                   key: IdemKey = None):
+    """Restore is an operation (DAT-03): into a new branch by default; overwriting needs confirmation."""
+    p = _p(request)
+    proj = _project_for(db, ctx, project_id, EDITOR, "backup.restore")
+    request_ = {"backup_id": backup_id, **body.model_dump()}
+    r = replay(db, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="backup.restore", request=request_)
+    if r:
+        return r
+    b = db.get(Backup, backup_id)
+    if b is None or b.project_id != proj.id or b.deleted_at is not None or b.state != "ready":
+        raise errors.NotFound("backup not found")
+    source = db.get(Resource, b.resource_id)
+    from ..states import transition
+
+    if body.target == "overwrite":
+        if not body.confirm:
+            raise errors.PreconditionFailed("overwriting a running database needs explicit confirmation",
+                                            scope=source.id, next_step="Resend with confirm=true, or restore into a new branch.")
+        if source.deleted_at is not None:
+            raise errors.Conflict("the source no longer exists; restore into a new branch")
+        transition(source, "updating", f"restoring backup {b.id}")
+        target = source
+        audit(db, ctx, "backup.restore.overwrite", tenant_id=proj.tenant_id, project_id=proj.id, resource_id=source.id,
+              result="confirmed", backup_id=b.id)
+    else:
+        name = body.name or f"restore-{b.id[-8:]}"
+        check_name(name)
+        if source.kind != "branch":
+            raise errors.Unsupported("restore into a new branch applies to database branches")
+        target = Resource(tenant_id=proj.tenant_id, workspace_id=proj.workspace_id, project_id=proj.id,
+                          parent_id=source.parent_id, service=source.service, kind="branch", name=name,
+                          spec={"restore_from_backup": b.id}, region=proj.region, isolation=proj.isolation,
+                          uniq_key=uniq_key(proj.id, source.parent_id, "branch", name),
+                          adapter_version=source.adapter_version)
+        db.add(target)
+        try:
+            db.flush()
+        except Exception:
+            db.rollback()
+            raise errors.Conflict(f"a branch named {name} exists", next_step="Choose another name.")
+    return accept(db, ctx, p, type="backup.restore", tenant_id=proj.tenant_id, scope_id=proj.id, request=request_,
+                  key=key, workspace_id=proj.workspace_id, project_id=proj.id, resource_id=target.id)
+
+
+@router.get("/projects/{project_id}/backups/{backup_id}/download", tags=["backups"])
+def download_backup(project_id: str, backup_id: str, request: Request, db: DB, ctx: CTX):
+    """Export path that does not need the engine running (FIN-03)."""
+    from pathlib import Path
+
+    p = _p(request)
+    proj = _project_for(db, ctx, project_id, EDITOR, "backup.download")
+    b = db.get(Backup, backup_id)
+    if b is None or b.project_id != proj.id or b.deleted_at is not None or b.state != "ready":
+        raise errors.NotFound("backup not found")
+    data = p.vault.decrypt(Path(b.artifact["path"]).read_bytes())
+    audit(db, ctx, "backup.download", tenant_id=proj.tenant_id, project_id=proj.id, resource_id=b.resource_id,
+          result="ok", backup_id=b.id, bytes=len(data))
+    db.commit()
+    return Response(data, media_type="application/octet-stream")
+
+
+# ---- observability (OBS-01, OBS-02, OBS-03, OBS-04) ---------------------------------------------------------
+
+@router.get("/projects/{project_id}/health", tags=["observability"])
+def health(project_id: str, request: Request, db: DB, ctx: CTX):
+    p = _p(request)
+    proj = _project_for(db, ctx, project_id, VIEWER, "project.health")
+    now = clock.now()
+    services = []
+    for svc in db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.kind == "service",
+                                                 Resource.deleted_at.is_(None))):
+        h = p.registry.get(svc.service).health()
+        degraded = [r for r in db.scalars(select(Resource).where(Resource.project_id == proj.id,
+                                                                 Resource.service == svc.service,
+                                                                 Resource.deleted_at.is_(None)))
+                    if r.state in ("degraded", "unavailable", "failed")]
+        state = "degraded" if degraded or h.get("status") != "healthy" else svc.state
+        services.append({"service": svc.service, "state": state, "since": svc.state_changed_at.isoformat(),
+                         "engine_health": h, "observed_at": svc.observed_at.isoformat() if svc.observed_at else None,
+                         "observed_age_s": round((now - svc.observed_at).total_seconds(), 3) if svc.observed_at else None,
+                         "affected_resources": [{"id": r.id, "kind": r.kind, "state": r.state,
+                                                 "reason": r.state_reason, "since": r.state_changed_at.isoformat()}
+                                                for r in degraded]})
+    incidents = [{"id": i.id, "title": i.title, "services": i.services, "since": i.created_at.isoformat()}
+                 for i in db.scalars(select(Incident).where(Incident.region == proj.region,
+                                                            Incident.resolved_at.is_(None)))
+                 if not i.services or set(i.services) & {s["service"] for s in services}]
+    ops = db.scalars(select(Operation).where(Operation.project_id == proj.id)
+                     .order_by(Operation.created_at.desc()).limit(10)).all()
+    return {"project": project_view(db, proj), "services": services, "platform_incidents": incidents,
+            "recent_operations": [{"id": o.id, "type": o.type, "state": o.state, "at": o.updated_at.isoformat(),
+                                   "failure_class": o.failure_class} for o in ops],
+            "generated_at": now.isoformat()}
+
+
+@router.get("/projects/{project_id}/logs", tags=["observability"])
+def logs(project_id: str, db: DB, ctx: CTX, request_id: str | None = None, service: str | None = None,
+         level: str | None = None, q: str | None = None, since: str | None = None, limit: int = 200):
+    proj = _project_for(db, ctx, project_id, VIEWER, "logs.read")
+    stmt = select(LogEntry).where(LogEntry.tenant_id == proj.tenant_id, LogEntry.project_id == proj.id)
+    if request_id:
+        stmt = stmt.where(LogEntry.request_id == request_id)
+    if service:
+        stmt = stmt.where(LogEntry.service == service)
+    if level:
+        stmt = stmt.where(LogEntry.level == level)
+    if q:
+        stmt = stmt.where(LogEntry.message.contains(q))
+    if since:
+        from datetime import datetime
+
+        stmt = stmt.where(LogEntry.created_at >= datetime.fromisoformat(since))
+    rows = db.scalars(stmt.order_by(LogEntry.id.desc()).limit(min(limit, 1000))).all()
+    return {"items": [{"at": e.created_at.isoformat(), "service": e.service, "level": e.level, "message": e.message,
+                       "request_id": e.request_id, "resource_id": e.resource_id, "region": e.region, "attrs": e.attrs}
+                      for e in rows]}
+
+
+@router.get("/projects/{project_id}/metrics", tags=["observability"])
+def metrics(project_id: str, request: Request, db: DB, ctx: CTX):
+    p = _p(request)
+    proj = _project_for(db, ctx, project_id, VIEWER, "metrics.read")
+    resources = []
+    for r in db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.deleted_at.is_(None))):
+        if r.kind in ("endpoint", "session", "branch"):
+            resources.append({"id": r.id, "kind": r.kind, "name": r.name, "state": r.state, "current_cu": r.current_cu,
+                              "connections": r.observed.get("connections"), "size_bytes": r.observed.get("size_bytes"),
+                              "observed_at": r.observed_at.isoformat() if r.observed_at else None})
+    since = clock.now() - timedelta(minutes=5)
+    req_count = db.scalar(select(func.count()).select_from(LogEntry).where(
+        LogEntry.project_id == proj.id, LogEntry.service == "management-api", LogEntry.created_at >= since)) or 0
+    errs = db.scalar(select(func.count()).select_from(LogEntry).where(
+        LogEntry.project_id == proj.id, LogEntry.level == "error", LogEntry.created_at >= since)) or 0
+    return {"resources": resources, "management_requests_5m": req_count, "errors_5m": errs,
+            "usage": summary(db, proj.tenant_id, period_of(clock.now()), proj.id),
+            "limits": project_limits(db, proj, p.registry)}
+
+
+@router.get("/projects/{project_id}/usage", tags=["billing"])
+def project_usage(project_id: str, db: DB, ctx: CTX, period: str | None = None):
+    proj = _project_for(db, ctx, project_id, VIEWER, "usage.read")
+    return summary(db, proj.tenant_id, period or period_of(clock.now()), proj.id)
+
+
+# ---- operations (API-03) ----------------------------------------------------------------------------------------
+
+def _op_for(db, ctx, op_id: str, level: int, action: str) -> Operation:
+    op = db.get(Operation, op_id)
+    if op is None:
+        raise errors.NotFound("operation not found")
+    if op.tenant_id is None:
+        require_platform(ctx)
+        return op
+    if op.project_id:
+        proj = db.get(Project, op.project_id)
+        authorize(db, ctx, action, level, tenant_id=op.tenant_id, workspace_id=proj.workspace_id, project_id=proj.id)
+    elif op.workspace_id:
+        authorize(db, ctx, action, level, tenant_id=op.tenant_id, workspace_id=op.workspace_id)
+    elif not ctx.is_platform and ctx.tenant_id != op.tenant_id:
+        raise errors.NotFound("operation not found")
+    return op
+
+
+@router.get("/operations/{op_id}", tags=["operations"])
+def get_operation(op_id: str, db: DB, ctx: CTX):
+    """The same fields whichever client started or reads it (CX-01, CX-06)."""
+    return operation_view(db, _op_for(db, ctx, op_id, VIEWER, "operation.read"))
+
+
+@router.get("/projects/{project_id}/operations", tags=["operations"])
+def list_operations(project_id: str, db: DB, ctx: CTX, limit: int = 50):
+    proj = _project_for(db, ctx, project_id, VIEWER, "operation.list")
+    ops = db.scalars(select(Operation).where(Operation.project_id == proj.id)
+                     .order_by(Operation.created_at.desc()).limit(min(limit, 200)))
+    return {"items": [operation_view(db, o) for o in ops]}
+
+
+@router.post("/operations/{op_id}:cancel", tags=["operations"])
+def cancel_operation(op_id: str, request: Request, db: DB, ctx: CTX):
+    from ..operations import WORKFLOWS
+
+    op = _op_for(db, ctx, op_id, EDITOR, "operation.cancel")
+    if op.state in ("succeeded", "failed", "cancelled"):
+        raise errors.Conflict(f"operation already {op.state}", scope=op.id)
+    wf = WORKFLOWS[op.type]
+    if op.state in ("accepted", "awaiting_approval") and op.current_step == 0:
+        op.state, op.failure_class, op.finished_at = "cancelled", "cancelled", clock.now()
+        op.failure_reason = "cancelled before any step ran"
+        _revert_pending(db, op)
+    elif op.current_step < len(wf.steps) and wf.steps[op.current_step].cancellable:
+        op.cancel_requested = True
+    else:
+        raise errors.Conflict("the current step cannot be cancelled", scope=op.id,
+                              next_step="Wait for the operation to finish, then reverse it.")
+    audit(db, ctx, "operation.cancel", tenant_id=op.tenant_id, project_id=op.project_id, operation_id=op.id,
+          result=op.state)
+    db.commit()
+    return operation_view(db, op)
+
+
+def _revert_pending(db, op: Operation) -> None:
+    """A cancelled-before-start create leaves no half-made resource behind."""
+    from ..states import TERMINAL
+
+    if op.type in ("resource.create", "service.enable") and op.resource_id:
+        r = db.get(Resource, op.resource_id)
+        if r is not None and r.state == "creating":
+            r.state, r.deleted_at, r.uniq_key = TERMINAL, clock.now(), None
+    if op.type == "project.create" and op.project_id:
+        pr = db.get(Project, op.project_id)
+        if pr is not None and pr.state == "creating":
+            pr.state, pr.deleted_at, pr.uniq_key = TERMINAL, clock.now(), None
+
+
+@router.post("/operations/{op_id}:approve", tags=["operations"])
+def approve_operation(op_id: str, db: DB, ctx: CTX):
+    """An agent's action that policy holds for approval waits for the delegating person or a
+    project owner. The agent cannot approve its own request."""
+    op = _op_for(db, ctx, op_id, VIEWER, "operation.approve")
+    if op.state != "awaiting_approval":
+        raise errors.Conflict(f"operation is {op.state}", scope=op.id)
+    if ctx.is_delegated or ctx.kind == "agent":
+        raise errors.Forbidden("an agent cannot approve actions", scope=op.id)
+    proj = db.get(Project, op.project_id)
+    is_owner = effective_level(db, ctx, op.tenant_id, proj.workspace_id, proj.id)[0] >= OWNER
+    if ctx.principal_id != op.on_behalf_of and not is_owner:
+        raise errors.Forbidden("only the delegating person or a project owner can approve", scope=op.id)
+    _apply_pending_transition(db, op)
+    op.state, op.approved_by = "accepted", ctx.principal_id
+    audit(db, ctx, "operation.approve", tenant_id=op.tenant_id, project_id=op.project_id, operation_id=op.id,
+          result="approved")
+    db.commit()
+    return operation_view(db, op)
+
+
+def _apply_pending_transition(db, op: Operation) -> None:
+    from ..states import can_transition, transition
+
+    target = {"resource.delete": "deleting", "project.delete": "deleting"}.get(op.type)
+    if not target:
+        return
+    obj = db.get(Resource, op.resource_id) if op.type == "resource.delete" else db.get(Project, op.project_id)
+    if obj is not None and can_transition(obj.state, target):
+        transition(obj, target)
+
+
+@router.post("/operations/{op_id}:reject", tags=["operations"])
+def reject_operation(op_id: str, db: DB, ctx: CTX):
+    op = _op_for(db, ctx, op_id, VIEWER, "operation.reject")
+    if op.state != "awaiting_approval":
+        raise errors.Conflict(f"operation is {op.state}", scope=op.id)
+    if ctx.kind == "agent":
+        raise errors.Forbidden("an agent cannot reject actions")
+    op.state, op.failure_class, op.failure_reason, op.finished_at = "cancelled", "rejected", \
+        f"rejected by {ctx.principal_id}", clock.now()
+    _revert_pending(db, op)
+    audit(db, ctx, "operation.reject", tenant_id=op.tenant_id, project_id=op.project_id, operation_id=op.id,
+          result="rejected")
+    db.commit()
+    return operation_view(db, op)
+
+
+# ---- data path (SUB-03): what a connection to an endpoint does ---------------------------------------------
+
+class ConnectIn(BaseModel):
+    endpoint_id: str
+    user: str
+    password: str
+
+
+@router.post("/dataplane/connect", tags=["data-path"])
+def connect(body: ConnectIn, request: Request, db: DB):
+    """Stands in for the connection layer in front of the engine. A connection to a suspended
+    endpoint resumes it without the developer acting, after admission against limits and budget."""
+    from ..crypto import eq
+    from ..operations import submit
+
+    p = _p(request)
+    res = db.get(Resource, body.endpoint_id)
+    if res is None or res.deleted_at is not None or res.kind not in ("endpoint", "session"):
+        raise errors.Unauthorized("authentication failed")
+    ref = res.outputs.get("secret_refs", {}).get("password")
+    if not ref or res.outputs.get("user") != body.user or \
+            not eq(read_secret(db, p.vault, ref, tenant_id=res.tenant_id), body.password):
+        raise errors.Unauthorized("authentication failed")
+    proj = db.get(Project, res.project_id)
+    res.last_activity_at = clock.now()
+    if res.state in ACTIVE_COMPUTE:
+        db.commit()
+        return {"status": "ready", "endpoint": res.outputs.get("host"), "connect": res.outputs.get("connect")}
+    if res.state != "suspended":
+        db.commit()
+        return JSONResponse({"status": res.state, "retry_after_s": 1}, status_code=503)
+    cu = start_cu(res.spec)
+    try:
+        p.admission.check(db, tenant=db.get(Tenant, res.tenant_id), project=proj, region=res.region,
+                          need_cu_s=cu * p.settings.admission_window_s, what="resume")
+    except errors.ControlPlaneError as exc:
+        db.commit()
+        raise exc  # refused: nothing allocated, the reason is returned
+    from ..states import transition
+
+    transition(res, "resuming")
+    op = submit(db, SYSTEM, type="resource.resume", tenant_id=res.tenant_id, scope_id=res.project_id,
+                request={"resource_id": res.id, "trigger": "connection"},
+                ttl_hours=p.settings.idempotency_ttl_hours, workspace_id=res.workspace_id, project_id=res.project_id,
+                resource_id=res.id, idempotency_key=f"connect:{res.id}:{res.state_changed_at.isoformat()}")
+    db.commit()
+    return JSONResponse({"status": "resuming", "operation_id": op.id,
+                         "resume_target_s": p.registry.get(res.service).manifest.resume_target_s}, status_code=202)
+
+
+class ActivityIn(BaseModel):
+    endpoint_id: str
+    load_cu: float | None = None
+
+
+@router.post("/dataplane/activity", tags=["data-path"])
+def activity(body: ActivityIn, request: Request, db: DB):
+    """Load and activity reported by the data plane. The platform scales between min_cu and
+    max_cu; customers never set thresholds (SUB-09)."""
+    p = _p(request)
+    ctx_ok = request.headers.get("authorization", "") == f"Bearer {p.settings.admin_token}" and p.settings.admin_token
+    if not ctx_ok:
+        raise errors.Unauthorized("data-plane credential required")
+    res = db.get(Resource, body.endpoint_id)
+    if res is None or res.deleted_at is not None:
+        raise errors.NotFound("not found")
+    res.last_activity_at = clock.now()
+    if body.load_cu is not None and res.state == "ready" and res.current_cu > 0:
+        lo, hi = float(res.spec.get("min_cu", 0)), float(res.spec.get("max_cu", 1))
+        target = max(lo, 0.25, min(hi, body.load_cu))
+        if target != res.current_cu:
+            p.meter(db, res)
+            try:
+                p.capacity.allocate(db, res, target, software_version=res.placement.get("software_version", ""))
+            except errors.CapacityExhausted:
+                pass  # stay at the current size; the floor is already held
+    db.commit()
+    return {"current_cu": res.current_cu, "min_cu": res.spec.get("min_cu", 0), "max_cu": res.spec.get("max_cu", 1)}
+
+
+# ---- workspace resources (TEN-07) ------------------------------------------------------------------------------
+
+class WorkspaceResourceIn(BaseModel):
+    kind: Literal["notebook", "sql_file", "dataset"]
+    name: str
+    content: Any = None
+
+
+@router.post("/workspaces/{workspace_id}/resources", status_code=202, tags=["workspaces"])
+def create_workspace_resource(workspace_id: str, body: WorkspaceResourceIn, request: Request, db: DB, ctx: CTX,
+                              key: IdemKey = None):
+    p = _p(request)
+    w = get_workspace(db, workspace_id)
+    authorize(db, ctx, "workspace_resource.create", EDITOR, tenant_id=w.tenant_id, workspace_id=w.id)
+    request_ = body.model_dump()
+    r = replay(db, tenant_scope=w.tenant_id, scope_id=w.id, key=key, type="resource.create", request=request_)
+    if r:
+        return r
+    require_tenant_ready(get_tenant(db, w.tenant_id))
+    check_name(body.name)
+    t = get_tenant(db, w.tenant_id)
+    res = Resource(tenant_id=w.tenant_id, workspace_id=w.id, project_id=None, service="workspace", kind=body.kind,
+                   name=body.name, spec={"content": body.content}, region=t.home_region,
+                   uniq_key=uniq_key(w.id, None, body.kind, body.name), adapter_version="1.0")
+    db.add(res)
+    try:
+        db.flush()
+    except Exception:
+        db.rollback()
+        raise errors.Conflict(f"a {body.kind} named {body.name} exists in this workspace")
+    size = len(str(body.content or "").encode())
+    p.ledger.record(db, event_id=f"{res.id}:created", tenant_id=w.tenant_id, workspace_id=w.id, service="workspace",
+                    resource_id=res.id, unit="workspace.byte_hour", quantity=float(size), region=t.home_region,
+                    isolation="shared", occurred_at=clock.now())
+    return accept(db, ctx, p, type="resource.create", tenant_id=w.tenant_id, scope_id=w.id, request=request_, key=key,
+                  workspace_id=w.id, resource_id=res.id)
+
+
+@router.get("/workspaces/{workspace_id}/resources", tags=["workspaces"])
+def list_workspace_resources(workspace_id: str, db: DB, ctx: CTX):
+    w = get_workspace(db, workspace_id)
+    authorize(db, ctx, "workspace_resource.list", VIEWER, tenant_id=w.tenant_id, workspace_id=w.id)
+    return {"items": [resource_view(r) for r in db.scalars(select(Resource).where(
+        Resource.workspace_id == w.id, Resource.project_id.is_(None), Resource.deleted_at.is_(None)))]}
+
+
+def _workspace_reader(db, ctx, w: Workspace) -> None:
+    """Workspace members per their grants; a project's service identity reads only the
+    resources of the workspace its project belongs to."""
+    if ctx.kind == "service":
+        sp = db.get(Principal, ctx.principal_id)
+        proj = db.get(Project, sp.project_id) if sp and sp.project_id else None
+        if proj is not None and proj.workspace_id == w.id and proj.deleted_at is None:
+            return
+        raise errors.NotFound("not found")
+    authorize(db, ctx, "workspace_resource.read", VIEWER, tenant_id=w.tenant_id, workspace_id=w.id)
+
+
+@router.get("/workspaces/{workspace_id}/resources/{resource_id}/content", tags=["workspaces"])
+def read_workspace_resource(workspace_id: str, resource_id: str, db: DB, ctx: CTX):
+    w = get_workspace(db, workspace_id)
+    _workspace_reader(db, ctx, w)
+    r = db.get(Resource, resource_id)
+    if r is None or r.workspace_id != w.id or r.project_id is not None or r.deleted_at is not None:
+        raise errors.NotFound("not found")
+    audit(db, ctx, "workspace_resource.read", tenant_id=w.tenant_id, workspace_id=w.id, resource_id=r.id, result="ok")
+    db.commit()
+    return {"id": r.id, "kind": r.kind, "name": r.name, "content": r.spec.get("content")}
+
+
+@router.delete("/workspaces/{workspace_id}/resources/{resource_id}", status_code=202, tags=["workspaces"])
+def delete_workspace_resource(workspace_id: str, resource_id: str, request: Request, db: DB, ctx: CTX,
+                              key: IdemKey = None):
+    w = get_workspace(db, workspace_id)
+    authorize(db, ctx, "workspace_resource.delete", EDITOR, tenant_id=w.tenant_id, workspace_id=w.id)
+    r = db.get(Resource, resource_id)
+    if r is None or r.workspace_id != w.id or r.project_id is not None or r.deleted_at is not None:
+        raise errors.NotFound("not found")
+    from ..states import transition
+
+    transition(r, "deleting")
+    return accept(db, ctx, _p(request), type="resource.delete", tenant_id=w.tenant_id, scope_id=w.id,
+                  request={"resource_id": r.id}, key=key, workspace_id=w.id, resource_id=r.id)
+
+
+# ---- alerts (OBS-04) -----------------------------------------------------------------------------------------
+
+@router.get("/tenants/{tenant_id}/alerts", tags=["observability"])
+def list_alerts(tenant_id: str, db: DB, ctx: CTX, project_id: str | None = None, state: str | None = None):
+    from ..models import Alert
+
+    get_tenant(db, tenant_id)
+    if ctx.tenant_id != tenant_id and not ctx.is_platform:
+        raise errors.NotFound("not found")
+    stmt = select(Alert).where(Alert.tenant_id == tenant_id)
+    if project_id:
+        stmt = stmt.where(Alert.project_id == project_id)
+    if state:
+        stmt = stmt.where(Alert.state == state)
+    items = []
+    for a in db.scalars(stmt.order_by(Alert.created_at)):
+        if a.project_id and not ctx.is_platform:
+            pr = db.get(Project, a.project_id)
+            if effective_level(db, ctx, tenant_id, pr.workspace_id, pr.id)[0] < VIEWER:
+                continue
+        items.append(_alert_view(a))
+    return {"items": items}
+
+
+def _alert_view(a) -> dict:
+    return {"id": a.id, "kind": a.kind, "severity": a.severity, "reason": a.reason,
+            "action_required": a.action_required, "project_id": a.project_id, "resource_id": a.resource_id,
+            "state": a.state, "assignee_id": a.assignee_id, "history": a.history, "created_at": a.created_at.isoformat()}
+
+
+class AlertAction(BaseModel):
+    action: Literal["acknowledge", "assign", "resolve"]
+    assignee_id: str | None = None
+    note: str | None = None
+
+
+@router.post("/alerts/{alert_id}/actions", tags=["observability"])
+def alert_action(alert_id: str, body: AlertAction, db: DB, ctx: CTX):
+    from ..authz import require_tenant_admin
+    from ..models import Alert
+
+    a = db.get(Alert, alert_id)
+    if a is None or (ctx.tenant_id != a.tenant_id and ctx.kind != "operator"):
+        raise errors.NotFound("not found")
+    require_tenant_admin(db, ctx, a.tenant_id, f"alert.{body.action}")
+    if body.action == "assign":
+        a.assignee_id = body.assignee_id
+    a.state = {"acknowledge": "acknowledged", "assign": a.state if a.state != "open" else "acknowledged",
+               "resolve": "resolved"}[body.action]
+    a.history = [*a.history, {"at": clock.now().isoformat(), "event": body.action, "by": ctx.principal_id,
+                              "assignee_id": body.assignee_id, "note": body.note}]
+    audit(db, ctx, f"alert.{body.action}", tenant_id=a.tenant_id, project_id=a.project_id, resource_id=a.id, result="ok")
+    db.commit()
+    return _alert_view(a)
+
+
+# ---- platform operations ----------------------------------------------------------------------------------------
+
+class OperatorIn(BaseModel):
+    name: str
+    email: str
+
+
+@router.post("/platform/operators", status_code=201, tags=["platform"])
+def create_operator(body: OperatorIn, db: DB, ctx: CTX):
+    require_platform(ctx)
+    op = Principal(tenant_id=None, kind="operator", name=body.name, email=body.email, auth_source="sso")
+    db.add(op)
+    db.flush()
+    plaintext, prefix, digest = new_api_token()
+    from ..models import Credential
+
+    db.add(Credential(principal_id=op.id, tenant_id=None, name="operator", prefix=prefix, secret_hash=digest))
+    db.commit()
+    return {"principal_id": op.id, "token": plaintext}
+
+
+class OperatorGrantIn(BaseModel):
+    operator_id: str
+    tenant_id: str
+    role: Literal["viewer", "editor"] = "viewer"
+    reason: str = Field(min_length=5)
+    ttl_s: int = Field(default=3600, ge=60, le=8 * 3600)
+
+
+@router.post("/platform/operator-grants", status_code=201, tags=["platform"])
+def grant_operator(body: OperatorGrantIn, db: DB, ctx: CTX):
+    """Operator access is time-limited, scoped to one tenant, and logged in that tenant's audit (TEN-02)."""
+    require_platform(ctx)
+    get_tenant(db, body.tenant_id)
+    g = OperatorGrant(operator_id=body.operator_id, tenant_id=body.tenant_id, role=body.role, reason=body.reason,
+                      expires_at=clock.now() + timedelta(seconds=body.ttl_s))
+    db.add(g)
+    db.flush()
+    audit(db, ctx, "operator.grant", tenant_id=body.tenant_id, resource_id=g.id, result="ok",
+          operator_id=body.operator_id, role=body.role, reason=body.reason, expires_at=g.expires_at.isoformat())
+    db.commit()
+    return {"id": g.id, "expires_at": g.expires_at.isoformat()}
+
+
+class IncidentIn(BaseModel):
+    region: str
+    title: str
+    services: list[str] = []
+
+
+@router.post("/platform/incidents", status_code=201, tags=["platform"])
+def open_incident(body: IncidentIn, db: DB, ctx: CTX):
+    require_platform(ctx)
+    i = Incident(region=body.region, title=body.title, services=body.services)
+    db.add(i)
+    db.commit()
+    return {"id": i.id}
+
+
+@router.post("/platform/incidents/{incident_id}:resolve", tags=["platform"])
+def resolve_incident(incident_id: str, db: DB, ctx: CTX):
+    require_platform(ctx)
+    i = db.get(Incident, incident_id)
+    if i is None:
+        raise errors.NotFound("not found")
+    i.resolved_at = clock.now()
+    db.commit()
+    return {"id": i.id, "resolved_at": i.resolved_at.isoformat()}
+
+
+class FailureIn(BaseModel):
+    type: Literal["host_lost"] = "host_lost"
+    region: str
+    host: str
+
+
+@router.post("/platform/failures", status_code=202, tags=["platform"])
+def report_failure(body: FailureIn, db: DB, ctx: CTX):
+    """A failure event from the compute layer; starts failure-triggered workflows (API-06, HA-11)."""
+    require_platform(ctx)
+    ev = Event(type=f"failure.{body.type}", payload=body.model_dump())
+    db.add(ev)
+    db.commit()
+    return {"event_id": ev.id}
+
+
+@router.post("/platform/signing-keys:rotate", tags=["platform"])
+def rotate_keys(request: Request, db: DB, ctx: CTX):
+    require_platform(ctx)
+    k = _p(request).signer.rotate(db)
+    db.commit()
+    return {"kid": k.kid}
+
+
+@router.post("/platform/signing-keys/{kid}:revoke", tags=["platform"])
+def revoke_key(kid: str, request: Request, db: DB, ctx: CTX):
+    require_platform(ctx)
+    _p(request).signer.revoke(db, kid)
+    db.commit()
+    return {"kid": kid, "revoked": True}
+
+
+# ---- meta (API-01, API-04, API-08) ------------------------------------------------------------------------------
+
+@router.get("/meta", tags=["meta"])
+def meta(request: Request):
+    from ..plans import PLANS
+
+    p = _p(request)
+    return {"api_version": "v1", "deprecation_policy": "Breaking changes ship only in a new version; the previous "
+            "version stays supported for 12 months after its successor ships.",
+            "resource_states": published(),
+            "adapters": [a.manifest.public() for a in p.registry.all()],
+            "plans": {n: {"paid": pl.paid, "availability": pl.availability, "compute_cap_cu_s": pl.compute_cap_cu_s,
+                          "max_cu": pl.max_cu, "idle_window_s": pl.idle_window_s, "services": sorted(pl.services)}
+                      for n, pl in PLANS.items()},
+            "region": p.settings.region, "regions": list(p.settings.regions)}
+

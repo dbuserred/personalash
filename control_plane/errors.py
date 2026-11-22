@@ -1,11 +1,27 @@
+"""Every refusal names its scope, its reason and the next step (CX-02)."""
+from __future__ import annotations
+
+
 class ControlPlaneError(Exception):
     status_code = 400
     code = "bad_request"
 
-    def __init__(self, message: str, **details):
+    def __init__(self, message: str, *, scope: str | None = None, next_step: str | None = None,
+                 retry_after: float | None = None, **details):
         super().__init__(message)
         self.message = message
+        self.scope = scope
+        self.next_step = next_step
+        self.retry_after = retry_after
         self.details = details
+
+    def body(self, request_id: str | None = None) -> dict:
+        return {"error": {
+            "code": self.code, "message": self.message, "scope": self.scope,
+            "reason": self.message, "next_step": self.next_step,
+            "retryable": self.retry_after is not None or self.code in ("throttled", "capacity_exhausted"),
+            "details": self.details, "request_id": request_id,
+        }}
 
 
 class Unauthorized(ControlPlaneError):
@@ -24,13 +40,55 @@ class Conflict(ControlPlaneError):
     status_code, code = 409, "conflict"
 
 
+class IdempotencyMismatch(ControlPlaneError):
+    status_code, code = 422, "idempotency_key_reused"
+
+
 class PreconditionFailed(ControlPlaneError):
     status_code, code = 412, "precondition_failed"
 
 
-class QuotaExceeded(ControlPlaneError):
-    status_code, code = 422, "quota_exceeded"
-
-
 class InvalidRequest(ControlPlaneError):
     status_code, code = 422, "invalid_request"
+
+
+class QuotaExceeded(ControlPlaneError):
+    status_code, code = 429, "quota_exceeded"
+
+
+class Throttled(ControlPlaneError):
+    status_code, code = 429, "throttled"
+
+
+class AdmissionDenied(ControlPlaneError):
+    """Chargeable work refused for a cap, budget or allowance. Nothing was allocated."""
+    status_code, code = 402, "admission_denied"
+
+
+class CapacityExhausted(ControlPlaneError):
+    status_code, code = 503, "capacity_exhausted"
+
+
+class Unsupported(ControlPlaneError):
+    status_code, code = 501, "unsupported"
+
+
+class IllegalTransition(ControlPlaneError):
+    status_code, code = 409, "illegal_transition"
+
+
+# Failures inside workflows ---------------------------------------------------------------
+
+class StepError(Exception):
+    """Raised by a workflow step. `failure_class` is published on the operation (API-03)."""
+
+    retryable = True
+
+    def __init__(self, message: str, failure_class: str = "dependency", next_step: str | None = None):
+        super().__init__(message)
+        self.failure_class = failure_class
+        self.next_step = next_step
+
+
+class PermanentStepError(StepError):
+    retryable = False

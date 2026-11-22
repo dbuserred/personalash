@@ -1,0 +1,273 @@
+"""Management MCP server (API-05).
+
+Streamable-HTTP JSON-RPC endpoint at /mcp. Follows the MCP authorization model: it accepts only
+tokens issued for it (audience `cp-mcp`), never passes a client's token through, and calls the
+published management API with a credential of its own that names both the person and the agent
+(TEN-03). It advertises only the tools the caller may use, and enforces grants and approvals
+itself through the API: clients treat tool hints as advice.
+"""
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import dataclass, field
+
+import httpx
+from fastapi import APIRouter, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse, Response
+from sqlalchemy import select
+
+from . import errors
+from .authz import AUD_MANAGEMENT, AUD_MCP, VIEWER, EDITOR, OWNER, _ctx_from_claims, effective_level
+from .models import Project, RoleBinding, Workspace
+
+PROTOCOL_VERSION = "2025-06-18"
+router = APIRouter()
+
+
+@dataclass(frozen=True)
+class Tool:
+    name: str
+    description: str
+    method: str
+    path: str
+    level: int
+    input: dict
+    read_only: bool = False
+    destructive: bool = False
+    idempotent: bool = True
+    side_effects: str = "none"
+    approval: str = "per project policy (require_approval)"
+    meter: str | None = None
+    profiles: frozenset[str] = frozenset({"regional-saas-shared", "regional-saas-dedicated"})
+    body_from: tuple[str, ...] = ()
+    query_from: tuple[str, ...] = ()
+    extra: dict = field(default_factory=dict)
+
+
+def _obj(props: dict, required: list[str]) -> dict:
+    props = {**props, "idempotency_key": {"type": "string", "description": "Reuse to retry safely from any client"}}
+    return {"type": "object", "properties": props, "required": required, "additionalProperties": False}
+
+
+S = {"type": "string"}
+TOOLS = [
+    Tool("list_projects", "List projects you can see.", "GET", "/v1/projects", VIEWER, _obj({}, []), read_only=True),
+    Tool("get_project", "Describe a project, including suspension state.", "GET", "/v1/projects/{project_id}",
+         VIEWER, _obj({"project_id": S}, ["project_id"]), read_only=True),
+    Tool("create_project", "Create a project with a query-ready Postgres database. dry_run=true shows the "
+         "estimate and admission outcome without creating anything.", "POST", "/v1/projects", EDITOR,
+         _obj({"workspace_id": S, "name": S, "region": S, "dry_run": {"type": "boolean"}}, ["workspace_id", "name"]),
+         idempotent=True,
+         side_effects="creates a project, a Postgres database, branch and endpoint", meter="compute.cu_s",
+         body_from=("workspace_id", "name", "region")),
+    Tool("resume_project", "Resume a suspended project (checked against limits and budget first). dry_run=true "
+         "shows the estimate and admission outcome only.", "POST",
+         "/v1/projects/{project_id}:resume", EDITOR, _obj({"project_id": S, "dry_run": {"type": "boolean"}},
+                                                          ["project_id"]),
+         side_effects="allocates compute", meter="compute.cu_s"),
+    Tool("suspend_project", "Suspend a project's compute; data is kept.", "POST", "/v1/projects/{project_id}:suspend",
+         EDITOR, _obj({"project_id": S}, ["project_id"]), side_effects="releases compute"),
+    Tool("delete_project", "Delete a project and everything in it.", "DELETE", "/v1/projects/{project_id}", OWNER,
+         _obj({"project_id": S}, ["project_id"]), destructive=True, side_effects="deletes all project resources"),
+    Tool("list_resources", "List a project's services, databases, branches and endpoints.", "GET",
+         "/v1/projects/{project_id}/resources", VIEWER, _obj({"project_id": S}, ["project_id"]), read_only=True),
+    Tool("create_branch", "Create a branch of a database, optionally from another branch, with an expiry.", "POST",
+         "/v1/projects/{project_id}/resources", EDITOR,
+         _obj({"project_id": S, "database_id": S, "name": S, "from_branch": S, "ttl_s": {"type": "integer"}},
+              ["project_id", "database_id", "name"]), side_effects="creates a branch"),
+    Tool("enable_service", "Enable a service (auth, data_api, storage, analytics) on a project.", "POST",
+         "/v1/projects/{project_id}/services", EDITOR, _obj({"project_id": S, "service": S}, ["project_id", "service"]),
+         side_effects="enables a service", body_from=("service",)),
+    Tool("get_operation", "Read an operation's state, progress and failure reason.", "GET", "/v1/operations/{operation_id}",
+         VIEWER, _obj({"operation_id": S}, ["operation_id"]), read_only=True),
+    Tool("query_database", "Run read-only SQL as a read-only endpoint's database principal. Needs a data grant "
+         "on that endpoint, separate from management access.", "SQL", "", VIEWER,
+         _obj({"project_id": S, "endpoint_id": S, "sql": S}, ["project_id", "endpoint_id", "sql"]), read_only=True,
+         side_effects="none; runs under the endpoint's own read-only database role",
+         profiles=frozenset({"regional-saas-shared"})),
+]
+TOOL_BY_NAME = {t.name: t for t in TOOLS}
+
+
+def _rpc(id_, result=None, error=None):
+    body = {"jsonrpc": "2.0", "id": id_}
+    if error is not None:
+        body["error"] = error
+    else:
+        body["result"] = result
+    return body
+
+
+def _unauthorized(msg: str) -> JSONResponse:
+    return JSONResponse({"error": "invalid_token", "error_description": msg}, status_code=401,
+                        headers={"WWW-Authenticate": 'Bearer resource_metadata="/.well-known/oauth-protected-resource"'})
+
+
+def _caller(request: Request):
+    p = request.app.state.platform
+    auth = request.headers.get("authorization", "")
+    if not auth.lower().startswith("bearer "):
+        raise errors.Unauthorized("missing bearer token")
+    token = auth[7:].strip()
+    with p.sessions() as db:
+        if not token.startswith("cpt."):
+            raise errors.Unauthorized("this server accepts only tokens issued for it (audience cp-mcp)")
+        claims = p.signer.verify(db, token, AUD_MCP)
+        ctx = _ctx_from_claims(db, claims, {"client": "mcp", "request_id": uuid.uuid4().hex, "correlation_id": None})
+        return claims, ctx
+
+
+def _visible_tools(request: Request, ctx) -> list[Tool]:
+    """Advertise only what the caller may perform: its best level anywhere in the tenant."""
+    p = request.app.state.platform
+    profile = p.settings.extra.get("deployment_profile", "regional-saas-shared")
+    with p.sessions() as db:
+        best = 0
+        scopes = [(None, None)]
+        scopes += [(w.id, None) for w in db.scalars(select(Workspace).where(Workspace.tenant_id == ctx.tenant_id))]
+        scopes += [(pr.workspace_id, pr.id) for pr in db.scalars(select(Project).where(
+            Project.tenant_id == ctx.tenant_id, Project.deleted_at.is_(None)))]
+        for ws, pr in scopes:
+            best = max(best, effective_level(db, ctx, ctx.tenant_id, ws, pr)[0])
+            if best >= OWNER:
+                break
+    return [t for t in TOOLS if t.level <= best and profile in t.profiles]
+
+
+def _tool_json(t: Tool) -> dict:
+    return {"name": t.name, "description": t.description, "inputSchema": t.input,
+            "annotations": {"readOnlyHint": t.read_only, "destructiveHint": t.destructive,
+                            "idempotentHint": t.idempotent, "openWorldHint": False},
+            "_meta": {"owner": "control-plane", "required_grant": {VIEWER: "viewer", EDITOR: "editor", OWNER: "owner"}[t.level],
+                      "side_effects": t.side_effects, "approval": t.approval, "meter": t.meter}}
+
+
+@router.get("/.well-known/oauth-protected-resource")
+def resource_metadata(request: Request):
+    return {"resource": str(request.base_url).rstrip("/") + "/mcp", "authorization_servers": [str(request.base_url).rstrip("/")],
+            "bearer_methods_supported": ["header"], "audience": AUD_MCP,
+            "token_endpoint": "/v1/oauth/token"}
+
+
+@router.post("/mcp")
+async def mcp(request: Request):
+    try:
+        claims, ctx = await run_in_threadpool(_caller, request)
+    except errors.ControlPlaneError as exc:
+        return _unauthorized(exc.message)
+    msg = await request.json()
+    if isinstance(msg, list):
+        return JSONResponse([await _handle(request, claims, ctx, m) for m in msg])
+    if "id" not in msg:
+        return Response(status_code=202)  # notification
+    return JSONResponse(await _handle(request, claims, ctx, msg))
+
+
+async def _handle(request: Request, claims: dict, ctx, msg: dict) -> dict:
+    method, id_, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
+    if method == "initialize":
+        return _rpc(id_, {"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {"listChanged": False}},
+                          "serverInfo": {"name": "control-plane-management", "version": "1.0"},
+                          "instructions": "Management actions for projects. Every call returns the API's operation."})
+    if method == "ping":
+        return _rpc(id_, {})
+    if method == "tools/list":
+        tools = await run_in_threadpool(_visible_tools, request, ctx)
+        return _rpc(id_, {"tools": [_tool_json(t) for t in tools]})
+    if method == "tools/call":
+        name, args = params.get("name"), dict(params.get("arguments") or {})
+        tool = TOOL_BY_NAME.get(name)
+        if tool is None:
+            return _rpc(id_, error={"code": -32602, "message": f"unknown tool {name}"})
+        if tool.method == "SQL":
+            return _rpc(id_, await run_in_threadpool(_query, request, claims, ctx, args))
+        return _rpc(id_, await _call_api(request, claims, tool, args))
+    return _rpc(id_, error={"code": -32601, "message": f"method not found: {method}"})
+
+
+def _management_token(request: Request, claims: dict) -> str:
+    """The server's own credential for the API: names the person (sub) and the agent (act),
+    issued for the management API, never the client's token."""
+    p = request.app.state.platform
+    out = {"sub": claims["sub"], "aud": AUD_MANAGEMENT, "tid": claims.get("tid"), "azp": "mcp-server"}
+    if claims.get("act"):
+        out["act"], out["dlg"] = claims["act"], claims.get("dlg")
+    with p.sessions() as db:
+        token = p.signer.sign(db, out, 60)
+        db.commit()
+    return token
+
+
+async def _call_api(request: Request, claims: dict, tool: Tool, args: dict) -> dict:
+    key = args.pop("idempotency_key", None)
+    params = {"dry_run": "true"} if args.pop("dry_run", False) else None
+    path = tool.path.format(**args)
+    body = None
+    if tool.method == "POST":
+        if tool.name == "create_branch":
+            spec = {k: args[k] for k in ("from_branch", "ttl_s") if args.get(k)}
+            body = {"service": "mercury", "kind": "branch", "name": args["name"], "parent_id": args["database_id"],
+                    "spec": spec}
+        else:
+            body = {k: args[k] for k in tool.body_from if k in args} or {}
+    token = await run_in_threadpool(_management_token, request, claims)
+    headers = {"Authorization": f"Bearer {token}", "X-Client": "mcp"}
+    if key:
+        headers["Idempotency-Key"] = key
+    transport = httpx.ASGITransport(app=request.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://cp.internal") as client:
+        resp = await client.request(tool.method, path, json=body, headers=headers, params=params)
+    try:
+        data = resp.json()
+    except json.JSONDecodeError:
+        data = {"raw": resp.text}
+    return {"content": [{"type": "text", "text": json.dumps(data, default=str)}], "structuredContent": data,
+            "isError": resp.status_code >= 400, "_meta": {"http_status": resp.status_code}}
+
+
+def _query(request: Request, claims: dict, ctx, args: dict) -> dict:
+    """Data access is granted separately from management access (TEN-02): the caller (and, for a
+    delegated call, both person and agent) needs a data grant on this endpoint. The SQL runs as the
+    endpoint's database principal, so Postgres decides which rows come back."""
+    from .crypto import read_secret
+    from .models import Resource
+
+    p = request.app.state.platform
+    with p.sessions() as db:
+        ep = db.get(Resource, args["endpoint_id"])
+        if ep is None or ep.project_id != args["project_id"] or ep.kind != "endpoint" or ep.deleted_at:
+            return _tool_error("not found")
+        needed = [ctx.person_id, ctx.agent_id] if ctx.is_delegated else [ctx.principal_id]
+        for pid in needed:
+            if not db.scalars(select(RoleBinding).where(RoleBinding.principal_id == pid,
+                                                        RoleBinding.scope_type == "data_endpoint",
+                                                        RoleBinding.scope_id == ep.id)).first():
+                return _tool_error("no data grant on this endpoint: management access does not include data reads")
+        if ep.spec.get("mode") != "read_only":
+            return _tool_error("data grants apply to read-only endpoints")
+        password = read_secret(db, p.vault, ep.outputs["secret_refs"]["password"], tenant_id=ep.tenant_id)
+        conn = ep.outputs["connect"]
+    mercury = p.registry.get("mercury")
+    if conn.get("driver") != "postgres":
+        return _tool_error("SQL needs the Postgres backend")
+    import psycopg
+
+    try:
+        with psycopg.connect(host=conn["host"], port=conn["port"], dbname=conn["database"], user=conn["user"],
+                             password=password) as c:
+            cur = c.execute(args["sql"])
+            cols = [d.name for d in cur.description] if cur.description else []
+            rows = [dict(zip(cols, r)) for r in cur.fetchall()] if cols else []
+    except psycopg.Error as exc:
+        return _tool_error(f"database refused: {str(exc).splitlines()[0]}")
+    del mercury
+    data = {"rows": rows, "row_count": len(rows)}
+    return {"content": [{"type": "text", "text": json.dumps(data, default=str)}], "structuredContent": data,
+            "isError": False}
+
+
+def _tool_error(msg: str) -> dict:
+    return {"content": [{"type": "text", "text": msg}], "isError": True, "structuredContent": {"error": msg}}
+

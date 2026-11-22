@@ -1,118 +1,158 @@
-# personalash — multi-tenant control plane
+# personalash: regional multi-tenant control plane
 
-A control plane for managing tenants and the resources they own. Each tenant gets
-scoped API keys, quotas set by its plan, and declarative resources (`database`, `cache`,
-`queue`, `worker`, `duckdb`). A background reconciler provisions those resources through a
-pluggable data-plane `Provisioner`.
+A reference implementation of the **Multi-tenant control plane PRD (V8)**: one regional control
+plane that engines, applications and agents join through one adapter contract. It provisions
+resources, manages them through their lifecycle, meters them and keeps tenants apart.
 
-## Concepts
+[`docs/requirements-traceability.md`](docs/requirements-traceability.md) maps all 79 PRD
+requirements to code and tests, marking each one built, partial or not built.
 
-| Concept | Notes |
-|---|---|
-| **Tenant** | `active` → `suspended` (read-only, not reconciled) → `deleting` → `deleted` (kept as a record). |
-| **Plan** | `free` / `pro` / `enterprise`, defined in `control_plane/plans.py`: max resources, max units (sum of `size`), max API keys, allowed kinds. `duckdb` is available on every plan. |
-| **API key** | `cpk_<prefix>_<secret>`, stored as a SHA-256 hash and shown only once. Roles: `owner > admin > member > viewer`. |
-| **Resource** | Desired state plus `generation`. The reconciler sets `observed_generation` once the resource has converged. |
-| **Audit log** | Every change, by an API key, a platform admin or `system:reconciler`. It is kept after the tenant is deleted. |
+> **The headline: query-ready Postgres in under a minute.** On a local run, sign-up to a Ready tenant
+> took about 0.5 s, and project creation to the first authorized SQL result took about 0.6 s, with
+> Mercury on real Postgres. These are single-host numbers, not evidence for the PRD's p95 targets.
 
-### Isolation and security
-- Every tenant-scoped query is filtered by the caller's tenant in the service layer, not the HTTP layer.
-- Cross-tenant access returns **404** (not 403), so tenant and resource IDs can't be probed.
-- No privilege escalation: a key can mint or revoke keys only at or below its own role. The last owner key can't be revoked.
-- Plan and status changes and tenant create/delete require the platform-admin token (`CP_ADMIN_TOKEN`).
-- Deleting a tenant revokes its keys immediately, then tears down its resources in the background.
-
-### Reconciler
-- Status flow: `pending → provisioning → ready`, `ready → updating → ready`, `* → deleting → (row removed)`.
-- Failures retry with exponential backoff. After `CP_MAX_ATTEMPTS` attempts, or on a `ProvisionError(permanent=True)`, the resource becomes `failed`. Recover it with `POST …/retry` or a `PATCH`.
-- Deletes retry forever, so infrastructure is never leaked.
-- Resources are claimed with a time-limited lease (a conditional `UPDATE`), so you can run several replicas.
-- Spec changes made while an apply is running are detected (by generation) and applied again.
-- The provisioner is called outside DB transactions and must be idempotent.
-
-## API
-
-All routes need `Authorization: Bearer <admin-token | api-key>`.
+## The model
 
 ```
-POST   /v1/tenants                                  (admin) → tenant + owner key
-GET    /v1/tenants                                  (admin)
-GET    /v1/tenants/{id}
-PATCH  /v1/tenants/{id}                             display_name (tenant admin); plan/status (platform admin)
-DELETE /v1/tenants/{id}                             (admin) async teardown, 202
-GET    /v1/tenants/{id}/usage
-POST   /v1/tenants/{id}/api-keys                    (tenant admin+)
-GET    /v1/tenants/{id}/api-keys
-DELETE /v1/tenants/{id}/api-keys/{key_id}
-POST   /v1/tenants/{id}/resources                   (member+) 202
-GET    /v1/tenants/{id}/resources[?kind=]           (viewer+)
-GET    /v1/tenants/{id}/resources/{rid}             ETag = generation
-PATCH  /v1/tenants/{id}/resources/{rid}             optional If-Match: <generation>
-POST   /v1/tenants/{id}/resources/{rid}/retry
-DELETE /v1/tenants/{id}/resources/{rid}             202
-GET    /v1/tenants/{id}/audit[?action=]             (tenant admin+)
-GET    /v1/whoami, /healthz
+tenant ─┬─ workspace (private until shared; notebooks, SQL files, datasets live here without a project)
+        │    └─ project (home region, isolation, plan, publishable key, limits, usage roll-up)
+        │         └─ service (mercury | auth | data_api | storage | analytics), enabled one at a time
+        │              └─ entity (database | session | bucket)
+        │                   └─ branch ── endpoint (compute: min/max CU, suspend_when_idle)
+        └─ principals: users, service identities, agents (+ delegations); operators via time-limited grants
 ```
 
-List endpoints take `limit` and `cursor`, and return `{items, next_cursor}`. Errors look like
-`{"error": {"code", "message", "details"}}`. The OpenAPI docs are served at `/docs`.
+- **Requests:** every mutation is accepted as an **operation**: a stable ID, the requester and any
+  delegation, the client, steps, progress, and a classified failure with a next step.
+  - It is retried safely with an `Idempotency-Key`, scoped to the tenant and project and kept 24 h.
+  - It runs as a durable workflow that resumes after a controller restart.
+- **State:** resources report one **published state set** (`creating … failed`) with enforced
+  transitions, and show requested and observed configuration side by side.
+- **Engines** join through the **adapter contract**. A manifest declares kinds, actions, isolation
+  tiers, targets, limits per plan, meters, workflow triggers, recovery and backup coverage, and a
+  state map. Adapters implement `validate / plan / apply / observe / health / usage`.
 
-## Run
+| Adapter | Engine | Backend |
+|---|---|---|
+| `mercury` | Postgres: database > branch > endpoint | **Real Postgres** when `CP_MERCURY_ADMIN_URL` is set: branches are databases (copied with `TEMPLATE`), endpoints are login roles (read-write acts as the owner role, read-only gets `pg_read_all_data`), suspend is `NOLOGIN`, backups use `pg_dump`. Otherwise an in-memory simulation with the same behaviour. |
+| `analytics` | Short-Lived Analytics on DuckDB: sessions with expiry and run budget | **Real DuckDB files** per session |
+| `auth`, `data_api`, `storage` | Developer services | Real adapter contract, simulated data plane |
+| `workspace` | Workspace resources | Stored by the control plane |
+
+## What else is in it
+
+- **Identity:**
+  - Self-serve sign-up (free tenant, no card, private default workspace) and contracted onboarding.
+  - Tenant, workspace and project roles. Grants flow down and add up.
+  - Service identities, and operator access that is time-limited and audited.
+  - Agents with **RFC 8693 token exchange**: a delegated token names the person (`sub`) and the
+    agent (`act`). It is allowed only where both may act, can need approval, and its delegation is
+    revocable independently.
+- **Management MCP server** at `/mcp`:
+  - It accepts only tokens issued for it (audience `cp-mcp`).
+  - It calls the API with its own credential naming both identities.
+  - It lists only the tools the caller may use, each with hints and metadata.
+- **Metering and spend:**
+  - An append-only usage ledger with price versions, skew flags, late-usage adjustments and replay.
+  - Regional allowances issued in advance, so admission never waits on another region.
+  - Free-plan hard caps that suspend at the cap with export kept open, and explicit opt-in to paid use.
+  - Estimates beside reconciled actuals, and budgets that alert or block.
+- **Elasticity:**
+  - Scale to zero after the idle window; the next connection resumes after admission.
+  - Capacity in compute units with a recovery reserve that new requests can't use.
+  - Autoscaling between min_cu and max_cu, with no customer thresholds.
+- **Limits:** management API token buckets per tenant and region (250/25 reads, 200/10 changes),
+  quotas at every scope with headroom, adapter-declared service limits, and fair scheduling by limit.
+- **Data:**
+  - Automatic encrypted backups by plan, with retention and legal hold.
+  - Restore as an operation, into a new branch by default; overwriting needs confirmation.
+  - A backup-coverage view per service.
+- **Observability:**
+  - Project health with incidents and freshness.
+  - Project logs searchable by request ID, with secrets redacted.
+  - Metrics beside limits.
+  - Durable alerts that can be acknowledged, assigned and resolved.
+- **Workflows** started by resource events, schedules and failure events. For example, a lost host
+  re-places its endpoints from the recovery reserve with the same endpoint identity.
+- **Experience:** every refusal carries `scope`, `reason` and `next_step`. Retries say "no new work
+  started". `dry_run` shows the estimate and admission outcome first. Other tenants' resources 404
+  with the same message as missing ones.
+
+## Run it
 
 ```bash
-pip install -e '.[dev]'
-pytest
-CP_ADMIN_TOKEN=change-me python -m control_plane      # :8080
+pip install -e '.[dev,postgres]'
+export CP_ADMIN_TOKEN=change-me CP_MASTER_KEY=$(python -c "from cryptography.fernet import Fernet;print(Fernet.generate_key().decode())")
+export CP_MERCURY_ADMIN_URL=postgresql://postgres@localhost:5432/postgres   # optional: real Postgres
+python -m control_plane                       # API on :8080, docs at /docs, metadata at /v1/meta
 ```
 
-Config (env): `CP_DATABASE_URL` (default SQLite file; any SQLAlchemy URL, e.g.
-`postgresql+psycopg://…` after `pip install -e '.[postgres]'`), `CP_ADMIN_TOKEN`,
-`CP_RECONCILE_INTERVAL` (seconds, `0` = off), `CP_MAX_ATTEMPTS`, `CP_BACKOFF_BASE`,
-`CP_AUTO_MIGRATE` (default on).
-
-## Database migrations
-
-The schema is managed with Alembic; migrations live in `control_plane/migrations/versions/`
-and ship inside the package.
-
-- **At startup** the server runs `upgrade head` unless `CP_AUTO_MIGRATE=0`.
-- **As a deploy step** (recommended with several replicas), set `CP_AUTO_MIGRATE=0` and run
-  `python -m control_plane migrate` once before rolling out. `python -m control_plane downgrade <rev>`
-  rolls back.
-- **Changing the schema:** edit `models.py`, then
-  `CP_DATABASE_URL=… alembic revision --autogenerate -m "describe change"`, review the generated
-  file, and commit it. `tests/test_migrations.py` fails if models and migrations drift, and CI also
-  runs `alembic check` against Postgres.
-- **Database created before migrations existed** (by the old `create_all`): mark it as current with
-  `CP_DATABASE_URL=… alembic stamp 0001` instead of migrating.
-
-## DuckDB resources
-
-`duckdb` resources are real databases, not simulations. Each one is a DuckDB file at
-`$CP_DUCKDB_DIR/<tenant_id>/<resource_id>.duckdb` (default `./data/duckdb`), created by
-`control_plane/duckdb_provisioner.py`. Install with `pip install -e '.[duckdb]'`.
+The CLI calls the same API:
 
 ```bash
-curl -X POST localhost:8080/v1/tenants/$TID/resources -H "Authorization: Bearer $KEY" \
-  -d '{"name": "warehouse", "kind": "duckdb", "size": 2}'
-# once ready: outputs = {"path", "uri": "duckdb:///…", "size_bytes", "capacity_units", "duckdb_version"}
+cpctl --url http://localhost:8080 signup --email me@example.com --name Me
+cpctl projects create --name weekend-app      # Postgres first
+cpctl ops wait <operation-id>
+cpctl services enable <project-id> auth
+cpctl --dry-run projects resume <project-id>  # estimate and admission outcome, nothing started
 ```
 
-- Each database has a `_control_plane` table recording its resource ID, tenant, name, generation
-  and capacity units. It is updated on every reconcile; tenant data is left alone.
-- Deleting the resource removes the file (and its WAL); the tenant directory goes when it's empty.
-- `size` is recorded and counts toward quota, but DuckDB has no file-size cap, so it isn't enforced.
-- The provisioner never runs SQL from `spec`. DuckDB can read local files and `ATTACH` other
-  databases, so running tenant SQL on the control-plane host would break isolation.
-- Files are local to the host running the reconciler. With several replicas, `CP_DUCKDB_DIR`
-  must be shared storage.
+Agents use the MCP server like this:
 
-## Plugging in a real data plane
+```bash
+# person token + agent token -> a token issued for the MCP server
+curl -X POST localhost:8080/v1/oauth/token -H 'content-type: application/json' \
+  -d '{"subject_token":"<person cpk_…>","actor_token":"<agent cpk_…>","audience":"cp-mcp"}'
+# then JSON-RPC to POST /mcp: initialize, tools/list, tools/call
+```
 
-Implement `control_plane.provisioner.Provisioner` (`apply(snapshot) -> outputs`,
-`destroy(snapshot)`) and pass it to `create_app(settings, provisioner)`. Use `KindRouter` to
-send each kind to its own provisioner. By default, `duckdb` goes to `DuckDBProvisioner` and
-every other kind to `InMemoryProvisioner`, which simulates the data plane.
+### Configuration
 
-## Not included yet
-Per-tenant request rate limiting, SSO/user accounts (auth is API-key only), metrics.
+| Variable | Default | |
+|---|---|---|
+| `CP_DATABASE_URL` | `sqlite:///./control_plane.db` | Control-plane metadata (SQLite or Postgres) |
+| `CP_ADMIN_TOKEN` | (required to serve) | Platform bootstrap credential |
+| `CP_MASTER_KEY` | ephemeral | Fernet key for encryption at rest. Set it, or encrypted data won't survive a restart. |
+| `CP_MERCURY_ADMIN_URL` | (simulation) | Postgres superuser URL for Mercury |
+| `CP_REGION` / `CP_REGIONS` | `us-east-1` / `us-east-1,us-west-2` | This control plane's region and the known regions |
+| `CP_DATA_DIR` | `./data` | DuckDB sessions and backup artifacts |
+| `CP_CONTROLLER_INTERVAL` | `1.0` | Seconds between controller passes (`0` = off) |
+| `CP_CAPACITY_UNITS` | `1000` | Shared capacity per region, in compute units |
+| `CP_AUTO_MIGRATE` | on | Run migrations at startup |
+
+Plans (`free`, `payg`, `committed`) live in `control_plane/plans.py`. Their caps, prices and
+windows are placeholders for FinOps' decisions (FIN-03).
+
+## Tests
+
+```bash
+pytest                                                    # simulated Mercury, SQLite metadata
+CP_TEST_MERCURY_URL=postgresql://postgres@localhost/postgres pytest          # + real Postgres engine tests
+CP_TEST_DATABASE_URL=postgresql+psycopg://postgres@localhost/cp_meta pytest  # metadata in Postgres
+CP_TEST_POSTGRES_URL=postgresql+psycopg://postgres@localhost/cp_test pytest tests/test_migrations.py
+```
+
+Each test's docstring names the PRD requirements it proves. CI runs all of the above against
+Postgres 16 on Python 3.11 to 3.13.
+
+## Migrations
+
+Alembic, shipped in the package (`python -m control_plane migrate | downgrade <rev>`). Revision
+`0002` replaces the pre-PRD schema from `0001` (tenants with API keys and flat resources): its
+tables are dropped, so **data in a pre-PRD deployment is not carried over.**
+`tests/test_migrations.py` fails on any drift between models and migrations.
+
+## Not built
+
+These are infrastructure, operations or later milestones. The matrix has the full list:
+
+- regional failover and rebuild (HA-01 to HA-09, REC-*);
+- the compute substrate and network isolation (SUB-04, SUB-05 beyond Postgres, SUB-08);
+- workload classes (LIM-03);
+- point-in-time restore;
+- templates, environments and cross-tenant transfer;
+- customer-managed keys and the compliance program;
+- SSO and Git sign-in;
+- a web console, SDK or IaC provider;
+- billing-system integration;
+- OpenTelemetry export.

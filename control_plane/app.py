@@ -1,221 +1,136 @@
+from __future__ import annotations
+
 import logging
+import re
 import threading
 from contextlib import asynccontextmanager
-from datetime import timedelta
-from typing import Annotated, Iterator
 
-from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request, Response
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from sqlalchemy import or_, select, update
-from sqlalchemy.orm import Session
 
-from . import errors, migrate, services
+from . import errors, migrate
+from .adapters.analytics import AnalyticsAdapter
+from .adapters.base import Adapter, AdapterRegistry
+from .adapters.mercury import MercuryAdapter
+from .adapters.services import WorkspaceAdapter, auth_adapter, data_api_adapter, storage_adapter
+from .capacity import Capacity
 from .config import Settings
+from .controller import Controller
+from .crypto import Signer, Vault
 from .db import make_engine, make_sessionmaker
-from .models import ApiKey, Tenant, TenantStatus, utcnow
-from .duckdb_provisioner import DuckDBProvisioner
-from .provisioner import InMemoryProvisioner, KindRouter, Provisioner
-from .reconciler import Reconciler
-from .schemas import (
-    ApiKeyCreate, ApiKeyCreated, ApiKeyOut, AuditEventOut, Page, ResourceCreate, ResourceOut,
-    ResourceUpdate, TenantCreate, TenantCreated, TenantOut, TenantUpdate, UsageOut,
-)
-from .security import Principal, constant_time_eq, hash_secret, parse_api_key
+from .limits import RateLimiter
+from .metering import Admission, Ledger
+from .models import Project
+from .observability import log as write_log
+from .platform import Platform
 
 log = logging.getLogger(__name__)
+PROJECT_PATH = re.compile(r"^/v1/projects/(prj_[0-9a-f]{20})")
 
 
-def create_app(settings: Settings | None = None, provisioner: Provisioner | None = None) -> FastAPI:
+def default_adapters(settings: Settings, vault: Vault) -> list[Adapter]:
+    return [MercuryAdapter(vault, settings.data_dir, settings.mercury_admin_url),
+            AnalyticsAdapter(vault, settings.data_dir), auth_adapter(), data_api_adapter(), storage_adapter(),
+            WorkspaceAdapter()]
+
+
+def create_app(settings: Settings | None = None, adapters: list[Adapter] | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     engine = make_engine(settings.database_url)
     if settings.auto_migrate:
         migrate.upgrade(engine)
     sessions = make_sessionmaker(engine)
-    if provisioner is None:
-        # `duckdb` resources are real files; other kinds are simulated until a real
-        # data plane is plugged in.
-        provisioner = KindRouter({"duckdb": DuckDBProvisioner(settings.duckdb_dir)},
-                                 default=InMemoryProvisioner())
-    reconciler = Reconciler(sessions, provisioner, settings)
+    vault = Vault(settings.master_key)
+    registry = AdapterRegistry()
+    for a in adapters if adapters is not None else default_adapters(settings, vault):
+        registry.register(a)
+    platform = Platform(settings=settings, sessions=sessions, registry=registry, capacity=Capacity(settings),
+                        admission=Admission(settings), ledger=Ledger(settings), vault=vault,
+                        signer=Signer(vault, overlap_s=settings.token_ttl_s))
+    controller = Controller(platform)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         stop = threading.Event()
         thread = None
-        if settings.reconcile_interval > 0:
-            def loop() -> None:
+        if settings.controller_interval > 0:
+            def loop():
                 while not stop.is_set():
                     try:
-                        reconciler.run_once()
-                    except Exception:  # keep the loop alive
-                        log.exception("reconcile pass failed")
-                    stop.wait(settings.reconcile_interval)
+                        controller.run_once()
+                    except Exception:  # keep the controller alive
+                        log.exception("controller pass failed")
+                    stop.wait(settings.controller_interval)
 
-            thread = threading.Thread(target=loop, name="reconciler", daemon=True)
+            thread = threading.Thread(target=loop, name="controller", daemon=True)
             thread.start()
         yield
         stop.set()
         if thread:
             thread.join(timeout=5)
 
-    app = FastAPI(title="Multi-tenant Control Plane", version="0.1.0", lifespan=lifespan)
-    app.state.settings = settings
-    app.state.sessions = sessions
-    app.state.reconciler = reconciler
+    app = FastAPI(title="Regional Control Plane", version="1.0.0", lifespan=lifespan,
+                  description="Multi-tenant control plane: tenants, workspaces, projects, services, operations, "
+                              "metering and the adapter contract. See /v1/meta.")
+    app.state.platform = platform
+    app.state.controller = controller
+    app.state.ratelimiter = RateLimiter(settings)
+
+    @app.middleware("http")
+    async def request_context(request: Request, call_next):
+        rid = request.headers.get("x-request-id") or __import__("uuid").uuid4().hex
+        request.state.request_id = rid
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = rid
+        m = PROJECT_PATH.match(request.url.path)
+        if m:
+            _log_request(platform, m.group(1), request, response.status_code, rid)
+        return response
 
     @app.exception_handler(errors.ControlPlaneError)
-    async def _handle(_: Request, exc: errors.ControlPlaneError):
-        headers = {"WWW-Authenticate": "Bearer"} if exc.status_code == 401 else None
-        return JSONResponse(status_code=exc.status_code, headers=headers,
-                            content={"error": {"code": exc.code, "message": exc.message,
-                                               "details": exc.details}})
+    async def _cp_error(request: Request, exc: errors.ControlPlaneError):
+        headers = {}
+        if exc.status_code == 401:
+            headers["WWW-Authenticate"] = "Bearer"
+        if exc.retry_after is not None:
+            headers["Retry-After"] = str(max(1, int(exc.retry_after + 0.999)))
+        request.state.error = exc.message
+        return JSONResponse(exc.body(getattr(request.state, "request_id", None)), status_code=exc.status_code,
+                            headers=headers)
 
-    # ---- dependencies ----------------------------------------------------------
+    @app.exception_handler(RequestValidationError)
+    async def _validation(request: Request, exc: RequestValidationError):
+        err = errors.InvalidRequest("request validation failed", next_step="Correct the fields listed in details.",
+                                    problems=[{"loc": list(e["loc"]), "msg": e["msg"]} for e in exc.errors()])
+        request.state.error = err.message
+        return JSONResponse(err.body(getattr(request.state, "request_id", None)), status_code=422)
 
-    def get_db() -> Iterator[Session]:
-        with sessions() as db:
-            yield db
-
-    def get_principal(db: Annotated[Session, Depends(get_db)],
-                      authorization: Annotated[str | None, Header()] = None) -> Principal:
-        if not authorization or not authorization.lower().startswith("bearer "):
-            raise errors.Unauthorized("missing bearer token")
-        token = authorization[7:].strip()
-        if settings.admin_token and constant_time_eq(token, settings.admin_token):
-            return Principal(actor="platform:admin", tenant_id=None, role=None,
-                             is_platform_admin=True)
-        prefix = parse_api_key(token)
-        if prefix is None:
-            raise errors.Unauthorized("invalid credentials")
-        row = db.execute(
-            select(ApiKey, Tenant.status).join(Tenant).where(ApiKey.prefix == prefix)
-        ).first()
-        if row is None:
-            raise errors.Unauthorized("invalid credentials")
-        key, tenant_status = row
-        if not constant_time_eq(key.secret_hash, hash_secret(token)) or key.revoked_at is not None \
-                or tenant_status in (TenantStatus.deleting, TenantStatus.deleted):
-            raise errors.Unauthorized("invalid credentials")
-        now = utcnow()
-        db.execute(update(ApiKey).where(
-            ApiKey.id == key.id,
-            or_(ApiKey.last_used_at.is_(None), ApiKey.last_used_at < now - timedelta(seconds=60)),
-        ).values(last_used_at=now).execution_options(synchronize_session=False))
-        db.commit()
-        return Principal(actor=f"key:{key.id}", tenant_id=key.tenant_id, role=key.role)
-
-    DB = Annotated[Session, Depends(get_db)]
-    P = Annotated[Principal, Depends(get_principal)]
-    Limit = Annotated[int, Query(ge=1, le=200)]
-
-    def page(rows, nxt, schema) -> Page:
-        return Page(items=[schema.model_validate(r) for r in rows], next_cursor=nxt)
-
-    # ---- routes --------------------------------------------------------------
-
-    @app.get("/healthz", tags=["ops"])
+    @app.get("/healthz", tags=["meta"])
     def healthz():
-        return {"status": "ok"}
+        return {"status": "ok", "region": settings.region}
 
-    @app.get("/v1/whoami", tags=["auth"])
-    def whoami(p: P):
-        return {"actor": p.actor, "tenant_id": p.tenant_id,
-                "role": p.role.value if p.role else None, "platform_admin": p.is_platform_admin}
+    from .api import projects, tenancy
+    from .mcp import router as mcp_router
 
-    r = APIRouter(prefix="/v1/tenants")
-
-    @r.post("", status_code=201, response_model=TenantCreated, tags=["tenants"])
-    def create_tenant(body: TenantCreate, db: DB, p: P):
-        t, key = services.create_tenant(db, p, body.slug, body.display_name, body.plan,
-                                        body.owner_key_name)
-        return TenantCreated(tenant=TenantOut.model_validate(t), owner_api_key=key)
-
-    @r.get("", response_model=Page, tags=["tenants"])
-    def list_tenants(db: DB, p: P, limit: Limit = 50, cursor: str | None = None,
-                     include_deleted: bool = False):
-        return page(*services.list_tenants(db, p, limit, cursor, include_deleted), TenantOut)
-
-    @r.get("/{tenant_id}", response_model=TenantOut, tags=["tenants"])
-    def get_tenant(tenant_id: str, db: DB, p: P):
-        return services.get_tenant(db, p, tenant_id)
-
-    @r.patch("/{tenant_id}", response_model=TenantOut, tags=["tenants"])
-    def update_tenant(tenant_id: str, body: TenantUpdate, db: DB, p: P):
-        return services.update_tenant(db, p, tenant_id, display_name=body.display_name,
-                                      plan=body.plan, status=body.status)
-
-    @r.delete("/{tenant_id}", status_code=202, response_model=TenantOut, tags=["tenants"])
-    def delete_tenant(tenant_id: str, db: DB, p: P):
-        return services.delete_tenant(db, p, tenant_id)
-
-    @r.get("/{tenant_id}/usage", response_model=UsageOut, tags=["tenants"])
-    def usage(tenant_id: str, db: DB, p: P):
-        return services.usage(db, p, tenant_id)
-
-    @r.post("/{tenant_id}/api-keys", status_code=201, response_model=ApiKeyCreated, tags=["api-keys"])
-    def create_key(tenant_id: str, body: ApiKeyCreate, db: DB, p: P):
-        key, secret = services.create_api_key(db, p, tenant_id, body.name, body.role)
-        return ApiKeyCreated(api_key=ApiKeyOut.model_validate(key), secret=secret)
-
-    @r.get("/{tenant_id}/api-keys", response_model=Page, tags=["api-keys"])
-    def list_keys(tenant_id: str, db: DB, p: P, limit: Limit = 50, cursor: str | None = None,
-                  include_revoked: bool = False):
-        return page(*services.list_api_keys(db, p, tenant_id, limit, cursor, include_revoked),
-                    ApiKeyOut)
-
-    @r.delete("/{tenant_id}/api-keys/{key_id}", response_model=ApiKeyOut, tags=["api-keys"])
-    def revoke_key(tenant_id: str, key_id: str, db: DB, p: P):
-        return services.revoke_api_key(db, p, tenant_id, key_id)
-
-    @r.post("/{tenant_id}/resources", status_code=202, response_model=ResourceOut, tags=["resources"])
-    def create_resource(tenant_id: str, body: ResourceCreate, db: DB, p: P, response: Response):
-        res = services.create_resource(db, p, tenant_id, name=body.name, kind=body.kind,
-                                       size=body.size, spec=body.spec)
-        response.headers["ETag"] = str(res.generation)
-        response.headers["Location"] = f"/v1/tenants/{tenant_id}/resources/{res.id}"
-        return res
-
-    @r.get("/{tenant_id}/resources", response_model=Page, tags=["resources"])
-    def list_resources(tenant_id: str, db: DB, p: P, limit: Limit = 50,
-                       cursor: str | None = None, kind: str | None = None):
-        return page(*services.list_resources(db, p, tenant_id, limit, cursor, kind), ResourceOut)
-
-    @r.get("/{tenant_id}/resources/{resource_id}", response_model=ResourceOut, tags=["resources"])
-    def get_resource(tenant_id: str, resource_id: str, db: DB, p: P, response: Response):
-        res = services.get_resource(db, p, tenant_id, resource_id)
-        response.headers["ETag"] = str(res.generation)
-        return res
-
-    @r.patch("/{tenant_id}/resources/{resource_id}", status_code=202, response_model=ResourceOut,
-             tags=["resources"])
-    def update_resource(tenant_id: str, resource_id: str, body: ResourceUpdate, db: DB, p: P,
-                        response: Response,
-                        if_match: Annotated[str | None, Header()] = None):
-        expected = None
-        if if_match is not None:
-            try:
-                expected = int(if_match.strip('"W/ '))
-            except ValueError:
-                raise errors.InvalidRequest("If-Match must be a resource generation")
-        res = services.update_resource(db, p, tenant_id, resource_id, size=body.size,
-                                       spec=body.spec, if_match=expected)
-        response.headers["ETag"] = str(res.generation)
-        return res
-
-    @r.post("/{tenant_id}/resources/{resource_id}/retry", status_code=202,
-            response_model=ResourceOut, tags=["resources"])
-    def retry_resource(tenant_id: str, resource_id: str, db: DB, p: P):
-        return services.retry_resource(db, p, tenant_id, resource_id)
-
-    @r.delete("/{tenant_id}/resources/{resource_id}", status_code=202, response_model=ResourceOut,
-              tags=["resources"])
-    def delete_resource(tenant_id: str, resource_id: str, db: DB, p: P):
-        return services.delete_resource(db, p, tenant_id, resource_id)
-
-    @r.get("/{tenant_id}/audit", response_model=Page, tags=["audit"])
-    def audit_log(tenant_id: str, db: DB, p: P, limit: Limit = 50, cursor: str | None = None,
-                  action: str | None = None):
-        return page(*services.list_audit(db, p, tenant_id, limit, cursor, action), AuditEventOut)
-
-    app.include_router(r)
+    app.include_router(tenancy.router)
+    app.include_router(projects.router)
+    app.include_router(mcp_router)
     return app
+
+
+def _log_request(platform: Platform, project_id: str, request: Request, status: int, rid: str) -> None:
+    """Every management request against a project lands in that project's logs (OBS-02)."""
+    try:
+        with platform.sessions() as db:
+            proj = db.get(Project, project_id)
+            if proj is None:
+                return
+            err = getattr(request.state, "error", None)
+            write_log(db, tenant_id=proj.tenant_id, project_id=proj.id, region=proj.region, service="management-api",
+                      request_id=rid, level="error" if status >= 500 else ("warn" if status >= 400 else "info"),
+                      message=f"{request.method} {request.url.path} -> {status}" + (f": {err}" if err else ""),
+                      method=request.method, status=status, query=str(request.url.query))
+            db.commit()
+    except Exception:  # noqa: BLE001 - logging must never break a request
+        log.exception("request log failed")

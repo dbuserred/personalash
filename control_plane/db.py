@@ -1,13 +1,35 @@
 from __future__ import annotations
 
-from sqlalchemy import create_engine, event
+import uuid
+
+from sqlalchemy import DateTime, create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.types import TypeDecorator
+
+from .clock import as_utc
+
+
+class UTCDateTime(TypeDecorator):
+    """Always returns timezone-aware UTC, including on SQLite, which drops tzinfo."""
+
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        return as_utc(value)
+
+    def process_result_value(self, value, dialect):
+        return as_utc(value)
 
 
 class Base(DeclarativeBase):
     pass
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:20]}"
 
 
 def make_engine(url: str) -> Engine:

@@ -1,0 +1,170 @@
+# Requirements traceability: PRD V8
+
+Every requirement in the PRD's catalog (79), with what this repository does about it. Tests are in
+`tests/`; each test's docstring names the requirements it covers.
+
+| Mark | Meaning |
+|---|---|
+| ✅ Built | The outcome is implemented and its acceptance test, or the part a single-region control plane can run, passes. |
+| 🟡 Partial | Some of the outcome is implemented; the gap is stated. |
+| ⬜ Not built | Not implemented here. Usually infrastructure, operations or a later milestone. |
+
+Counts: **41 built, 18 partial, 20 not built** (79 total).
+
+The 43 requirements the PRD assigns to the developer private preview split **34 built, 8 partial and
+1 not built**. The one not built is DAT-06, durability of committed writes, which belongs to the
+storage engine. The other 19 not-built items are Phase 1 or later, and are mostly infrastructure or
+operations: HA, regional recovery, the compute substrate and the compliance program.
+
+**Simulated or local stand-ins.** Read every mark with these in mind:
+
+- **Single region and host.** One regional control plane process, with one simulated region pair for admission.
+- **Placement is a record, not a scheduler.** Capacity pools and "hosts" are placement records; there is no
+  compute substrate.
+- **Real engines:**
+  - **Mercury** creates real Postgres databases, roles and backups when `CP_MERCURY_ADMIN_URL` is set.
+  - **Analytics** creates real DuckDB files.
+- **Simulated data planes.** Auth, Data API and Storage have simulated data planes behind real adapters.
+- **Data-path stand-in.** `POST /v1/dataplane/connect` stands in for the connection layer in front of
+  the engines.
+
+## Tenancy, identity and isolation
+
+| ID | Pri · milestone | Status | Where / how | Tests |
+|---|---|---|---|---|
+| TEN-01 Tenant, workspace and project scope on everything | P0 · preview | ✅ | Every row carries `tenant_id` (+ workspace/project). The service layer filters every query. Cross-tenant access returns 404 with the same message as a missing resource. | `test_identically_named_projects_in_two_tenants_stay_separate`, `test_backups_cannot_be_listed_or_restored_across_tenants`, `test_one_tenant_cannot_reach_another_tenants_database` |
+| TEN-02 Management identity, roles and audit | P0 · preview | 🟡 | Users, service identities, agents and operators. Tenant, workspace and project roles. Time-limited operator grants. Audit records requester, policy decision, resource and result, including denials. Revocation is checked on every request. **Gap:** no SSO or Git-provider sign-in; sign-in is by API token (`auth_source` is recorded only). | `test_removed_member_loses_access_on_next_request`, `test_operator_access_is_time_limited_scoped_and_logged`, `test_audit_records_requester_decision_resource_result` |
+| TEN-03 Agent and delegated identities | P0 · preview | ✅ | Agents are registered workload identities. Delegations are revocable on their own. RFC 8693 token exchange names the person as `sub` and the agent as `act`. A delegated call needs both grants (the effective level is the minimum of the two). Approval policies hold calls. Audit records both identities. | `test_agents_mcp.py` |
+| TEN-04 Tenant onboarding, self-serve and contract | P0 · preview | ✅ | `POST /v1/signup` creates a free tenant with no payment method and a private default workspace. Onboarding is a durable operation (permissions, audit, metering, quotas), and the tenant can't create resources until it is ready. Contracted onboarding uses `POST /v1/tenants`. **Note:** email verification is not built. Measured locally: sign-up to Ready in about 0.5 s. | `test_signup_lands_in_private_default_workspace`, `test_partly_onboarded_tenant_cannot_create_and_retry_completes_once` |
+| TEN-05 Suspension and offboarding | P0 · Phase 1 | 🟡 | Platform suspension blocks admission and shows the reason. `:offboard` revokes keys and delegations, deletes projects, and reports what was deleted, retained and settled. Audit and usage export are available. **Gap:** no test that a deleted tenant stays gone after a control-plane restore. | `test_offboarding_report_and_notice` |
+| TEN-06 Secrets and keys | P0 · preview | ✅ | Regional secret store, encrypted with the platform key; resources hold `secret://` references only. Signing keys rotate with overlap and can be revoked. Rotated credentials stop working at once. | `test_secrets_are_references_and_rotated_credentials_stop_working`, `test_signing_keys_rotate_with_overlap_and_revoke` |
+| TEN-07 Workspaces | P0 · preview | ✅ | A private default workspace per user. Sharing grants viewer or editor. Grants flow down and add up. Notebooks, SQL files and datasets exist without a project and are audited and metered at workspace scope. A project in another workspace cannot read the dataset. | `test_workspace_grants_flow_down_and_add_up` |
+
+## Projects and services
+
+| ID | Pri · milestone | Status | Where / how | Tests |
+|---|---|---|---|---|
+| PRJ-01 Project as a first-class resource | P0 · preview | ✅ | Every project has a home region, isolation, plan, limits and a usage roll-up. Create, list, suspend, resume and delete work through the API, CLI and MCP; there is no web console. | `test_project_lifecycle_create_list_suspend_resume_delete` |
+| PRJ-02 Independent service enablement | P0 · preview | ✅ | Services are enabled one at a time after entitlement, dependency and policy checks. Concurrent enables yield one service, and a failed enable leaves the others working. Disabling lists dependents and the data-retention effect first. | `test_services_enable_independently_and_concurrent_enables_yield_one`, `test_failed_enablement_…`, `test_dependencies_and_disable_shows_dependents_first` |
+| PRJ-03 Project endpoints and keys | P0 · preview | ✅ | A publishable key per project, refused on all management calls. Endpoints are separate resources: read-write and read-only on one branch. Endpoint identity is stable across resize, suspend, resume and recovery. **Gap:** moving between shared and dedicated is not built. | `test_branches_and_endpoints_are_independent_resources`, `test_endpoint_identity_unchanged_…`, `test_removing_an_endpoint_keeps_the_data` |
+| PRJ-04 Branches | P0 · preview | ✅ | A branch is a child of a database, copied with `CREATE DATABASE … TEMPLATE`. Each has its own endpoints, credentials and expiry. A retried create yields one branch, and expiry releases compute and credentials. | `test_branches_and_endpoints_…`, `test_expired_branch_releases_compute_and_credentials`, `test_query_ready_and_branch_copy` |
+| PRJ-05 Project templates | P1 · free tier | ⬜ | Not built. | |
+| PRJ-06 Environments | P1 · free tier | ⬜ | Not built. | |
+| PRJ-07 Project transfer | P1 · free tier | 🟡 | Moving between workspaces keeps the endpoint, keys and usage. **Gap:** no transfer between tenants. | `test_project_move_between_workspaces_keeps_endpoint_and_keys` |
+
+## Management API and operations
+
+| ID | Pri · milestone | Status | Where / how | Tests |
+|---|---|---|---|---|
+| API-01 One published management API | P0 · preview | 🟡 | One versioned API (`/v1`, deprecation policy at `/v1/meta`). The CLI and the MCP server are clients of it; MCP calls it in-process over HTTP. **Gap:** no console, SDK or IaC provider, and no private endpoint. | `test_cli_and_console_see_one_operation`, `test_same_create_through_mcp_and_console_…` |
+| API-02 Safe retries | P0 · preview | ✅ | The idempotency key is scoped to the tenant and the project or workspace, kept 24 h. A different payload is rejected. Requests refused before acceptance don't consume the key. Interrupted steps resume. | `test_interrupted_provisioning_retry_finds_one_of_everything`, `test_idempotency_window_and_payload_rules`, `test_rate_limited_request_succeeds_when_retried_with_its_key` |
+| API-03 Common operation model | P0 · preview | ✅ | Stable ID, requester, delegation, client, state, progress, steps, classified failure and next step. Operations survive controller restart; cancel works where the step allows. | `test_operation_fields_identical_across_clients_and_restart`, `test_cancel_…` |
+| API-04 Adapter contract | P0 · preview | ✅ | The manifest declares capabilities, actions, shapes, isolation tiers, targets, limits, meters, triggers, recovery, backup coverage and state map. Adapters implement validate, plan, apply, observe, health and usage. A contract-version mismatch is refused. **Note:** no agent-runtime adapter yet. | `test_adapter_contract_conformance_two_engines`, `test_version_mismatch_fails_before_any_work` |
+| API-05 Management MCP surface | P0 · preview | ✅ | `/mcp` (JSON-RPC over HTTP). It accepts only `cp-mcp`-audience tokens and calls the API with its own credential naming the person and the agent. Tools are filtered by grant and deployment profile and carry hints and metadata. Data reads need a separate data grant. **Note:** no SSE streaming. | `test_agents_mcp.py` |
+| API-06 Event, schedule and failure-triggered workflows | P0 · preview | ✅ | Adapters declare triggers: event, schedule and failure. Workflows resume from the last completed step, and steps are idempotent by operation ID. A permanent failure is classified on the resource. | `test_workflows_start_by_event_schedule_and_failure`, `test_interrupted_workflow_resumes_once`, `test_failing_workflow_reports_reason_…` |
+| API-08 Published resource state | P0 · preview | ✅ | The published set and its transitions at `/v1/meta`; illegal transitions are refused. Requested and observed state appear side by side. Engines map their internal states onto the set. `deleted` is a lineage-only marker outside the set. | `test_published_state_set_and_transitions`, `test_endpoint_identity_unchanged_…` |
+
+## Capacity, placement and elasticity
+
+| ID | Pri · milestone | Status | Where / how | Tests |
+|---|---|---|---|---|
+| SUB-01 Capacity in product terms | P0 · preview | ✅ | Compute units only; hosts are never in API responses. | `test_published_state_set_and_transitions` |
+| SUB-02 Isolation choices | P0 · Phase 1 | 🟡 | Shared or dedicated per project, limited by plan and tenant policy; a tenant can forbid logical sharing. **Gap:** placement is a record, not real infrastructure. | `test_regulated_project_…` |
+| SUB-03 Scale to zero and resume | P0 · preview | ✅ | Idle sweep by plan or policy window; zero compute accrues while suspended. A connection resumes after admission, and a refusal allocates nothing and gives a reason. **Gap:** resume-to-first-query is the engine's target and is not measured. | `test_scale_to_zero_accrues_nothing_and_next_connection_resumes`, `test_resume_refused_for_cap_allocates_nothing_and_says_why`, `test_suspend_cuts_sessions_…` |
+| SUB-04 Protecting work under pressure | P0 · Phase 1 | ⬜ | Priority classes not built. | |
+| SUB-05 Workload and network isolation | P0 · preview | 🟡 | At the database level: `CONNECT` revoked from `PUBLIC`, per-endpoint roles, and tenant credentials that can't reach other tenants. **Gap:** compute, network and host isolation belong to the substrate. | `test_one_tenant_cannot_reach_another_tenants_database` |
+| SUB-06 Placement evidence | P0 · Phase 1 | ✅ | `GET /v1/tenants/{id}/placement` returns region, isolation, cell, a tenant-salted host fingerprint and software version, for the tenant's own workloads only. | `test_placement_evidence_for_own_tenant_only` |
+| SUB-07 Capacity exhaustion | P0 · preview | ✅ | Refusals are clean, with retry guidance, and allocate nothing; a recovery reserve is held back. | `test_capacity_exhaustion_fails_cleanly_and_keeps_recovery_reserve` |
+| SUB-08 Same contract on any compute | P0 · Phase 1 | ⬜ | No second compute design exists to move between. | |
+| SUB-09 Capacity bounds and the always-ready floor | P0 · Phase 1 | ✅ | min/max CU are validated before apply. Suspension is a separate flag, and no thresholds are accepted. The platform scales between the bounds on reported load. | `test_capacity_bounds_validated_before_apply` |
+
+## Limits, fair use and admission
+
+| ID | Pri · milestone | Status | Where / how | Tests |
+|---|---|---|---|---|
+| LIM-01 Fair use and quotas | P0 · preview | 🟡 | Token buckets per tenant and region (250/25 reads, 200/10 changes). Quotas at tenant, workspace, project and entity scope, shown with use and headroom. Concurrent operations are enforced, and the scheduler is fair by limit, not volume. **Gap:** buckets live in process memory, so they are not shared across replicas. | `test_rate_limited_…`, `test_noisy_tenant_does_not_starve_another`, `test_concurrent_operation_limit_…`, `test_cap_usage_visible_before_reaching_it` |
+| LIM-02 Service limits declared by adapters | P0 · preview | ✅ | Adapter manifests declare limits per plan; they are shown and enforced, with the upgrade path. | `test_service_limits_declared_by_adapters_shown_and_enforced` |
+| LIM-03 Workload classes inside a tenant | P0 · Phase 1 | ⬜ | Not built. | |
+
+## High availability and recovery (all Phase 1)
+
+| ID | Status | Notes |
+|---|---|---|
+| HA-01 Availability of management functions | ⬜ | Operational target; needs a multi-zone deployment and SRE measurement. |
+| HA-02 No downtime for planned work or single failures | ⬜ | Deployment concern. The controller is safe to run on several replicas (leases on operations), but this is untested here. |
+| HA-03 Running workloads independent of the control plane | ⬜ | Needs a real data plane. Mercury endpoints are plain Postgres and keep serving if this process stops, but revocation-list push isn't built. |
+| HA-04 Resume admission during an impairment | 🟡 | Regional allowances are issued in advance (FIN-02). **Gap:** no data-plane-side admission that works while the control plane is down. |
+| HA-05 Regional recovery | ⬜ | Single region. |
+| HA-06 Degraded modes | ⬜ | Not published per function. |
+| HA-07 Blast radius | ⬜ | One cell is modelled; no cell isolation. |
+| HA-08 Safe change | ⬜ | Deployment concern. |
+| HA-09 Recovery testing | ⬜ | Operational. |
+| HA-10 Customer availability commitment | 🟡 | Every plan states its commitment in the API, and the preview says it has none. **Gap:** no measured availability. |
+| HA-11 Workload recovery after host or zone failure | 🟡 | A failure event starts a recovery workflow: re-placement from the recovery reserve, the same endpoint, an alert and history; unaffected tenants are untouched. **Gap:** no real host restart (substrate). | 
+
+Tests: `test_host_failure_recovers_affected_tenants_only`, `test_workflows_start_by_event_schedule_and_failure`.
+
+## Regional state and rebuild
+
+| ID | Status | Notes |
+|---|---|---|
+| REC-01 Regional state ownership | ⬜ | Single region; no global directory or failover fencing. |
+| REC-02 Rebuild from code | ⬜ | The schema rebuilds from migrations, but there is no state restore or reconciliation tooling. |
+
+## Metering, billing and spend
+
+| ID | Pri · milestone | Status | Where / how | Tests |
+|---|---|---|---|---|
+| FIN-01 Usage ledger | P0 · preview | ✅ | Raw usage is append-only, one effect per event ID, and fully attributed. Rated at a price version; zero-charge usage is recorded. A 5-minute skew flag. Late events become labelled adjustments. Replay rebuilds an identical ledger. | `test_usage_ledger_once_per_event_replay_and_late_events` |
+| FIN-02 Admission for chargeable work | P0 · preview | ✅ | Reservations against a regional allowance divided in advance; admission never calls another region. Refusals give a reason and next step and allocate nothing. Rebalancing runs outside the request path. | `test_tenant_cap_holds_across_two_regions_under_partition`, `test_resume_refused_…` |
+| FIN-03 Free tier with a hard cap | P0 · preview | 🟡 | Hard compute cap with no charge (usage is recorded at a zero price) and auto-suspend at the cap. Export stays open. Paid use needs explicit opt-in. **Gap:** values are placeholders for FinOps, and "restricted egress for unverified accounts" is only a plan flag. | `test_reaching_free_cap_stops_chargeable_work_but_export_still_works`, `test_paid_use_needs_explicit_opt_in` |
+| FIN-04 Self-serve and committed billing | P0 · free tier | 🟡 | Free to pay-as-you-go to committed, with no change to usage history. **Gap:** no billing-system integration (card, invoicing, tax). | `test_paid_use_needs_explicit_opt_in` |
+| FIN-05 Estimates before commitment | P0 · preview | ✅ | Estimates are labelled and shown on dry run and on the operation. The reconciled actual for the same operation is shown beside them. | `test_estimate_before_and_reconciled_actual_after` |
+| FIN-06 Budgets | P1 · free tier | ✅ | Tenant and project budgets alert at thresholds and can block. | `test_blocking_budget_stops_new_chargeable_work` |
+
+## Backup and restore
+
+| ID | Pri · milestone | Status | Where / how | Tests |
+|---|---|---|---|---|
+| DAT-01 Automatic backups | P0 · preview | ✅ | Every database branch, interval and retention by plan. Encrypted at rest (`pg_dump` plus Fernet), tenant-scoped and metered. | `test_automatic_backup_without_setup_and_retention`, `test_backups_cannot_be_listed_…` |
+| DAT-02 Point-in-time restore | P1 · free tier | ⬜ | Restore is from backups only; no WAL archiving or PITR. | |
+| DAT-03 Restore as an operation | P0 · preview | ✅ | Restores into a new branch by default; overwriting requires confirmation and is audited. | `test_restore_into_new_branch_and_overwrite_needs_confirmation`, `test_backup_restore_marker_row` |
+| DAT-04 Backup coverage by service | P0 · Phase 1 | ✅ | Coverage is declared by each adapter and shown in one view, including services that are not backed up. | `test_backup_coverage_by_service` |
+| DAT-05 Backup lifecycle and deletion | P0 · Phase 1 | ✅ | After deletion, backups expire after the retention period unless under legal hold. | `test_deleted_project_backups_expire_…` |
+| DAT-06 Durability of committed data | P0 · preview | ⬜ | Engine and storage property; single-host Postgres here. | |
+
+## Project observability
+
+| ID | Pri · milestone | Status | Where / how | Tests |
+|---|---|---|---|---|
+| OBS-01 Project health and status | P0 · preview | ✅ | Per service: state, since, engine health, affected resources, platform incidents, recent operations and freshness. | `test_project_health_shows_degraded_service_incident_and_freshness` |
+| OBS-02 Project logs | P0 · preview | 🟡 | Every management request and workflow event is logged per project, by request ID, with secrets redacted and retention by plan. **Gap:** engine-side logs (database, function and auth logs) are not ingested. | `test_failing_request_found_in_logs_by_request_id_with_secrets_redacted` |
+| OBS-03 Project metrics | P0 · preview | 🟡 | CU, connections (real Postgres), storage, usage and request and error counts, shown beside limits. **Gap:** no latency or rate series. | `test_metrics_alongside_limits` |
+| OBS-04 Alerts and notifications | P1 · free tier | 🟡 | Durable alerts (cap, budget, failed deployment, recovery) that can be acknowledged, assigned and resolved, with history. **Gap:** no email or webhook delivery, and no custom metric alerts. | `test_alert_is_a_durable_record_ack_assign_resolve` |
+| OBS-05 Export to customer tools | P1 · free tier | ⬜ | No OpenTelemetry export. | |
+
+## Security and compliance
+
+| ID | Pri · milestone | Status | Where / how | Tests |
+|---|---|---|---|---|
+| CMP-01 Encryption | P0 · preview | 🟡 | Secrets, signing keys and backups are encrypted at rest with the platform key. **Gap:** TLS and encryption of the metadata store are deployment concerns. | `test_automatic_backup_without_setup_and_retention` |
+| CMP-02 Customer-managed keys | P1 · Expansion | ⬜ | | |
+| CMP-03 Data residency | P0 · Phase 1 | 🟡 | Projects, backups, logs and usage all carry their region. **Gap:** no residency-evidence endpoint beyond placement. | |
+| CMP-04 Compliance program | P0 · Phase 1 | ⬜ | Program work; the audit and operation records are the evidence sources. | |
+| CMP-05 Regulated workloads | P1 · Expansion | ✅ | A regulated project is limited to approved regions and isolation choices. | `test_regulated_project_restricted_to_approved_regions_and_isolation` |
+| CMP-06 Customer access to evidence | P1 · free tier | 🟡 | Filtered audit export (NDJSON) for the tenant's own data only. **Gap:** no compliance reports. | `test_filtered_audit_export_for_own_tenant` |
+
+## Experience requirements
+
+| ID | Status | Where / how | Tests |
+|---|---|---|---|
+| CX-01 Same operation, same answer | ✅ | Identical operation fields through the API, CLI and MCP, before and after a restart (no console). | `test_operation_fields_identical_…`, `test_cli_…`, `test_same_create_through_mcp_…` |
+| CX-02 Explained decisions | ✅ | Every refusal carries `code`, `scope`, `reason`, `next_step` and its details (limit, retry_after, policy). | throughout |
+| CX-03 Visible safe retry | ✅ | `replayed: true`, an `Idempotent-Replayed` header and "no new work started". | `test_interrupted_provisioning_…`, `test_cli_…` |
+| CX-04 Honest status | ✅ | `observed_at` and `observed_age_s` on status. Ready only after a readiness check; for real Postgres, a connection with `SELECT 1`. | `test_query_ready_and_branch_copy` |
+| CX-05 Cost before commitment | ✅ | `dry_run` returns the estimate and admission outcome through the API, CLI (`--dry-run`) and MCP (`dry_run`). | `test_estimate_…`, `test_mcp_shows_estimate_…` |
+| CX-06 Reopen anywhere | ✅ | `GET /v1/operations/{id}` and `cpctl ops wait` work after a disconnect or restart. | `test_operation_fields_identical_…` |
+| CX-07 Tenant-only visibility | ✅ | 404 with the same message; a globally unique name gets "that name is unavailable". | `test_identically_named_…`, `test_tenant_name_held_elsewhere_…` |
+| CX-08 Suspension is visible | ✅ | `suspension: {reason, since, resumes_on_next_connection, next_step}`. | `test_project_lifecycle_…`, `test_scale_to_zero_…` |
+| CX-09 Caps are predictable | ✅ | Cap usage and headroom in `/limits`; alerts at 80% and 100%. | `test_cap_usage_visible_…`, `test_reaching_free_cap_…` |
+| CX-10 No surprises at offboarding | ✅ | The offboarding report's notice says what still works, what is final and what is retained. | `test_offboarding_report_and_notice` |

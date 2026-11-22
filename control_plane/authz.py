@@ -1,0 +1,265 @@
+"""Management identity, authorization and audit (TEN-01, TEN-02, TEN-03, TEN-07).
+
+Levels: viewer (1) < editor (2) < owner (3). Tenant owners and admins hold owner on everything
+in the tenant. Grants flow down (tenant > workspace > project) and add up: a project grant never
+removes access granted on its workspace. A delegated agent call is allowed only where both the
+person's grants and the agent's grants allow it.
+"""
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass, field, replace
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from . import clock, errors
+from .crypto import Signer, eq, parse_api_token, sha256
+from .models import (AuditEvent, Credential, Delegation, OperatorGrant, Principal, Project,
+                     RoleBinding, Tenant)
+
+VIEWER, EDITOR, OWNER = 1, 2, 3
+LEVELS = {"viewer": VIEWER, "editor": EDITOR, "owner": OWNER}
+TENANT_ADMIN_ROLES = {"owner", "admin"}
+AUD_MANAGEMENT = "cp-management"
+AUD_MCP = "cp-mcp"
+
+
+@dataclass(frozen=True)
+class Ctx:
+    """Who is calling, on whose behalf, from which client."""
+    principal_id: str | None
+    kind: str  # user | service | agent | operator | platform | system | publishable
+    tenant_id: str | None
+    person_id: str | None = None  # subject: the person (or the principal itself)
+    agent_id: str | None = None  # actor when an agent acts
+    delegation_id: str | None = None
+    via: str | None = None  # e.g. "mcp-server" when the MCP server made the call
+    client: str = "api"
+    request_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    correlation_id: str | None = None
+    publishable_project: str | None = None
+
+    @property
+    def is_platform(self) -> bool:
+        return self.kind == "platform"
+
+    @property
+    def is_delegated(self) -> bool:
+        return self.delegation_id is not None
+
+
+SYSTEM = Ctx(principal_id="system:controller", kind="system", tenant_id=None, client="controller")
+
+
+# ---- authentication -------------------------------------------------------------------------------
+
+def authenticate(db: Session, signer: Signer, token: str, *, admin_token: str, client: str,
+                 request_id: str, correlation_id: str | None) -> Ctx:
+    base = dict(client=client, request_id=request_id, correlation_id=correlation_id)
+    if admin_token and eq(token, admin_token):
+        return Ctx(principal_id="platform:admin", kind="platform", tenant_id=None, **base)
+
+    if token.startswith("cpp_"):
+        project = db.scalars(select(Project).where(Project.publishable_key == token)).first()
+        if project is None or project.deleted_at is not None:
+            raise errors.Unauthorized("invalid credentials")
+        return Ctx(principal_id=None, kind="publishable", tenant_id=project.tenant_id,
+                   publishable_project=project.id, **base)
+
+    if token.startswith("cpt."):
+        claims = signer.verify(db, token, AUD_MANAGEMENT)
+        return _ctx_from_claims(db, claims, base)
+
+    prefix = parse_api_token(token)
+    if prefix is None:
+        raise errors.Unauthorized("invalid credentials")
+    cred = db.scalars(select(Credential).where(Credential.prefix == prefix)).first()
+    now = clock.now()
+    # Checked on every request, so a revoked credential loses access at once (TEN-02: <= 60 s).
+    if cred is None or not eq(cred.secret_hash, sha256(token)) or cred.revoked_at is not None \
+            or (cred.expires_at is not None and cred.expires_at < now):
+        raise errors.Unauthorized("invalid credentials")
+    principal = _active_principal(db, cred.principal_id)
+    cred.last_used_at = now
+    if principal.kind == "agent":
+        return Ctx(principal_id=principal.id, kind="agent", tenant_id=principal.tenant_id,
+                   agent_id=principal.id, **base)
+    return Ctx(principal_id=principal.id, kind=principal.kind, tenant_id=principal.tenant_id,
+               person_id=principal.id if principal.kind == "user" else None, **base)
+
+
+def _active_principal(db: Session, pid: str) -> Principal:
+    p = db.get(Principal, pid)
+    if p is None or p.status != "active":
+        raise errors.Unauthorized("invalid credentials")
+    if p.tenant_id is not None:
+        t = db.get(Tenant, p.tenant_id)
+        if t is None or t.state in ("offboarding", "deleted"):
+            raise errors.Unauthorized("invalid credentials")
+    return p
+
+
+def _ctx_from_claims(db: Session, claims: dict, base: dict) -> Ctx:
+    subject = _active_principal(db, claims["sub"])
+    actor = claims.get("act", {}).get("sub")
+    dlg_id = claims.get("dlg")
+    if actor:
+        agent = _active_principal(db, actor)
+        dlg = db.get(Delegation, dlg_id) if dlg_id else None
+        # Revoking the delegation blocks the next call, whatever the token's expiry (TEN-03).
+        if dlg is None or dlg.revoked_at is not None or dlg.person_id != subject.id \
+                or dlg.agent_id != agent.id:
+            raise errors.Unauthorized("delegation revoked or invalid",
+                                      next_step="Ask the person to delegate access again.")
+        return Ctx(principal_id=agent.id, kind="agent", tenant_id=subject.tenant_id,
+                   person_id=subject.id, agent_id=agent.id, delegation_id=dlg.id,
+                   via=claims.get("azp"), **base)
+    kind = subject.kind
+    return Ctx(principal_id=subject.id, kind=kind, tenant_id=subject.tenant_id,
+               person_id=subject.id if kind == "user" else None,
+               agent_id=subject.id if kind == "agent" else None, via=claims.get("azp"), **base)
+
+
+# ---- authorization ----------------------------------------------------------------------------------
+
+def tenant_role(db: Session, principal_id: str, tenant_id: str) -> str | None:
+    rb = db.scalars(select(RoleBinding).where(
+        RoleBinding.principal_id == principal_id, RoleBinding.scope_type == "tenant",
+        RoleBinding.scope_id == tenant_id)).first()
+    return rb.role if rb else None
+
+
+def level_of(db: Session, principal_id: str, tenant_id: str, workspace_id: str | None = None,
+             project_id: str | None = None) -> int:
+    best = 0
+    scopes = [("tenant", tenant_id)]
+    if workspace_id:
+        scopes.append(("workspace", workspace_id))
+    if project_id:
+        scopes.append(("project", project_id))
+    for rb in db.scalars(select(RoleBinding).where(RoleBinding.principal_id == principal_id,
+                                                   RoleBinding.tenant_id == tenant_id)):
+        if (rb.scope_type, rb.scope_id) not in scopes:
+            continue
+        if rb.scope_type == "tenant":
+            best = max(best, OWNER if rb.role in TENANT_ADMIN_ROLES else 0)
+        else:
+            best = max(best, LEVELS.get(rb.role, 0))
+    return best
+
+
+def _operator_level(db: Session, operator_id: str, tenant_id: str) -> tuple[int, str | None]:
+    now = clock.now()
+    for g in db.scalars(select(OperatorGrant).where(OperatorGrant.operator_id == operator_id,
+                                                    OperatorGrant.tenant_id == tenant_id,
+                                                    OperatorGrant.revoked_at.is_(None))):
+        if g.expires_at > now:
+            return LEVELS[g.role], g.id
+    return 0, None
+
+
+def effective_level(db: Session, ctx: Ctx, tenant_id: str, workspace_id: str | None = None,
+                    project_id: str | None = None) -> tuple[int, str]:
+    """Returns (level, policy rule that decided it)."""
+    if ctx.kind == "operator":
+        lvl, gid = _operator_level(db, ctx.principal_id, tenant_id)
+        return lvl, f"operator-grant:{gid}" if gid else "operator:no-active-grant"
+    if ctx.tenant_id != tenant_id:
+        return 0, "tenant-boundary"
+    if ctx.is_delegated:
+        dlg = db.get(Delegation, ctx.delegation_id)
+        if dlg.scopes and not ({workspace_id, project_id} & set(dlg.scopes)):
+            return 0, "delegation-scope"
+        p = level_of(db, ctx.person_id, tenant_id, workspace_id, project_id)
+        a = level_of(db, ctx.agent_id, tenant_id, workspace_id, project_id)
+        return min(p, a), f"delegation:min(person={p},agent={a})"
+    return level_of(db, ctx.principal_id, tenant_id, workspace_id, project_id), "role-bindings"
+
+
+def is_tenant_admin(db: Session, ctx: Ctx, tenant_id: str) -> bool:
+    if ctx.tenant_id != tenant_id:
+        return False
+    ids = [ctx.person_id, ctx.agent_id] if ctx.is_delegated else [ctx.principal_id]
+    return all(tenant_role(db, i, tenant_id) in TENANT_ADMIN_ROLES for i in ids)
+
+
+def authorize(db: Session, ctx: Ctx, action: str, required: int, *, tenant_id: str,
+              workspace_id: str | None = None, project_id: str | None = None,
+              resource_id: str | None = None, hide: bool = True) -> str:
+    """Raise unless ctx holds `required` at this scope. Denials are audited.
+
+    `hide`: a caller with no access at all gets 404 rather than 403, so another tenant's (or a
+    private workspace's) resources cannot be discovered (CX-07).
+    """
+    if ctx.kind == "publishable":
+        deny(db, ctx, action, "publishable-key", tenant_id, project_id, resource_id)
+        raise errors.Forbidden("a publishable key cannot perform privileged operations",
+                               scope=project_id, next_step="Use a server-side credential.")
+    if ctx.is_platform:
+        deny(db, ctx, action, "platform-admin-needs-operator-grant", tenant_id, project_id, resource_id)
+        raise errors.Forbidden("platform administrators reach tenant resources only through a "
+                               "time-limited operator grant", scope=tenant_id,
+                               next_step="Create an operator grant for this tenant.")
+    level, rule = effective_level(db, ctx, tenant_id, workspace_id, project_id)
+    if level >= required:
+        return rule
+    deny(db, ctx, action, rule, tenant_id, project_id, resource_id)
+    if level == 0 and hide:
+        raise errors.NotFound("not found")
+    raise errors.Forbidden(f"'{action}' requires {_name(required)} access", scope=project_id or workspace_id,
+                           next_step="Ask an owner or tenant administrator for access.",
+                           policy=rule)
+
+
+def require_tenant_admin(db: Session, ctx: Ctx, tenant_id: str, action: str) -> None:
+    if ctx.kind == "operator":
+        lvl, _ = _operator_level(db, ctx.principal_id, tenant_id)
+        if lvl >= EDITOR:
+            return
+    elif is_tenant_admin(db, ctx, tenant_id):
+        return
+    deny(db, ctx, action, "tenant-admin-required", tenant_id, None, None)
+    if ctx.tenant_id != tenant_id and ctx.kind != "operator":
+        raise errors.NotFound("not found")
+    raise errors.Forbidden(f"'{action}' requires a tenant administrator", scope=tenant_id,
+                           next_step="Ask a tenant administrator.")
+
+
+def require_platform(ctx: Ctx) -> None:
+    if not ctx.is_platform:
+        raise errors.Forbidden("platform administrator required", next_step="Contact the platform team.")
+
+
+def _name(level: int) -> str:
+    return {VIEWER: "viewer", EDITOR: "editor", OWNER: "owner"}.get(level, "owner")
+
+
+# ---- audit ---------------------------------------------------------------------------------------
+
+def audit(db: Session, ctx: Ctx, action: str, *, decision: str = "allow", policy: str | None = None,
+          tenant_id: str | None = None, workspace_id: str | None = None, project_id: str | None = None,
+          resource_id: str | None = None, operation_id: str | None = None, result: str | None = None,
+          **details) -> None:
+    db.add(AuditEvent(
+        tenant_id=tenant_id or ctx.tenant_id, workspace_id=workspace_id, project_id=project_id,
+        requester_id=ctx.principal_id, on_behalf_of=ctx.person_id if ctx.is_delegated else None,
+        actor_id=ctx.agent_id, action=action, resource_id=resource_id, operation_id=operation_id,
+        decision=decision, policy=policy, result=result, client=ctx.client,
+        correlation_id=ctx.correlation_id or ctx.request_id, details=details))
+
+
+def deny(db: Session, ctx: Ctx, action: str, policy: str, tenant_id: str | None,
+         project_id: str | None, resource_id: str | None) -> None:
+    # Record the denial in the requester's own tenant when it targeted another tenant, so
+    # the target tenant's audit never shows a stranger's probing as a disclosure.
+    db.rollback()
+    audit(db, ctx, action, decision="deny", policy=policy,
+          tenant_id=tenant_id if ctx.tenant_id in (None, tenant_id) else ctx.tenant_id,
+          project_id=project_id if ctx.tenant_id in (None, tenant_id) else None,
+          resource_id=resource_id if ctx.tenant_id in (None, tenant_id) else None, result="denied")
+    db.commit()
+
+
+def with_client(ctx: Ctx, **kw) -> Ctx:
+    return replace(ctx, **kw)

@@ -1,0 +1,590 @@
+"""Workflow definitions. Each step is idempotent: it checks what is already done before acting,
+and engine calls are keyed by operation ID (API-04, API-06)."""
+from __future__ import annotations
+
+from datetime import timedelta
+
+from sqlalchemy import select, update
+
+from . import clock, errors
+from .authz import SYSTEM, audit
+from .metering import issue_allowances, project_plan
+from .models import Backup, Credential, Delegation, Principal, Project, Resource, RoleBinding, Secret
+from .observability import raise_alert
+from .operations import Step, W, Wait, workflow
+from .states import ACTIVE_COMPUTE, TERMINAL
+
+# ---- helpers ------------------------------------------------------------------------------------
+
+
+def uniq_key(scope_id: str, parent_id: str | None, kind: str, name: str) -> str:
+    return f"{scope_id}/{parent_id or '-'}/{kind}/{name}"
+
+
+def start_cu(spec: dict) -> float:
+    lo, hi = float(spec.get("min_cu", 0)), float(spec.get("max_cu", 1))
+    return max(lo, min(hi, 1.0))
+
+
+def admit_compute(w: W, res: Resource, what: str, *, recovery: bool = False, avoid_host: str | None = None) -> None:
+    """Check limits and allowance, then take capacity, before any compute starts (SUB-03, FIN-02)."""
+    if res.current_cu > 0 and not recovery:
+        return  # already admitted by an earlier attempt of this step
+    cu = start_cu(res.spec)
+    need = cu * w.p.settings.admission_window_s
+    if not recovery:
+        w.p.admission.check(w.db, tenant=w.tenant(), project=w.db.get(Project, res.project_id),
+                            region=res.region, need_cu_s=need, what=what)
+    adapter = w.adapter(res)
+    w.p.capacity.allocate(w.db, res, cu, software_version=adapter.manifest.version, recovery=recovery,
+                          avoid_host=avoid_host)
+    if not recovery:
+        w.p.admission.reserve(w.db, res, need)
+    res.metered_until = clock.now()
+
+
+def release_compute(w: W, res: Resource) -> None:
+    w.p.meter(w.db, res)
+    w.p.capacity.release(res)
+    w.p.admission.release(w.db, res)
+
+
+def bring_up(w: W, res: Resource):
+    """Create-to-ready for one resource. Safe to repeat."""
+    if res.state == "ready":
+        return None
+    if w.p.is_compute(res):
+        admit_compute(w, res, "create")
+    w.apply(res, "create")
+    obs = w.observe(res)
+    state = w.published(res, obs.internal_state)
+    if state == "failed":
+        raise errors.PermanentStepError(obs.detail or "engine reported a failed create", "engine")
+    if not obs.ready:
+        return Wait(1, f"{res.kind} {res.name} not yet query-ready")
+    w.transition(res, "ready")
+    res.observed_generation = res.generation
+    w.emit("resource.created", res, kind=res.kind)
+    w.log(f"{res.kind} {res.name} is ready", res=res)
+    return None
+
+
+def ensure_child(w: W, *, parent: Resource | None, service: str, kind: str, name: str, spec: dict) -> Resource:
+    proj = w.project()
+    key = uniq_key(proj.id, parent.id if parent else None, kind, name)
+    res = w.db.scalars(select(Resource).where(Resource.tenant_id == proj.tenant_id,
+                                              Resource.uniq_key == key)).first()
+    if res is None:
+        res = Resource(tenant_id=proj.tenant_id, workspace_id=proj.workspace_id, project_id=proj.id,
+                       parent_id=parent.id if parent else None, service=service, kind=kind, name=name,
+                       spec=spec, region=proj.region, isolation=proj.isolation, uniq_key=key,
+                       adapter_version=w.p.registry.get(service).manifest.version)
+        w.db.add(res)
+        w.db.flush()
+    return res
+
+
+def descendants(w: W, res: Resource) -> list[Resource]:
+    """Deepest first, so endpoints go before branches before databases."""
+    out = []
+    for child in w.children(res):
+        out.extend(descendants(w, child))
+        out.append(child)
+    return out
+
+
+def tear_down(w: W, res: Resource) -> None:
+    if res.state == TERMINAL:
+        return
+    if res.state in ("scaling", "resuming", "suspending"):
+        raise errors.StepError(f"{res.kind} {res.name} is {res.state}; deleting once that finishes", "conflict")
+    if res.state != "deleting":
+        w.transition(res, "deleting")
+    if w.p.is_compute(res):
+        release_compute(w, res)
+    w.apply(res, "delete")
+    for name, ref in res.outputs.get("secret_refs", {}).items():
+        sec = w.db.get(Secret, ref.split("/")[-1].split("#")[0])
+        if sec is not None and sec.deleted_at is None:
+            sec.deleted_at = clock.now()
+    res.state, res.state_changed_at = TERMINAL, clock.now()
+    res.deleted_at = clock.now()
+    res.uniq_key = None
+    w.emit("resource.deleted", res, kind=res.kind)
+    w.log(f"{res.kind} {res.name} deleted", res=res)
+
+
+def sync_project_state(w: W, proj: Project | None) -> None:
+    """A project with compute is suspended when all its compute is suspended (CX-08)."""
+    if proj is None or proj.state not in ("ready", "suspended", "suspending", "resuming"):
+        return
+    compute = [r for r in w.db.scalars(select(Resource).where(Resource.project_id == proj.id,
+                                                              Resource.deleted_at.is_(None)))
+               if w.p.is_compute(r)]
+    if not compute:
+        return
+    if all(r.state == "suspended" for r in compute):
+        if proj.state == "ready":
+            w.transition(proj, "suspending")
+        if proj.state in ("suspending", "resuming"):
+            reason = compute[0].state_reason or "suspended"
+            w.transition(proj, "suspended", reason)
+    elif any(r.state in ACTIVE_COMPUTE for r in compute):
+        if proj.state == "suspended":
+            w.transition(proj, "resuming")
+        if proj.state in ("resuming", "suspending"):
+            w.transition(proj, "ready")
+
+
+def suspend_one(w: W, res: Resource, reason: str) -> None:
+    if res.state == "suspended":
+        return
+    if res.state in ("ready", "degraded"):
+        w.transition(res, "suspending")
+    w.apply(res, "suspend")
+    release_compute(w, res)
+    w.transition(res, "suspended", reason)
+    w.emit("resource.suspended", res, reason=reason)
+    w.log(f"{res.kind} {res.name} suspended: {reason}", res=res)
+
+
+def resume_one(w: W, res: Resource):
+    if res.state == "ready":
+        return None
+    if res.state == "suspended":
+        w.transition(res, "resuming")
+    admit_compute(w, res, "resume")
+    w.apply(res, "resume")
+    obs = w.observe(res)
+    if not obs.ready:
+        return Wait(0.5, "resuming")
+    w.transition(res, "ready")
+    res.last_activity_at = clock.now()
+    w.emit("resource.resumed", res)
+    return None
+
+
+def _fail_resource(w: W, exc: Exception) -> None:
+    if not w.op.resource_id:
+        return
+    res = w.db.get(Resource, w.op.resource_id)
+    if res is None or res.state == TERMINAL:
+        return
+    if w.p.is_compute(res) and res.current_cu > 0 and res.state not in ACTIVE_COMPUTE:
+        release_compute(w, res)
+    reason = f"{getattr(exc, 'failure_class', 'error')}: {exc}"
+    if res.state == "resuming" and getattr(exc, "failure_class", None) in ("admission", "quota", "capacity"):
+        release_compute(w, res)
+        w.transition(res, "suspended", f"resume refused: {exc}")  # nothing allocated
+    elif res.state in ("creating", "updating", "scaling", "resuming", "suspending", "deleting"):
+        if w.p.is_compute(res):
+            release_compute(w, res)
+        w.transition(res, "failed", reason[:500])
+
+
+# ---- resource workflows ------------------------------------------------------------------------
+
+workflow("resource.create",
+         Step("create", lambda w: bring_up(w, w.resource())),
+         Step("finish", lambda w: sync_project_state(w, w.project())),
+         on_fail=_fail_resource)
+
+
+def _update(w: W):
+    res = w.resource()
+    if w.p.is_compute(res) and res.current_cu > 0:
+        lo, hi = float(res.spec.get("min_cu", 0)), float(res.spec.get("max_cu", 1))
+        target = max(lo, min(hi, res.current_cu))
+        if target != res.current_cu:
+            w.p.meter(w.db, res)
+            w.p.capacity.allocate(w.db, res, target, software_version=w.adapter(res).manifest.version)
+    w.apply(res, "update")
+    obs = w.observe(res)
+    if not obs.ready:
+        return Wait(1, "applying update")
+    res.observed_generation = res.generation
+    if res.state in ("updating", "scaling"):
+        w.transition(res, w.op.request.get("return_to", "ready"))
+    w.emit("resource.updated", res, generation=res.generation)
+    return None
+
+
+workflow("resource.update", Step("apply", _update), on_fail=_fail_resource)
+workflow("resource.suspend",
+         Step("suspend", lambda w: suspend_one(w, w.resource(), w.op.request.get("reason", "suspended on request"))),
+         Step("finish", lambda w: sync_project_state(w, w.project())),
+         on_fail=_fail_resource)
+workflow("resource.resume",
+         Step("resume", lambda w: resume_one(w, w.resource())),
+         Step("finish", lambda w: sync_project_state(w, w.project())),
+         on_fail=_fail_resource)
+
+
+def _delete(w: W):
+    res = w.resource()
+    for child in descendants(w, res):
+        tear_down(w, child)
+    tear_down(w, res)
+    sync_project_state(w, w.project())
+
+
+workflow("resource.delete", Step("delete", _delete), on_fail=_fail_resource)
+
+
+def _rotate(w: W):
+    res = w.resource()
+    w.apply(res, "rotate_credentials")
+    w.emit("credentials.rotated", res)
+    w.log(f"credentials rotated for {res.kind} {res.name}", res=res)
+
+
+workflow("credentials.rotate", Step("rotate", _rotate))
+
+
+def _recover(w: W):
+    """Failure-triggered (HA-11, API-06): restart elsewhere with the same endpoint identity."""
+    res = w.resource()
+    if res.state == "ready" and res.placement.get("host") != w.op.request.get("host"):
+        return None
+    lost = w.op.request.get("host")
+    if res.state not in ("unavailable",):
+        w.transition(res, "unavailable", f"host failure: {w.op.request.get('reason', 'host lost')}")
+    w.p.meter(w.db, res)
+    admit_compute(w, res, "recover", recovery=True, avoid_host=lost)
+    w.apply(res, "recover", lost_host=lost)
+    obs = w.observe(res)
+    if not obs.ready:
+        return Wait(1, "recovering")
+    w.transition(res, "ready", "recovered after host failure")
+    res.metered_until = clock.now()
+    raise_alert(w.db, tenant_id=res.tenant_id, project_id=res.project_id, resource_id=res.id, kind="recovery",
+                severity="warning", reason=f"{res.kind} {res.name} restarted after a host failure; "
+                                           f"endpoint unchanged", action_required=None,
+                dedupe_key=f"recover:{w.op.id}")
+    w.log(f"{res.kind} {res.name} recovered on new capacity after host failure; endpoint unchanged",
+          level="warning", res=res)
+    return None
+
+
+workflow("resource.recover", Step("recover", _recover))
+
+
+def _adapter_workflow(w: W):
+    req = w.op.request
+    res = w.db.get(Resource, req["resource_id"]) if req.get("resource_id") else None
+    if res is not None and res.state == TERMINAL:
+        return {"skipped": "resource deleted"}
+    out = w.p.registry.get(req["service"]).run_workflow(req["workflow"], w.snapshot(res), req.get("params", {}))
+    if out.get("expire") and res is not None:
+        for child in descendants(w, res):
+            tear_down(w, child)
+        tear_down(w, res)
+    return {"workflow_result": out}
+
+
+workflow("adapter.workflow", Step("run", _adapter_workflow))
+
+
+# ---- services -------------------------------------------------------------------------------
+
+def _check_dependencies(w: W):
+    res = w.resource()
+    for dep in w.adapter(res).manifest.dependencies:
+        dep_res = w.db.scalars(select(Resource).where(
+            Resource.project_id == res.project_id, Resource.kind == "service", Resource.service == dep,
+            Resource.deleted_at.is_(None))).first()
+        if dep_res is None or dep_res.state != "ready":
+            raise errors.PermanentStepError(f"{res.service} needs {dep} to be enabled and ready", "dependency",
+                                            next_step=f"Enable {dep} first.")
+
+
+workflow("service.enable",
+         Step("dependencies", _check_dependencies),
+         Step("enable", lambda w: bring_up(w, w.resource())),
+         on_fail=_fail_resource)
+workflow("service.disable", Step("disable", _delete), on_fail=_fail_resource)
+
+
+# ---- projects ---------------------------------------------------------------------------------
+
+def _place(w: W):
+    proj = w.project()
+    t = w.tenant()
+    allowed = t.policy.get("allowed_regions") or [t.home_region]
+    if proj.region not in allowed:
+        raise errors.PermanentStepError(f"region {proj.region} is not allowed by tenant policy", "policy")
+    return {"placement": {"region": proj.region, "isolation": proj.isolation}}
+
+
+def _mercury(w: W):
+    return bring_up(w, ensure_child(w, parent=None, service="mercury", kind="service", name="mercury", spec={}))
+
+
+def _database(w: W):
+    svc = ensure_child(w, parent=None, service="mercury", kind="service", name="mercury", spec={})
+    return bring_up(w, ensure_child(w, parent=svc, service="mercury", kind="database", name="main", spec={}))
+
+
+def _branch(w: W):
+    svc = ensure_child(w, parent=None, service="mercury", kind="service", name="mercury", spec={})
+    db_ = ensure_child(w, parent=svc, service="mercury", kind="database", name="main", spec={})
+    return bring_up(w, ensure_child(w, parent=db_, service="mercury", kind="branch", name="main", spec={}))
+
+
+def _endpoint(w: W):
+    svc = ensure_child(w, parent=None, service="mercury", kind="service", name="mercury", spec={})
+    db_ = ensure_child(w, parent=svc, service="mercury", kind="database", name="main", spec={})
+    br = ensure_child(w, parent=db_, service="mercury", kind="branch", name="main", spec={})
+    spec = {"mode": "read_write", "min_cu": 0, "max_cu": 1, "suspend_when_idle": True}
+    ep = ensure_child(w, parent=br, service="mercury", kind="endpoint", name="main-rw", spec=spec)
+    out = bring_up(w, ep)
+    if out is None:
+        ep.last_activity_at = clock.now()
+    return out
+
+
+def _project_ready(w: W):
+    proj = w.project()
+    if proj.state == "creating":
+        w.transition(proj, "ready")
+    w.log("project is ready: Postgres is query-ready")
+    return {"project_id": proj.id}
+
+
+def _project_failed(w: W, exc: Exception):
+    proj = w.project()
+    for r in w.db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.deleted_at.is_(None))):
+        if w.p.is_compute(r) and r.current_cu > 0:
+            release_compute(w, r)
+        if r.state in ("creating",):
+            w.transition(r, "failed", str(exc)[:500])
+    if proj.state == "creating":
+        w.transition(proj, "failed", f"{getattr(exc, 'failure_class', 'error')}: {exc}"[:500])
+
+
+workflow("project.create",
+         Step("place", _place, cancellable=True),
+         Step("enable_mercury", _mercury),
+         Step("create_database", _database),
+         Step("create_branch", _branch),
+         Step("create_endpoint", _endpoint),
+         Step("ready", _project_ready),
+         on_fail=_project_failed,
+         on_cancel=lambda w: _discard_project(w.project()))
+
+
+def _discard_project(proj: Project) -> None:
+    """A create cancelled before provisioning leaves only a lineage record."""
+    proj.state, proj.state_reason = TERMINAL, "cancelled before provisioning"
+    proj.deleted_at, proj.uniq_key = clock.now(), None
+
+
+def _project_compute(w: W) -> list[Resource]:
+    return [r for r in w.db.scalars(select(Resource).where(Resource.project_id == w.op.project_id,
+                                                           Resource.deleted_at.is_(None)))
+            if w.p.is_compute(r)]
+
+
+def _project_suspend(w: W):
+    for r in _project_compute(w):
+        if r.state in ("ready", "degraded", "suspending"):
+            suspend_one(w, r, w.op.request.get("reason", "suspended on request; the next connection resumes it"))
+    sync_project_state(w, w.project())
+
+
+def _project_resume(w: W):
+    for r in _project_compute(w):
+        if r.state in ("suspended", "resuming"):
+            out = resume_one(w, r)
+            if out is not None:
+                return out
+    sync_project_state(w, w.project())
+
+
+workflow("project.suspend", Step("suspend", _project_suspend))
+workflow("project.resume", Step("resume", _project_resume), on_fail=lambda w, e: _resume_refused(w, e))
+
+
+def _resume_refused(w: W, exc: Exception):
+    for r in _project_compute(w):
+        if r.state == "resuming":
+            release_compute(w, r)
+            w.transition(r, "suspended", f"resume refused: {exc}")
+    proj = w.project()
+    if proj.state == "resuming":
+        w.transition(proj, "suspended", f"resume refused: {exc}")
+
+
+def _project_delete(w: W):
+    proj = w.project()
+    roots = list(w.db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.parent_id.is_(None),
+                                                     Resource.deleted_at.is_(None))))
+    for root in roots:
+        for child in descendants(w, root):
+            tear_down(w, child)
+        tear_down(w, root)
+    return None
+
+
+def _project_finalize(w: W):
+    from .crypto import new_publishable_key
+
+    proj = w.project()
+    plan = project_plan(w.db, proj)
+    proj.publishable_key = new_publishable_key()  # the old publishable key stops working
+    for sid in w.db.scalars(select(Principal.id).where(Principal.project_id == proj.id)):
+        w.db.execute(update(Principal).where(Principal.id == sid).values(status="disabled"))
+        w.db.execute(update(Credential).where(Credential.principal_id == sid, Credential.revoked_at.is_(None))
+                     .values(revoked_at=clock.now()))
+    # Backups outlive the project only for the published retention period, unless on legal hold (DAT-05).
+    for b in w.db.scalars(select(Backup).where(Backup.project_id == proj.id, Backup.deleted_at.is_(None))):
+        if not b.legal_hold:
+            b.expires_at = min(b.expires_at or clock.now() + timedelta(seconds=plan.backup_retention_s),
+                               clock.now() + timedelta(seconds=plan.backup_retention_s))
+    w.db.execute(update(RoleBinding).where(RoleBinding.scope_type == "project", RoleBinding.scope_id == proj.id)
+                 .values(role="viewer"))
+    proj.state, proj.state_changed_at = TERMINAL, clock.now()
+    proj.deleted_at, proj.uniq_key = clock.now(), None
+    w.emit("project.deleted")
+    return {"deleted": True}
+
+
+workflow("project.delete", Step("delete_resources", _project_delete), Step("finalize", _project_finalize))
+
+
+# ---- tenants ------------------------------------------------------------------------------------
+
+def _onboard_permissions(w: W):
+    t = w.tenant()
+    owners = w.db.scalars(select(RoleBinding).where(RoleBinding.tenant_id == t.id, RoleBinding.scope_type == "tenant",
+                                                    RoleBinding.role == "owner")).all()
+    if not owners:
+        raise errors.StepError("first administrator not yet bound", "dependency")
+    t.onboarding_checks = {**t.onboarding_checks, "permissions": "pass"}
+
+
+def _onboard_audit(w: W):
+    t = w.tenant()
+    audit(w.db, SYSTEM, "tenant.onboarding.audit_check", tenant_id=t.id, result="pass")
+    t.onboarding_checks = {**t.onboarding_checks, "audit": "pass"}
+
+
+def _onboard_metering(w: W):
+    t = w.tenant()
+    issue_allowances(w.db, t, w.p.settings)
+    t.onboarding_checks = {**t.onboarding_checks, "metering": "pass"}
+
+
+def _onboard_quotas(w: W):
+    from .plans import PLANS
+
+    t = w.tenant()
+    if t.plan not in PLANS:
+        raise errors.PermanentStepError(f"unknown plan {t.plan}", "validation")
+    t.onboarding_checks = {**t.onboarding_checks, "quotas": "pass"}
+    if t.state == "onboarding":
+        t.state, t.state_changed_at = "ready", clock.now()
+    return {"tenant_state": t.state}
+
+
+workflow("tenant.onboard",
+         Step("permissions", _onboard_permissions),
+         Step("audit", _onboard_audit),
+         Step("metering", _onboard_metering),
+         Step("quotas", _onboard_quotas))
+
+
+def _offboard_revoke(w: W):
+    t = w.tenant()
+    now = clock.now()
+    if t.state != "offboarding":
+        t.state, t.state_changed_at = "offboarding", now
+    w.db.execute(update(Credential).where(Credential.tenant_id == t.id, Credential.revoked_at.is_(None))
+                 .values(revoked_at=now))
+    w.db.execute(update(Delegation).where(Delegation.tenant_id == t.id, Delegation.revoked_at.is_(None))
+                 .values(revoked_at=now))
+
+
+def _offboard_projects(w: W):
+    t = w.tenant()
+    deleted = []
+    for proj in w.db.scalars(select(Project).where(Project.tenant_id == t.id, Project.deleted_at.is_(None))):
+        roots = list(w.db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.parent_id.is_(None),
+                                                         Resource.deleted_at.is_(None))))
+        for root in roots:
+            for child in descendants(w, root):
+                tear_down(w, child)
+            tear_down(w, root)
+        proj.state, proj.deleted_at, proj.uniq_key = TERMINAL, clock.now(), None
+        deleted.append(proj.id)
+    return {"deleted_projects": deleted}
+
+
+def _offboard_report(w: W):
+    from .metering import summary
+
+    t = w.tenant()
+    backups = w.db.scalars(select(Backup).where(Backup.tenant_id == t.id, Backup.deleted_at.is_(None))).all()
+    retained = [{"backup_id": b.id, "until": (b.expires_at.isoformat() if b.expires_at else None),
+                 "legal_hold": b.legal_hold} for b in backups]
+    t.state, t.state_changed_at = TERMINAL, clock.now()
+    return {"report": {
+        "deleted": {"projects": w.op.result.get("deleted_projects", []), "credentials": "all revoked",
+                    "delegations": "all revoked"},
+        "retained": {"backups": retained, "audit": "kept for the compliance retention period",
+                     "usage": "kept for invoicing"},
+        "settled": {"usage_summary": summary(w.db, t.id)},
+        "notice": ("Still works: audit and usage export for 30 days. Final: projects, credentials and "
+                   "endpoints are deleted. Retained: backups until their retention ends (or legal hold), "
+                   "audit and usage records."),
+    }}
+
+
+workflow("tenant.offboard",
+         Step("revoke_access", _offboard_revoke),
+         Step("delete_projects", _offboard_projects),
+         Step("report", _offboard_report))
+
+
+# ---- backups ---------------------------------------------------------------------------------------
+
+def _backup(w: W):
+    b = w.db.get(Backup, w.op.request["backup_id"])
+    if b.state == "ready":
+        return None
+    res = w.db.get(Resource, b.resource_id)
+    artifact = w.adapter(res).backup(w.snapshot(res), b.id)
+    b.artifact, b.size_bytes, b.state = artifact, int(artifact.get("size_bytes", 0)), "ready"
+    w.log(f"backup {b.id} of {res.kind} {res.name} completed ({b.size_bytes} bytes, encrypted)", res=res)
+    w.p.ledger.record(w.db, event_id=f"backup:{b.id}", tenant_id=b.tenant_id, workspace_id=b.workspace_id,
+                      project_id=b.project_id, service=res.service, resource_id=res.id, operation_id=w.op.id,
+                      unit="backup.byte_hour", quantity=float(b.size_bytes), region=b.region,
+                      isolation=res.isolation, occurred_at=clock.now())
+    return {"backup_id": b.id}
+
+
+def _backup_failed(w: W, exc):
+    b = w.db.get(Backup, w.op.request["backup_id"])
+    if b is not None:
+        b.state = "failed"
+
+
+workflow("backup.create", Step("snapshot", _backup), on_fail=_backup_failed)
+
+
+def _restore(w: W):
+    b = w.db.get(Backup, w.op.request["backup_id"])
+    target = w.resource()
+    if target.state == "ready" and target.observed.get("restored_from") == b.id:
+        return None
+    result = w.adapter(target).restore(b.artifact, w.snapshot(target), w.op.id)
+    w._store(target, w.adapter(target), result)
+    target.observed = {**target.observed, "restored_from": b.id}
+    if target.state in ("creating", "updating"):
+        w.transition(target, "ready")
+    target.observed_generation = target.generation
+    w.log(f"restored backup {b.id} into {target.kind} {target.name}", res=target)
+    return {"restored_into": target.id}
+
+
+workflow("backup.restore", Step("restore", _restore), on_fail=_fail_resource)
