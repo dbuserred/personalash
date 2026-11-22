@@ -243,3 +243,65 @@ def get_rollout(rollout_id: str, db: DB, ctx: CTX):
     if r is None:
         raise errors.NotFound("not found")
     return _rollout_view(r)
+
+
+# ---- availability (HA-01, HA-10) -------------------------------------------------------------------------
+
+@router.get("/platform/availability", tags=["platform"])
+def availability(request: Request, db: DB, ctx: CTX, month: str | None = None):
+    """Measured availability per region and function class, with error budget (HA-01)."""
+    from ..sli import report
+
+    require_platform(ctx)
+    request.app.state.sli.flush(db)
+    db.commit()
+    return report(db, _p(request).settings, month or clock.now().strftime("%Y-%m"))
+
+
+@router.get("/tenants/{tenant_id}/availability", tags=["billing"])
+def tenant_availability(tenant_id: str, request: Request, db: DB, ctx: CTX, month: str | None = None):
+    """HA-10: the commitment that applies to this tenant's plan, and measured availability for its region."""
+    from ..metering import tenant_plan
+    from ..models import Tenant
+    from ..sli import report
+
+    t = db.get(Tenant, tenant_id)
+    if t is None or (ctx.tenant_id != tenant_id and not ctx.is_platform):
+        raise errors.NotFound("not found")
+    request.app.state.sli.flush(db)
+    db.commit()
+    r = report(db, _p(request).settings, month or clock.now().strftime("%Y-%m"))
+    return {"tenant_id": t.id, "plan": tenant_plan(t).name, "commitment": tenant_plan(t).availability,
+            "region": r["region"], "month": r["month"],
+            "measured": {cls: {"availability": v["availability"], "target": v["target"]} for cls, v in r["classes"].items()},
+            "note": r["note"]}
+
+
+# ---- recovery drills (HA-09) ------------------------------------------------------------------------------
+
+class DrillIn(BaseModel):
+    scenario: str
+
+
+def _drill_view(r) -> dict:
+    return {"id": r.id, "region": r.region, "scenario": r.scenario, "started_at": r.started_at.isoformat(),
+            "duration_s": r.duration_s, "passed": r.passed, "targets": r.targets, "measured": r.measured,
+            "details": r.details}
+
+
+@router.post("/platform/drills", tags=["platform"])
+def run_drill(body: DrillIn, request: Request, ctx: CTX):
+    from ..drills import run_drill as go
+
+    require_platform(ctx)
+    return _drill_view(go(_p(request), body.scenario))
+
+
+@router.get("/platform/recovery-tests", tags=["platform"])
+def recovery_tests(request: Request, db: DB, ctx: CTX):
+    from ..drills import record
+    from ..models import RecoveryTest
+
+    require_platform(ctx)
+    rows = db.scalars(select(RecoveryTest).order_by(RecoveryTest.started_at.desc()).limit(100))
+    return {"record": record(db, _p(request).settings.region), "items": [_drill_view(r) for r in rows]}

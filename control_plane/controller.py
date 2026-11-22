@@ -30,6 +30,7 @@ class Controller:
         self.handles_global = handles_global
         self.engine = Engine(platform.sessions, platform, cells=cells, handles_global=handles_global)
         self._last_tier2 = None
+        self.on_pass = None  # e.g. flush SLI counters
         if not platform.standby:
             self._ensure_schedules()
 
@@ -49,6 +50,8 @@ class Controller:
             from .gateway import sync as sync_gateway
 
             sync_gateway(self.p)
+            if self.on_pass:
+                self.on_pass()
         except Fenced:
             return 0
         return n

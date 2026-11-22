@@ -70,6 +70,7 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
 
     platform.gateway = gateway if gateway is not None else Gateway(settings.region, registry)
     controller = Controller(platform)
+    controller.on_pass = lambda: _flush_sli(app, platform)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -99,8 +100,16 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     app.state.ratelimiter = RateLimiter(settings)
     app.state.auth_cache = {}
 
+    from .sli import SliRecorder
+
+    sli = SliRecorder(settings.region)
+    app.state.sli = sli
+
     @app.middleware("http")
     async def request_context(request: Request, call_next):
+        import time as _t
+
+        started = _t.perf_counter()
         rid = request.headers.get("x-request-id") or __import__("uuid").uuid4().hex
         request.state.request_id = rid
         if platform.standby and not request.url.path.startswith(STANDBY_PATHS):
@@ -112,6 +121,7 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
             return JSONResponse(err.body(rid), status_code=503, headers={"Retry-After": "30"})
         response = await call_next(request)
         response.headers["X-Request-ID"] = rid
+        sli.observe(request.url.path, request.method, response.status_code, (_t.perf_counter() - started) * 1000)
         m = PROJECT_PATH.match(request.url.path)
         if m:
             _log_request(platform, m.group(1), request, response.status_code, rid)
@@ -153,6 +163,12 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     app.include_router(phase1.router)
     app.include_router(mcp_router)
     return app
+
+
+def _flush_sli(app, platform: Platform) -> None:
+    with platform.sessions() as db:
+        app.state.sli.flush(db)
+        db.commit()
 
 
 def _log_request(platform: Platform, project_id: str, request: Request, status: int, rid: str) -> None:

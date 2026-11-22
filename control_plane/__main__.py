@@ -5,6 +5,7 @@
     python -m control_plane downgrade <revision>
     python -m control_plane rebuild <source-url> <target-url>   # REC-02
     python -m control_plane digest                                # release digest
+    python -m control_plane drill <scenario>                      # HA-09 recovery drill
 """
 import sys
 
@@ -48,6 +49,19 @@ def main(argv: list[str]) -> None:
         if len(argv) < 3:
             raise SystemExit("usage: python -m control_plane rebuild <source-url> <target-url>")
         print(json.dumps(rebuild(argv[1], argv[2], settings), indent=2))
+    elif cmd == "drill":
+        import json
+
+        from . import create_app
+        from .drills import SCENARIOS, run_drill
+
+        if len(argv) < 2 or argv[1] not in SCENARIOS:
+            raise SystemExit(f"usage: python -m control_plane drill <{'|'.join(SCENARIOS)}>")
+        app = create_app(settings)
+        rec = run_drill(app.state.platform, argv[1])
+        print(json.dumps({"scenario": rec.scenario, "passed": rec.passed, "measured": rec.measured,
+                          "targets": rec.targets, "details": rec.details}, indent=2, default=str))
+        raise SystemExit(0 if rec.passed else 1)
     elif cmd == "digest":
         from .rebuild import release_digest
 
