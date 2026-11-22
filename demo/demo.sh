@@ -5,6 +5,8 @@
 #   demo/demo.sh up         start everything and print where it is
 #   demo/demo.sh tour [chapter ...]   run the tour, or chosen chapters (demo/demo.sh tour --list)
 #   demo/demo.sh outage     stop the control plane, show the databases keep serving, start it again
+#   demo/demo.sh tokens     the tokens to sign in to the console as each persona
+#   demo/demo.sh psql [dev|acme]   a psql session on that tenant's database (no psql needed on the Mac)
 #   demo/demo.sh status     what is running
 #   demo/demo.sh logs       follow the API and controller logs
 #   demo/demo.sh down       stop everything, keep the data
@@ -35,8 +37,10 @@ pause() {
 tour() {
   if [ -n "$AUTO" ]; then
     compose run --rm -T tour --auto "$@"
-  else
+  elif [ -t 0 ]; then
     compose run --rm tour "$@"
+  else
+    compose run --rm -T tour "$@"  # input is piped: no terminal to attach
   fi
 }
 
@@ -64,7 +68,16 @@ preflight() {
 up() {
   preflight
   bold "Building and starting the control plane (first run: a few minutes to build the image) ..."
-  compose up -d --build --wait --wait-timeout 300
+  if ! compose build api; then
+    # Offline (conference Wi-Fi): the build can't reach the registry, but an image built earlier works.
+    if docker image inspect control-plane:demo >/dev/null 2>&1; then
+      printf '\033[33m%s\033[0m\n' "Couldn't rebuild the image (offline?): starting the one built earlier."
+    else
+      echo "The image couldn't be built, and none was built earlier: connect to the network and try again."
+      exit 1
+    fi
+  fi
+  compose up -d --wait --wait-timeout 300
   echo
   bold "Ready."
   echo "  Console        http://localhost:${API_PORT}/console    (token: demo-admin, or any the tour prints)"
@@ -87,6 +100,17 @@ outage() {
   tour outage-after
 }
 
+psql_session() {
+  # The URI as the compose network reaches Postgres; psql runs inside the Postgres container.
+  # </dev/null: `compose run` forwards stdin, and must not swallow SQL piped in for psql.
+  uri="$(compose run --rm -T tour uri "${1:-dev}" </dev/null)"
+  if [ -t 0 ]; then
+    compose exec mercury psql "$uri"
+  else
+    compose exec -T mercury psql "$uri"  # e.g. echo 'SELECT 1' | demo/demo.sh psql
+  fi
+}
+
 show() {
   up
   pause "start the tour"
@@ -107,11 +131,13 @@ case "$cmd" in
   up) up ;;
   tour) tour "$@" ;;
   outage) outage ;;
+  tokens) compose run --rm -T tour tokens ;;
+  psql) psql_session "$@" ;;
   status) compose ps ;;
   logs) compose logs -f api controller ;;
   down) compose down ;;
   reset) compose --profile tour down -v --remove-orphans && rm -f "$here/.env" && echo "reset: data and keys removed" ;;
   ci) AUTO=1 show ;;
-  -h|--help|help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' ;;
+  -h|--help|help) sed -n '2,18p' "$here/demo.sh" | sed 's/^# \{0,1\}//' ;;
   *) echo "unknown command: $cmd (see demo/demo.sh help)"; exit 2 ;;
 esac

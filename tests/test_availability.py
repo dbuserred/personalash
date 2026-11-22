@@ -56,6 +56,7 @@ def test_recovery_drills_pass_and_are_recorded(client, admin, scenario):
 def test_launch_ready_needs_every_scenario_and_failed_drills_are_recorded(client, admin, monkeypatch):
     rec = client.get("/v1/platform/recovery-tests", headers=admin).json()["record"]
     assert rec["launch_ready"] is False
+    monkeypatch.setattr(drills, "ISOLATE", False)  # the injected failure lives in this process
     monkeypatch.setitem(drills.RUNNERS, "zone_loss", lambda s, d: (_ for _ in ()).throw(RuntimeError("injected")))
     r = client.post("/v1/platform/drills", json={"scenario": "zone_loss"}, headers=admin).json()
     assert r["passed"] is False and "injected" in r["details"]["error"]
@@ -63,3 +64,27 @@ def test_launch_ready_needs_every_scenario_and_failed_drills_are_recorded(client
         if s != "zone_loss":
             client.post("/v1/platform/drills", json={"scenario": s}, headers=admin)
     assert client.get("/v1/platform/recovery-tests", headers=admin).json()["record"]["launch_ready"] is False
+
+
+def test_a_drill_leaves_the_live_clock_alone(client, admin):
+    """A drill moves time inside its sandbox (dependency_loss holds usage for minutes). Run from the
+    live API, it must not move the clock every other request in this process uses."""
+    from control_plane import clock
+
+    before = clock._offset
+    r = client.post("/v1/platform/drills", json={"scenario": "dependency_loss"}, headers=admin).json()
+    assert r["passed"], r
+    assert clock._offset == before
+
+
+def test_a_drill_process_that_dies_is_recorded_as_failed(client, admin, monkeypatch):
+    monkeypatch.setattr(drills, "DRILL_TIMEOUT_S", 600)
+    monkeypatch.setattr(drills, "_child", _die)
+    r = client.post("/v1/platform/drills", json={"scenario": "zone_loss"}, headers=admin).json()
+    assert r["passed"] is False and "without a result" in r["details"]["error"]
+
+
+def _die(*_):
+    import os
+
+    os._exit(3)

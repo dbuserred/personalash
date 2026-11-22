@@ -85,6 +85,8 @@ def note(s: str) -> None:
 
 def refused(e: ApiError, what: str = "refused") -> None:
     reason = " ".join(str(e).split(": ", 1)[-1].split(" (next step")[0].split())
+    if len(reason) > 100 and " (" in reason:  # keep the sentence, drop the key service's raw detail
+        reason = reason.split(" (", 1)[0]
     print(f"    {yellow('✗')} {what}: {bold(e.code)} — {reason[:150]}")
     if e.next_step:
         print(f"      {dim('next step:')} {e.next_step}")
@@ -228,6 +230,7 @@ def ch_signup() -> None:
         n = db.execute("SELECT count(*) FROM todos").fetchone()[0]
         version = db.execute("SHOW server_version").fetchone()[0]
     check(n == 3, f"first SQL result {secs(t0)} after sign-up (Postgres {version}, {n} rows)")
+    print(f"      {dim('console token for Dana')} {bold(tok)}")
     save(dev={"token": tok, "tenant_id": tid, "workspace_id": ws, "project_id": pid, "endpoint_id": ep,
               "email": email})
 
@@ -442,6 +445,7 @@ def ch_pitr() -> None:
     with pg(uri) as db:
         m = db.execute("SELECT count(*) FROM orders").fetchone()[0]
     ok(f"main still shows {m} rows: the restore never overwrites without confirmation")
+    print(f"      {dim('console token for Acme')} {bold(out['token'])}")
     save(acme={"token": out["token"], "tenant_id": tid, "project_id": pid, "branch_id": br, "endpoint_id": ep,
                "slug": slug})
 
@@ -604,14 +608,43 @@ def ch_operator() -> None:
        f"{dim(modes['identity']['changes'])}")
     cc = a.get("/v1/platform/compliance/controls")
     ok(f"{len(cc['controls'])} controls mapped to {', '.join(cc['frameworks'])}; evidence on request")
-    note(f"console: {PUBLIC_URL}/console  (sign in with any token printed by this tour, or {ADMIN_TOKEN})")
+    print()
+    ch_tokens()
+
+
+def ch_tokens() -> None:
+    s = load()
+    print(bold(f"Console: {PUBLIC_URL}/console") + dim("  (paste a token to sign in)"))
+    rows = [("Dana (developer, free plan)", s.get("dev", {}).get("token")),
+            ("Acme (committed plan, own key)", s.get("acme", {}).get("token")),
+            ("Platform operator", ADMIN_TOKEN)]
+    for who, tok in rows:
+        print(f"  {who:32} {tok or dim('— run the tour first')}")
+
+
+def print_uri(who: str) -> int:
+    """The connection URI for a tenant's production database, at the address this tour reaches
+    Postgres by (for `demo.sh psql`). Wakes the endpoint first if it scaled to zero."""
+    s = load().get(who)
+    if not s:
+        print(f"no {who} state yet: run the tour first", file=sys.stderr)
+        return 1
+    c = creds(as_user(s["token"]), s["project_id"], s["endpoint_id"])
+    uri = c["connection_uri"]
+    if PG_ADDR:
+        from urllib.parse import urlsplit, urlunsplit
+
+        u = urlsplit(uri)
+        uri = urlunsplit((u.scheme, f"{u.netloc.rsplit('@', 1)[0]}@{PG_ADDR}", u.path, u.query, u.fragment))
+    print(uri)
+    return 0
 
 
 CHAPTERS = {
     "intro": ch_intro, "signup": ch_signup, "branches": ch_branches, "scale": ch_scale,
     "guardrails": ch_guardrails, "agents": ch_agents, "pitr": ch_pitr, "keys": ch_keys,
     "outage-prep": ch_outage_prep, "outage-check": ch_outage_check, "outage-after": ch_outage_after,
-    "operator": ch_operator,
+    "operator": ch_operator, "tokens": ch_tokens,
 }
 DEFAULT = ["intro", "signup", "branches", "scale", "guardrails", "agents", "pitr", "keys", "operator"]
 
@@ -623,6 +656,11 @@ def main() -> int:
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--reset", action="store_true", help="forget earlier chapters' state first")
     args = ap.parse_args()
+    if args.chapters[:1] == ["uri"]:  # demo.sh psql: print only the URI
+        return print_uri(args.chapters[1] if len(args.chapters) > 1 else "dev")
+    if args.chapters == ["tokens"]:
+        ch_tokens()
+        return 0
     if args.list:
         print("\n".join(CHAPTERS))
         return 0
