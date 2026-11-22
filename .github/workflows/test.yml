@@ -183,6 +183,13 @@ jobs:
       - name: Run the demo
         shell: bash  # -o pipefail: a failing tour fails the step despite the tee
         run: bash demo/demo.sh ci 2>&1 | tee demo-output.txt
+      - name: Presenter commands
+        run: |
+          bash demo/demo.sh tokens | tee tokens.txt
+          grep -q 'cpk_' tokens.txt
+          echo "SELECT count(*) AS todos FROM todos;" | bash demo/demo.sh psql dev | tee psql.txt
+          grep -qE '^ +[0-9]+$' psql.txt
+          bash demo/demo.sh help | grep -q 'demo/demo.sh psql'
       - name: Summary
         if: always()
         run: |

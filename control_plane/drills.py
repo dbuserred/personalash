@@ -223,6 +223,43 @@ RUNNERS = {"region_loss": region_loss, "zone_loss": zone_loss, "dependency_loss"
            "data_plane_independence": data_plane_independence}
 
 
+# Each drill runs in its own process. Drills move the clock (idle windows, outboxes, retries) and
+# build whole control planes; in the live process that would shift the clock every request sees.
+ISOLATE = True
+DRILL_TIMEOUT_S = 600
+
+
+def _child(scenario: str, settings: Settings, tmp: str, conn) -> None:
+    try:
+        conn.send(RUNNERS[scenario](settings, Path(tmp)))
+    except BaseException as exc:  # noqa: BLE001 - reported to the parent as a failed drill
+        conn.send((False, {}, {"error": f"{exc.__class__.__name__}: {exc}"}))
+    finally:
+        conn.close()
+
+
+def _run(scenario: str, settings: Settings, tmp: str) -> tuple[bool, dict, dict]:
+    if not ISOLATE:
+        return RUNNERS[scenario](settings, Path(tmp))
+    import multiprocessing as mp
+
+    ctx = mp.get_context("spawn")  # a fresh interpreter: nothing shared with the live process
+    parent, child = ctx.Pipe(duplex=False)
+    proc = ctx.Process(target=_child, args=(scenario, settings, tmp, child), name=f"drill-{scenario}", daemon=True)
+    proc.start()
+    child.close()
+    try:
+        if not parent.poll(DRILL_TIMEOUT_S):
+            proc.kill()
+            return False, {}, {"error": f"the drill did not finish within {DRILL_TIMEOUT_S} s"}
+        return parent.recv()
+    except EOFError:
+        return False, {}, {"error": f"the drill process exited ({proc.exitcode}) without a result"}
+    finally:
+        proc.join(10)
+        parent.close()
+
+
 def run_drill(platform, scenario: str) -> RecoveryTest:
     if scenario not in RUNNERS:
         from . import errors
@@ -232,7 +269,7 @@ def run_drill(platform, scenario: str) -> RecoveryTest:
     t0 = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix=f"drill-{scenario}-") as tmp:
         try:
-            passed, measured, details = RUNNERS[scenario](platform.settings, Path(tmp))
+            passed, measured, details = _run(scenario, platform.settings, tmp)
         except Exception as exc:  # a drill that crashes fails, with the reason recorded
             passed, measured, details = False, {}, {"error": f"{exc.__class__.__name__}: {exc}"}
     rec = RecoveryTest(region=platform.settings.region, scenario=scenario, started_at=started,

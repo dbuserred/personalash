@@ -16,7 +16,10 @@ a mail catcher, plus a guided tour that shows what the platform does through its
    demo/demo.sh up
    ```
 
-4. **Rehearse:** `demo/demo.sh` runs the full show. `demo/demo.sh reset` wipes all data afterwards,
+4. **No network needed after this:** once the image is built, `demo/demo.sh` runs offline. If it
+   can't rebuild, it starts the image built earlier. Don't run `docker system prune` before the talk:
+   it deletes that image.
+5. **Rehearse:** `demo/demo.sh` runs the full show. `demo/demo.sh reset` wipes all data afterwards,
    so the real run starts clean.
 
 ## Run the show
@@ -30,11 +33,11 @@ It starts whatever isn't running and then runs the tour. The tour pauses before 
 
 | | Open in the browser | |
 |---|---|---|
-| Console | http://localhost:8080/console | Sign in with a token the tour prints, or `demo-admin` for the operator view |
+| Console | http://localhost:8080/console | Sign in as Dana or Acme with the tokens the tour prints (`demo/demo.sh tokens` lists them), or `demo-admin` for the operator view |
 | API docs | http://localhost:8080/docs | Every endpoint the console, CLI, SDK, Terraform and MCP use |
 | Email | http://localhost:8025 | The verification email the sign-up sends |
 | Vault | http://localhost:8200/ui | Token `demo-root`: Acme's key and the policy the tour revokes |
-| Postgres | `localhost:15432` | Paste the `psql …` line the tour prints into a terminal |
+| Postgres | `localhost:15432` | Paste the `psql …` line the tour prints, or use `demo/demo.sh psql` (no `psql` needed on the Mac) |
 
 The console refreshes itself every 3 seconds. Keep it open beside the terminal and the audience sees
 each change land: projects appear, endpoints suspend and resume, and a key goes `sealed`, then
@@ -67,6 +70,8 @@ chapter 8, which needs the host to stop and start containers.
 | `demo/demo.sh up` | Start everything and print the addresses |
 | `demo/demo.sh tour [chapter …]` | Run the tour, or chosen chapters |
 | `demo/demo.sh outage` | Stop the control plane, show the data plane serving, then start it again |
+| `demo/demo.sh tokens` | The tokens to sign in to the console as Dana, Acme or the operator |
+| `demo/demo.sh psql [dev\|acme]` | A `psql` session on Dana's (default) or Acme's database, run inside the Postgres container |
 | `demo/demo.sh status` / `logs` | What is running / follow the API and controller logs |
 | `demo/demo.sh down` | Stop everything and keep the data |
 | `demo/demo.sh reset` | Stop everything and delete all data, keys and tour state |
@@ -105,4 +110,7 @@ CI runs this same demo on every pull request (`demo` job), plus an arm64 build o
   run the command again.
 - **The tour stopped with a failed check:** `demo/demo.sh logs` shows the API and controller.
   `demo/demo.sh reset && demo/demo.sh` starts over from nothing.
-- **Colima:** this works too: `colima start --cpu 4 --memory 6`.
+- **Colima:** this works too: `colima start --cpu 4 --memory 6`. Colima needs the Compose plugin as
+  well (`brew install docker-compose`, then follow its note on linking it as a Docker plugin).
+- **The tour printed tokens but the console says "not authorized":** the tokens belong to this
+  run's data. After `demo/demo.sh reset`, run the tour again for new ones.
