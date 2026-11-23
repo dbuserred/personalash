@@ -52,8 +52,15 @@ replication.
 
    ```bash
    cd deploy/aws/terraform/bootstrap
-   terraform init && terraform apply -var github_repository=dbuserred/personalash
+   terraform init && terraform apply -var github_repository=dbuserred/personalash \
+     -var github_owner_id=135758235 -var github_repository_id=1467321240
    ```
+
+   GitHub may identify workflows by name and numeric id (`repo:owner@id/name@id:…`). The role
+   accepts that form only for the ids given here. For another repository, find its ids with
+   `curl -s https://api.github.com/repos/<owner>/<name>` (`owner.id` and `id`). If a deploy fails
+   with "Not authorized to perform sts:AssumeRoleWithWebIdentity", CloudTrail's
+   AssumeRoleWithWebIdentity event shows the subject GitHub sent (`userIdentity.userName`).
 
    It prints two outputs:
    - `state_bucket`, where the staging state lives.
