@@ -591,7 +591,7 @@ DO $$
 DECLARE s text;
 BEGIN
   FOR s IN SELECT nspname FROM pg_namespace
-           WHERE nspname NOT LIKE 'pg\_%' AND nspname NOT IN ('information_schema', '_cp_pitr') LOOP
+           WHERE nspname NOT LIKE 'pg\\_%' AND nspname NOT IN ('information_schema', '_cp_pitr') LOOP
     EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', s, '{role}');
     EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', s, '{role}');
     EXECUTE format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I', s, '{role}');

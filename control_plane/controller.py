@@ -387,10 +387,17 @@ class Controller:
             slot = int(now.timestamp() // plan.backup_interval_s)
             key = f"autobackup:{br.id}:{slot}"
             if needs_base:
-                slot = f"pitr-base:{br.observed['pitr_since']}"
-                key = f"pitrbase:{br.id}:{br.observed['pitr_since']}"
-            if find_replay(db, tenant_scope=br.tenant_id, scope_id=br.project_id, key=key,
-                           type="backup.create", request={"slot": slot, "resource_id": br.id}):
+                # One attempt an hour while the base is still needed: an earlier one that failed is
+                # retried, and one still running is found by its key and left alone.
+                slot = f"pitr-base:{br.observed['pitr_since']}:{int(now.timestamp() // 3600)}"
+                key = f"pitrbase:{br.id}:{slot}"
+            request = {"slot": slot, "resource_id": br.id}
+            try:
+                if find_replay(db, tenant_scope=br.tenant_id, scope_id=br.project_id, key=key,
+                               type="backup.create", request=request):
+                    continue
+            except errors.IdempotencyMismatch:
+                # Keys written before the request was hashed consistently: that backup exists.
                 continue
             b = Backup(tenant_id=br.tenant_id, workspace_id=br.workspace_id, project_id=br.project_id,
                        resource_id=br.id, service=br.service, kind="automatic", region=br.region,
@@ -398,7 +405,7 @@ class Controller:
             db.add(b)
             db.flush()
             op = submit(db, SYSTEM, type="backup.create", tenant_id=br.tenant_id, scope_id=br.project_id,
-                        request={"slot": slot, "resource_id": br.id, "backup_id": b.id},
+                        request=request, params={"backup_id": b.id},  # the key covers request only
                         ttl_hours=self.p.settings.idempotency_ttl_hours, project_id=br.project_id,
                         workspace_id=br.workspace_id, resource_id=br.id, idempotency_key=key, trigger="schedule")
             b.operation_id = op.id
