@@ -1,0 +1,217 @@
+"""Operator metrics in the Prometheus text format, at GET /metrics.
+
+Everything here is read from the regional store, not from one process's memory, so any API pod
+answers for the whole region and a scrape through the Service sees the same numbers as any other.
+Nothing identifies a tenant: these are counts, ages and states. The endpoint needs its own token
+(CP_METRICS_TOKEN); without one it does not exist.
+
+Alert rules over these metrics, and the runbook for each, are in deploy/monitoring and
+docs/runbooks.
+"""
+from __future__ import annotations
+
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import func, select
+
+from . import clock
+
+CACHE_S = 15.0  # several Prometheus servers, or a fast scrape, don't multiply the store's work
+_cache: dict[str, tuple[float, str]] = {}
+_lock = threading.Lock()
+
+
+class _Out:
+    def __init__(self):
+        self.lines: list[str] = []
+        self.declared: set[str] = set()
+
+    def metric(self, name: str, type_: str, help_: str, value: float, /, **labels) -> None:
+        if name not in self.declared:
+            self.lines += [f"# HELP {name} {help_}", f"# TYPE {name} {type_}"]
+            self.declared.add(name)
+        lab = ",".join(f'{k}="{_esc(v)}"' for k, v in sorted(labels.items()))
+        self.lines.append(f"{name}{{{lab}}} {_num(value)}" if lab else f"{name} {_num(value)}")
+
+    def text(self) -> str:
+        return "\n".join(self.lines) + "\n"
+
+
+def _esc(v) -> str:
+    return str(v).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def _num(v: float) -> str:
+    if v != v:  # NaN
+        return "NaN"
+    return repr(float(v)) if isinstance(v, float) else str(v)
+
+
+def _ts(dt: datetime | None) -> float:
+    return clock.as_utc(dt).timestamp() if dt else 0.0
+
+
+def render(platform) -> str:
+    key = platform.settings.region
+    now = time.monotonic()
+    with _lock:
+        hit = _cache.get(key)
+        if hit and now - hit[0] < CACHE_S:
+            return hit[1]
+    text = collect(platform)
+    with _lock:
+        _cache[key] = (now, text)
+    return text
+
+
+def collect(platform) -> str:
+    from .models import (Backup, ControllerHeartbeat, Notification, Operation, Project, RecoveryTest, Resource,
+                         SliCounter, Tenant, TenantKey, UsageOutbox)
+    from .operations import TERMINAL_OPS
+    from .rebuild import release_digest
+
+    s = platform.settings
+    out = _Out()
+    now = clock.now()
+    rep = platform.replicator
+    role = "standby" if platform.standby else ("fenced" if rep is not None and rep.fenced else "writer")
+    out.metric("cp_info", "gauge", "This control plane: region, role and release.", 1,
+               region=s.region, role=role, release=release_digest()[:12])
+    out.metric("cp_writer_fenced", "gauge", "1 when this control plane was fenced by a failover to its standby.",
+               1 if role == "fenced" else 0)
+    out.metric("cp_recovery_pair", "gauge", "1 when this region has a recovery pair (a replica store).",
+               1 if s.replica_url else 0)
+
+    with platform.sessions() as db:
+        # -- availability (HA-01): month-to-date counters; rate() handles the monthly reset
+        month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        sli = {cls: (int(total), int(good)) for cls, total, good in db.execute(
+            select(SliCounter.function_class, func.coalesce(func.sum(SliCounter.total), 0),
+                   func.coalesce(func.sum(SliCounter.good), 0))
+            .where(SliCounter.region == s.region, SliCounter.minute >= month)
+            .group_by(SliCounter.function_class))}
+        from .sli import targets
+
+        tgt = targets(s)
+        for cls in ("critical", "standard"):
+            out.metric("cp_sli_target", "gauge",
+                       "The published availability target for the class here (lower without a recovery pair).",
+                       float(tgt[cls]), **{"class": cls})
+            total, good = sli.get(cls, (0, 0))
+            out.metric("cp_sli_requests_total", "counter",
+                       "Management requests counted for availability, month to date (customer errors excluded).",
+                       total, **{"class": cls})
+            out.metric("cp_sli_good_requests_total", "counter",
+                       "Of those, the requests that returned no server error within their latency target.",
+                       good, **{"class": cls})
+
+        # -- controllers
+        beats = db.scalars(select(ControllerHeartbeat).where(ControllerHeartbeat.region == s.region)).all()
+        for hb in beats:
+            out.metric("cp_controller_last_pass_timestamp_seconds", "gauge",
+                       "When this controller replica last finished a pass.", _ts(hb.last_pass_at),
+                       replica=hb.replica, role=hb.role)
+            out.metric("cp_controller_pass_seconds", "gauge", "How long its last pass took.", hb.last_pass_s,
+                       replica=hb.replica)
+            out.metric("cp_controller_pass_failures_total", "counter", "Passes that raised an error.",
+                       hb.failures or 0, replica=hb.replica)
+        out.metric("cp_controller_replicas_seen", "gauge", "Controller replicas that have ever reported here.",
+                   len(beats))
+
+        # -- operations
+        active = dict(db.execute(select(Operation.state, func.count()).where(Operation.state.notin_(TERMINAL_OPS))
+                                 .group_by(Operation.state)).all())
+        for state in ("accepted", "running", "awaiting_approval", *sorted(set(active) - {"accepted", "running",
+                                                                                          "awaiting_approval"})):
+            out.metric("cp_operations", "gauge", "Operations not yet finished, by state.", active.get(state, 0),
+                       state=state)
+        oldest = db.scalar(select(func.min(Operation.created_at))
+                           .where(Operation.state.in_(("accepted", "running"))))
+        out.metric("cp_operation_oldest_active_age_seconds", "gauge",
+                   "Age of the oldest accepted or running operation (0 when none). Awaiting approval is excluded.",
+                   max(0.0, (now - clock.as_utc(oldest)).total_seconds()) if oldest else 0.0)
+        finished = dict(db.execute(select(Operation.state, func.count()).where(Operation.state.in_(TERMINAL_OPS))
+                                   .group_by(Operation.state)).all())
+        for state in TERMINAL_OPS:  # every outcome, zero included: an absent series can't alert
+            out.metric("cp_operations_finished_total", "counter", "Operations finished, by outcome.",
+                       finished.get(state, 0), state=state)
+
+        # -- customer-managed keys (CMP-02)
+        keys = dict(db.execute(select(TenantKey.state, func.count()).group_by(TenantKey.state)).all())
+        for state in ("active", "revoked", "sealing", "sealed", "restoring", *sorted(set(keys) - {
+                "active", "revoked", "sealing", "sealed", "restoring"})):
+            out.metric("cp_customer_keys", "gauge", "Tenants' customer-managed keys, by state.", keys.get(state, 0),
+                       state=state)
+
+        # -- automatic backups (DAT-01): branches whose last backup is overdue
+        overdue, branches = _backups_overdue(platform, db, now)
+        out.metric("cp_branches_backed_up", "gauge", "Ready branches that automatic backups cover.", branches)
+        out.metric("cp_backups_overdue", "gauge",
+                   "Of those, branches with no backup in twice their plan's backup interval.", overdue)
+        failed_24h = db.scalar(select(func.count()).select_from(Backup)
+                               .where(Backup.state == "failed", Backup.created_at >= now - timedelta(days=1))) or 0
+        out.metric("cp_backups_failed_24h", "gauge", "Backups that failed in the last 24 hours.", failed_24h)
+
+        # -- notifications to customers (OBS-04) and usage held back (HA-06)
+        for state, n in db.execute(select(Notification.state, func.count()).group_by(Notification.state)):
+            out.metric("cp_notifications", "gauge", "Alert notifications to customers, by delivery state.", n,
+                       state=state)
+        oldest_pending = db.scalar(select(func.min(Notification.created_at)).where(Notification.state == "pending"))
+        out.metric("cp_notification_oldest_pending_age_seconds", "gauge",
+                   "Age of the oldest undelivered notification (0 when none).",
+                   (now - clock.as_utc(oldest_pending)).total_seconds() if oldest_pending else 0.0)
+        out.metric("cp_usage_outbox", "gauge", "Usage events held while metering is impaired.",
+                   db.scalar(select(func.count()).select_from(UsageOutbox)) or 0)
+
+        # -- recovery drills (HA-09)
+        for scenario, last in db.execute(select(RecoveryTest.scenario, func.max(RecoveryTest.started_at))
+                                         .where(RecoveryTest.region == s.region, RecoveryTest.passed.is_(True))
+                                         .group_by(RecoveryTest.scenario)):
+            out.metric("cp_drill_last_pass_timestamp_seconds", "gauge", "When each recovery drill last passed.",
+                       _ts(last), scenario=scenario)
+
+        # -- size (context for every other number)
+        out.metric("cp_tenants", "gauge", "Tenants not deleted.",
+                   db.scalar(select(func.count()).select_from(Tenant).where(Tenant.state != "deleted")) or 0)
+        out.metric("cp_projects", "gauge", "Projects not deleted.",
+                   db.scalar(select(func.count()).select_from(Project).where(Project.deleted_at.is_(None))) or 0)
+        for kind, state, n in db.execute(select(Resource.kind, Resource.state, func.count())
+                                         .where(Resource.deleted_at.is_(None), Resource.kind.in_(("endpoint", "branch")))
+                                         .group_by(Resource.kind, Resource.state)):
+            out.metric("cp_resources", "gauge", "Branches and endpoints, by state.", n, kind=kind, state=state)
+
+    out.metric("cp_metrics_generated_timestamp_seconds", "gauge", "When these numbers were read.",
+               now.astimezone(timezone.utc).timestamp())
+    return out.text()
+
+
+def _backups_overdue(platform, db, now: datetime) -> tuple[int, int]:
+    """Branches automatic backups cover, and how many have had no backup (and no creation) within
+    twice their plan's interval: the same rule the controller schedules by, with slack."""
+    from .billing import effective
+    from .models import Backup, Project, Resource, Tenant
+
+    plans = {pid: effective(pplan or tplan, paid) for pid, pplan, tplan, paid in db.execute(
+        select(Project.id, Project.plan, Tenant.plan, Tenant.paid_opt_in)
+        .join(Tenant, Tenant.id == Project.tenant_id).where(Project.deleted_at.is_(None)))}
+    last = dict(db.execute(select(Backup.resource_id, func.max(Backup.created_at))
+                           .where(Backup.state == "ready", Backup.deleted_at.is_(None))
+                           .group_by(Backup.resource_id)).all())
+    covered = overdue = 0
+    for rid, pid, service, created in db.execute(
+            select(Resource.id, Resource.project_id, Resource.service, Resource.created_at)
+            .where(Resource.deleted_at.is_(None), Resource.kind == "branch", Resource.state == "ready")):
+        plan = plans.get(pid)
+        try:
+            adapter = platform.registry.get(service)
+        except Exception:  # noqa: BLE001 - an unknown service isn't backed up
+            continue
+        if plan is None or not adapter.manifest.backup_coverage:
+            continue
+        covered += 1
+        since = clock.as_utc(last.get(rid) or created)
+        if (now - since).total_seconds() > 2 * plan.backup_interval_s:
+            overdue += 1
+    return overdue, covered

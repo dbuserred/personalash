@@ -275,6 +275,10 @@ curl -X POST localhost:8080/v1/oauth/token -H 'content-type: application/json' \
     report run the availability burn-in.
   - CI validates the Terraform and rehearses the whole Kubernetes layer on kind. It has not been
     applied to an AWS account yet.
+- [`deploy/monitoring/`](deploy/monitoring/README.md): operator metrics (`/metrics`, from the
+  regional store), alert rules unit-tested with promtool, and Prometheus and Alertmanager per
+  region. CI stops a controller in the kind rehearsal and checks its alert reaches Alertmanager.
+  Every alert links a runbook in [`docs/runbooks/`](docs/runbooks/README.md).
 - [`loadtest/`](loadtest/README.md): `python -m loadtest` seeds 100,000 projects, times the
   controller, drives API traffic and checks budgets.
   - At that scale a steady controller pass is 2.5 s.

@@ -102,27 +102,21 @@ replication.
 | Console and API | `deploy/aws/deploy.sh proxy primary`, then http://localhost:8080/console. The operator token is `CP_ADMIN_TOKEN` in the `cp-staging/control-plane` secret. |
 | Availability and drills | `deploy/aws/deploy.sh report`. The workflow also writes it to the run summary daily. |
 | Canary | A CronJob runs `k8s/canary.py` every 5 minutes. It signs up, creates a project, connects, deletes it and offboards the tenant. `kubectl get jobs -n cp` shows failures. |
+| Alerts | Prometheus and Alertmanager run in each region (`cp-monitoring`); see [`../monitoring`](../monitoring/README.md). Every alert links its runbook in [`docs/runbooks`](../../docs/runbooks/README.md). To send alerts to Slack or a webhook (PagerDuty, Opsgenie), add the repository secrets `ALERT_SLACK_WEBHOOK_URL` or `ALERT_WEBHOOK_URL`. |
+| The control plane's store | `deploy/aws/deploy.sh sql primary` (psql inside an API pod, with its credentials) |
 | Recovery drills | Console → Platform → Run, or `POST /v1/platform/drills`. Each runs in its own process. |
 | Kubeconfig | `terraform output kubeconfig_commands` |
 
 ### Fail over to the recovery region
 
-This is the REC-01 runbook as it applies to staging. It hasn't been run yet; a staged failover is
-the next thing to do after the burn-in starts.
+Follow [docs/runbooks/region-failover.md](../../docs/runbooks/region-failover.md). In short:
+1. Promote the standby with `POST /v1/platform/failover:promote`.
+2. Make it durable, and promote the engine, with
+   `deploy/aws/deploy.sh recovery --image <tag> --as-writer`.
+3. Verify, then point clients at the recovery region.
 
-1. **Promote the standby control plane:** `deploy/aws/deploy.sh proxy recovery`, then
-   `POST /v1/platform/failover:promote` with the operator token. From then on the old writer
-   can't confirm another write.
-2. **Promote the engine:**
-
-   ```bash
-   kubectl --context cp-staging-recovery patch cluster engine -n cp --type merge \
-     -p '{"spec":{"replica":{"enabled":false}}}'
-   ```
-
-   Data committed after the last archived WAL segment is lost, a few seconds at most. That is the
-   engine's recovery point.
-3. Point clients at the recovery region.
+It hasn't been run against AWS yet; a staged failover is the next thing to do after the burn-in
+starts.
 
 ### Tear down
 

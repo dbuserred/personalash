@@ -84,6 +84,8 @@ STORES: dict[str, StoreTier] = {
     # bookkeeping
     "writer_leases": StoreTier("control", "replication", "authoritative copy in the recovery store", T0_TEST),
     "replication_watermarks": StoreTier("control", "replication", "local only", "n/a"),
+    "controller_heartbeats": StoreTier("control", "sre", "local only: each region's controllers write their own",
+                                       "n/a"),
     "rate_buckets": StoreTier("control", "limits", "local only: buckets refill from full after a failover",
                               "n/a"),
     "login_states": StoreTier("control", "identity", "local only: a sign-in in flight during failover restarts",

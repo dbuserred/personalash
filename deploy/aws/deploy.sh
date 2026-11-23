@@ -3,10 +3,15 @@
 #
 #   deploy/aws/deploy.sh primary   --image <repo:tag>   writer control plane, engine, test fixtures
 #   deploy/aws/deploy.sh recovery  --image <repo:tag>   standby control plane, engine replica
+#                                  [--as-writer]        after a failover: the engine and control plane here write
 #   deploy/aws/deploy.sh rehearsal                      the same on the current kubectl context (kind)
 #   deploy/aws/deploy.sh verify    <primary|rehearsal>  run the guided tour in the cluster; fails on any failed check
 #   deploy/aws/deploy.sh proxy     <primary|recovery>   port-forward the API to localhost:8080
 #   deploy/aws/deploy.sh report    [primary|rehearsal]  this month's measured availability and drill record (markdown)
+#   deploy/aws/deploy.sh alerts-check <primary|recovery|rehearsal> [--inject]
+#                                   monitoring works: targets up, rules loaded, nothing firing;
+#                                   --inject also stops the controller until its alert fires
+#   deploy/aws/deploy.sh sql       <primary|recovery|rehearsal> [-c "SQL"]   psql on the control plane's store
 #
 # Needs kubectl, helm, python3; for staging also the AWS CLI with credentials (the deploy role,
 # or an operator's), and the deploy config Terraform wrote to SSM (/cp-<env>/deploy-config).
@@ -110,6 +115,8 @@ engine() {
       primary_bucket="$(cfg "c['regions']['primary']['engine_bucket']")"
       bootstrap="bootstrap: {recovery: {source: primary-engine}}"
       replica="replica: {enabled: true, source: primary-engine}"
+      # After a failover the engine here is the primary: it stops following the old region's archive.
+      [ -n "${AS_WRITER:-}" ] && replica="replica: {enabled: false, source: primary-engine}"
       external="externalClusters:
     - name: primary-engine
       barmanObjectStore:
@@ -194,21 +201,31 @@ pg_url() {  # pg_url <driver> <user> <password> <host> <db>
 
 # cp-secrets: the credentials each control plane gets. Which store URLs depends on its role.
 control_plane_secret() {
-  local mode=$1 eng_user eng_pw admin master db replica="" directory=""
+  local mode=$1 eng_user eng_pw admin master metrics db replica="" directory=""
   eng_user="$(secret_field engine-superuser username)"
   eng_pw="$(secret_field engine-superuser password)"
   if [ "$mode" = rehearsal ]; then
     admin="rehearsal-admin-token"
     master="$(python3 -c "import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())")"
-    kubectl get secret -n "$NS" cp-secrets >/dev/null 2>&1 && master="$(secret_field cp-secrets CP_MASTER_KEY)"
+    metrics="$(python3 -c "import secrets;print(secrets.token_urlsafe(32))")"
+    if kubectl get secret -n "$NS" cp-secrets >/dev/null 2>&1; then
+      master="$(secret_field cp-secrets CP_MASTER_KEY)"
+      local kept
+      kept="$(secret_field cp-secrets CP_METRICS_TOKEN 2>/dev/null || true)"
+      [ -n "$kept" ] && metrics="$kept"
+    fi
     db="$(pg_url postgresql+psycopg "$(secret_field store-app username)" "$(secret_field store-app password)" store-rw.$NS.svc:5432 cp)"
   else
     local creds region
     region="$(cfg "c['regions']['$mode']['region']")"
     creds="$(secret_json "$region")"
-    field() { python3 -c "import json,sys; print(json.loads(sys.argv[1])[sys.argv[2]])" "$creds" "$1"; }
+    field() {
+      python3 -c "import json,sys; v=json.loads(sys.argv[1]).get(sys.argv[2]); print(v) if v else sys.exit(1)" "$creds" "$1" \
+        || die "the credentials secret has no $1: run terraform apply in deploy/aws/terraform/staging"
+    }
     admin="$(field CP_ADMIN_TOKEN)"
     master="$(field CP_MASTER_KEY)"
+    metrics="$(field CP_METRICS_TOKEN)"
     directory="$(field DIRECTORY_URL)"
     if [ "$mode" = primary ]; then
       db="$(field PRIMARY_STORE_URL)"
@@ -218,7 +235,7 @@ control_plane_secret() {
     fi
   fi
   local args=(--from-literal=CP_ADMIN_TOKEN="$admin" --from-literal=CP_MASTER_KEY="$master"
-              --from-literal=CP_DATABASE_URL="$db"
+              --from-literal=CP_DATABASE_URL="$db" --from-literal=CP_METRICS_TOKEN="$metrics"
               --from-literal=CP_MERCURY_ADMIN_URL="$(pg_url postgresql "$eng_user" "$eng_pw" engine-rw.$NS.svc:5432 postgres)")
   [ -n "$replica" ] && args+=(--from-literal=CP_REPLICA_URL="$replica")
   [ -n "$directory" ] && args+=(--from-literal=CP_DIRECTORY_URL="$directory")
@@ -249,10 +266,15 @@ control_plane() {
     primary)
       sets+=(--set-string "region=$PRIMARY_REGION" --set-string "config.CP_RECOVERY_REGION=$RECOVERY_REGION") ;;
     recovery)
-      values+=(-f "$HERE/values-staging-standby.yaml")
-      # The standby serves the primary's region, from the recovery region.
-      sets+=(--set-string "region=$PRIMARY_REGION" --set-string "config.CP_RECOVERY_REGION=$RECOVERY_REGION"
-             --set-string "config.CP_WRITER_REGION=$PRIMARY_REGION") ;;
+      if [ -n "${AS_WRITER:-}" ]; then
+        # After a failover: this region writes for the primary's home region (no standby overlay).
+        sets+=(--set-string "region=$PRIMARY_REGION" --set-string "config.CP_WRITER_REGION=$RECOVERY_REGION")
+      else
+        values+=(-f "$HERE/values-staging-standby.yaml")
+        # The standby serves the primary's region, from the recovery region.
+        sets+=(--set-string "region=$PRIMARY_REGION" --set-string "config.CP_RECOVERY_REGION=$RECOVERY_REGION"
+               --set-string "config.CP_WRITER_REGION=$PRIMARY_REGION")
+      fi ;;
   esac
   log "control plane ($mode) $image"
   helm upgrade --install cp "$CHART" -n "$NS" "${values[@]}" "${sets[@]}" --wait --timeout 15m
@@ -266,6 +288,128 @@ fixtures() {
   kubectl create configmap canary -n "$NS" --from-file=canary.py="$HERE/k8s/canary.py" --dry-run=client -o yaml \
     | kubectl apply -f -
   sed "s#__IMAGE__#$1#; s#__PULL__#$2#" "$HERE/k8s/canary-cronjob.yaml" | kubectl apply -n "$NS" -f -
+}
+
+# ---- monitoring (deploy/monitoring) ------------------------------------------------------------
+
+alertmanager_config() {
+  # Where alerts go: Slack and/or any webhook (PagerDuty, Opsgenie, chat), from the environment
+  # (ALERT_SLACK_WEBHOOK_URL, ALERT_WEBHOOK_URL). With neither, alerts are only in Alertmanager.
+  python3 - <<'PY'
+import json, os
+default = {"name": "default"}
+if os.environ.get("ALERT_SLACK_WEBHOOK_URL"):
+    default["slack_configs"] = [{
+        "api_url": os.environ["ALERT_SLACK_WEBHOOK_URL"], "send_resolved": True,
+        "title": "[{{ .Status | toUpper }}] {{ .CommonLabels.alertname }} ({{ .CommonLabels.region }})",
+        "text": "{{ range .Alerts }}{{ .Annotations.summary }}\nRunbook: {{ .Annotations.runbook_url }}\n{{ end }}"}]
+if os.environ.get("ALERT_WEBHOOK_URL"):
+    default["webhook_configs"] = [{"url": os.environ["ALERT_WEBHOOK_URL"], "send_resolved": True}]
+print(json.dumps({
+    "route": {"receiver": "default", "group_by": ["alertname", "region"], "group_wait": "30s",
+              "group_interval": "5m", "repeat_interval": "4h",
+              "routes": [{"matchers": ['severity="info"'], "receiver": "quiet"}]},
+    "receivers": [default, {"name": "quiet"}],
+    # A page silences the warnings it explains.
+    "inhibit_rules": [{"source_matchers": ['alertname="CPApiDown"'],
+                       "target_matchers": ['alertname=~"CPControllerStalled|CPCanary.*"']}],
+}, indent=2))  # JSON is YAML: Alertmanager reads it as is
+PY
+}
+
+monitoring() {
+  local mode=$1 region env_name=$ENV_NAME token rules_sum am_sum am
+  region="${PRIMARY_REGION:-us-east-1}"
+  [ "$mode" = recovery ] && region="$RECOVERY_REGION"
+  [ "$mode" = rehearsal ] && env_name=rehearsal
+  log "monitoring: Prometheus, Alertmanager, kube-state-metrics ($region)"
+  kubectl create namespace cp-monitoring --dry-run=client -o yaml | kubectl apply -f -
+  token="$(secret_field cp-secrets CP_METRICS_TOKEN)"
+  kubectl create secret generic cp-metrics-token -n cp-monitoring --from-literal=metrics-token="$token" \
+    --dry-run=client -o yaml | kubectl apply -f -
+  kubectl create configmap prometheus-rules -n cp-monitoring --from-file="$ROOT/deploy/monitoring/rules" \
+    --dry-run=client -o yaml | kubectl apply -f -
+  am="$(alertmanager_config)"
+  kubectl create secret generic alertmanager-config -n cp-monitoring --from-literal=alertmanager.yml="$am" \
+    --dry-run=client -o yaml | kubectl apply -f -
+  rules_sum="$(cat "$ROOT"/deploy/monitoring/rules/*.yaml | python3 -c "import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:16])")"
+  am_sum="$(printf '%s' "$am" | python3 -c "import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:16])")"
+  sed "s#__REGION__#$region#; s#__ENVIRONMENT__#$env_name#; s#__RULES_CHECKSUM__#\"$rules_sum\"#; s#__ALERTMANAGER_CHECKSUM__#\"$am_sum\"#" \
+    "$ROOT/deploy/monitoring/k8s/monitoring.yaml" | kubectl apply -f -
+  for d in prometheus alertmanager kube-state-metrics; do
+    kubectl rollout status -n cp-monitoring "deploy/$d" --timeout=5m
+  done
+}
+
+# Ask Prometheus and Alertmanager (from inside an API pod) whether monitoring works end to end.
+# With --inject: stop the controller and wait for CPControllerStalled to reach Alertmanager.
+alerts_check() {
+  local mode=${1:-primary} inject=${2:-}
+  if [ "$mode" != rehearsal ]; then
+    load_config
+    use_cluster "$mode"
+  fi
+  local rules
+  rules="$(cat "$ROOT"/deploy/monitoring/rules/*.yaml | grep -c '^      - alert:')"
+  log "monitoring: targets, $rules alert rules, nothing firing"
+  kubectl exec -i -n "$NS" deploy/cp-control-plane-api -c api -- env RULES="$rules" python - <<'PY'
+import json, os, sys, time, urllib.request
+P = "http://prometheus.cp-monitoring.svc:9090"
+def get(url):
+    return json.load(urllib.request.urlopen(url, timeout=10))
+want = {"cp-api": 1, "engine": 3, "kube-state-metrics": 1}
+deadline = time.time() + 300
+while True:
+    up = {}
+    for t in get(P + "/api/v1/targets")["data"]["activeTargets"]:
+        if t["health"] == "up":
+            up[t["labels"]["job"]] = up.get(t["labels"]["job"], 0) + 1
+    if all(up.get(j, 0) >= n for j, n in want.items()) or time.time() > deadline:
+        break
+    time.sleep(5)
+print("targets up:", up)
+missing = {j: n for j, n in want.items() if up.get(j, 0) < n}
+groups = get(P + "/api/v1/rules")["data"]["groups"]
+alerting = [r for g in groups for r in g["rules"] if r["type"] == "alerting"]
+broken = [r["name"] for g in groups for r in g["rules"] if r.get("health") != "ok"]
+time.sleep(35)  # one more evaluation with every target up
+firing = [a["labels"]["alertname"] for a in get(P + "/api/v1/alerts")["data"]["alerts"] if a["state"] == "firing"]
+pending = [a["labels"]["alertname"] for a in get(P + "/api/v1/alerts")["data"]["alerts"] if a["state"] == "pending"]
+print(f"alert rules loaded: {len(alerting)} (expected {os.environ['RULES']}); unhealthy: {broken or 'none'}")
+print(f"firing: {firing or 'none'}; pending: {pending or 'none'}")
+ok = not missing and len(alerting) == int(os.environ["RULES"]) and not broken and not firing
+sys.exit(0 if ok else 1)
+PY
+  if [ "$inject" = --inject ]; then
+    log "fault injection: stop the controller; CPControllerStalled must reach Alertmanager"
+    kubectl scale -n "$NS" deploy/cp-control-plane-controller --replicas=0
+    local rc=0
+    kubectl exec -i -n "$NS" deploy/cp-control-plane-api -c api -- python - <<'PY' || rc=$?
+import json, sys, time, urllib.request
+P, A = "http://prometheus.cp-monitoring.svc:9090", "http://alertmanager.cp-monitoring.svc:9093"
+t0, seen = time.time(), None
+while time.time() - t0 < 480:
+    states = {a["labels"]["alertname"]: a["state"] for a in
+              json.load(urllib.request.urlopen(P + "/api/v1/alerts", timeout=10))["data"]["alerts"]}
+    st = states.get("CPControllerStalled")
+    if st != seen:
+        print(f"{time.time() - t0:5.0f} s  CPControllerStalled: {st or 'inactive'}", flush=True)
+        seen = st
+    if st == "firing":
+        am = json.load(urllib.request.urlopen(A + "/api/v2/alerts", timeout=10))
+        if any(a["labels"].get("alertname") == "CPControllerStalled" for a in am):
+            print(f"{time.time() - t0:5.0f} s  Alertmanager has it; runbook: "
+                  + next(a["annotations"]["runbook_url"] for a in am if a["labels"]["alertname"] == "CPControllerStalled"))
+            sys.exit(0)
+    time.sleep(10)
+sys.exit(1)
+PY
+    # Always bring the controller back, whatever the check said.
+    kubectl scale -n "$NS" deploy/cp-control-plane-controller --replicas=1
+    kubectl rollout status -n "$NS" deploy/cp-control-plane-controller --timeout=5m
+    [ $rc -eq 0 ] || die "CPControllerStalled did not reach Alertmanager"
+  fi
+  log "monitoring checks passed"
 }
 
 # ---- commands -----------------------------------------------------------------------------------
@@ -293,6 +437,7 @@ deploy() {
   control_plane_secret "$mode"
   [ "$mode" = primary ] && ensure_directory_db "$image"
   control_plane "$mode" "$image"
+  monitoring "$mode"
   if [ "$mode" = primary ]; then
     # The recovery region's engine is bootstrapped from this archive: it needs one finished backup.
     log "waiting for the engine's first base backup"
@@ -369,6 +514,19 @@ print(f"\nLaunch ready: {'yes' if rec['launch_ready'] else 'no'}")
 PY
 }
 
+# psql on the control plane's own store, from inside an API pod with its credentials (runbooks).
+store_sql() {
+  local mode=${1:-primary} query=${2:-}
+  if [ "$mode" != rehearsal ]; then
+    load_config
+    use_cluster "$mode"
+  fi
+  local tty=(-i)
+  [ -t 0 ] && [ -z "$query" ] && tty=(-it)
+  kubectl exec "${tty[@]}" -n "$NS" deploy/cp-control-plane-api -c api -- \
+    sh -c 'exec psql "$(printf %s "$CP_DATABASE_URL" | sed "s/+psycopg//")" "$@"' psql ${query:+-c "$query"}
+}
+
 proxy() {
   load_config
   use_cluster "${1:-primary}"
@@ -377,10 +535,13 @@ proxy() {
 }
 
 cmd="${1:-}"; shift || true
-image=""
+image=""; inject=""; query=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --image) image="$2"; shift 2 ;;
+    --inject) inject=--inject; shift ;;
+    -c) query="$2"; shift 2 ;;
+    --as-writer) AS_WRITER=1; shift ;;
     *) arg="$1"; shift ;;
   esac
 done
@@ -389,5 +550,7 @@ case "$cmd" in
   verify) verify "${arg:-primary}" ;;
   proxy) proxy "${arg:-primary}" ;;
   report) report "${arg:-primary}" ;;
-  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  alerts-check) alerts_check "${arg:-primary}" "${inject:-}" ;;
+  sql) store_sql "${arg:-primary}" "${query:-}" ;;
+  *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

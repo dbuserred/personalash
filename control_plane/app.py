@@ -26,7 +26,8 @@ from .platform import Platform
 
 log = logging.getLogger(__name__)
 PROJECT_PATH = re.compile(r"^/v1/projects/(prj_[0-9a-f]{20})")
-STANDBY_PATHS = ("/healthz", "/v1/platform/failover", "/v1/platform/regional-state", "/v1/platform/degraded-modes")
+STANDBY_PATHS = ("/healthz", "/metrics", "/v1/platform/failover", "/v1/platform/regional-state",
+                 "/v1/platform/degraded-modes")
 
 
 def default_adapters(settings: Settings, vault: Vault) -> list[Adapter]:
@@ -237,6 +238,24 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
         return HTMLResponse(html, headers={"Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline' "
                                                                        "'self'; style-src 'unsafe-inline' 'self'",
                                            "X-Frame-Options": "DENY"})
+
+    @app.get("/metrics", include_in_schema=False)
+    def metrics(request: Request):
+        """Operator metrics for Prometheus (deploy/monitoring). Its own token: the scraper can't act
+        on the platform. Not found at all unless CP_METRICS_TOKEN is set."""
+        from fastapi.responses import PlainTextResponse
+
+        from .crypto import eq
+        from .metrics import render
+
+        token = settings.metrics_token
+        if not token:
+            return JSONResponse({"error": {"code": "not_found", "message": "not found"}}, status_code=404)
+        given = request.headers.get("authorization", "")
+        if not given.lower().startswith("bearer ") or not eq(given[7:].strip(), token):
+            return JSONResponse({"error": {"code": "unauthorized", "message": "authentication failed"}},
+                                status_code=401, headers={"WWW-Authenticate": "Bearer"})
+        return PlainTextResponse(render(platform), media_type="text/plain; version=0.0.4")
 
     @app.get("/healthz", tags=["meta"])
     def healthz():

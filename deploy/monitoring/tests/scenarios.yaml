@@ -1,0 +1,147 @@
+# Scenarios for the alert rules. generate.py turns these into a promtool test file, taking each
+# alert's labels and annotations from the rules themselves, so a scenario says only what goes in
+# and whether the alert fires. Run: python deploy/monitoring/tests/generate.py > /tmp/t.yaml &&
+# promtool test rules /tmp/t.yaml
+#
+# Series values use promtool's expanding notation: 'a+bxN' is a, a+b, ... (N+1 samples, one a minute).
+- name: a controller that stops passing pages after 2 minutes past the 2-minute threshold
+  series:
+    'cp_controller_last_pass_timestamp_seconds{replica="a",role="writer"}': '0x20'
+  fires: {CPControllerStalled: 10m}
+- name: a controller that never reported pages too
+  series:
+    'cp_operations{state="accepted"}': '3x10'
+  fires: {CPControllerStalled: 5m}
+- name: a controller that keeps passing does not
+  series:
+    'cp_controller_last_pass_timestamp_seconds{replica="a",role="writer"}': '0+60x20'
+  quiet: {CPControllerStalled: 15m}
+- name: one dead replica among live ones does not
+  series:
+    'cp_controller_last_pass_timestamp_seconds{replica="dead",role="writer"}': '0x20'
+    'cp_controller_last_pass_timestamp_seconds{replica="live",role="writer"}': '0+60x20'
+  quiet: {CPControllerStalled: 15m}
+
+- name: 10% of critical requests failing burns the budget fast
+  series:
+    'cp_sli_requests_total{class="critical"}': '0+600x120'
+    'cp_sli_good_requests_total{class="critical"}': '0+540x120'
+    'cp_sli_target{class="critical"}': '0.995x120'
+  fires: {CPErrorBudgetBurnFast: 70m, CPErrorBudgetBurnSlow: 70m}
+  labels: {CPErrorBudgetBurnFast: {class: critical}, CPErrorBudgetBurnSlow: {class: critical}}
+- name: 0.1% failing is within budget
+  series:
+    'cp_sli_requests_total{class="critical"}': '0+1000x120'
+    'cp_sli_good_requests_total{class="critical"}': '0+999x120'
+    'cp_sli_target{class="critical"}': '0.995x120'
+  quiet: {CPErrorBudgetBurnFast: 70m, CPErrorBudgetBurnSlow: 70m}
+- name: no traffic at all is not an outage
+  series:
+    'cp_sli_requests_total{class="critical"}': '0x120'
+    'cp_sli_good_requests_total{class="critical"}': '0x120'
+    'cp_sli_target{class="critical"}': '0.995x120'
+  quiet: {CPErrorBudgetBurnFast: 70m}
+
+- name: the API not answering pages
+  series:
+    'up{job="cp-api"}': '0x10'
+  fires: {CPApiDown: 5m}
+  labels: {CPApiDown: {job: cp-api}}
+- name: the API answering does not
+  series:
+    'up{job="cp-api"}': '1x10'
+  quiet: {CPApiDown: 5m}
+
+- name: an operation running for over half an hour warns
+  series:
+    'cp_operation_oldest_active_age_seconds': '0+60x60'
+  fires: {CPOperationsStuck: 45m}
+  quiet: {CPOperationsStuck: 30m}
+
+- name: overdue backups warn after 30 minutes
+  series:
+    'cp_backups_overdue': '2x60'
+  fires: {CPBackupsOverdue: 40m}
+
+- name: a key cutoff is information; a slow one pages
+  series:
+    'cp_customer_keys{state="sealed"}': '1x30'
+    'cp_customer_keys{state="sealing"}': '1x30'
+  fires: {CPCustomerKeyCutOff: 10m, CPCustomerKeyCutoffSlow: 15m}
+- name: a cutoff that finishes in minutes does not page
+  series:
+    'cp_customer_keys{state="sealing"}': '1 1 1 0x27'
+  quiet: {CPCustomerKeyCutoffSlow: 20m}
+
+- name: a fenced writer pages at once
+  series:
+    'cp_writer_fenced': '1x5'
+  fires: {CPWriterFenced: 1m}
+
+- name: drills missing a scenario warn
+  series:
+    'cp_drill_last_pass_timestamp_seconds{scenario="zone_loss"}': '0x90'
+  fires: {CPRecoveryDrillsStale: 70m}
+
+- name: two failed canary runs in half an hour page
+  series:
+    'kube_job_status_failed{namespace="cp",job_name="canary-1"}': '1x10'
+    'kube_job_status_start_time{namespace="cp",job_name="canary-1"}': '0x10'
+    'kube_job_status_failed{namespace="cp",job_name="canary-2"}': '1x10'
+    'kube_job_status_start_time{namespace="cp",job_name="canary-2"}': '300x10'
+  fires: {CPCanaryFailing: 10m}
+- name: one failed run does not
+  series:
+    'kube_job_status_failed{namespace="cp",job_name="canary-1"}': '1x10'
+    'kube_job_status_start_time{namespace="cp",job_name="canary-1"}': '0x10'
+    'kube_job_status_failed{namespace="cp",job_name="canary-2"}': '0x10'
+    'kube_job_status_start_time{namespace="cp",job_name="canary-2"}': '300x10'
+  quiet: {CPCanaryFailing: 10m}
+
+- name: an engine with no streaming standby pages
+  series:
+    'cnpg_pg_replication_streaming_replicas{pod="engine-1"}': '0x10'
+  fires: {EngineSyncStandbyMissing: 5m}
+- name: an engine with two standbys does not
+  series:
+    'cnpg_pg_replication_streaming_replicas{pod="engine-1"}': '2x10'
+  quiet: {EngineSyncStandbyMissing: 5m}
+- name: two of three engine instances ready warns
+  series:
+    'kube_pod_status_ready{namespace="cp",pod="engine-1",condition="true"}': '1x10'
+    'kube_pod_status_ready{namespace="cp",pod="engine-2",condition="true"}': '1x10'
+    'kube_pod_status_ready{namespace="cp",pod="engine-3",condition="true"}': '0x10'
+  fires: {EngineInstancesNotReady: 8m}
+- name: a never-backed-up engine (no backups configured) doesn't warn about stale backups
+  series:
+    'cnpg_collector_last_available_backup_timestamp{pod="engine-1"}': '0x60'
+  quiet: {EngineBackupStale: 50m}
+
+- name: slow and failing controller passes warn
+  series:
+    'cp_controller_pass_seconds{replica="a"}': '90x30'
+    'cp_controller_pass_failures_total{replica="a"}': '0+1x30'
+  fires: {CPControllerPassSlow: 20m, CPControllerPassesFailing: 20m}
+- name: many failed operations warn
+  series:
+    'cp_operations_finished_total{state="failed"}': '0+1x60'
+  fires: {CPOperationsFailing: 40m}
+- name: failing backups warn
+  series:
+    'cp_backups_failed_24h': '5x10'
+  fires: {CPBackupsFailing: 1m}
+- name: customer notifications stuck and usage held back warn
+  series:
+    'cp_notification_oldest_pending_age_seconds': '1000+60x30'
+    'cp_usage_outbox': '12x60'
+  fires: {CPNotificationsStuck: 15m, CPUsageHeldBack: 40m}
+- name: a canary that stopped succeeding warns
+  series:
+    'kube_cronjob_status_last_successful_time{namespace="cp",cronjob="canary"}': '0x40'
+  fires: {CPCanaryNotRunning: 35m}
+- name: engine lag, archiving failures and a stale backup warn
+  series:
+    'cnpg_pg_replication_lag{pod="engine-2"}': '45x20'
+    'cnpg_pg_stat_archiver_failed_count{pod="engine-1"}': '0+1x60'
+    'cnpg_collector_last_available_backup_timestamp{pod="engine-1"}': '1x2000'
+  fires: {EngineReplicationLag: 10m, EngineArchivingFailing: 40m, EngineBackupStale: 1700m}

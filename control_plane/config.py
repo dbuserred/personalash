@@ -101,6 +101,8 @@ class Settings:
     # CMP-02: how often each tenant's customer-managed key is checked with its key service. Detection
     # is part of the published cutoff bound (10 minutes), so this must stay well under it.
     key_check_interval_s: float = 60.0
+    # Operator metrics (GET /metrics, Prometheus format) need this bearer token; unset, there are none.
+    metrics_token: str = ""
     extra: dict = field(default_factory=dict)
 
     @classmethod
@@ -148,5 +150,6 @@ class Settings:
             db_max_overflow=int(e("CP_DB_MAX_OVERFLOW", "30")),
             meter_every_s=float(e("CP_METER_EVERY_S", "60")),
             key_check_interval_s=float(e("CP_KEY_CHECK_INTERVAL_S", "60")),
+            metrics_token=e("CP_METRICS_TOKEN", ""),
             private_networks=tuple(n.strip() for n in e("CP_PRIVATE_NETWORKS", "").split(",") if n.strip()),
         )
