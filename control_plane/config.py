@@ -68,6 +68,7 @@ class Settings:
     smtp_host: str = ""
     smtp_port: int = 25
     smtp_from: str = "alerts@control-plane.invalid"
+    smtp_tls: str = "auto"  # required | auto | off (see control_plane/mail.py)
     allow_private_webhooks: bool = False
     notification_target_s: int = 60
     # Git-provider sign-in (TEN-02): a GitHub OAuth app. The URLs point at GitHub by default and
@@ -103,6 +104,13 @@ class Settings:
     key_check_interval_s: float = 60.0
     # Operator metrics (GET /metrics, Prometheus format) need this bearer token; unset, there are none.
     metrics_token: str = ""
+    # Data-plane callers (log shippers, the connection layer's activity and egress reports) use this
+    # token, which grants nothing else. Unset: the admin token is accepted there (development only).
+    dataplane_token: str = ""
+    # Anonymous endpoints (sign-up, token exchange, sign-in, verification): requests per client
+    # address, per API process.
+    anon_burst: int = 30
+    anon_refill: float = 1.0
     extra: dict = field(default_factory=dict)
 
     @classmethod
@@ -133,6 +141,7 @@ class Settings:
             smtp_host=e("CP_SMTP_HOST", ""),
             smtp_port=int(e("CP_SMTP_PORT", "25")),
             smtp_from=e("CP_SMTP_FROM", cls.smtp_from),
+            smtp_tls=e("CP_SMTP_TLS", cls.smtp_tls),
             allow_private_webhooks=_bool(e("CP_ALLOW_PRIVATE_WEBHOOKS", "0")),
             github_client_id=e("CP_GITHUB_CLIENT_ID", ""),
             github_client_secret=e("CP_GITHUB_CLIENT_SECRET", ""),
@@ -151,5 +160,8 @@ class Settings:
             meter_every_s=float(e("CP_METER_EVERY_S", "60")),
             key_check_interval_s=float(e("CP_KEY_CHECK_INTERVAL_S", "60")),
             metrics_token=e("CP_METRICS_TOKEN", ""),
+            dataplane_token=e("CP_DATAPLANE_TOKEN", ""),
+            anon_burst=int(e("CP_ANON_BURST", str(cls.anon_burst))),
+            anon_refill=float(e("CP_ANON_REFILL", str(cls.anon_refill))),
             private_networks=tuple(n.strip() for n in e("CP_PRIVATE_NETWORKS", "").split(",") if n.strip()),
         )

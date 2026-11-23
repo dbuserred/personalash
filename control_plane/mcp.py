@@ -239,6 +239,17 @@ def _query(request: Request, claims: dict, ctx, args: dict) -> dict:
         ep = db.get(Resource, args["endpoint_id"])
         if ep is None or ep.project_id != args["project_id"] or ep.kind != "endpoint" or ep.deleted_at:
             return _tool_error("not found")
+        # Management scope first: a delegation limited to other projects reaches nothing here.
+        from . import errors as _errors
+        from .authz import VIEWER, authorize
+        from .models import Project
+
+        proj = db.get(Project, ep.project_id)
+        try:
+            authorize(db, ctx, "data.query", VIEWER, tenant_id=proj.tenant_id, workspace_id=proj.workspace_id,
+                      project_id=proj.id)
+        except _errors.ControlPlaneError:
+            return _tool_error("not found")
         needed = [ctx.person_id, ctx.agent_id] if ctx.is_delegated else [ctx.principal_id]
         for pid in needed:
             if not db.scalars(select(RoleBinding).where(RoleBinding.principal_id == pid,

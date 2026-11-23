@@ -193,8 +193,10 @@ secret_field() {  # secret_field <secret> <key>
   kubectl get secret -n "$NS" "$1" -o "jsonpath={.data.$2}" | base64 -d
 }
 
+# Secrets never go on a command line (any process can read another's argv in /proc): they are
+# passed on stdin or through a file descriptor. printf is a shell builtin, so it has no argv.
 pg_url() {  # pg_url <driver> <user> <password> <host> <db>
-  python3 -c "import sys,urllib.parse as u; d,usr,pw,h,db=sys.argv[1:]; print(f'{d}://{u.quote(usr,safe=\"\")}:{u.quote(pw,safe=\"\")}@{h}/{db}')" "$@"
+  printf '%s\n%s\n%s\n%s\n%s\n' "$@" | python3 -c "import sys,urllib.parse as u; d,usr,pw,h,db=sys.stdin.read().split('\n')[:5]; print(f'{d}://{u.quote(usr,safe=\"\")}:{u.quote(pw,safe=\"\")}@{h}/{db}')"
 }
 
 # ---- the control plane -------------------------------------------------------------------------
@@ -220,7 +222,7 @@ control_plane_secret() {
     region="$(cfg "c['regions']['$mode']['region']")"
     creds="$(secret_json "$region")"
     field() {
-      python3 -c "import json,sys; v=json.loads(sys.argv[1]).get(sys.argv[2]); print(v) if v else sys.exit(1)" "$creds" "$1" \
+      printf '%s' "$creds" | python3 -c "import json,sys; v=json.load(sys.stdin).get(sys.argv[1]); print(v) if v else sys.exit(1)" "$1" \
         || die "the credentials secret has no $1: run terraform apply in deploy/aws/terraform/staging"
     }
     admin="$(field CP_ADMIN_TOKEN)"
@@ -234,23 +236,32 @@ control_plane_secret() {
       db="$(field RECOVERY_STORE_URL)"
     fi
   fi
-  local args=(--from-literal=CP_ADMIN_TOKEN="$admin" --from-literal=CP_MASTER_KEY="$master"
-              --from-literal=CP_DATABASE_URL="$db" --from-literal=CP_METRICS_TOKEN="$metrics"
-              --from-literal=CP_MERCURY_ADMIN_URL="$(pg_url postgresql "$eng_user" "$eng_pw" engine-rw.$NS.svc:5432 postgres)")
-  [ -n "$replica" ] && args+=(--from-literal=CP_REPLICA_URL="$replica")
-  [ -n "$directory" ] && args+=(--from-literal=CP_DIRECTORY_URL="$directory")
-  kubectl create secret generic cp-secrets -n "$NS" "${args[@]}" --dry-run=client -o yaml | kubectl apply -f -
+  local engine_url dataplane
+  engine_url="$(pg_url postgresql "$eng_user" "$eng_pw" engine-rw.$NS.svc:5432 postgres)"
+  dataplane="$(secret_field cp-secrets CP_DATAPLANE_TOKEN 2>/dev/null || true)"
+  [ -n "$dataplane" ] || dataplane="$(python3 -c "import secrets;print(secrets.token_urlsafe(32))")"
+  env_file() {
+    printf 'CP_ADMIN_TOKEN=%s\nCP_MASTER_KEY=%s\nCP_DATABASE_URL=%s\nCP_METRICS_TOKEN=%s\n' \
+      "$admin" "$master" "$db" "$metrics"
+    printf 'CP_MERCURY_ADMIN_URL=%s\nCP_DATAPLANE_TOKEN=%s\n' "$engine_url" "$dataplane"
+    [ -n "$replica" ] && printf 'CP_REPLICA_URL=%s\n' "$replica"
+    [ -n "$directory" ] && printf 'CP_DIRECTORY_URL=%s\n' "$directory"
+    true
+  }
+  kubectl create secret generic cp-secrets -n "$NS" --from-env-file=<(env_file) --dry-run=client -o yaml \
+    | kubectl apply -f -
 }
 
 # The recovery region's store holds two databases: the replica (created with the instance) and the
 # global directory. The primary reaches it over the VPC peering.
 ensure_directory_db() {
   local image=$1 admin_url
-  admin_url="$(python3 -c "import json,sys; print(json.loads(sys.argv[1])['RECOVERY_ADMIN_URL'])" "$(secret_json "$PRIMARY_REGION")")"
+  admin_url="$(secret_json "$PRIMARY_REGION" | python3 -c "import json,sys; print(json.load(sys.stdin)['RECOVERY_ADMIN_URL'])")"
   log "directory database on the recovery store"
   kubectl delete pod -n "$NS" cp-dbinit --ignore-not-found >/dev/null
-  kubectl run cp-dbinit -n "$NS" --rm -i --restart=Never --image="$image" --env="URL=$admin_url" \
-    --command -- sh -c 'psql "$URL?sslmode=require" -tAc "SELECT datname FROM pg_database" | grep -qx cp_directory \
+  # The URL goes in on stdin, not --env: a pod's env is readable by anyone who can read the pod.
+  printf '%s\n' "$admin_url" | kubectl run cp-dbinit -n "$NS" --rm -i --restart=Never --image="$image" \
+    --command -- sh -c 'read -r URL; psql "$URL?sslmode=require" -tAc "SELECT datname FROM pg_database" | grep -qx cp_directory \
       || psql "$URL?sslmode=require" -c "CREATE DATABASE cp_directory"'
 }
 
@@ -325,16 +336,16 @@ monitoring() {
   log "monitoring: Prometheus, Alertmanager, kube-state-metrics ($region)"
   kubectl create namespace cp-monitoring --dry-run=client -o yaml | kubectl apply -f -
   token="$(secret_field cp-secrets CP_METRICS_TOKEN)"
-  kubectl create secret generic cp-metrics-token -n cp-monitoring --from-literal=metrics-token="$token" \
+  kubectl create secret generic cp-metrics-token -n cp-monitoring --from-file=metrics-token=<(printf '%s' "$token") \
     --dry-run=client -o yaml | kubectl apply -f -
   kubectl create configmap prometheus-rules -n cp-monitoring --from-file="$ROOT/deploy/monitoring/rules" \
     --dry-run=client -o yaml | kubectl apply -f -
   am="$(alertmanager_config)"
-  kubectl create secret generic alertmanager-config -n cp-monitoring --from-literal=alertmanager.yml="$am" \
+  kubectl create secret generic alertmanager-config -n cp-monitoring --from-file=alertmanager.yml=<(printf '%s' "$am") \
     --dry-run=client -o yaml | kubectl apply -f -
   rules_sum="$(cat "$ROOT"/deploy/monitoring/rules/*.yaml | python3 -c "import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:16])")"
   am_sum="$(printf '%s' "$am" | python3 -c "import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:16])")"
-  sed "s#__REGION__#$region#; s#__ENVIRONMENT__#$env_name#; s#__RULES_CHECKSUM__#\"$rules_sum\"#; s#__ALERTMANAGER_CHECKSUM__#\"$am_sum\"#" \
+  sed "s#__REGION__#$region#; s#__ENVIRONMENT__#$env_name#; s#__CP_NAMESPACE__#$NS#; s#__RULES_CHECKSUM__#\"$rules_sum\"#; s#__ALERTMANAGER_CHECKSUM__#\"$am_sum\"#" \
     "$ROOT/deploy/monitoring/k8s/monitoring.yaml" | kubectl apply -f -
   for d in prometheus alertmanager kube-state-metrics; do
     kubectl rollout status -n cp-monitoring "deploy/$d" --timeout=5m

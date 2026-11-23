@@ -742,6 +742,10 @@ def get_alert(alert_id: str, db: DB, ctx: CTX):
     a = db.get(Alert, alert_id)
     if a is None or (ctx.tenant_id != a.tenant_id and ctx.kind != "operator" and not ctx.is_platform):
         raise errors.NotFound("not found")
+    if ctx.kind == "operator":  # an operator reads a tenant's alerts through a grant, like the rest of it
+        from ..authz import require_tenant_admin
+
+        require_tenant_admin(db, ctx, a.tenant_id, "alert.read")
     if a.project_id and not ctx.is_platform:
         pr = db.get(Project, a.project_id)
         if pr is not None and effective_level(db, ctx, a.tenant_id, pr.workspace_id, pr.id)[0] < VIEWER:

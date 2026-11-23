@@ -46,6 +46,36 @@ class RateLimiter:
             self._b[key] = (tokens - 1, now)
 
 
+ANONYMOUS_PATHS = ("/v1/signup", "/v1/oauth/token", "/v1/auth/")
+
+
+class AnonymousLimiter:
+    """Requests that carry no credential yet (sign-up, token exchange, sign-in, email verification)
+    have no tenant to charge, so they are limited per client address, in each API process (SR-13).
+    It slows guessing and sign-up floods; it isn't a substitute for an edge rate limit."""
+
+    def __init__(self, burst: int, refill: float, max_keys: int = 50_000):
+        self.burst, self.refill, self.max_keys = burst, refill, max_keys
+        self._b: dict[str, tuple[float, float]] = {}
+        self._lock = threading.Lock()
+
+    def allow(self, key: str) -> bool:
+        import time
+
+        now = time.monotonic()
+        with self._lock:
+            if len(self._b) >= self.max_keys:
+                self._b = {k: v for k, v in self._b.items()
+                           if v[0] + (now - v[1]) * self.refill < self.burst}
+            tokens, at = self._b.get(key, (float(self.burst), now))
+            tokens = min(float(self.burst), tokens + (now - at) * self.refill)
+            if tokens < 1:
+                self._b[key] = (tokens, now)
+                return False
+            self._b[key] = (tokens - 1, now)
+            return True
+
+
 class SharedRateLimiter(RateLimiter):
     """The same buckets, held in the regional metadata store so every replica draws on one bucket
     per tenant, region and class (LIM-01). Taking a token is one conditional UPDATE: the refill and

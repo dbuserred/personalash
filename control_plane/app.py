@@ -78,7 +78,7 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     platform.notifier = Notifier(settings)
     from .keys import Keyring
 
-    platform.keyring = Keyring(sessions, vault)
+    platform.keyring = Keyring(sessions, vault, settings=settings)
     vault.keyring = platform.keyring  # tenant data at rest under the tenant's own key, if it has one
     if directory is not None and not settings.standby:
         from .offboarding import enforce_tombstones
@@ -144,6 +144,9 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
 
     app.state.ratelimiter = SharedRateLimiter(settings, sessions)
     app.state.auth_cache = {}
+    from .limits import ANONYMOUS_PATHS, AnonymousLimiter
+
+    anon = AnonymousLimiter(settings.anon_burst, settings.anon_refill)
 
     from .sli import SliRecorder
 
@@ -167,6 +170,12 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
             version = resolve(request.headers.get("cp-api-version"))
         except errors.ControlPlaneError as exc:
             return JSONResponse(exc.body(rid), status_code=exc.status_code)
+        if request.method == "POST" and request.url.path.startswith(ANONYMOUS_PATHS) \
+                and not anon.allow(request.client.host if request.client else "-"):
+            err = errors.ControlPlaneError("too many requests from this address", retry_after=10,
+                                           next_step="Retry later.")
+            err.status_code, err.code = 429, "throttled"
+            return JSONResponse(err.body(rid), status_code=429, headers={"Retry-After": "10"})
         if platform.standby and not request.url.path.startswith(STANDBY_PATHS):
             err = errors.ControlPlaneError(
                 f"this is the standby control plane for {settings.region}; it serves nothing until promoted",
@@ -183,6 +192,13 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
                                 media_type="application/json")
         response.headers["CP-API-Version"] = version
         response.headers["X-Request-ID"] = rid
+        # SR-41: browsers must not guess content types, leak URLs (verification tokens) in
+        # Referer, or fall back to plain http once they've seen https.
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https" \
+                or settings.public_url.startswith("https://"):
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
         elapsed_ms = (_t.perf_counter() - started) * 1000
         sli.observe(request.url.path, request.method, response.status_code, elapsed_ms)
         m = PROJECT_PATH.match(request.url.path)

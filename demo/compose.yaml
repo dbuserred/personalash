@@ -51,7 +51,7 @@ services:
   mercury:
     <<: *postgres
     ports:
-      - "${DEMO_PG_PORT:-15432}:5432"
+      - "127.0.0.1:${DEMO_PG_PORT:-15432}:5432"
     volumes:
       - mercury:/var/lib/postgresql/data
 
@@ -64,7 +64,7 @@ services:
       VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
       SKIP_SETCAP: "true"
     ports:
-      - "${DEMO_VAULT_PORT:-8200}:8200"
+      - "127.0.0.1:${DEMO_VAULT_PORT:-8200}:8200"
     healthcheck:
       test: ["CMD", "vault", "status", "-address=http://127.0.0.1:8200"]
       interval: 2s
@@ -74,7 +74,7 @@ services:
   mailpit:
     image: axllent/mailpit:v1.34
     ports:
-      - "${DEMO_MAIL_PORT:-8025}:8025"
+      - "127.0.0.1:${DEMO_MAIL_PORT:-8025}:8025"
 
   api:
     build:
@@ -86,7 +86,7 @@ services:
       CP_CONTROLLER_INTERVAL: "0"  # the controller runs in its own container
       CP_WORKERS: "2"
     ports:
-      - "${DEMO_API_PORT:-8080}:8080"
+      - "127.0.0.1:${DEMO_API_PORT:-8080}:8080"
     volumes:
       - data:/data
     depends_on:

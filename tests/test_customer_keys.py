@@ -176,7 +176,8 @@ def test_only_eligible_plans_and_working_keys_are_accepted(client, paid_tenant, 
     corp = paid_tenant(plan="committed")
     r = client.put(f"/v1/tenants/{corp.tenant_id}/keys", headers=corp.h,
                    json={"address": vault.url, "key_name": vault.key_name, "token": "wrong"})
-    assert r.status_code == 422 and "permission denied" in r.json()["error"]["message"]
+    # The status only: the key service's own words aren't relayed (security review SR-12).
+    assert r.status_code == 422 and "refused the key (403)" in r.json()["error"]["message"]
     r = client.put(f"/v1/tenants/{corp.tenant_id}/keys", headers=corp.h,
                    json={"address": vault.url, "key_name": "nope", "token": vault.token})
     assert r.status_code == 422

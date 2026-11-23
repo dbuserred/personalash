@@ -60,22 +60,30 @@ class VaultTransit:
     name = "vault-transit"
 
     def _call(self, cfg: dict, token: str, op: str, body: dict) -> dict:
-        import httpx
+        import json
 
-        headers = {"X-Vault-Token": token}
+        from .outbound import OutboundFailed, OutboundRefused, request
+
+        headers = {"X-Vault-Token": token, "Content-Type": "application/json"}
         if cfg.get("namespace"):
             headers["X-Vault-Namespace"] = cfg["namespace"]
         url = f"{cfg['address'].rstrip('/')}/v1/{cfg.get('mount', 'transit')}/{op}/{cfg['key_name']}"
         try:
-            r = httpx.post(url, json=body, headers=headers, timeout=5.0)
-        except httpx.TransportError as exc:
+            r = request("POST", url, content=json.dumps(body).encode(), headers=headers, timeout=5.0,
+                        allow_private=cfg.get("allow_private", False), max_bytes=64_000)
+        except OutboundRefused as exc:
+            raise KeyRefused(f"the key service address is not allowed: {exc}") from None
+        except OutboundFailed as exc:
             raise KeyUnreachable(str(exc)) from None
         if r.status_code >= 500:
             raise KeyUnreachable(f"key service answered {r.status_code}")
         if r.status_code >= 400:
-            msg = "; ".join(r.json().get("errors", [])) if r.content else ""
-            raise KeyRefused(f"key service refused the key ({r.status_code}{': ' + msg if msg else ''})")
-        return r.json()["data"]
+            # The status only: the body is the key service's, not ours to relay.
+            raise KeyRefused(f"key service refused the key ({r.status_code})")
+        try:
+            return r.json()["data"]
+        except (ValueError, KeyError, TypeError):
+            raise KeyUnreachable("the key service's answer was not understood") from None
 
     def wrap(self, cfg: dict, token: str, plaintext: bytes) -> str:
         return self._call(cfg, token, "encrypt", {"plaintext": base64.b64encode(plaintext).decode()})["ciphertext"]
@@ -99,8 +107,8 @@ class Keyring:
     """Per-tenant data keys, unwrapped by the customer's key service and held in memory for at most
     CACHE_TTL_S."""
 
-    def __init__(self, sessions, vault, services: dict[str, KeyService] | None = None):
-        self.sessions, self.vault = sessions, vault
+    def __init__(self, sessions, vault, services: dict[str, KeyService] | None = None, settings=None):
+        self.sessions, self.vault, self.settings = sessions, vault, settings
         self.services = services or SERVICES
         self._cache: dict[str, tuple[bytes, float]] = {}
         self._lock = threading.Lock()
@@ -116,7 +124,8 @@ class Keyring:
 
         with self.sessions() as db:
             token = read_secret(db, self.vault, k.token_ref, tenant_id=k.tenant_id)
-        cfg = {"address": k.address, "key_name": k.key_name, "namespace": k.namespace, "mount": k.mount}
+        cfg = {"address": k.address, "key_name": k.key_name, "namespace": k.namespace, "mount": k.mount,
+               "allow_private": bool(self.settings and self.settings.allow_private_webhooks)}
         return self.services[k.provider], cfg, token
 
     def uses_cmk(self, tenant_id: str | None) -> bool:

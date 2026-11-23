@@ -139,14 +139,13 @@ def _signup_replay(db, request: Request, key: str | None, request_: dict):
     user = db.scalars(select(Principal).where(Principal.tenant_id == t.id, Principal.kind == "user")
                       .order_by(Principal.created_at)).first()
     ws = db.scalars(select(Workspace).where(Workspace.tenant_id == t.id, Workspace.is_default.is_(True))).first()
-    # The original reply (and its one-time token) was lost: issue a fresh credential, revoke the unseen one.
-    db.execute(update(Credential).where(Credential.principal_id == user.id, Credential.name == "signup",
-                                        Credential.revoked_at.is_(None)).values(revoked_at=clock.now()))
-    token = _token_for(db, user, "signup")
-    db.commit()
+    # A replay reports the original outcome and issues no credential. Anyone who knows the email and
+    # the key could otherwise replay it and receive an owner token for someone else's tenant. A
+    # reply that never arrived is recovered by signing in again, or by a new sign-up.
     body = mutation(db, op, True, tenant=tenant_view(t), user={"id": user.id, "email": user.email},
-                    workspace=workspace_view(ws), token=token)
-    body["message"] += " A new credential was issued because the original reply may not have arrived."
+                    workspace=workspace_view(ws))
+    body["message"] += (" The credential was shown once, in the original reply; a replay doesn't issue one."
+                        " If it was lost, sign in again (SSO, Git, or contact the tenant owner).")
     return JSONResponse(body, status_code=200, headers={"Operation-Id": op.id, "Idempotent-Replayed": "true"})
 
 
@@ -178,9 +177,14 @@ def signup(body: SignUp, request: Request, db: DB, key: IdemKey = None):
         out["verification"] = send(db, p.settings, db.get(Principal, out["user"]["id"]),
                                    base_url=p.settings.public_url or str(request.base_url).rstrip("/"))
         db.commit()
-    except Exception as exc:  # noqa: BLE001 - sign-up never fails for want of an email
+    except Exception:  # noqa: BLE001 - sign-up never fails for want of an email
+        # The relay's own error (host names, its replies) is for operators, not for whoever signs up.
+        import logging
+
+        logging.getLogger("control_plane.mail").exception("verification email failed")
         db.rollback()
-        out["verification"] = {"sent": False, "reason": f"{type(exc).__name__}: {exc}"[:200]}
+        out["verification"] = {"sent": False, "reason": "the verification email could not be sent",
+                               "next_step": "Request another: POST /v1/me/verification."}
     return JSONResponse(out, status_code=resp.status_code, headers={"Operation-Id": resp.headers["Operation-Id"]})
 
 
@@ -236,6 +240,13 @@ def _tenant_member(db, ctx, tenant_id: str) -> Tenant:
         return t
     if ctx.tenant_id != tenant_id:
         raise errors.NotFound("not found")
+    from ..authz import has_tenant_role
+
+    if not has_tenant_role(db, ctx, tenant_id):
+        # Publishable keys ship inside client apps, and environment-bound or project-scoped
+        # identities have no tenant role: none of them reads members, limits or budgets.
+        raise errors.Forbidden("this credential can't read tenant information", scope=tenant_id,
+                               next_step="Use a member's credential.")
     return t
 
 
@@ -395,7 +406,9 @@ def request_limit(tenant_id: str, body: LimitRequest, db: DB, ctx: CTX):
 @router.get("/tenants/{tenant_id}/usage", tags=["billing"])
 def tenant_usage(tenant_id: str, db: DB, ctx: CTX, period: str | None = None):
     t = _tenant_member(db, ctx, tenant_id)
-    if not ctx.is_platform and tenant_role(db, ctx.person_id or ctx.principal_id, t.id) not in ("owner", "admin", "billing"):
+    from ..authz import has_tenant_role
+
+    if not ctx.is_platform and not has_tenant_role(db, ctx, t.id, ("owner", "admin", "billing")):
         raise errors.Forbidden("usage needs a tenant owner, admin or billing role", scope=t.id)
     return summary(db, t.id, period or period_of(clock.now()))
 
@@ -473,10 +486,14 @@ class BudgetIn(BaseModel):
 @router.post("/tenants/{tenant_id}/budgets", status_code=201, tags=["billing"])
 def create_budget(tenant_id: str, body: BudgetIn, request: Request, db: DB, ctx: CTX):
     t = get_tenant(db, tenant_id)
-    if tenant_role(db, ctx.person_id or ctx.principal_id, tenant_id) not in ("owner", "admin", "billing") or ctx.tenant_id != tenant_id:
+    from ..authz import has_tenant_role
+
+    if not has_tenant_role(db, ctx, tenant_id, ("owner", "admin", "billing")):
         require_tenant_admin(db, ctx, tenant_id, "budget.create")
     if body.project_id:
-        get_project(db, body.project_id)
+        proj = db.get(Project, body.project_id)
+        if proj is None or proj.tenant_id != t.id or proj.deleted_at is not None:
+            raise errors.NotFound("project not found")  # the same for another tenant's and a missing one
     b = Budget(tenant_id=t.id, project_id=body.project_id, amount=body.amount, block=body.block,
                thresholds=body.thresholds)
     db.add(b)
@@ -510,6 +527,8 @@ def _principal_view(p: Principal) -> dict:
 def add_member(tenant_id: str, body: MemberIn, db: DB, ctx: CTX):
     get_tenant(db, tenant_id)
     require_tenant_admin(db, ctx, tenant_id, "member.add")
+    if body.role == "owner":
+        _require_owner(db, ctx, tenant_id, "member.add_owner")
     user = Principal(tenant_id=tenant_id, kind="user", name=body.name, email=body.email)
     db.add(user)
     db.flush()
@@ -538,6 +557,14 @@ def remove_member(tenant_id: str, principal_id: str, db: DB, ctx: CTX):
     p = db.get(Principal, principal_id)
     if p is None or p.tenant_id != tenant_id:
         raise errors.NotFound("not found")
+    if tenant_role(db, p.id, tenant_id) == "owner":
+        _require_owner(db, ctx, tenant_id, "member.remove_owner")
+        owners = db.scalars(select(RoleBinding).join(Principal, Principal.id == RoleBinding.principal_id).where(
+            RoleBinding.scope_type == "tenant", RoleBinding.scope_id == tenant_id, RoleBinding.role == "owner",
+            Principal.status == "active", Principal.id != p.id)).first()
+        if owners is None:
+            raise errors.Conflict("a tenant keeps at least one owner", scope=tenant_id,
+                                  next_step="Add another owner first.")
     p.status = "disabled"
     db.execute(update(Credential).where(Credential.principal_id == p.id, Credential.revoked_at.is_(None))
                .values(revoked_at=clock.now()))
@@ -546,6 +573,18 @@ def remove_member(tenant_id: str, principal_id: str, db: DB, ctx: CTX):
     audit(db, ctx, "member.remove", tenant_id=tenant_id, resource_id=p.id, result="ok")
     db.commit()
     return _principal_view(p)
+
+
+def _require_owner(db, ctx, tenant_id: str, action: str) -> None:
+    """Owner-level changes (making or removing an owner) need an owner: an admin can't promote
+    someone to owner, or remove the owners, to get round what only owners may do."""
+    from ..authz import deny, has_tenant_role
+
+    if ctx.is_platform or has_tenant_role(db, ctx, tenant_id, ("owner",)):
+        return
+    deny(db, ctx, action, "owner-required", tenant_id, None, None)
+    raise errors.Forbidden(f"'{action}' requires a tenant owner", scope=tenant_id,
+                           next_step="Ask a tenant owner.")
 
 
 class AgentIn(BaseModel):
@@ -706,13 +745,24 @@ class TokenExchange(BaseModel):
 
 
 def _principal_for_token(db, token: str) -> Principal:
+    """The exchange accepts exactly the credentials the API itself would: not revoked, not expired,
+    and (when the tenant requires SSO) issued by SSO. Otherwise an expired or pre-SSO token could be
+    swapped for a fresh one and from there for a token that never expires."""
+    from ..crypto import eq
+    from ..sso import sso_required
+
     prefix = parse_api_token(token)
     cred = db.scalars(select(Credential).where(Credential.prefix == prefix)).first() if prefix else None
-    if cred is None or cred.revoked_at is not None or cred.secret_hash != sha256(token):
+    now = clock.now()
+    if cred is None or cred.revoked_at is not None or not eq(cred.secret_hash, sha256(token)) \
+            or (cred.expires_at is not None and clock.as_utc(cred.expires_at) < now):
         raise errors.Unauthorized("invalid subject or actor token")
     p = db.get(Principal, cred.principal_id)
     if p is None or p.status != "active":
         raise errors.Unauthorized("invalid subject or actor token")
+    if sso_required(db, p, cred):
+        raise errors.Unauthorized("this tenant requires single sign-on",
+                                  next_step="Sign in through your organization's identity provider.")
     return p
 
 
@@ -751,6 +801,9 @@ def whoami(ctx: CTX):
             "client": ctx.client, "via": ctx.via}
 
 
+RESERVED_TOKEN_NAMES = frozenset({"sso", "git", "signup", "invite", "session"})
+
+
 class TokenIn(BaseModel):
     name: str = "cli"
     ttl_s: int | None = None
@@ -762,6 +815,10 @@ def new_token(body: TokenIn, request: Request, db: DB, ctx: CTX):
         raise errors.Forbidden("tokens are issued to principals, not to delegated sessions")
     p = db.get(Principal, ctx.principal_id)
     name, ttl = body.name, body.ttl_s
+    if name in RESERVED_TOKEN_NAMES:
+        # These name credentials the platform issues itself; a chosen one must not pass for them
+        # (an "sso" token is what an SSO-enforcing tenant lets through).
+        raise errors.InvalidRequest(f"the token name {name!r} is reserved", next_step="Choose another name.")
     t = db.get(Tenant, p.tenant_id) if p.tenant_id else None
     if t is not None and t.policy.get("enforce_sso") and p.kind == "user" and tenant_role(db, p.id, t.id) != "owner":
         # Under SSO, a member's tokens last no longer than their SSO session (TEN-02).

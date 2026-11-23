@@ -28,8 +28,9 @@ class PromoteIn(BaseModel):
 def _admin_token(request: Request) -> None:
     """The standby has no request path through get_ctx, so check the bootstrap credential here."""
     p = _p(request)
-    auth = request.headers.get("authorization", "")
-    if not p.settings.admin_token or auth != f"Bearer {p.settings.admin_token}":
+    from ..crypto import bearer_is
+
+    if not bearer_is(request, p.settings.admin_token):
         raise errors.Forbidden("platform administrator required")
 
 

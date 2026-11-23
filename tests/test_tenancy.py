@@ -32,10 +32,12 @@ def test_partly_onboarded_tenant_cannot_create_and_retry_completes_once(client, 
     assert r2.status_code == 200 and r2.json()["replayed"] is True
     assert r2.json()["operation"]["id"] == d["operation"]["id"]
     assert r2.json()["tenant"]["id"] == d["tenant"]["id"]
-    assert client.get("/v1/whoami", headers=h).status_code == 401  # unseen credential revoked
+    # A replay issues no credential and revokes none: replaying someone's sign-up (their email and
+    # key) must not hand over their tenant (security review SR-4).
+    assert "token" not in r2.json()
+    assert client.get("/v1/whoami", headers=h).status_code == 200
     run()
-    h2 = auth(r2.json()["token"])
-    assert client.get(f"/v1/tenants/{d['tenant']['id']}", headers=h2).json()["state"] == "ready"
+    assert client.get(f"/v1/tenants/{d['tenant']['id']}", headers=h).json()["state"] == "ready"
     assert client.get("/v1/tenants", headers=auth("test-admin-token")).json()["items"].__len__() == 1
 
 

@@ -49,7 +49,7 @@ def configure_sso(tenant_id: str, body: SsoIn, request: Request, db: DB, ctx: CT
     t = get_tenant(db, tenant_id)
     require_tenant_admin(db, ctx, tenant_id, "sso.configure")
     validate_target("webhook", body.issuer, p.settings)
-    doc = discover(body.issuer)
+    doc = discover(body.issuer, allow_private=p.settings.allow_private_webhooks)
     idp = db.scalars(select(IdentityProvider).where(IdentityProvider.tenant_id == t.id)).first()
     if idp is None:
         sec = put_secret(db, p.vault, tenant_id=t.id, project_id=None, region=t.home_region, name="sso-client-secret",
@@ -224,7 +224,9 @@ def admit_egress(body: EgressIn, request: Request, db: DB):
     from ..verification import egress_cap, egress_used
 
     p = _p(request)
-    if not p.settings.admin_token or request.headers.get("authorization", "") != f"Bearer {p.settings.admin_token}":
+    from ..crypto import dataplane_caller
+
+    if not dataplane_caller(request):
         raise errors.Unauthorized("data-plane credential required")
     res = db.get(Resource, body.resource_id)
     if res is None or res.deleted_at is not None:

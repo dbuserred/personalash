@@ -49,7 +49,8 @@ def connect_key(tenant_id: str, body: KeyIn, request: Request, db: DB, ctx: CTX,
         raise errors.Conflict(f"the current key is {existing.state}", scope=t.id,
                               next_step="Restore access to the current key first.")
     svc = SERVICES[body.provider]
-    cfg = {"address": body.address, "key_name": body.key_name, "namespace": body.namespace, "mount": body.mount}
+    cfg = {"address": body.address, "key_name": body.key_name, "namespace": body.namespace, "mount": body.mount,
+           "allow_private": p.settings.allow_private_webhooks}
     # Changing keys keeps the same data key, rewrapped by the new one, so nothing is re-encrypted.
     dek = p.keyring.data_key(t.id) if existing is not None else Fernet.generate_key()
     try:

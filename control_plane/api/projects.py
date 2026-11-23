@@ -888,6 +888,9 @@ def logs(project_id: str, db: DB, ctx: CTX, request_id: str | None = None, servi
          level: str | None = None, q: str | None = None, since: str | None = None, limit: int = 200):
     proj = _project_for(db, ctx, project_id, VIEWER, "logs.read")
     stmt = select(LogEntry).where(LogEntry.tenant_id == proj.tenant_id, LogEntry.project_id == proj.id)
+    if ctx.environment_id:  # an environment-bound identity reads its environment's resources' logs only
+        stmt = stmt.where(LogEntry.resource_id.in_(
+            select(Resource.id).where(Resource.environment_id == ctx.environment_id)))
     if request_id:
         stmt = stmt.where(LogEntry.request_id == request_id)
     if service:
@@ -946,11 +949,26 @@ def _op_for(db, ctx, op_id: str, level: int, action: str) -> Operation:
     if op.project_id:
         proj = db.get(Project, op.project_id)
         authorize(db, ctx, action, level, tenant_id=op.tenant_id, workspace_id=proj.workspace_id, project_id=proj.id)
+        if ctx.environment_id and not _in_environment(db, op.resource_id, ctx.environment_id):
+            raise errors.NotFound("operation not found")  # an environment-bound identity sees its own only
     elif op.workspace_id:
         authorize(db, ctx, action, level, tenant_id=op.tenant_id, workspace_id=op.workspace_id)
-    elif not ctx.is_platform and ctx.tenant_id != op.tenant_id:
-        raise errors.NotFound("operation not found")
+    elif not ctx.is_platform:
+        # Tenant-level operations (onboarding, offboarding, keys): tenant administrators, or the
+        # requester reading its own. Not every credential that carries the tenant's ID.
+        from ..authz import is_tenant_admin, require_tenant_admin
+
+        if ctx.kind == "operator":
+            require_tenant_admin(db, ctx, op.tenant_id, action)
+        elif not is_tenant_admin(db, ctx, op.tenant_id) and not (
+                level <= VIEWER and ctx.principal_id and ctx.principal_id == op.requester_id):
+            raise errors.NotFound("operation not found")
     return op
+
+
+def _in_environment(db, resource_id: str | None, environment_id: str) -> bool:
+    res = db.get(Resource, resource_id) if resource_id else None
+    return res is not None and res.environment_id == environment_id
 
 
 @router.get("/operations/{op_id}", tags=["operations"])
@@ -962,8 +980,11 @@ def get_operation(op_id: str, db: DB, ctx: CTX):
 @router.get("/projects/{project_id}/operations", tags=["operations"])
 def list_operations(project_id: str, db: DB, ctx: CTX, limit: int = 50):
     proj = _project_for(db, ctx, project_id, VIEWER, "operation.list")
-    ops = db.scalars(select(Operation).where(Operation.project_id == proj.id)
-                     .order_by(Operation.created_at.desc()).limit(min(limit, 200)))
+    stmt = select(Operation).where(Operation.project_id == proj.id)
+    if ctx.environment_id:
+        stmt = stmt.where(Operation.resource_id.in_(
+            select(Resource.id).where(Resource.environment_id == ctx.environment_id)))
+    ops = db.scalars(stmt.order_by(Operation.created_at.desc()).limit(min(limit, 200)))
     return {"items": [operation_view(db, o) for o in ops]}
 
 
@@ -1014,9 +1035,19 @@ def approve_operation(op_id: str, db: DB, ctx: CTX):
     if ctx.is_delegated or ctx.kind == "agent":
         raise errors.Forbidden("an agent cannot approve actions", scope=op.id)
     proj = db.get(Project, op.project_id)
-    is_owner = effective_level(db, ctx, op.tenant_id, proj.workspace_id, proj.id)[0] >= OWNER
+    level = effective_level(db, ctx, op.tenant_id, proj.workspace_id, proj.id)[0]
+    is_owner = level >= OWNER
     if ctx.principal_id != op.on_behalf_of and not is_owner:
         raise errors.Forbidden("only the delegating person or a project owner can approve", scope=op.id)
+    if not is_owner:
+        # The delegating person approves only while they could still do it themselves, and only
+        # while the delegation that requested it stands.
+        from ..models import Delegation
+
+        dlg = db.get(Delegation, op.delegation_id) if op.delegation_id else None
+        if level < EDITOR or (op.delegation_id and (dlg is None or dlg.revoked_at is not None)):
+            raise errors.Forbidden("you can no longer approve this: your access or the delegation changed",
+                                   scope=op.id, next_step="Ask a project owner.")
     _apply_pending_transition(db, op)
     op.state, op.approved_by = "accepted", ctx.principal_id
     audit(db, ctx, "operation.approve", tenant_id=op.tenant_id, project_id=op.project_id, operation_id=op.id,
@@ -1038,7 +1069,7 @@ def _apply_pending_transition(db, op: Operation) -> None:
 
 @router.post("/operations/{op_id}:reject", tags=["operations"])
 def reject_operation(op_id: str, db: DB, ctx: CTX):
-    op = _op_for(db, ctx, op_id, VIEWER, "operation.reject")
+    op = _op_for(db, ctx, op_id, EDITOR, "operation.reject")
     if op.state != "awaiting_approval":
         raise errors.Conflict(f"operation is {op.state}", scope=op.id)
     if ctx.kind == "agent":
@@ -1145,9 +1176,10 @@ class ActivityIn(BaseModel):
 def activity(body: ActivityIn, request: Request, db: DB):
     """Load and activity reported by the data plane. The platform scales between min_cu and
     max_cu; customers never set thresholds (SUB-09)."""
+    from ..crypto import dataplane_caller
+
     p = _p(request)
-    ctx_ok = request.headers.get("authorization", "") == f"Bearer {p.settings.admin_token}" and p.settings.admin_token
-    if not ctx_ok:
+    if not dataplane_caller(request):
         raise errors.Unauthorized("data-plane credential required")
     res = db.get(Resource, body.endpoint_id)
     if res is None or res.deleted_at is not None:
@@ -1300,6 +1332,9 @@ def alert_action(alert_id: str, body: AlertAction, db: DB, ctx: CTX):
         raise errors.NotFound("not found")
     require_tenant_admin(db, ctx, a.tenant_id, f"alert.{body.action}")
     if body.action == "assign":
+        who = db.get(Principal, body.assignee_id) if body.assignee_id else None
+        if body.assignee_id and (who is None or who.tenant_id != a.tenant_id):
+            raise errors.InvalidRequest("assign to a member of this tenant", next_step="Use a member's principal ID.")
         a.assignee_id = body.assignee_id
     a.state = {"acknowledge": "acknowledged", "assign": a.state if a.state != "open" else "acknowledged",
                "resolve": "resolved"}[body.action]

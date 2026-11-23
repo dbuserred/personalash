@@ -12,11 +12,8 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import ipaddress
 import json
 import re
-import smtplib
-import socket
 from datetime import timedelta
 from email.message import EmailMessage
 from urllib.parse import urlparse
@@ -53,23 +50,20 @@ def validate_target(kind: str, target: str, settings) -> None:
         if not EMAIL.match(target):
             raise errors.InvalidRequest("not an email address", next_step="Give an address like ops@example.com.")
         return
+    from .outbound import OutboundRefused, resolve
+
     u = urlparse(target)
     if u.scheme not in ("https", "http") or not u.hostname:
         raise errors.InvalidRequest("a webhook needs an absolute https URL")
-    if settings.allow_private_webhooks:
-        return
-    if u.scheme != "https":
+    if u.scheme != "https" and not settings.allow_private_webhooks:
         raise errors.InvalidRequest("webhooks must use https", next_step="Use an https URL.")
     try:
-        addrs = {ai[4][0] for ai in socket.getaddrinfo(u.hostname, u.port or 443)}
-    except socket.gaierror:
-        raise errors.InvalidRequest(f"cannot resolve {u.hostname}") from None
-    for a in addrs:
-        ip = ipaddress.ip_address(a)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-            # Webhooks never reach the platform's own network.
-            raise errors.InvalidRequest("webhooks must point at a public address",
-                                        next_step="Use a publicly reachable https endpoint.")
+        # Checked again, and pinned, at every send (control_plane/outbound.py).
+        resolve(target, allow_private=settings.allow_private_webhooks)
+    except OutboundRefused as exc:
+        # Webhooks never reach the platform's own network.
+        raise errors.InvalidRequest(f"webhooks must point at a public https address: {exc}",
+                                    next_step="Use a publicly reachable https endpoint.") from None
 
 
 def sign(secret: str, timestamp: str, body: bytes) -> str:
@@ -176,7 +170,10 @@ class Notifier:
             if channel.secret_ref:
                 headers["X-CP-Signature"] = sign(read_secret(db, vault, channel.secret_ref,
                                                              tenant_id=channel.tenant_id), ts, raw)
-            r = httpx.post(channel.target, content=raw, headers=headers, timeout=5.0, follow_redirects=False)
+            from .outbound import request
+
+            r = request("POST", channel.target, content=raw, headers=headers, timeout=5.0,
+                        allow_private=self.settings.allow_private_webhooks, max_bytes=64_000)
             if r.status_code >= 300:
                 raise RuntimeError(f"webhook answered {r.status_code}")
             return
@@ -190,8 +187,9 @@ class Notifier:
         msg.set_content(f"{a['reason']}\n\nAction required: {a['action_required'] or 'none'}\n"
                         f"Project: {a['project_id'] or '-'}\nAlert: {a['id']} ({a['href']})\n"
                         f"Raised: {a['created_at']}\n")
-        with smtplib.SMTP(self.settings.smtp_host, self.settings.smtp_port, timeout=10) as s:
-            s.send_message(msg)
+        from .mail import send as mail
+
+        mail(self.settings, msg)
 
 
 # ---- metric alert rules ---------------------------------------------------------------------------------

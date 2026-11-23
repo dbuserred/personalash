@@ -176,8 +176,10 @@ class Exporter:
         headers = {"Content-Type": "application/json", "User-Agent": "control-plane-otlp/1"}
         if exp.headers_ref:
             headers.update(json.loads(read_secret(db, self.p.vault, exp.headers_ref, tenant_id=exp.tenant_id)))
-        r = httpx.post(exp.endpoint.rstrip("/") + path, content=json.dumps(body).encode(), headers=headers,
-                       timeout=5.0, follow_redirects=False)
+        from .outbound import request
+
+        r = request("POST", exp.endpoint.rstrip("/") + path, content=json.dumps(body).encode(), headers=headers,
+                    timeout=5.0, allow_private=self.p.settings.allow_private_webhooks, max_bytes=64_000)
         if r.status_code >= 300:
             raise RuntimeError(f"collector answered {r.status_code} on {path}")
 

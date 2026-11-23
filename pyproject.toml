@@ -1,6 +1,6 @@
 [project]
 name = "control-plane"
-version = "0.9.0"
+version = "0.10.0"
 description = "Regional multi-tenant control plane: tenants, workspaces, projects and services; durable operations; the adapter contract; metering, admission and spend controls; agents and a management MCP server."
 requires-python = ">=3.11"
 dependencies = [
