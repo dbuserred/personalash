@@ -128,6 +128,19 @@ def new_publishable_key() -> str:
     return f"{PUBLISHABLE_SCHEME}_{pysecrets.token_urlsafe(24)}"
 
 
+def bearer_is(request, secret: str) -> bool:
+    """The request carries `Authorization: Bearer <secret>` (constant-time; never for an empty secret)."""
+    given = request.headers.get("authorization", "")
+    return bool(secret) and given[:7].lower() == "bearer " and eq(given[7:].strip(), secret)
+
+
+def dataplane_caller(request) -> bool:
+    """Data-plane callers (log shippers, the connection layer) hold CP_DATAPLANE_TOKEN, which can do
+    nothing else. Without one configured (local development) the operator token stands in."""
+    s = request.app.state.platform.settings
+    return bearer_is(request, s.dataplane_token) if s.dataplane_token else bearer_is(request, s.admin_token)
+
+
 def eq(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode(), b.encode())
 

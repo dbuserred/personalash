@@ -34,9 +34,11 @@ def main(argv: list[str]) -> None:
         if settings.workers > 1:
             # Several API processes: each builds its app from the environment.
             uvicorn.run("control_plane.app:create_app", factory=True, host=settings.host, port=settings.port,
-                        workers=settings.workers, **tls)
+                        workers=settings.workers, access_log=False, **tls)
         else:
-            uvicorn.run(create_app(settings), host=settings.host, port=settings.port, **tls)
+            # The platform keeps its own request log (redacted); uvicorn's would record full URLs,
+            # including the tokens in verification links (SR-40).
+            uvicorn.run(create_app(settings), host=settings.host, port=settings.port, access_log=False, **tls)
     elif cmd == "controller":
         import dataclasses
         import logging

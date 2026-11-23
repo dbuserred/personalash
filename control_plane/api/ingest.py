@@ -22,8 +22,9 @@ def _p(request: Request):
 
 
 def _dataplane(request: Request) -> None:
-    p = _p(request)
-    if not p.settings.admin_token or request.headers.get("authorization", "") != f"Bearer {p.settings.admin_token}":
+    from ..crypto import dataplane_caller
+
+    if not dataplane_caller(request):
         raise errors.Unauthorized("data-plane credential required")
 
 

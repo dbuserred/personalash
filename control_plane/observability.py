@@ -14,11 +14,41 @@ _REDACTIONS = [
     (re.compile(r"cp[kp]_[A-Za-z0-9_\-]{8,}"), "[REDACTED_KEY]"),
     (re.compile(r"cpt\.[A-Za-z0-9_\-.]+"), "[REDACTED_TOKEN]"),
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9_\-.=]+"), r"\1[REDACTED]"),
-    (re.compile(r"(?i)(password|passwd|secret|token|api[_-]?key)(\s*[=:]\s*)([^\s,;&'\"]+)"), r"\1\2[REDACTED]"),
-    (re.compile(r"(postgres(?:ql)?(?:\+\w+)?://[^:/@\s]+:)[^@\s]+@"), r"\1[REDACTED]@"),
+    (re.compile(r"(?i)\b(basic\s+)[A-Za-z0-9+/=]{8,}"), r"\1[REDACTED]"),
+    # key=value, key: value, and JSON ("client_secret": "...") forms (SR-42)
+    (re.compile(r"(?i)((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|"
+                r"credential|authorization)\w*[\"']?)(\s*[=:]\s*)([\"']?)([^\s,;&'\"}]+)"), r"\1\2\3[REDACTED]"),
+    # user:password@ in any URL (postgres, redis, amqp, https ...)
+    (re.compile(r"([a-z][a-z0-9+.\-]*://[^:/@\s]+:)[^@\s]+@"), r"\1[REDACTED]@"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
+     "[REDACTED_PRIVATE_KEY]"),
+    (re.compile(r"\b(AKIA|ASIA)[A-Z0-9]{16}\b"), "[REDACTED_AWS_KEY]"),
     # SQL that sets a password: ALTER ROLE x PASSWORD 'secret' (database logs, OBS-02)
     (re.compile(r"(?i)(password\s+)'(?:[^']|'')*'"), r"\1'[REDACTED]'"),
 ]
+
+
+_INTERNAL = [
+    (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "[address]"),
+    (re.compile(r"\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}\b", re.I), "[address]"),
+    (re.compile(r"\b[\w-]+(?:\.[\w-]+)*\.(?:internal|local|localdomain|svc|cluster\.local|"
+                r"compute\.amazonaws\.com|rds\.amazonaws\.com)\b", re.I), "[host]"),
+    (re.compile(r'(server at |host=|host )"?[\w.-]+"?', re.I), r"\1[host]"),
+    (re.compile(r"/(?:home|tmp|var|data|etc|usr|opt|root|srv|mnt|run)(?:/[\w.-]+)+"), "[path]"),
+]
+
+
+def public_error(exc_or_text) -> str:
+    """An error as a tenant may see it (operation failure reasons, step errors): our own errors as
+    they are; anything else with secrets, addresses, host names and file paths removed (SR-43)."""
+    from .errors import ControlPlaneError
+
+    if isinstance(exc_or_text, ControlPlaneError):
+        return exc_or_text.message
+    text = redact(str(exc_or_text))
+    for pattern, repl in _INTERNAL:
+        text = pattern.sub(repl, text)
+    return text
 
 
 def redact(text: str) -> str:

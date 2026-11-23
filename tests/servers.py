@@ -183,6 +183,8 @@ class FakeIdP:
                 claims = {"iss": outer.url, "aud": outer.client_id, "sub": req["sub"], "email": req["email"],
                           "email_verified": outer.mode != "unverified_email", "name": req.get("name", "SSO User"),
                           "nonce": req["nonce"], "iat": now, "exp": now + 300}
+                if outer.mode == "no_email_verified":
+                    del claims["email_verified"]
                 if outer.mode == "wrong_aud":
                     claims["aud"] = "someone-else"
                 if outer.mode == "expired":

@@ -37,7 +37,9 @@ def get_ctx(request: Request, db: Annotated[Session, Depends(get_db)],
     client = client if client in CLIENTS else "api"
     token = authorization[7:].strip()
     cache = request.app.state.auth_cache
-    is_break_glass = bool(platform.settings.admin_token) and token == platform.settings.admin_token
+    from ..crypto import eq
+
+    is_break_glass = bool(platform.settings.admin_token) and eq(token, platform.settings.admin_token)
     if "identity" in platform.impaired and not is_break_glass:
         # HA-06: reads for callers authenticated in the last 60 s; changes fail closed.
         if request.method not in ("GET", "HEAD", "OPTIONS"):
@@ -47,19 +49,21 @@ def get_ctx(request: Request, db: Annotated[Session, Depends(get_db)],
         if hit is None or (clock.now() - hit[1]).total_seconds() > 60:
             raise errors.Unavailable("identity is impaired and this caller has no recent authentication",
                                      retry_after=30)
-        return replace(hit[0], request_id=request.state.request_id, client=client, network=request.state.network)
-    ctx = authenticate(db, platform.signer, authorization[7:].strip(), admin_token=platform.settings.admin_token,
-                       client=client, request_id=request.state.request_id, correlation_id=x_correlation_id)
-    try:
-        db.commit()
-    except errors.ControlPlaneError as exc:
-        # last_used_at is bookkeeping: if it can't be confirmed (recovery store impaired), reads
-        # still proceed (HA-06). A fenced former writer refuses everything.
-        db.rollback()
-        if exc.code == "fenced":
-            raise
-    cache[_key(token)] = (ctx, clock.now())
-    ctx = replace(ctx, network=request.state.network)
+        # The tenant's network policy and rate limits still apply below (SR-12).
+        ctx = replace(hit[0], request_id=request.state.request_id, client=client, network=request.state.network)
+    else:
+        ctx = authenticate(db, platform.signer, token, admin_token=platform.settings.admin_token,
+                           client=client, request_id=request.state.request_id, correlation_id=x_correlation_id)
+        try:
+            db.commit()
+        except errors.ControlPlaneError as exc:
+            # last_used_at is bookkeeping: if it can't be confirmed (recovery store impaired), reads
+            # still proceed (HA-06). A fenced former writer refuses everything.
+            db.rollback()
+            if exc.code == "fenced":
+                raise
+        cache[_key(token)] = (ctx, clock.now())
+        ctx = replace(ctx, network=request.state.network)
     if ctx.tenant_id:
         tenant = db.get(Tenant, ctx.tenant_id)
         if tenant is not None and tenant.policy.get("management_access") == "private_only" \

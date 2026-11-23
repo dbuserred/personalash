@@ -27,6 +27,7 @@ from .authz import SYSTEM, Ctx, audit
 from .crypto import put_secret, rotate_secret, secret_ref
 from .models import Event, IdempotencyKey, Operation, Project, Resource, Secret, Tenant
 from .observability import log as write_log
+from .observability import public_error
 from .observability import raise_alert
 from .states import transition
 
@@ -425,7 +426,7 @@ class Engine:
                 # A dependency is unreachable: wait for it rather than spend the step's failure budget.
                 steps[op.current_step]["waits"] += 1
                 steps[op.current_step]["state"] = "waiting"
-                steps[op.current_step]["last_error"] = str(exc)[:500]
+                steps[op.current_step]["last_error"] = public_error(exc)[:500]
                 op.steps = steps
                 op.lease_owner = op.lease_until = None
                 op.next_attempt_at = clock.now() + timedelta(
@@ -434,18 +435,18 @@ class Engine:
                 return
             steps[op.current_step]["attempts"] += 1
             steps[op.current_step]["state"] = "error"
-            steps[op.current_step]["last_error"] = str(exc)[:500]
+            steps[op.current_step]["last_error"] = public_error(exc)[:500]
             op.steps = steps
             op.attempts += 1
             op.lease_owner = op.lease_until = None
             if retryable and op.attempts < self.p.settings.max_attempts:
                 op.next_attempt_at = clock.now() + timedelta(
                     seconds=min(self.p.settings.backoff_base * 2 ** (op.attempts - 1), 300))
-                op.failure_reason = str(exc)[:1000]
+                op.failure_reason = public_error(exc)[:1000]
                 db.commit()
                 return
             op.state, op.finished_at = "failed", clock.now()
-            op.failure_class, op.failure_reason = klass, str(exc)[:1000]
+            op.failure_class, op.failure_reason = klass, public_error(exc)[:1000]
             op.next_step = nxt or "Fix the reported problem and retry with a new idempotency key."
             wf = WORKFLOWS[op.type]
             w = W(db, op, self.p)

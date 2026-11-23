@@ -50,18 +50,32 @@ def _http():
     return httpx.Client(timeout=10.0, follow_redirects=False)
 
 
-def discover(issuer: str) -> dict:
-    with _http() as c:
-        r = c.get(issuer.rstrip("/") + "/.well-known/openid-configuration")
+def discover(issuer: str, allow_private: bool = False) -> dict:
+    from .outbound import OutboundFailed, OutboundRefused, request
+
+    try:
+        r = request("GET", issuer.rstrip("/") + "/.well-known/openid-configuration", allow_private=allow_private)
+    except (OutboundFailed, OutboundRefused) as exc:
+        raise errors.InvalidRequest(f"OIDC discovery failed at {issuer}: {exc}",
+                                    next_step="Check the issuer URL.") from None
     if r.status_code != 200:
         raise errors.InvalidRequest(f"OIDC discovery failed at {issuer} ({r.status_code})",
                                     next_step="Check the issuer URL.")
     doc = r.json()
     if doc.get("issuer", "").rstrip("/") != issuer.rstrip("/"):
         raise errors.InvalidRequest("the discovery document names a different issuer")
+    from .outbound import resolve
+
     for k in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
-        if not doc.get(k):
+        if not doc.get(k) or not isinstance(doc[k], str):
             raise errors.InvalidRequest(f"the discovery document has no {k}")
+        # The platform calls the token and key endpoints itself, and sends people's browsers to the
+        # authorization endpoint: all three are held to the same rule as the issuer.
+        try:
+            resolve(doc[k], allow_private=allow_private)
+        except OutboundRefused as exc:
+            raise errors.InvalidRequest(f"the discovery document's {k} is not allowed: {exc}",
+                                        next_step="Every endpoint must be a public https URL.") from None
     return doc
 
 
@@ -151,15 +165,23 @@ def sso_finish(db: Session, platform, *, state: str, code: str) -> tuple[Princip
     if idp is None or not idp.enabled:
         raise errors.Unauthorized("SSO is not enabled for this tenant")
     secret = read_secret(db, platform.vault, idp.client_secret_ref, tenant_id=idp.tenant_id)
-    with _http() as c:
-        r = c.post(idp.token_endpoint, data={"grant_type": "authorization_code", "code": code,
-                                             "redirect_uri": st.redirect_uri, "client_id": idp.client_id,
-                                             "client_secret": secret, "code_verifier": st.code_verifier})
-        if r.status_code != 200 or "id_token" not in r.json():
-            raise errors.Unauthorized("the identity provider refused the authorization code",
-                                      next_step="Start the sign-in again.")
-        jwks = c.get(idp.jwks_uri).json()
-    claims = verify_id_token(r.json()["id_token"], jwks=jwks, issuer=idp.issuer, audience=idp.client_id,
+    from .outbound import OutboundFailed, OutboundRefused, request
+
+    allow = platform.settings.allow_private_webhooks
+    refused = errors.Unauthorized("the identity provider refused the authorization code",
+                                  next_step="Start the sign-in again.")
+    try:
+        r = request("POST", idp.token_endpoint, allow_private=allow, data={
+            "grant_type": "authorization_code", "code": code, "redirect_uri": st.redirect_uri,
+            "client_id": idp.client_id, "client_secret": secret, "code_verifier": st.code_verifier})
+        tok = r.json() if r.status_code == 200 else {}
+        if not isinstance(tok, dict) or "id_token" not in tok:
+            raise refused
+        jwks = request("GET", idp.jwks_uri, allow_private=allow).json()
+    except (OutboundFailed, OutboundRefused, ValueError):
+        raise refused from None
+    r_json = tok
+    claims = verify_id_token(r_json["id_token"], jwks=jwks, issuer=idp.issuer, audience=idp.client_id,
                              nonce=st.nonce)
     email = (claims.get("email") or "").lower()
     if not email or claims.get("email_verified") is False:
@@ -174,6 +196,13 @@ def sso_finish(db: Session, platform, *, state: str, code: str) -> tuple[Princip
         user = db.scalars(select(Principal).where(Principal.tenant_id == idp.tenant_id, Principal.kind == "user",
                                                   Principal.email == email, Principal.external_id.is_(None))).first()
         if user is not None:
+            # Linking an existing member by email takes the provider's explicit word that it
+            # verified the address; a missing claim isn't enough (SR-14).
+            if claims.get("email_verified") is not True:
+                raise errors.Forbidden("the identity provider did not confirm this email is verified, so it "
+                                       "can't be linked to an existing member",
+                                       next_step="Ask the identity provider administrator to release "
+                                                 "email_verified.")
             user.external_id, user.auth_source = ext, "sso"  # link an invited member on first sign-in
     if user is None:
         if not idp.jit:

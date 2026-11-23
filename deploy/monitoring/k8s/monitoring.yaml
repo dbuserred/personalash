@@ -86,7 +86,6 @@ spec:
             - --config.file=/etc/prometheus/prometheus.yml
             - --storage.tsdb.path=/prometheus
             - --storage.tsdb.retention.time=15d
-            - --web.enable-lifecycle
           ports: [{containerPort: 9090, name: http}]
           readinessProbe:
             httpGet: {path: /-/ready, port: 9090}
@@ -210,3 +209,27 @@ metadata: {name: kube-state-metrics, namespace: cp-monitoring}
 spec:
   selector: {app: kube-state-metrics}
   ports: [{port: 8080, name: http}]
+---
+# Only Prometheus scrapes kube-state-metrics; only Prometheus and the control plane's namespace
+# (deploy.sh alerts-check runs from an API pod) reach Prometheus and Alertmanager. Nothing else in
+# the cluster can query them or post silences (SR-45). Port-forwarding for operators still works.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: monitoring-ingress, namespace: cp-monitoring}
+spec:
+  podSelector: {matchExpressions: [{key: app, operator: In, values: [prometheus, alertmanager]}]}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {}
+        - namespaceSelector:
+            matchExpressions: [{key: kubernetes.io/metadata.name, operator: In, values: [__CP_NAMESPACE__]}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: kube-state-metrics-ingress, namespace: cp-monitoring}
+spec:
+  podSelector: {matchLabels: {app: kube-state-metrics}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{podSelector: {matchLabels: {app: prometheus}}}]

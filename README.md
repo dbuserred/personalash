@@ -279,6 +279,9 @@ curl -X POST localhost:8080/v1/oauth/token -H 'content-type: application/json' \
   regional store), alert rules unit-tested with promtool, and Prometheus and Alertmanager per
   region. CI stops a controller in the kind rehearsal and checks its alert reaches Alertmanager.
   Every alert links a runbook in [`docs/runbooks/`](docs/runbooks/README.md).
+- [`docs/security-review.md`](docs/security-review.md): an adversarial review of the whole
+  codebase. It has 39 findings: 34 fixed, each with a regression test that failed before its fix,
+  and 5 accepted or documented.
 - [`loadtest/`](loadtest/README.md): `python -m loadtest` seeds 100,000 projects, times the
   controller, drives API traffic and checks budgets.
   - At that scale a steady controller pass is 2.5 s.
@@ -308,6 +311,9 @@ python -m control_plane controller   # the controller alone
 | `CP_DIRECTORY_URL` | (none) | Global directory: placement, name uniqueness, deletion tombstones |
 | `CP_CELLS` | `cell-1` | Cells in this region |
 | `CP_SMTP_HOST` / `CP_SMTP_PORT` / `CP_SMTP_FROM` | (none) / `25` | SMTP relay for alert email |
+| `CP_SMTP_TLS` | `auto` | STARTTLS: `required`, `auto` (when offered) or `off` |
+| `CP_DATAPLANE_TOKEN` | (none) | The only token data-plane endpoints accept; unset, the operator token is (development) |
+| `CP_ANON_BURST` / `CP_ANON_REFILL` | `30` / `1.0` | Per-address limit on anonymous endpoints (sign-up, token exchange, sign-in) |
 | `CP_ALLOW_PRIVATE_WEBHOOKS` | off | Let webhooks, OTLP collectors, OIDC issuers and sign-in redirects use http and private addresses (development only) |
 | `CP_GITHUB_CLIENT_ID` / `CP_GITHUB_CLIENT_SECRET` | (none) | GitHub OAuth app for Git sign-in (`CP_GITHUB_OAUTH_URL` / `CP_GITHUB_API_URL` for GitHub Enterprise) |
 | `CP_TLS_CERT` / `CP_TLS_KEY` | (none) | Serve the API over TLS |

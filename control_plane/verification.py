@@ -12,7 +12,6 @@ Git sign-in and contracted onboarding come with a verified email.
 from __future__ import annotations
 
 import secrets
-import smtplib
 from datetime import timedelta
 from email.message import EmailMessage
 
@@ -46,8 +45,9 @@ def send(db: Session, settings, principal: Principal, base_url: str = "") -> dic
     msg.set_content(f"Verify your email to lift the limits on new accounts:\n\n"
                     f"{base_url}/v1/auth/verify-email?token={token}\n\n"
                     f"Or: POST /v1/auth/verify-email {{\"token\": \"{token}\"}}\n\nThe link expires in 48 hours.")
-    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as s:
-        s.send_message(msg)
+    from .mail import send as mail
+
+    mail(settings, msg)
     return {"sent": True, "expires_in": TTL_S}
 
 

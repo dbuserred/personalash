@@ -5,9 +5,10 @@ Model: service > database > branch > endpoint (PRJ-02, PRJ-03, PRJ-04).
   * branch:   a physical Postgres database; child branches are copied from their source
               with CREATE DATABASE ... TEMPLATE
   * endpoint: compute + credentials: a login role. read_write endpoints act as the owner role;
-              read_only endpoints get pg_read_all_data and read-only transactions. Suspend =
-              NOLOGIN and terminate sessions (compute released, data kept). Endpoint identity
-              (its host name) never changes across resize, suspend, resume or recovery.
+              read_only endpoints get SELECT in their own database only, and read-only
+              transactions. Suspend = NOLOGIN and terminate sessions (compute released, data kept).
+              Endpoint identity (its host name) never changes across resize, suspend, resume or
+              recovery.
 
 Isolation: CONNECT is revoked from PUBLIC on every branch database, so a role can only reach
 the branches it was granted.
@@ -240,8 +241,12 @@ class MercuryAdapter(Adapter):
         try:
             self.backend.ping()
             return {"status": "healthy", "backend": "postgres" if self.real else "simulated"}
-        except Exception as exc:  # noqa: BLE001
-            return {"status": "degraded", "detail": str(exc)[:200]}
+        except Exception:  # noqa: BLE001
+            # The exception names the engine's hosts and ports; tenants see only that it's degraded.
+            import logging
+
+            logging.getLogger("control_plane.engine").warning("engine health check failed", exc_info=True)
+            return {"status": "degraded", "detail": "the database engine is not answering"}
 
     def usage(self, res: Snapshot, since: datetime, until: datetime) -> list[UsageRecord]:
         if res.kind != "branch":
@@ -552,7 +557,7 @@ class RealPostgres:
         self._run(sql.SQL(verb + " ROLE {} LOGIN PASSWORD {}").format(sql.Identifier(role), sql.Literal(password)))
         self._run(f'GRANT CONNECT ON DATABASE "{database}" TO "{role}"')
         if read_only:
-            self._run(f'GRANT pg_read_all_data TO "{role}"')
+            self._grant_reads(role, database, owner)
             self._run(f'ALTER ROLE "{role}" SET default_transaction_read_only = on')
         else:
             self._run(f'GRANT "{owner}" TO "{role}"')
@@ -569,8 +574,32 @@ class RealPostgres:
         if not self._exists("SELECT 1 FROM pg_roles WHERE rolname = %s", role):
             return
         self._run(f'GRANT CONNECT ON DATABASE "{database}" TO "{role}"')
-        if not read_only:
+        if read_only:
+            self._grant_reads(role, database, owner)
+        else:
             self._run(f'ALTER ROLE "{role}" IN DATABASE "{database}" SET role = "{owner}"')
+
+    def _grant_reads(self, role: str, database: str, owner: str) -> None:
+        """A read-only endpoint reads its own database and nothing else. `pg_read_all_data` would
+        cover every database on the server that lets PUBLIC connect (the server's `postgres`
+        database, or a control plane store sharing the server), so reads are granted here, in this
+        database only: what the owner has now, and what it creates later. The point-in-time journal
+        is not the customer's to read."""
+        self._run(f'REVOKE pg_read_all_data FROM "{role}"')  # endpoints created before this change
+        self._run(f"""
+DO $$
+DECLARE s text;
+BEGIN
+  FOR s IN SELECT nspname FROM pg_namespace
+           WHERE nspname NOT LIKE 'pg\_%' AND nspname NOT IN ('information_schema', '_cp_pitr') LOOP
+    EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', s, '{role}');
+    EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', s, '{role}');
+    EXECUTE format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I', s, '{role}');
+  END LOOP;
+END $$""", dbname=database)
+        for what, priv in (("TABLES", "SELECT"), ("SEQUENCES", "SELECT"), ("SCHEMAS", "USAGE")):
+            self._run(f'ALTER DEFAULT PRIVILEGES FOR ROLE "{owner}" GRANT {priv} ON {what} TO "{role}"',
+                      dbname=database)
 
     def drop_role(self, role: str, database: str | None = None) -> None:
         if not self._exists("SELECT 1 FROM pg_roles WHERE rolname = %s", role):

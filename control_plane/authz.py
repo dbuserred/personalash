@@ -199,11 +199,28 @@ def effective_level(db: Session, ctx: Ctx, tenant_id: str, workspace_id: str | N
     return level_of(db, ctx.principal_id, tenant_id, workspace_id, project_id), "role-bindings"
 
 
-def is_tenant_admin(db: Session, ctx: Ctx, tenant_id: str) -> bool:
-    if ctx.tenant_id != tenant_id:
+def delegation_unscoped(db: Session, ctx: Ctx) -> bool:
+    """A delegation limited to some projects or workspaces grants nothing at tenant level."""
+    if not ctx.is_delegated:
+        return True
+    from .models import Delegation
+
+    dlg = db.get(Delegation, ctx.delegation_id)
+    return dlg is not None and dlg.revoked_at is None and not dlg.scopes
+
+
+def has_tenant_role(db: Session, ctx: Ctx, tenant_id: str, roles=None) -> bool:
+    """Every identity acting (the person and, when delegated, the agent) holds a tenant role (one of
+    `roles`, if given), and a delegation isn't limited to narrower scopes."""
+    if ctx.tenant_id != tenant_id or ctx.kind == "publishable" or ctx.environment_id:
         return False
     ids = [ctx.person_id, ctx.agent_id] if ctx.is_delegated else [ctx.principal_id]
-    return all(tenant_role(db, i, tenant_id) in TENANT_ADMIN_ROLES for i in ids)
+    held = [tenant_role(db, i, tenant_id) for i in ids]
+    return all(r is not None and (roles is None or r in roles) for r in held) and delegation_unscoped(db, ctx)
+
+
+def is_tenant_admin(db: Session, ctx: Ctx, tenant_id: str) -> bool:
+    return has_tenant_role(db, ctx, tenant_id, TENANT_ADMIN_ROLES)
 
 
 def authorize(db: Session, ctx: Ctx, action: str, required: int, *, tenant_id: str,
