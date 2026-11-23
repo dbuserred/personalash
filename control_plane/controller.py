@@ -38,6 +38,39 @@ class Controller:
 
     # -- public ----------------------------------------------------------------------------------
     def run_once(self) -> int:
+        import time as _time
+
+        started, ok = _time.perf_counter(), False
+        try:
+            n = self._run_once()
+            ok = True
+            return n
+        finally:
+            self._heartbeat(_time.perf_counter() - started, ok)
+
+    def _heartbeat(self, elapsed_s: float, ok: bool) -> None:
+        """Record that this replica finished a pass (or failed one), for /metrics and its alerts."""
+        from .models import ControllerHeartbeat
+
+        rep = self.p.replicator
+        role = "standby" if self.p.standby else ("fenced" if rep is not None and rep.fenced else "writer")
+        try:
+            with self.p.sessions() as db:
+                hb = db.get(ControllerHeartbeat, self.engine.worker_id)
+                if hb is None:
+                    hb = ControllerHeartbeat(replica=self.engine.worker_id, region=self.p.settings.region,
+                                             passes=0, failures=0)
+                    db.add(hb)
+                hb.role, hb.last_pass_s = role, round(elapsed_s, 3)
+                if ok:
+                    hb.last_pass_at, hb.passes = clock.now(), (hb.passes or 0) + 1
+                else:
+                    hb.failures = (hb.failures or 0) + 1
+                db.commit()
+        except Exception:  # noqa: BLE001 - the heartbeat must never break a pass
+            log.exception("controller heartbeat failed")
+
+    def _run_once(self) -> int:
         from .replication import Fenced
 
         rep = self.p.replicator

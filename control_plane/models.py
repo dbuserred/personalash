@@ -520,6 +520,20 @@ class RecoveryTest(Base):
     details: Mapped[dict] = mapped_column(JSON, default=dict)
 
 
+class ControllerHeartbeat(Base):
+    """When each controller replica last finished a pass, so an operator (and an alert) can tell a
+    working controller from a stopped or stuck one. Local to the region: a promoted standby's
+    controllers write their own."""
+    __tablename__ = "controller_heartbeats"
+    replica: Mapped[str] = mapped_column(String(80), primary_key=True)
+    region: Mapped[str] = mapped_column(String(32), index=True)
+    role: Mapped[str] = mapped_column(String(16), default="writer")  # writer | standby | fenced
+    last_pass_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    last_pass_s: Mapped[float] = mapped_column(Float, default=0.0)
+    passes: Mapped[int] = mapped_column(Integer, default=0)
+    failures: Mapped[int] = mapped_column(Integer, default=0)
+
+
 class SliCounter(Base):
     """Requests per region, function class and minute, and how many met their target (HA-01)."""
     __tablename__ = "sli_counters"

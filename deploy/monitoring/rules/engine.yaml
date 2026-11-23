@@ -1,0 +1,42 @@
+# Alerts on the engine customers' databases live in (CloudNativePG), from the operator's own
+# metrics (port 9187 on every instance) and from kube-state-metrics. See docs/runbooks/engine-*.md.
+groups:
+  - name: engine
+    rules:
+      - alert: EngineInstancesNotReady
+        expr: count(kube_pod_status_ready{namespace="cp", pod=~"engine-[0-9]+", condition="true"} == 1) < 3
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: Fewer than three engine instances are ready; zone redundancy is reduced.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/engine-degraded.md
+      - alert: EngineSyncStandbyMissing
+        # A commit is acknowledged only once a standby in another zone has it (minSyncReplicas: 1).
+        # With no streaming standby, writes wait: customers see their databases hang.
+        expr: max(cnpg_pg_replication_streaming_replicas) < 1
+        for: 2m
+        labels: {severity: page}
+        annotations:
+          summary: The engine's primary has no streaming standby; synchronous commits are blocked.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/engine-degraded.md
+      - alert: EngineReplicationLag
+        expr: max(cnpg_pg_replication_lag) > 30
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: An engine standby is more than 30 seconds behind the primary.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/engine-degraded.md
+      - alert: EngineArchivingFailing
+        expr: sum(increase(cnpg_pg_stat_archiver_failed_count[15m])) > 0
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: The engine is failing to archive WAL to object storage; point-in-time recovery and the recovery region's replica fall behind.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/engine-backups.md
+      - alert: EngineBackupStale
+        expr: (time() - max(cnpg_collector_last_available_backup_timestamp) > 26 * 3600) and max(cnpg_collector_last_available_backup_timestamp) > 0
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: The engine's newest base backup is over 26 hours old (daily schedule).
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/engine-backups.md

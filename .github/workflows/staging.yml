@@ -22,6 +22,9 @@ concurrency:
 
 env:
   CP_CONFIG_REGION: ${{ vars.AWS_PRIMARY_REGION || 'us-east-1' }}
+  # Where alerts go (optional; see docs/runbooks). Unset, alerts stay in Alertmanager.
+  ALERT_SLACK_WEBHOOK_URL: ${{ secrets.ALERT_SLACK_WEBHOOK_URL }}
+  ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
 
 jobs:
   image:
@@ -70,6 +73,8 @@ jobs:
         run: bash deploy/aws/deploy.sh primary --image ${{ needs.image.outputs.tag }}
       - name: Verify (the guided tour, in the cluster)
         run: bash deploy/aws/deploy.sh verify primary
+      - name: Monitoring (targets up, rules loaded, nothing firing)
+        run: bash deploy/aws/deploy.sh alerts-check primary
 
   recovery:
     needs: [image, primary]
@@ -88,6 +93,8 @@ jobs:
           role-duration-seconds: 7200
       - name: Deploy the recovery region (standby)
         run: bash deploy/aws/deploy.sh recovery --image ${{ needs.image.outputs.tag }}
+      - name: Monitoring (targets up, rules loaded, nothing firing)
+        run: bash deploy/aws/deploy.sh alerts-check recovery
 
   report:
     if: vars.AWS_DEPLOY_ROLE_ARN != '' && github.event_name == 'schedule'

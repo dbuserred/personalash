@@ -111,6 +111,12 @@ resource "random_password" "admin_token" {
   special = false
 }
 
+# Prometheus's token for /metrics: it can read operator metrics and nothing else.
+resource "random_password" "metrics_token" {
+  length  = 48
+  special = false
+}
+
 # The platform key (Fernet: 32 random bytes, URL-safe base64). The standby decrypts what the
 # primary encrypted, so both regions use the same one.
 resource "random_bytes" "master_key" {
@@ -123,8 +129,9 @@ locals {
     recovery = "${module.recovery.store_username}:${module.recovery.store_password}@${module.recovery.store_address}:${module.recovery.store_port}"
   }
   credentials = {
-    CP_ADMIN_TOKEN = random_password.admin_token.result
-    CP_MASTER_KEY  = replace(replace(random_bytes.master_key.base64, "+", "-"), "/", "_")
+    CP_ADMIN_TOKEN   = random_password.admin_token.result
+    CP_MASTER_KEY    = replace(replace(random_bytes.master_key.base64, "+", "-"), "/", "_")
+    CP_METRICS_TOKEN = random_password.metrics_token.result
     # Which of these each control plane gets is decided by deploy.sh (primary or standby).
     PRIMARY_STORE_URL  = "postgresql+psycopg://${local.store.primary}/cp"
     RECOVERY_STORE_URL = "postgresql+psycopg://${local.store.recovery}/cp_replica"

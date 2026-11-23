@@ -1,0 +1,212 @@
+# The monitoring stack for one region: Prometheus (scrapes the control plane's /metrics, the
+# engine's instances and kube-state-metrics; evaluates deploy/monitoring/rules), Alertmanager
+# (routes alerts; its configuration is a Secret deploy.sh builds), and kube-state-metrics.
+# deploy.sh fills in __REGION__ and __ENVIRONMENT__ and creates the ConfigMap of rules and the
+# metrics token Secret. Prometheus is not the system of record for availability (the regional
+# store is); it keeps 15 days, for alerting and investigation.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cp-monitoring
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: prometheus, namespace: cp-monitoring}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: cp-prometheus}
+rules:
+  - apiGroups: [""]
+    resources: [pods, services, endpoints]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: cp-prometheus}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cp-prometheus}
+subjects:
+  - {kind: ServiceAccount, name: prometheus, namespace: cp-monitoring}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: prometheus-config, namespace: cp-monitoring}
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 30s
+      evaluation_interval: 30s
+      external_labels: {region: __REGION__, environment: __ENVIRONMENT__}
+    rule_files: [/etc/prometheus/rules/*.yaml]
+    alerting:
+      alertmanagers:
+        - static_configs: [{targets: ["alertmanager.cp-monitoring.svc:9093"]}]
+    scrape_configs:
+      # The control plane's operator metrics, through its Service (any API pod answers for the
+      # whole region: the numbers come from the regional store).
+      - job_name: cp-api
+        metrics_path: /metrics
+        authorization:
+          credentials_file: /etc/prometheus/secrets/metrics-token
+        static_configs: [{targets: ["cp-control-plane.cp.svc:8080"]}]
+      # Every engine instance (CloudNativePG exposes metrics on its `metrics` port).
+      - job_name: engine
+        kubernetes_sd_configs: [{role: pod, namespaces: {names: [cp]}}]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_cnpg_io_cluster]
+            regex: engine
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_container_port_name]
+            regex: metrics
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+      - job_name: kube-state-metrics
+        static_configs: [{targets: ["kube-state-metrics.cp-monitoring.svc:8080"]}]
+      - job_name: prometheus
+        static_configs: [{targets: ["localhost:9090"]}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: prometheus, namespace: cp-monitoring}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: prometheus}}
+  template:
+    metadata:
+      labels: {app: prometheus}
+      annotations: {checksum/rules: __RULES_CHECKSUM__}
+    spec:
+      serviceAccountName: prometheus
+      securityContext: {runAsNonRoot: true, runAsUser: 65534, fsGroup: 65534, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v2.55.1
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=15d
+            - --web.enable-lifecycle
+          ports: [{containerPort: 9090, name: http}]
+          readinessProbe:
+            httpGet: {path: /-/ready, port: 9090}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 1Gi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/prometheus/prometheus.yml, subPath: prometheus.yml}
+            - {name: rules, mountPath: /etc/prometheus/rules}
+            - {name: secrets, mountPath: /etc/prometheus/secrets, readOnly: true}
+            - {name: data, mountPath: /prometheus}
+      volumes:
+        - {name: config, configMap: {name: prometheus-config}}
+        - {name: rules, configMap: {name: prometheus-rules}}
+        - {name: secrets, secret: {secretName: cp-metrics-token}}
+        - {name: data, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: prometheus, namespace: cp-monitoring}
+spec:
+  selector: {app: prometheus}
+  ports: [{port: 9090, name: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: alertmanager, namespace: cp-monitoring}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: alertmanager}}
+  template:
+    metadata:
+      labels: {app: alertmanager}
+      annotations: {checksum/config: __ALERTMANAGER_CHECKSUM__}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 65534, fsGroup: 65534, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: alertmanager
+          image: prom/alertmanager:v0.27.0
+          args:
+            - --config.file=/etc/alertmanager/alertmanager.yml
+            - --storage.path=/alertmanager
+          ports: [{containerPort: 9093, name: http}]
+          readinessProbe:
+            httpGet: {path: /-/ready, port: 9093}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/alertmanager}
+            - {name: data, mountPath: /alertmanager}
+      volumes:
+        - {name: config, secret: {secretName: alertmanager-config}}
+        - {name: data, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: alertmanager, namespace: cp-monitoring}
+spec:
+  selector: {app: alertmanager}
+  ports: [{port: 9093, name: http}]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: kube-state-metrics, namespace: cp-monitoring}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: cp-kube-state-metrics}
+rules:
+  - apiGroups: [""]
+    resources: [pods, nodes, persistentvolumeclaims]
+    verbs: [list, watch]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets]
+    verbs: [list, watch]
+  - apiGroups: [batch]
+    resources: [jobs, cronjobs]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: cp-kube-state-metrics}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cp-kube-state-metrics}
+subjects:
+  - {kind: ServiceAccount, name: kube-state-metrics, namespace: cp-monitoring}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: kube-state-metrics, namespace: cp-monitoring}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: kube-state-metrics}}
+  template:
+    metadata:
+      labels: {app: kube-state-metrics}
+    spec:
+      serviceAccountName: kube-state-metrics
+      securityContext: {runAsNonRoot: true, runAsUser: 65534, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: kube-state-metrics
+          image: registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.13.0
+          args:
+            - --resources=pods,nodes,persistentvolumeclaims,deployments,statefulsets,jobs,cronjobs
+          ports: [{containerPort: 8080, name: http}]
+          readinessProbe:
+            httpGet: {path: /readyz, port: 8081}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: kube-state-metrics, namespace: cp-monitoring}
+spec:
+  selector: {app: kube-state-metrics}
+  ports: [{port: 8080, name: http}]

@@ -1,0 +1,175 @@
+# Alerts on the control plane, from its own /metrics (read from the regional store) and from
+# kube-state-metrics. Every alert names a runbook in docs/runbooks. Severity:
+#   page     someone acts now: customers are or soon will be affected
+#   warning  act within the working day
+#   info     no action unless it persists; context for other alerts
+# Unit tests: deploy/monitoring/tests (promtool), run in CI.
+groups:
+  - name: cp-availability
+    rules:
+      # Error ratio per function class (HA-01), over the windows the burn-rate alerts use.
+      - record: cp:sli_error_ratio:rate5m
+        expr: 1 - (sum by (class) (rate(cp_sli_good_requests_total[5m])) / sum by (class) (rate(cp_sli_requests_total[5m])))
+      - record: cp:sli_error_ratio:rate30m
+        expr: 1 - (sum by (class) (rate(cp_sli_good_requests_total[30m])) / sum by (class) (rate(cp_sli_requests_total[30m])))
+      - record: cp:sli_error_ratio:rate1h
+        expr: 1 - (sum by (class) (rate(cp_sli_good_requests_total[1h])) / sum by (class) (rate(cp_sli_requests_total[1h])))
+      - record: cp:sli_error_ratio:rate6h
+        expr: 1 - (sum by (class) (rate(cp_sli_good_requests_total[6h])) / sum by (class) (rate(cp_sli_requests_total[6h])))
+      - record: cp:sli_error_budget:ratio
+        expr: 1 - max by (class) (cp_sli_target)
+
+      # Multi-window burn rates: 14.4x spends 2% of a 30-day budget in an hour; 6x spends 5% in six.
+      - alert: CPErrorBudgetBurnFast
+        expr: |
+          cp:sli_error_ratio:rate1h{class="critical"} > on (class) (14.4 * cp:sli_error_budget:ratio)
+          and
+          cp:sli_error_ratio:rate5m{class="critical"} > on (class) (14.4 * cp:sli_error_budget:ratio)
+        for: 2m
+        labels: {severity: page}
+        annotations:
+          summary: Critical management requests are failing fast enough to spend the monthly error budget in about two days.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/error-budget-burn.md
+      - alert: CPErrorBudgetBurnSlow
+        expr: |
+          cp:sli_error_ratio:rate6h{class="critical"} > on (class) (6 * cp:sli_error_budget:ratio)
+          and
+          cp:sli_error_ratio:rate30m{class="critical"} > on (class) (6 * cp:sli_error_budget:ratio)
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: Critical management requests are failing steadily; at this rate the monthly error budget runs out in about five days.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/error-budget-burn.md
+
+  - name: cp-api
+    rules:
+      - alert: CPApiDown
+        expr: up{job="cp-api"} == 0 or absent(up{job="cp-api"})
+        for: 2m
+        labels: {severity: page}
+        annotations:
+          summary: The management API isn't answering its metrics endpoint.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/api-down.md
+
+  - name: cp-controller
+    rules:
+      - alert: CPControllerStalled
+        # Absent too: a controller that never started reports nothing (CPApiDown inhibits this when
+        # the scrape itself is what failed).
+        expr: (time() - max(cp_controller_last_pass_timestamp_seconds) > 120) or absent(cp_controller_last_pass_timestamp_seconds)
+        for: 2m
+        labels: {severity: page}
+        annotations:
+          summary: No controller replica has finished a pass in over two minutes; operations, metering and backups are not progressing.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/controller-stalled.md
+      - alert: CPControllerPassSlow
+        expr: max(cp_controller_pass_seconds) > 60
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: Controller passes take longer than the 60 s budget; work is delayed.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/controller-stalled.md
+      - alert: CPControllerPassesFailing
+        expr: sum(increase(cp_controller_pass_failures_total[15m])) > 3
+        labels: {severity: warning}
+        annotations:
+          summary: Controller passes are raising errors.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/controller-stalled.md
+
+  - name: cp-operations
+    rules:
+      - alert: CPOperationsStuck
+        expr: max(cp_operation_oldest_active_age_seconds) > 1800
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: An operation has been accepted or running for over 30 minutes.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/operations-stuck.md
+      - alert: CPOperationsFailing
+        expr: sum(increase(cp_operations_finished_total{state="failed"}[30m])) > 10
+        labels: {severity: warning}
+        annotations:
+          summary: More than 10 operations failed in the last 30 minutes.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/operations-stuck.md
+
+  - name: cp-data
+    rules:
+      - alert: CPBackupsOverdue
+        expr: max(cp_backups_overdue) > 0
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: Some branches have had no backup in twice their plan's interval.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/backups-overdue.md
+      - alert: CPBackupsFailing
+        expr: max(cp_backups_failed_24h) > 3
+        labels: {severity: warning}
+        annotations:
+          summary: More than three backups failed in the last 24 hours.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/backups-overdue.md
+      - alert: CPCustomerKeyCutOff
+        expr: max(sum by (state) (cp_customer_keys{state=~"revoked|sealing|sealed"})) > 0
+        for: 5m
+        labels: {severity: info}
+        annotations:
+          summary: A tenant's customer-managed key is refused; its data is cut off by design until the customer restores access.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/customer-key-cutoff.md
+      - alert: CPCustomerKeyCutoffSlow
+        expr: max(cp_customer_keys{state=~"sealing|restoring"}) > 0
+        for: 10m
+        labels: {severity: page}
+        annotations:
+          summary: A customer-managed key cutoff or restore has run for over 10 minutes; the published cutoff bound is at risk.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/customer-key-cutoff.md
+
+  - name: cp-region
+    rules:
+      - alert: CPWriterFenced
+        expr: max(cp_writer_fenced) == 1
+        labels: {severity: page}
+        annotations:
+          summary: This control plane was fenced by a failover; it can no longer confirm writes.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/region-failover.md
+      - alert: CPRecoveryDrillsStale
+        expr: (time() - min(cp_drill_last_pass_timestamp_seconds) > 92 * 86400) or (count(cp_drill_last_pass_timestamp_seconds) < 4)
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: A recovery drill hasn't passed this quarter; the region is not launch-ready.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/recovery-drills.md
+
+  - name: cp-delivery
+    rules:
+      - alert: CPNotificationsStuck
+        expr: max(cp_notification_oldest_pending_age_seconds) > 900
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: A customer alert notification has waited over 15 minutes to be delivered.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/delivery-backlog.md
+      - alert: CPUsageHeldBack
+        expr: max(cp_usage_outbox) > 0
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: Usage has been held in the outbox for 30 minutes; metering is impaired.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/delivery-backlog.md
+
+  - name: cp-canary
+    rules:
+      - alert: CPCanaryFailing
+        expr: |
+          count(
+            kube_job_status_failed{namespace="cp", job_name=~"canary-.*"} > 0
+            and on (namespace, job_name) (time() - kube_job_status_start_time) < 1800
+          ) >= 2
+        labels: {severity: page}
+        annotations:
+          summary: The canary (sign up, create a project, connect, delete) failed twice in 30 minutes.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/canary-failing.md
+      - alert: CPCanaryNotRunning
+        expr: time() - max(kube_cronjob_status_last_successful_time{namespace="cp", cronjob="canary"}) > 1800
+        labels: {severity: warning}
+        annotations:
+          summary: The canary hasn't succeeded in 30 minutes, so availability isn't being measured continuously.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/canary-failing.md

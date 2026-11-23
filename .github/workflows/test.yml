@@ -255,9 +255,23 @@ jobs:
           grep -q 'claimName: cp-control-plane-data' /tmp/primary.yaml
       - name: Scripts and manifests parse
         run: |
+          pip install -q pyyaml
           bash -n deploy/aws/deploy.sh
-          python3 -c "import sys,yaml; [list(yaml.safe_load_all(open(f))) for f in sys.argv[1:]]" deploy/aws/k8s/*.yaml
+          python3 -c "import sys,yaml; [list(yaml.safe_load_all(open(f))) for f in sys.argv[1:]]" \
+            deploy/aws/k8s/*.yaml deploy/monitoring/k8s/*.yaml deploy/monitoring/rules/*.yaml
           python3 -m py_compile deploy/aws/k8s/canary.py
+      - name: Alert rules (promtool) and Alertmanager config (amtool)
+        run: |
+          python3 deploy/monitoring/tests/generate.py /w/deploy/monitoring/rules > /tmp/rules_test.yaml
+          docker run --rm -v "$PWD:/w" -v /tmp:/t --entrypoint promtool prom/prometheus:v2.55.1 \
+            check rules /w/deploy/monitoring/rules/control-plane.yaml /w/deploy/monitoring/rules/engine.yaml
+          docker run --rm -v "$PWD:/w" -v /tmp:/t --entrypoint promtool prom/prometheus:v2.55.1 \
+            test rules /t/rules_test.yaml
+          for hook in "" "https://hooks.slack.com/services/T0/B0/x"; do
+            ALERT_SLACK_WEBHOOK_URL="$hook" ALERT_WEBHOOK_URL="${hook:+https://alerts.example/hook}" \
+              bash -c 'source <(sed -n "/^alertmanager_config()/,/^}$/p" deploy/aws/deploy.sh); alertmanager_config' > /tmp/alertmanager.yml
+            docker run --rm -v /tmp:/t --entrypoint amtool prom/alertmanager:v0.27.0 check-config /t/alertmanager.yml
+          done
 
   staging-rehearsal:
     # The staging deployment (deploy/aws/deploy.sh) end to end on a three-zone kind cluster: the
@@ -283,6 +297,8 @@ jobs:
         run: bash deploy/aws/deploy.sh rehearsal
       - name: Verify (as staging does)
         run: bash deploy/aws/deploy.sh verify rehearsal
+      - name: Alerting end to end (stop the controller; its alert must reach Alertmanager)
+        run: bash deploy/aws/deploy.sh alerts-check rehearsal --inject
       - name: Availability report
         run: bash deploy/aws/deploy.sh report rehearsal | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Diagnostics
@@ -295,5 +311,7 @@ jobs:
           kubectl logs -n cp -l app.kubernetes.io/component=api --tail=80 --prefix || true
           kubectl logs -n cp -l app.kubernetes.io/component=controller --tail=80 --prefix || true
           kubectl logs -n cnpg-system deploy/cnpg-cloudnative-pg --tail=80 || true
+          kubectl get pods -n cp-monitoring -o wide || true
+          kubectl logs -n cp-monitoring deploy/prometheus --tail=60 || true
           # The recovery drills' own records (errors included), asked from inside an API pod.
           kubectl exec -n cp deploy/cp-control-plane-api -c api -- python -c "import json,os,urllib.request as u; r=u.Request('http://127.0.0.1:8080/v1/platform/recovery-tests', headers={'Authorization': 'Bearer '+os.environ['CP_ADMIN_TOKEN']}); [print(i['scenario'], i['passed'], json.dumps(i['details'])[:800]) for i in json.load(u.urlopen(r))['items'][:8]]" || true

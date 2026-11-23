@@ -1,0 +1,44 @@
+# CPBackupsOverdue / CPBackupsFailing — automatic backups (DAT-01)
+
+**Severity:** warning for both.
+- **Overdue:** some branches have had no backup in twice their plan's interval (free: daily;
+  paid: hourly).
+- **Failing:** more than 3 backups failed in 24 hours.
+
+**Impact:** a restore would lose more than the plan promises. Point-in-time restore still works
+from the change journal back to the last good backup.
+
+## Check
+
+1. **Which branches:**
+
+   ```
+   deploy/aws/deploy.sh sql primary -c "SELECT r.id, r.project_id, max(b.created_at) AS last_backup
+     FROM resources r LEFT JOIN backups b ON b.resource_id = r.id AND b.state = 'ready'
+     WHERE r.kind = 'branch' AND r.state = 'ready' AND r.deleted_at IS NULL
+     GROUP BY 1, 2 ORDER BY last_backup NULLS FIRST LIMIT 20"
+   ```
+
+2. **Recent failures and why:**
+
+   ```
+   deploy/aws/deploy.sh sql primary -c "SELECT o.id, o.failure_reason, o.finished_at FROM operations o
+     WHERE o.type = 'backup.create' AND o.state = 'failed' ORDER BY o.finished_at DESC LIMIT 10"
+   ```
+
+3. **Common causes:**
+   - **Engine unreachable:** see [engine-degraded](engine-degraded.md).
+   - **Shared storage full or unmounted:** EFS, the `cp-control-plane-data` PVC. Check
+     `kubectl -n cp describe pvc`.
+   - **The tenant's customer-managed key is refused:** their backups pause by design. See
+     [customer-key-cutoff](customer-key-cutoff.md).
+   - **The controller isn't running:** see [controller-stalled](controller-stalled.md).
+
+## Mitigate
+
+Fix the cause, and the next controller sweep (`CP_SWEEP_EVERY_S`) schedules the missing backups.
+To take one now for a customer: `POST /v1/projects/{id}/backups {"resource_id": "<branch>"}`.
+
+## Verify
+
+`cp_backups_overdue` returns to 0 within a sweep or two.
