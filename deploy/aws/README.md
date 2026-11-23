@@ -37,6 +37,15 @@ creates, grants `pg_read_all_data`, and keeps its own maintenance out of the poi
 by checking for superuser sessions. RDS's admin user is not a superuser. The control plane's own
 stores need none of this, so they run on RDS.
 
+**Latency of confirmed changes.** A critical change (HA-05) is confirmed only once the recovery
+region's store has it. Each statement of that synchronous write is a round trip between the
+regions: about 65 ms from us-east-1 to us-west-2. The write is batched: the fence, one statement per
+changed table, and the commit. Even so, a change costs at least four or five round trips (about
+300–400 ms) before any of its own work, against a 500 ms target. Measured on the first deploy,
+before batching: project deletes took 580–620 ms. If changes still miss their target, choose a
+closer recovery region (us-east-2 is about 12 ms from us-east-1). That is a `terraform apply` that
+replaces the recovery region.
+
 **Cost:** roughly **$900 a month** at on-demand prices. That is two EKS control planes, six
 m7i.large nodes, four RDS db.t4g.medium instances (two Multi-AZ pairs), two NAT gateways, EBS,
 EFS and S3. This is an estimate from list prices, so check it with the AWS Pricing Calculator for

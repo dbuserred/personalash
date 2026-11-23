@@ -281,3 +281,31 @@ def test_new_revocation_after_failover_is_enforced_within_bound(pair):
     assert pair.cb.post(f"/v1/projects/{pid}/resources/{ep}:rotate-credentials", headers=dev.h).status_code == 202
     pair.run_b()
     assert session in gw.enforce() and (clock.now() - t0).total_seconds() <= REVOCATION_BOUND_S
+
+
+def test_a_confirmed_change_costs_few_round_trips_to_the_recovery_region(pair):
+    """Found on AWS staging: the synchronous Tier 0 write sent one or two statements per changed row,
+    each a round trip to the recovery region (~65 ms us-east-1 -> us-west-2), so deleting a project
+    took ~600 ms against a 500 ms target. Rows are now written in one statement per table."""
+    from sqlalchemy import event
+
+    dev = pair.signup()
+    pids = [dev.create_project(f"p{i}", run=pair.run_a)[0] for i in range(2)]
+    engine = pair.a.state.platform.replicator.replica
+    sent = []
+
+    def count(conn, cursor, statement, params, context, executemany):
+        sent.append(statement.split()[0].upper())
+
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        r = pair.ca.delete(f"/v1/projects/{pids[0]}", headers=dev.headers(key=uuid.uuid4().hex))
+        assert r.status_code == 202, r.text
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+    tables = {t for t in pair.a.state.platform.replicator.last_tables}
+    # the fence, then one statement per changed table (and one per table with deletions)
+    assert len(sent) <= 1 + 2 * len(tables), (len(sent), sorted(tables), sent)
+    # and what was confirmed is in the recovery store
+    rows = _rows(pair.url["replica"], ["projects"])["projects"]
+    assert rows[(pids[0],)]["state"] == "deleting"

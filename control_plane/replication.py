@@ -45,6 +45,7 @@ class Replicator:
         self.fenced = False
         self.available = True  # drills impair the recovery store
         self.last_sync_ms = 0.0
+        self.last_tables: set[str] = set()
 
     # -- bootstrap ---------------------------------------------------------------------------
     def bootstrap(self) -> None:
@@ -141,15 +142,17 @@ class Replicator:
                 if ok != 1:
                     raise Fenced(f"writer lease for {self.home_region} has moved: this writer is fenced",
                                  next_step="Use the active control plane for this region.")
+            # One statement per table, not per row: each statement is a round trip to the
+            # recovery region, and a confirmed change waits for all of them.
             for tname in _ORDER:  # parents before children
-                for pk, row in current.get(tname, {}).items():
-                    if row is not None:
-                        _upsert(rc, _TABLES[tname], row)
+                rows = [row for row in current.get(tname, {}).values() if row is not None]
+                if rows:
+                    _upsert_many(rc, _TABLES[tname], rows)
             for tname in reversed(_ORDER):  # children before parents
-                for pk, row in current.get(tname, {}).items():
-                    if row is None:
-                        table = _TABLES[tname]
-                        rc.execute(delete(table).where(*[c == v for c, v in zip(table.primary_key.columns, pk)]))
+                gone = [pk for pk, row in current.get(tname, {}).items() if row is None]
+                if gone:
+                    _delete_many(rc, _TABLES[tname], gone)
+        self.last_tables = {t for t, rows in current.items() if rows}
 
     # -- asynchronous shipping (Tier 1 and 2) -------------------------------------------------------
     def ship(self, sessions: sessionmaker, tiers: tuple[int, ...] = (1, 2), limit: int = 1000) -> int:
@@ -176,8 +179,7 @@ class Replicator:
                     if ok != 1:
                         self.fenced = True
                         return shipped
-                    for r in rows:
-                        _upsert(rc, table, r)
+                    _upsert_many(rc, table, rows)
                 last = rows[-1][store.watermark]
                 if wm is None:
                     db.add(ReplicationWatermark(table_name=tname, value=_encode(last)))
@@ -193,6 +195,44 @@ def _upsert(conn, table: Table, row: dict) -> None:
     values = {k: v for k, v in row.items() if k in table.c}
     if conn.execute(update(table).where(*[c == values[c.name] for c in pkc]).values(**values)).rowcount == 0:
         conn.execute(insert(table).values(**values))
+
+
+def _upsert_many(conn, table: Table, rows: list[dict]) -> None:
+    """Insert or update every row in one statement (per chunk) on Postgres and SQLite."""
+    dialect = conn.dialect.name
+    if dialect == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert as dialect_insert
+    elif dialect == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as dialect_insert
+    else:
+        for row in rows:
+            _upsert(conn, table, row)
+        return
+    pk = [c.name for c in table.primary_key.columns]
+    cols = [c.name for c in table.c]
+    chunk = max(1, 30_000 // max(1, len(cols)))  # stay under the bound-parameter limits
+    for i in range(0, len(rows), chunk):
+        part = [{c: r.get(c) for c in cols} for r in rows[i:i + chunk]]
+        stmt = dialect_insert(table).values(part)
+        rest = {c: stmt.excluded[c] for c in cols if c not in pk}
+        stmt = stmt.on_conflict_do_update(index_elements=pk, set_=rest) if rest \
+            else stmt.on_conflict_do_nothing(index_elements=pk)
+        conn.execute(stmt)
+
+
+def _delete_many(conn, table: Table, pks: list[tuple]) -> None:
+    from sqlalchemy import and_, or_, tuple_
+
+    pkc = list(table.primary_key.columns)
+    for i in range(0, len(pks), 500):
+        part = pks[i:i + 500]
+        if len(pkc) == 1:
+            cond = pkc[0].in_([p[0] for p in part])
+        elif conn.dialect.name == "postgresql":
+            cond = tuple_(*pkc).in_(part)
+        else:
+            cond = or_(*[and_(*[c == v for c, v in zip(pkc, p)]) for p in part])
+        conn.execute(delete(table).where(cond))
 
 
 def _encode(v) -> str:
