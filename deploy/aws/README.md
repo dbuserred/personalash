@@ -80,7 +80,10 @@ replication.
 
 3. **GitHub:** in the repository, go to Settings → Environments → **New environment `staging`**.
    - Add yourself as a required reviewer.
-   - Add the environment variable `AWS_DEPLOY_ROLE_ARN` = `<deployer_role_arn>`.
+   - Under Settings → Secrets and variables → Actions → **Variables**, add the **repository**
+     variable `AWS_DEPLOY_ROLE_ARN` = `<deployer_role_arn>`. It must be a repository variable: the
+     workflow checks it before a job enters the environment, where environment variables aren't
+     visible yet.
 
    Until that variable exists, the `staging` workflow does nothing.
 
