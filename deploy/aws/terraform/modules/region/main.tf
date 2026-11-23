@@ -297,9 +297,13 @@ resource "aws_security_group" "db" {
 resource "aws_db_parameter_group" "this" {
   name   = "${var.name}-pg16"
   family = "postgres16"
+  # CMP-01: no plaintext connections to the store. RDS reports this parameter back as
+  # pending-reboot, so declaring the same avoids a diff on every plan. It is already 1 by default
+  # on Postgres 16, so no reboot is ever needed.
   parameter {
-    name  = "rds.force_ssl" # CMP-01: no plaintext connections to the store
-    value = "1"
+    name         = "rds.force_ssl"
+    value        = "1"
+    apply_method = "pending-reboot"
   }
   tags = local.tags
 }

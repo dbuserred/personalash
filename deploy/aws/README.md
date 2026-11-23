@@ -71,6 +71,13 @@ replication.
 
    Narrow `api_allowed_cidrs` to your own and CI's egress addresses if you can.
 
+   Run the apply inside `tmux` (or with `nohup`): it takes 35–45 minutes. If the session dies,
+   Terraform dies with it. If that happens, see [If an apply is interrupted](#if-an-apply-is-interrupted).
+
+   New accounts often allow only 8 vCPUs per region. That is enough to create staging (6 vCPUs of
+   nodes per region), but EKS adds nodes during upgrades, so ask for 16 in both regions
+   (Service Quotas → EC2 → Running On-Demand Standard instances).
+
 3. **GitHub:** in the repository, go to Settings → Environments → **New environment `staging`**.
    - Add yourself as a required reviewer.
    - Add the environment variable `AWS_DEPLOY_ROLE_ARN` = `<deployer_role_arn>`.
@@ -117,6 +124,32 @@ Follow [docs/runbooks/region-failover.md](../../docs/runbooks/region-failover.md
 
 It hasn't been run against AWS yet; a staged failover is the next thing to do after the burn-in
 starts.
+
+### If an apply is interrupted
+
+A killed `terraform apply` leaves what AWS was creating at that moment out of Terraform's state:
+usually the EKS clusters, the RDS stores, and perhaps a route. The next apply then fails with
+"already exists". To recover:
+
+1. `terraform plan` shows the stale lock's ID. Clear it with `terraform force-unlock -force <ID>`.
+2. Wait until the clusters are `ACTIVE` and the databases `available`, then import them:
+
+   ```bash
+   terraform import -var deployer_role_arn=$ARN 'module.primary.module.eks.aws_eks_cluster.this[0]'  cp-staging-use1
+   terraform import -var deployer_role_arn=$ARN 'module.recovery.module.eks.aws_eks_cluster.this[0]' cp-staging-usw2
+   terraform import -var deployer_role_arn=$ARN 'module.primary.aws_db_instance.store'               cp-staging-use1-store
+   terraform import -var deployer_role_arn=$ARN 'module.recovery.aws_db_instance.store'              cp-staging-usw2-store
+   ```
+
+   For a route the error names, the import ID is `<route table id>_<destination>`.
+3. Import can't read two attributes back, and the next plan reacts to that:
+   - EKS `bootstrap_self_managed_addons`: the plan wants to **replace both clusters**;
+   - RDS `engine_version`: the plan wants to "modify" to `16`.
+
+   **Don't apply that plan.** Correct the state instead: `terraform state pull`, set
+   `bootstrap_self_managed_addons` to `true` on the two clusters and `engine_version` to `"16"` on
+   the two stores, increase `serial` by one, then `terraform state push`.
+4. Plan again. It should show nothing to destroy or replace. Then apply.
 
 ### Tear down
 
