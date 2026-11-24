@@ -6,6 +6,10 @@ const { chromium } = require("playwright");
   const [url, token] = process.argv.slice(2);
   const browser = await chromium.launch();
   const page = await browser.newPage();
+  // The console is also opened over plain http at an instance's address (a staging demo), where
+  // browsers don't offer crypto.randomUUID (secure contexts only). The test server is on 127.0.0.1,
+  // which counts as secure, so take it away to behave as that page does.
+  await page.addInitScript(() => { Object.defineProperty(Crypto.prototype, "randomUUID", { value: undefined }); });
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   try {
@@ -27,6 +31,12 @@ const { chromium } = require("playwright");
     const conn = await page.textContent("#connstr");
     if (!/postgresql:\/\/|password/.test(conn)) throw new Error("no connection details shown: " + conn);
     await page.waitForSelector("#ops tr:has-text('project.create')");
+    // Scale to zero from the console: suspend the endpoint, then resume it.
+    await page.click("#resources tr:has-text('main-rw') button:has-text('Suspend')");
+    await page.waitForSelector("#resources tr:has-text('main-rw') button:has-text('Resume')", { timeout: 30000 });
+    await page.click("#resources tr:has-text('main-rw') button:has-text('Resume')");
+    await page.waitForSelector("#resources tr:has-text('main-rw') button:has-text('Suspend')", { timeout: 30000 });
+    await page.waitForSelector("#ops tr:has-text('resource.resume')");
     // The tenant view: plan, usage and the audit log, including this console's own actions.
     await page.click('[data-tab="tenant"]');
     await page.waitForSelector("#tinfo dt");
