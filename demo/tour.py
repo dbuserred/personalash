@@ -696,6 +696,12 @@ CHAPTERS = {
     "operator": ch_operator, "tokens": ch_tokens, "cleanup": ch_cleanup,
 }
 DEFAULT = ["intro", "signup", "branches", "scale", "guardrails", "agents", "pitr", "keys", "operator"]
+# What the presenter is about to show, named at each pause.
+TITLES = {"intro": "0. The platform", "signup": "1. Sign-up to a query in seconds",
+          "branches": "2. Environments are branches", "scale": "3. Scale to zero, resume on connect",
+          "guardrails": "4. Guardrails explain themselves", "agents": "5. Agents act with a person's delegation",
+          "pitr": "6. Point-in-time restore", "keys": "7. Customer-managed keys",
+          "outage-prep": "8. The data plane outlives the control plane", "operator": "9. What the operator sees"}
 
 
 def main() -> int:
@@ -727,7 +733,8 @@ def main() -> int:
             print(f"    {red('✗ FAILED:')} {e}")
             FAILURES.append(f"{name}: {e}")
         if interactive and i < len(todo) - 1:
-            input(dim("\n  ⏎ next chapter "))
+            nxt = TITLES.get(todo[i + 1])
+            input(dim("\n  ⏎ next chapter" + (f": {nxt} " if nxt else " ")))
     print()
     if FAILURES:
         print(red(f"{len(FAILURES)} check(s) failed:"))

@@ -9,6 +9,8 @@ spec:
   backoffLimit: 0
   activeDeadlineSeconds: 1800
   template:
+    metadata:
+      labels: {cp-tour: job}
     spec:
       restartPolicy: Never
       securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}

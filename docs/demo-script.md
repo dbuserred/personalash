@@ -2,7 +2,10 @@
 
 This is a step-by-step script for a live demo of the control plane running on AWS staging. It
 says what to show, in what order, what to say, and exactly what to type. Plan for **about 25
-minutes**: 5 to set up before the audience joins, 15 for the demo, and 5 for questions.
+minutes**: 2 to get ready, 18 for the demo, and 5 for questions.
+
+Setup is done **once** ([Part 2](#part-2-one-time-setup-20-minutes)). After that, every demo is the
+short checklist in [Part 3](#part-3-before-each-demo-2-minutes), as many times as you like.
 
 You don't need to understand Kubernetes or AWS to run it. Copy each command exactly as written. Where
 an instruction contains something in `<angle brackets>`, replace the **whole thing, brackets
@@ -61,15 +64,16 @@ key, and from losing a whole region."
 
 **How the demo works.** A *guided tour* program runs inside the cluster. It behaves like real
 customers: it signs up, creates projects and runs SQL, using **only the public API**, the same one
-the web console, CLI and SDK use. As it runs, you narrate. Afterwards, you open the web console in a
-browser and show the same tenants from the customer's and the operator's side.
+the web console, CLI and SDK use. It **pauses before each chapter** and names what comes next: you
+tell that part of the story, then press Enter and the audience watches it happen. Afterwards, you
+open the web console in a browser and show the same tenants from the customer's side.
 
 ---
 
-## Part 2: The day before (15 minutes, once)
+## Part 2: One-time setup (20 minutes)
 
-Do a full rehearsal the day before. That way you know what to expect, and you find any problem
-while there is still time to fix it.
+Do this once, ideally the day before your first demo. Nothing here needs repeating for later demos,
+except the IP address in step 2.2 when you present from a different network.
 
 ### 2.1 Check that staging is healthy
 
@@ -94,32 +98,11 @@ while there is still time to fix it.
    If an alert is listed, look up its name in [`docs/runbooks/`](runbooks/), or ask for help before
    the demo.
 
-### 2.2 Rehearse the tour
+### 2.2 Let your browser reach the console
 
-1. Run the demo tour, exactly as you will during the demo:
-
-   ```bash
-   bash deploy/aws/deploy.sh demo
-   ```
-
-2. It takes about 5 minutes. It prints chapters 0 to 9 and ends with:
-
-   ```
-   Every check passed.
-   ==> verification passed
-   ```
-
-3. While it runs, read the output alongside [Part 4](#part-4-the-demo-15-minutes) below, so you
-   know which part of the story each chapter is.
-
-Each run first offboards the test tenants that earlier runs created, so the console only ever shows
-the latest run.
-
-### 2.3 Let your browser reach the console (one-time setup)
-
-The console runs inside the cluster on AWS. During the demo, the EC2 instance passes it on to your
-browser on port 8080. For that, the instance's firewall (its *security group*) must let **your
-computer, and only your computer,** in on port 8080:
+The console runs inside the cluster on AWS. The EC2 instance passes it on to your browser on port
+8080. For that, the instance's firewall (its *security group*) must let **your computer, and only
+your computer,** in on port 8080:
 
 1. In the AWS console, go to **EC2 → Instances** and click your instance.
 2. In the **Details** tab, find **Public IPv4 address** and write it down. This is your
@@ -128,95 +111,89 @@ computer, and only your computer,** in on port 8080:
 4. Click **Edit inbound rules**, then **Add rule**, and set:
    - **Type:** `Custom TCP`
    - **Port range:** `8080`
-   - **Source:** `My IP` (AWS fills in your computer's internet address)
+   - **Source type:** `My IP` (AWS fills in your computer's internet address, ending in `/32`)
    - **Description:** `control plane demo`
 5. Click **Save rules**.
 
 > **Present from somewhere else, such as an office or conference Wi-Fi?** Your internet address
-> changes with the network. On the demo day, edit this rule again and pick **My IP** again, while
-> connected to that network.
+> changes with the network. On the demo day, edit this rule, set **Source type** to **My IP** again
+> while connected to that network, and save.
 >
 > **Why only your IP?** The console is served over plain HTTP, without encryption. That's fine for
 > the demo's test tenants, which are deleted on the next tour run, but it is why you **never sign
 > in to it with the platform operator token**. The operator view is shown in the tour's output
 > instead (chapter 9).
 
-### 2.4 Rehearse the console
+### 2.3 Keep the console running for good
 
-Do [Part 3](#part-3-30-minutes-before-the-audience-joins) once now, end to end, so you have seen the
-console work in your browser.
+In the Instance Connect tab, run:
 
-### 2.5 Make sure nothing else runs the tour at demo time
+```bash
+bash deploy/aws/deploy.sh console-service install
+```
 
-The staging GitHub workflow runs the same tour every day at its scheduled time, and two tours at
-once get in each other's way. On the day of the demo, **don't press "Run workflow"** in GitHub
-Actions while you present. The scheduled run starts every day at **06:17 UTC** (01:17 New York
-time in winter): don't present between 06:15 and 06:45 UTC.
+It asks the EC2 instance to keep the console link running in the background, so you don't have to.
+It keeps running when you close Instance Connect, restarts itself if it drops, and starts again if
+the instance reboots. It ends with:
+
+```
+==> console running: http://<public-ip>:8080/console (kept running, also after a reboot)
+```
+
+Open that address in your browser: you should see a page titled **Control Plane** with a
+**Sign in** box. Type `http://`, not `https://`.
+
+> If you started a console link by hand earlier (`kubectl … port-forward …`), stop it first with
+> `Ctrl C`, or the service can't use port 8080.
+
+### 2.4 Rehearse the demo once
+
+Run through [Part 3](#part-3-before-each-demo-2-minutes) and [Part 4](#part-4-the-demo-18-minutes)
+on your own once, so you know what each chapter looks like and how long it takes.
+
+### 2.5 Know when not to present
+
+Two tours at once get in each other's way: each one starts by removing the test tenants the
+previous tour created. So while you present, **don't press "Run workflow"** in GitHub Actions
+(Actions → staging), because that runs the same tour. The workflow's daily scheduled run
+(06:17 UTC) only writes a report, so it is safe.
 
 ---
 
-## Part 3: 30 minutes before the audience joins
+## Part 3: Before each demo (2 minutes)
 
-You will use **two EC2 Instance Connect tabs** and **one console tab**, all in your browser:
+You will use two browser windows, side by side, both shared on screen:
 
-| Browser tab | Purpose | Shared on screen? |
-|---|---|---|
-| Instance Connect #1, "console link" | Passes the console on to your browser. Leave it running. | No |
-| Instance Connect #2, "tour" | Runs the guided tour | Yes |
-| Console | The web console, at `http://<public-ip>:8080/console` | Yes |
+| Window | What it is |
+|---|---|
+| **Tour** | An EC2 Instance Connect tab that runs the guided tour |
+| **Console** | `http://<public-ip>:8080/console` |
 
-Tip: drag the "tour" tab and the "console" tab into **two separate browser windows**, side by
-side, so the audience sees both at once.
-
-### 3.1 Tab #1: start the console link
-
-1. Open **EC2 Instance Connect** (EC2 → Instances → your instance → **Connect** → **Connect**).
-2. Paste and run:
+1. **Console window:** open `http://<public-ip>:8080/console`. You should see the **Sign in** box.
+   Leave it there: you sign in after the tour has created its tenants. If it doesn't load, see
+   [Troubleshooting](#troubleshooting).
+2. **Tour window:** open EC2 Instance Connect (EC2 → Instances → your instance → **Connect** →
+   **Connect**), then paste and run:
 
    ```bash
    cd /home/ec2-user/multitenantcontorlplane/personalash
-   aws eks update-kubeconfig --region us-east-1 --name cp-staging-use1 --alias cp-staging-primary
-   kubectl --context cp-staging-primary port-forward --address 0.0.0.0 -n cp svc/cp-control-plane 8080:8080
-   ```
-
-3. It prints `Forwarding from 0.0.0.0:8080 -> 8080`. **Leave this tab running for the whole
-   demo.** A line such as `Handling connection for 8080` appears each time the browser loads
-   something. That's normal.
-
-### 3.2 Open the console
-
-1. Open a new browser tab and go to **`http://<public-ip>:8080/console`**. Type `http://`, not
-   `https://`.
-2. You should see a page titled **Control Plane**, with a **Sign in** box. Leave it there: you
-   sign in after the tour has created its tenants.
-3. Optionally, open **`http://<public-ip>:8080/docs`** in another tab. It is the interactive API
-   reference, which helps if someone asks "what does the API look like?"
-
-> If the page doesn't load, see [Troubleshooting](#troubleshooting).
-
-### 3.3 Tab #2: get ready to run the tour
-
-1. Open a **second** EC2 Instance Connect tab, the same way as in 3.1.
-2. Paste and run:
-
-   ```bash
-   cd /home/ec2-user/multitenantcontorlplane/personalash
+   git pull -q
    clear
    ```
 
-3. Make the text large enough for the audience: press `Ctrl +` (`⌘ +` on a Mac) a few times.
+3. Make the tour text large enough for the audience: press `Ctrl +` (`⌘ +` on a Mac) a few times.
 4. Type the command below, but **don't press Enter yet**:
 
    ```bash
    bash deploy/aws/deploy.sh demo
    ```
 
-5. Share your screen, showing the tour tab and the console tab. Keep tab #1 out of view.
+5. Share your screen.
 
-You are ready. Instance Connect tabs disconnect after a while with no typing. If tab #2 shows a
-"connection closed" message just before you start, reload the tab and repeat 3.3.
+You are ready. Instance Connect tabs disconnect after a while with no typing. If the tour window
+shows a "connection closed" message before you start, reload the tab and repeat steps 2 to 4.
 
-## Part 4: The demo (15 minutes)
+## Part 4: The demo (18 minutes)
 
 ### Act 1: Introduction (2 minutes, no commands)
 
@@ -233,67 +210,84 @@ Show the console's sign-in page (or the API reference at `/docs`) and say:
 > only the public API, the same API this console uses. Every step is checked, and if any check fails
 > the tour says so."
 
-### Act 2: Run the tour (6 minutes)
+### Act 2: The guided tour (9 minutes)
 
-Switch to the **tour** tab (Instance Connect #2) and press **Enter**.
+Switch to the **tour** window and press **Enter** to run the command. After a few seconds it says:
 
-The first lines are setup (`configmap/tour configured`, `job.batch/tour created`). Then the tour
-prints chapter after chapter. Lines with **✓** are checks that passed. Narrate each chapter as it
-appears:
+```
+  The tour is ready. Press Enter to start. It pauses before each chapter:
+  press Enter to go on. (Ctrl-C stops it.)
+```
 
-**Chapter 0: The platform** (instant)
-> "It's talking to the primary region, us-east-1. The engines (Postgres, analytics, auth, storage)
-> all plug into the control plane through one adapter contract."
+**How each chapter goes:** the tour stops at a line like `⏎ next chapter: 1. Sign-up to a query in
+seconds`. **Say the "Before Enter" lines below, then press Enter.** The chapter runs: lines with
+**✓** are checks that passed. Point out the "When it prints" details, then the tour pauses again
+before the next chapter. Take as long as you like at each pause.
 
-**Chapter 1: Sign-up to a query in seconds** (about 3 seconds)
-> "A developer, Dana, signs up with just an email: no credit card. She creates a project from the
-> web-app template and runs real SQL against a real Postgres database. Look at the timing: from
-> sign-up to the first query result is a few seconds."
+Press **Enter** once to start: the tour first removes the previous tour's test tenants
+(`earlier tour tenants offboarded: …`), then pauses before chapter 0.
+
+**Chapter 0: The platform**
+- *Before Enter:* "First, what we're talking to."
+- *When it prints:* "It's the primary region, us-east-1, in the writer role. The engines
+  (Postgres, analytics, auth, storage) all plug into the control plane through one adapter
+  contract."
+
+**Chapter 1: Sign-up to a query in seconds**
+- *Before Enter:* "A developer, Dana, signs up with just an email address: no credit card. She'll
+  create a project from a template and run real SQL. Watch the clock."
+- *When it prints:* "Sign-up, a project from the web-app template, and a real query against a real
+  Postgres database, in a few seconds." Point at the `first SQL result … after sign-up` line.
 
 **Chapter 2: Environments are branches**
-> "Production is the main branch. Dana makes a development environment, which is a copy of
-> production with its own endpoint and credentials. She drops a table there, and production is
-> untouched."
+- *Before Enter:* "Production is the main branch. Dana wants a development environment to
+  experiment in."
+- *When it prints:* "Development is a copy of production with its own endpoint and credentials.
+  Dana dropped a table there, and production still has all its rows."
 
 **Chapter 3: Scale to zero, resume on connect**
-> "When the database is idle, its compute is suspended, so nothing runs and nothing is billed. The
-> next connection wakes it up in about a second, with the same address and password. Usage is
-> metered: those are the usage lines."
+- *Before Enter:* "Databases that sit idle shouldn't cost anything."
+- *When it prints:* "Suspended: no compute running, nothing billed, and logins are refused. The next
+  connection woke it up in about a second, with the same address and password. Those last lines
+  are the metered usage."
 
 **Chapter 4: Guardrails explain themselves**
-> "Every refusal says why and what to do next. You get an estimate before anything is created. Too
-> large a database for the free plan is refused, so is a region outside the tenant's policy, and
-> another tenant's project looks exactly like one that doesn't exist. Tenants can't even confirm
-> that each other exist."
+- *Before Enter:* "What happens when someone asks for something they can't have?"
+- *When it prints:* "Every refusal says why and what to do next. An estimate comes first. A
+  database too big for the free plan is refused, and so is a region outside the tenant's policy.
+  Another tenant's project looks exactly like one that doesn't exist: tenants can't even confirm
+  that each other exist."
 
 **Chapter 5: Agents act with a person's delegation**
-> "AI agents are first-class. Dana creates an agent with read-only access. It reaches the platform
-> through MCP, the protocol AI assistants use. It can list projects, but when it tries to suspend
-> one, it is refused: the agent can never do more than both it and the person it acts for may do."
+- *Before Enter:* "AI agents are first-class. Dana gives an agent read-only access and lets it act
+  for her."
+- *When it prints:* "The agent reaches the platform through MCP, the protocol AI assistants use. It
+  can list projects, but its attempt to suspend one is refused: an agent can never do more than
+  both it and the person it acts for may do."
 
-**Chapter 6: Point-in-time restore** (about 10–20 seconds)
-> "Now a business customer, Acme, on a contract. Acme loads 500 orders, takes a backup, adds 25
-> more, and then someone runs `DELETE FROM orders` with no WHERE clause: everything is gone.
->
-> Acme restores to the second before the mistake, into a new branch, and all 525 orders are back.
-> The live database is never overwritten without confirmation."
+**Chapter 6: Point-in-time restore** (about 15 seconds)
+- *Before Enter:* "Now a business customer, Acme, on a contract. Acme is about to have a very bad
+  day."
+- *When it prints:* "500 orders, a backup, 25 more orders, and then `DELETE FROM orders` with no
+  WHERE clause. Acme restores to the second before the mistake, into a new branch: all 525 orders
+  are back. The live database is never overwritten without confirmation."
 
-**Chapter 7: Customer-managed keys** (the slowest chapter, about 2 minutes: use the time to talk)
-> "Some customers need to hold their own encryption key, so the platform never holds it. Acme keeps
-> its key in its own Vault.
->
-> Now Acme revokes our access to that key. Watch: the platform checks every 60 seconds here, and
-> once it sees the refusal it cuts Acme's data off and seals it. The database refuses connections,
-> and the API refuses credentials. The promise is: within 10 minutes of a refusal, Acme's data is
-> unreadable, even to us.
->
-> Then Acme restores access, and every row comes back: the same endpoint, the same password."
+**Chapter 7: Customer-managed keys** (about 2 minutes: the platform checks the key every 60 seconds)
+- *Before Enter:* "Some customers must hold their own encryption key, so that even we can't read
+  their data without them. Acme keeps its key in its own Vault. Acme is about to take our access
+  away."
+- *While it waits:* "The platform checks the key every 60 seconds. When it sees the refusal, it cuts
+  Acme off and seals the data. The promise is: within 10 minutes of a refusal, Acme's data is
+  unreadable, even to us."
+- *When it prints:* "Sealed: the database and the API both refuse. Then Acme gives access back, and
+  every invoice returns, with the same endpoint and the same password."
 
 **Chapter 9: What the operator sees** (about 30 seconds)
-> "Finally, the operator's view. Availability against target for each kind of request. Then four
-> recovery drills, each run right now in a sandbox built from this exact release: losing a zone,
-> losing a whole region with zero confirmed writes lost, losing a dependency, and the data plane
-> keeping running while the control plane is down. 'Launch-ready' means every drill is current."
+- *Before Enter:* "Finally, the view from the people who run the platform."
+- *When it prints:* "Availability against target for each kind of request. Then four recovery
+  drills, each run right now in a sandbox built from this exact release: losing a zone, losing a
+  whole region with zero confirmed writes lost, losing a dependency, and databases keeping running
+  while the control plane is down. 'Launch-ready' means every drill is current."
 
 (There is no chapter 8 on staging: it stops the control plane, which is the laptop demo's job. The
 `data_plane_independence` drill in chapter 9 shows the same thing.)
@@ -302,28 +296,30 @@ The tour ends with:
 
 ```
 Every check passed.
-==> verification passed
+==> tour finished: deploy.sh tokens shows the console tokens again
 ```
 
 > "Every check passed. Everything you just saw went through the public API, against real Postgres
 > on AWS."
 
-The very end of the output also lists **console tokens** for Dana and Acme. You need them in the
-next act. The operator line says `(not printed here)` on purpose: that token never goes on screen,
-and you don't use it in the console.
+Just above that, it lists **console tokens** for Dana and Acme. You need them in the next act. The
+operator line says `(not printed here)` on purpose: that token never goes on screen, and you don't
+use it in the console.
 
 ### Act 3: The same story in the console (5 minutes)
 
 **1. Dana's view (a developer)**
 
-1. In the tour tab, find the line `Dana (developer, free plan)   cpk_…`. Select the token that starts
-   with `cpk_` (the whole word, up to the end of the line) and copy it.
+1. In the tour window, find the line `Dana (developer, free plan)   cpk_…`. Select the token that
+   starts with `cpk_` (the whole word, up to the end of the line) and copy it. If it has scrolled
+   away, run `bash deploy/aws/deploy.sh tokens`: it prints both tokens again.
 2. Switch to the console tab, paste it into the token box and click **Sign in**.
 3. Show:
    - **Projects**: `weekend-app`. Click it.
    - **Environments**: `production` and `development`.
-   - **Resources**: the branch and endpoint. The endpoint state (`running` or `suspended`) is scale
-     to zero, live.
+   - **Resources**: the branch and endpoint. On the `main-rw` endpoint, click **Suspend**, and a
+     few seconds later **Resume** (or the other way round, depending on its state): scale to zero,
+     live.
    - **Backups** and **Operations**: every action the tour took, each with its steps.
    - The **Tenant** tab, then **Audit log**: who did what, and whether it was allowed.
 
@@ -365,12 +361,24 @@ Show the GitHub repository in the browser:
 
 ## Part 5: After the demo
 
-1. In **tab #1**, press `Ctrl C` to stop the console link. Close both Instance Connect tabs.
-2. If you won't demo again soon, remove the port 8080 rule: EC2 → your instance → **Security** →
-   the security group → **Edit inbound rules** → **Delete** next to the `control plane demo` rule →
-   **Save rules**.
-3. Nothing else needs cleaning up. The test tenants stay until the next tour run (daily, or the next
-   `deploy.sh demo`), which offboards them and retires Acme's key.
+**Nothing needs cleaning up between demos.** The console keeps running, and the test tenants stay
+until the next tour removes them.
+
+**Another demo later, without running the tour again?** Open the console and get the current
+tokens with:
+
+```bash
+bash deploy/aws/deploy.sh tokens
+```
+
+They stay valid until the next tour runs (your next `deploy.sh demo`, or a staging **Run
+workflow**). If it says the last tour ran in GitHub Actions, which hides tokens, run
+`bash deploy/aws/deploy.sh demo` once to get usable ones.
+
+**Done with demos for good?**
+1. Stop the console service: `bash deploy/aws/deploy.sh console-service remove`.
+2. Remove the port 8080 rule: EC2 → your instance → **Security** → the security group → **Edit
+   inbound rules** → **Delete** next to the `control plane demo` rule → **Save rules**.
 
 ---
 
@@ -392,12 +400,14 @@ Show the GitHub repository in the browser:
 
 | What you see | What to do |
 |---|---|
-| The browser keeps loading and then says "This site can't be reached" or "took too long to respond" | (1) Tab #1 must still be running the `port-forward` command. If it shows its prompt (`$`) again, run the last command of step 3.1 again. (2) Check the address: `http://` (not `https`), the instance's **current** Public IPv4 address (it changes if the instance was stopped and started), and `:8080`. (3) The security group rule must allow **your current** IP: edit it and choose **My IP** again (step 2.3). (4) Some office and venue networks block port 8080: try a phone hotspot. |
-| Tab #1 printed `lost connection to pod` or `error: ...`, and the page stopped working | The API restarted (for example, because a deploy ran). Run the last command of step 3.1 again and reload the page. |
-| `unable to listen on any of the requested ports` or `address already in use` in tab #1 | An earlier console link is still running in another tab. Close the other Instance Connect tabs, or run `pkill -f port-forward`, then try again. |
-| An Instance Connect tab shows that the connection closed | It timed out after a while with no typing. Reload the tab (or reconnect from the EC2 console) and run that tab's commands again. |
-| The console says the token is invalid | Copy it again with nothing extra: no spaces and no line break. Tenant tokens start with `cpk_`. Dana's and Acme's tokens stop working when the next tour run offboards them, so use the tokens from the **latest** run. |
+| The browser keeps loading and then says "This site can't be reached" or "took too long to respond" | (1) Check the service: `bash deploy/aws/deploy.sh console-service status` should say `active (running)`. If it doesn't, run `bash deploy/aws/deploy.sh console-service install` again. (2) Check the address: `http://` (not `https`), the instance's **current** Public IPv4 address (it changes if the instance was stopped and started), and `:8080`. (3) The security group rule must allow **your current** IP: edit it and choose **My IP** again (step 2.2). (4) Some office and venue networks block port 8080: try a phone hotspot. |
+| The page worked, then stopped right after a deploy | The API restarted and the console link follows it within a few seconds. Reload the page. If it still fails, see the row above. |
+| `console-service install` says the service didn't start | Usually a console link you started by hand is still using port 8080: close other Instance Connect tabs, run `pkill -f port-forward`, then install again. |
+| An Instance Connect tab shows that the connection closed | It timed out after a while with no typing. Reload the tab (or reconnect from the EC2 console). If it happened during the tour, run `kubectl -n cp attach -it tour-live -c tour` to rejoin it where it was, and press Enter. |
+| The console says the token is invalid | Copy it again with nothing extra: no spaces and no line break. Tenant tokens start with `cpk_`. Tokens stop working when the next tour removes their tenants: run `bash deploy/aws/deploy.sh tokens` for the current ones. |
+| `deploy.sh tokens` says the last tour ran in GitHub Actions | GitHub Actions hides tokens in its log. Run `bash deploy/aws/deploy.sh demo` once, and use the tokens it prints. |
 | The tour prints `✗` or `FAILED` | Stay calm: "This is a live system, and the tour checks itself; here's the check that failed." Carry on to the console. Afterwards, run `bash deploy/aws/deploy.sh alerts-check primary` and look up the alert in `docs/runbooks/`. |
-| The tour seems stuck at chapter 7 for a minute | That's normal: the platform checks the key every 60 seconds. Keep talking (see the chapter 7 script). |
-| `error: ... job.batch "tour" not found`, or the tour stops partway | Another tour started at the same time (usually the GitHub workflow). Wait until it finishes, then run `bash deploy/aws/deploy.sh demo` again. |
+| The tour seems stuck in chapter 7 for a minute | That's normal: the platform checks the key every 60 seconds. Keep talking (see the chapter 7 script). |
+| The tour fails partway, with tenants missing | Another tour started at the same time (usually a staging **Run workflow**), and it removed this tour's tenants. Wait until the workflow finishes, then run `bash deploy/aws/deploy.sh demo` again. |
+| The tour doesn't pause between chapters | It isn't running in a terminal (for example, its output was piped into another command). Run `bash deploy/aws/deploy.sh demo` on its own in Instance Connect. |
 | `Unable to locate credentials` or `ExpiredToken` | The EC2 instance's AWS credentials aren't set up in this terminal. Use the same terminal setup you used to deploy. |

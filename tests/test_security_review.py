@@ -543,4 +543,8 @@ def test_the_staging_tour_job_hides_credentials_under_github_actions():
     script = (root / "deploy/aws/deploy.sh").read_text()
     assert "CP_TOUR_HIDE_SECRETS" in job and "__HIDE_SECRETS__" in job
     assert 'GITHUB_ACTIONS:-' in script and "s#__HIDE_SECRETS__#$hide#" in script
-    assert 'run_tour "${1:-primary}" operator follow' in script  # deploy.sh demo
+    # deploy.sh demo, on a shared screen: tenant tokens for the console, never the operator token,
+    # both as the interactive pod and as the streamed fallback.
+    live = (root / "deploy/aws/k8s/tour-live.yaml").read_text()
+    assert "{name: CP_TOUR_HIDE_SECRETS, value: operator}" in live and "NO_COLOR" not in live
+    assert 'run_tour "$mode" operator follow' in script

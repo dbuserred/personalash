@@ -1,0 +1,41 @@
+# The guided tour for a live audience (deploy.sh demo, docs/demo-script.md). The same tour as
+# tour-job.yaml, as an interactive pod: it waits for the presenter to press Enter, then pauses before
+# every chapter so they can narrate. It shows the test tenants' console tokens, never the platform
+# operator token. Its log keeps the tokens until the next tour (deploy.sh tokens). deploy.sh fills in
+# the image.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: tour-live
+  labels: {cp-tour: live}
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: 7200
+  securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
+  containers:
+    - name: tour
+      image: __IMAGE__
+      imagePullPolicy: __PULL__
+      stdin: true
+      stdinOnce: false   # a presenter whose terminal dropped can attach again
+      tty: true
+      command: ["sh", "-c", "read -r _ && exec python /tour/tour.py --reset cleanup intro signup branches scale guardrails agents pitr keys operator"]
+      env:
+        - {name: CP_URL, value: "http://cp-control-plane:8080"}
+        - name: CP_ADMIN_TOKEN
+          valueFrom: {secretKeyRef: {name: cp-secrets, key: CP_ADMIN_TOKEN}}
+        - {name: VAULT_ADDR, value: "http://vault.cp-testing.svc:8200"}
+        - {name: VAULT_TOKEN, value: staging-root}
+        - {name: DEMO_STATE, value: /tmp/tour.json}
+        - {name: CP_TOUR_HIDE_SECRETS, value: operator}
+        # Offboard the tenants earlier runs left behind (and retire their keys).
+        - {name: CP_TOUR_CLEANUP, value: "1"}
+        - {name: PYTHONUNBUFFERED, value: "1"}
+      securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+      resources:
+        requests: {cpu: 50m, memory: 128Mi}
+      volumeMounts:
+        - {name: tour, mountPath: /tour}
+  volumes:
+    - name: tour
+      configMap: {name: tour}
