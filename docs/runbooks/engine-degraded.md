@@ -1,4 +1,4 @@
-# EngineSyncStandbyMissing / EngineInstancesNotReady / EngineReplicationLag
+# EngineSyncStandbyMissing / EngineInstancesNotReady / EngineReplicationLag / EngineRecoveryReplicaBehind
 
 The engine is the CloudNativePG cluster `engine`, where customers' databases live. It runs three
 instances, one per zone. A commit is acknowledged only once a standby in another zone has it.
@@ -7,7 +7,11 @@ instances, one per zone. A commit is acknowledged only once a standby in another
 - **SyncStandbyMissing (page):** the primary has no streaming standby, so synchronous commits
   **wait**. Customers' writes hang; reads still work.
 - **InstancesNotReady (warning):** fewer than three ready, so zone redundancy is reduced.
-- **ReplicationLag (warning):** a standby is more than 30 s behind.
+- **ReplicationLag (warning):** a standby in the primary region is more than 30 s behind.
+- **RecoveryReplicaBehind (warning):** the recovery region's replica, which follows the primary
+  through the WAL archive in S3, hasn't replayed a transaction for 30 minutes. A failover now
+  would lose more engine data than usual. Check `EngineArchivingFailing` in the primary first, then
+  the replica's logs (`kubectl --context cp-recovery -n cp logs engine-1`) for archive read errors.
 
 ## Check
 

@@ -20,11 +20,21 @@ groups:
           summary: The engine's primary has no streaming standby; synchronous commits are blocked.
           runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/engine-degraded.md
       - alert: EngineReplicationLag
-        expr: max(cnpg_pg_replication_lag) > 30
+        expr: max(cnpg_pg_replication_lag{engine_role!="replica"}) > 30
         for: 5m
         labels: {severity: warning}
         annotations:
           summary: An engine standby is more than 30 seconds behind the primary.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/engine-degraded.md
+      # The recovery region's replica follows the primary through the WAL archive, so its lag (the
+      # time since it last replayed a transaction) grows whenever the primary is quiet; the canary
+      # writes every 5 minutes, so more than 30 minutes means it has stopped following.
+      - alert: EngineRecoveryReplicaBehind
+        expr: max(cnpg_pg_replication_lag{engine_role="replica"}) > 1800
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: The recovery region's engine replica is more than 30 minutes behind the primary.
           runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/engine-degraded.md
       - alert: EngineArchivingFailing
         expr: sum(increase(cnpg_pg_stat_archiver_failed_count[15m])) > 0

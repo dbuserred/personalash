@@ -61,6 +61,10 @@ data:
             action: keep
           - source_labels: [__meta_kubernetes_pod_name]
             target_label: pod
+          # primary: the writer's engine (standbys stream every change); replica: the recovery
+          # region's engine, which follows the primary through the WAL archive.
+          - target_label: engine_role
+            replacement: __ENGINE_ROLE__
       - job_name: kube-state-metrics
         static_configs: [{targets: ["kube-state-metrics.cp-monitoring.svc:8080"]}]
       - job_name: prometheus
