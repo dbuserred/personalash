@@ -1,9 +1,10 @@
 // Drives the web console in Chromium: sign in with a token, create a project from a template,
-// wait for its operation, open it. Usage: node console_e2e.js <url> <token>
+// wait for its operation, open it; then, as the operator, run a recovery drill and open its result.
+// Usage: node console_e2e.js <url> <token> [operator-token]
 const { chromium } = require("playwright");
 
 (async () => {
-  const [url, token] = process.argv.slice(2);
+  const [url, token, operator] = process.argv.slice(2);
   const browser = await chromium.launch();
   const page = await browser.newPage();
   // The console is also opened over plain http at an instance's address (a staging demo), where
@@ -45,6 +46,23 @@ const { chromium } = require("playwright");
     await page.click('[data-tab="tenant"]');
     await page.waitForSelector("#tinfo dt");
     await page.waitForSelector("#audit tr:has-text('credentials.reveal')");
+    if (operator) {
+      // The operator view: run a drill, see it running, then what it measured against its targets.
+      await page.click("#signout");
+      await page.waitForSelector("#signin:not([hidden])");
+      await page.fill("#token", operator);
+      await page.click("#go");
+      await page.waitForSelector("#drillbtns button:has-text('Run zone_loss')");
+      await page.click("#drillbtns button:has-text('Run zone_loss')");
+      await page.waitForSelector("#drills tr[data-drill='zone_loss'] >> text=▾ zone_loss");
+      await page.waitForSelector("#drills .drill >> text=passed", { timeout: 60000 });
+      await page.waitForSelector("#drills .drill >> text=measured");
+      // Another drill opens on click, and closes again.
+      await page.click("#drills tr[data-drill='region_loss']");
+      await page.waitForSelector("#drills tr[data-drill='region_loss'] >> text=▾ region_loss");
+      await page.click("#drills tr[data-drill='region_loss']");
+      await page.waitForSelector("#drills .drill", { state: "detached" });
+    }
     if (errors.length) throw new Error("page errors: " + errors.join("; "));
     console.log("CONSOLE-OK");
   } catch (e) {

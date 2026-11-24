@@ -595,9 +595,14 @@ the audience can't see it:
    You land on the **Platform** tab.
 4. Show:
    - **Availability this month**: each kind of request against its target, and the error budget
-     left.
-   - **Recovery drills**: the four drills the tour just ran, each with today's date. Click one of
-     the **Run …** buttons (for example **Run zone_loss**) and watch it pass live.
+     left. If a figure is red, it is below target for the month so far. Say so plainly: *"These
+     are real measurements, including our own incidents this month. That's what they're for."*
+   - **Recovery drills**: the four drills the tour just ran. Click **Run zone_loss**: its row shows
+     `running…`, then opens by itself with the result. Click any drill's row to open or close it:
+     - *passed · ran … ago · took … s*: the drill's own run, in a sandbox built from this release;
+     - a **measured / target** table: for example, for region loss, how long Tier 0 took to recover
+       and how many confirmed writes were lost (0), each against its target;
+     - **earlier runs**, and the raw **details** if anyone asks.
    - **Tenants**: every tenant on the platform, including the Dana and Acme this tour created,
      their plans, regions and whether they're verified.
 

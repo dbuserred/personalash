@@ -16,7 +16,7 @@ import pytest
 
 from control_plane import create_app
 from control_plane.sdk import ApiError, Client
-from tests.conftest import Dev, auth
+from tests.conftest import ADMIN, Dev, auth
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -167,7 +167,7 @@ def test_console_creates_and_inspects_a_project_through_the_api(live):
     url, app = live
     s = _signup(url)
     _ready(url, s["token"], s["tenant"]["id"])
-    r = subprocess.run(["node", str(ROOT / "tests" / "console_e2e.js"), url, s["token"]], capture_output=True,
+    r = subprocess.run(["node", str(ROOT / "tests" / "console_e2e.js"), url, s["token"], ADMIN], capture_output=True,
                        text=True, timeout=120)
     assert r.returncode == 0 and "CONSOLE-OK" in r.stdout, r.stdout + r.stderr[:1500]
     h = auth(s["token"])

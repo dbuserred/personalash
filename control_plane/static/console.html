@@ -52,6 +52,11 @@
   .steps { display:flex; gap:4px; flex-wrap:wrap; }
   .steps span { font-size:11px; padding:0 6px; border-radius:4px; background:var(--soft); }
   .big { font-size:26px; font-weight:600; }
+  tr.click { cursor:pointer; }
+  tr.click:hover td { background:var(--soft); }
+  .drill { padding:8px 4px 12px; }
+  .drill table td { padding:2px 10px 2px 0; }
+  .drill pre { white-space:pre-wrap; font-size:11px; max-height:220px; overflow:auto; }
   svg.spark { width:100%; height:60px; }
   svg.spark path { fill:none; stroke:var(--accent); stroke-width:1.5; }
   svg.spark text { fill:var(--muted); font-size:10px; }
@@ -163,6 +168,7 @@
 const $ = (id) => document.getElementById(id);
 let token = sessionStorage.getItem("cp-token") || "";
 let me = null, current = null, tab = "projects", timer = null, busy = false, errUntil = 0;
+let openDrill = null, runningDrill = null, drillJson = false;  // shown in detail; being run; raw details open
 
 // crypto.randomUUID exists only on https and localhost pages; the console is also opened over plain
 // http (a staging demo at an instance's address), where getRandomValues still works.
@@ -243,6 +249,36 @@ async function refresh() {
     else if (tab === "platform") await platformView();
     if (Date.now() > errUntil) $("err").textContent = "";  // an action's error stays readable
   } catch (e) { $("err").textContent = e.message; } finally { busy = false; }
+}
+
+// ---- recovery drills: the latest run of one scenario, measured against its targets
+const label = (k) => k.replace(/_s$/, " (s)").replace(/_/g, " ");
+const shown = (v) => v === null || v === undefined ? "" : typeof v === "number" ? (Number.isInteger(v) ? String(v) : v.toFixed(3))
+  : typeof v === "object" ? JSON.stringify(v) : String(v);
+function drillDetail(name, runs) {
+  const box = el("div", {className: "drill"});
+  const r = runs[0];
+  if (!r) { box.append(el("p", {className: "muted small"}, "No run recorded yet: click its Run button.")); return box; }
+  box.append(el("p", {className: "small"}, el("strong", {className: r.passed ? "s-ready" : "s-failed"}, r.passed ? "passed" : "FAILED"),
+    ` · ran ${ago(r.started_at)} · took ${Number(r.duration_s).toFixed(2)} s · in a sandbox built from this release`));
+  const keys = [...new Set([...Object.keys(r.measured || {}), ...Object.keys(r.targets || {})])];
+  if (keys.length) {
+    const body = el("tbody", {}, el("tr", {}, el("td", {className: "muted small"}, "measure"),
+      el("td", {className: "muted small"}, "measured"), el("td", {className: "muted small"}, "target")));
+    keys.forEach(k => { const tr = el("tr"); cell(tr, label(k), "small"); cell(tr, shown((r.measured || {})[k]), "mono");
+      cell(tr, shown((r.targets || {})[k]), "mono muted"); body.append(tr); });
+    box.append(el("table", {}, body));
+  }
+  if (runs.length > 1)
+    box.append(el("p", {className: "muted small"}, "earlier runs: " + runs.slice(1, 6).map(x =>
+      `${ago(x.started_at)} ${x.passed ? "pass" : "FAIL"} (${Number(x.duration_s).toFixed(2)} s)`).join(" · ")));
+  if (r.details && Object.keys(r.details).length) {
+    const d = el("details"); d.open = drillJson; d.ontoggle = () => { drillJson = d.open; };
+    d.append(el("summary", {className: "small muted"}, "details"),
+      el("pre", {className: "mono"}, JSON.stringify(r.details, null, 2)));
+    box.append(d);
+  }
+  return box;
 }
 
 // ---- projects
@@ -392,14 +428,42 @@ async function platformView() {
     el("div", {className: "muted small"}, `${v.requests} requests · error budget ${v.error_budget_remaining_minutes.toFixed(0)} of ${v.error_budget_minutes.toFixed(0)} min left`))),
     el("p", {className: "muted small"}, av.note || ""));
   const sc = rec.record.scenarios;
-  $("drills").replaceChildren(el("table", {}, el("tbody", {}, ...Object.entries(sc).map(([name, s]) => { const tr = el("tr");
-    cell(tr, name, "mono"); cell(tr, s.last_pass ? `passed ${ago(s.last_pass)}` : "not run", "small");
-    cell(tr, badge(s.current ? "pass" : "pending")); return tr; }))),
+  // Each drill opens to show its latest run: what it measured against its targets, and its history.
+  const rows = [];
+  Object.entries(sc).forEach(([name, s]) => {
+    const tr = el("tr", {className: "click", title: "Show what this drill measured"});
+    tr.dataset.drill = name;
+    tr.onclick = () => { openDrill = openDrill === name ? null : name; platformView(); };
+    cell(tr, (openDrill === name ? "▾ " : "▸ ") + name, "mono");
+    cell(tr, runningDrill === name ? "running…" : s.last_pass ? `passed ${ago(s.last_pass)}` : "not run", "small");
+    cell(tr, badge(runningDrill === name ? "running" : s.current ? "pass" : "pending"));
+    rows.push(tr);
+    if (openDrill === name) {
+      const detail = el("tr"), td = el("td", {colSpan: 3});
+      td.append(drillDetail(name, rec.items.filter(r => r.scenario === name)));
+      detail.append(td); rows.push(detail);
+    }
+  });
+  $("drills").replaceChildren(el("table", {}, el("tbody", {}, ...rows)),
     el("p", {className: "small " + (rec.record.launch_ready ? "s-ready" : "muted")},
-      rec.record.launch_ready ? "Launch ready: every drill current." : "Launch readiness needs every drill current."));
+      rec.record.launch_ready ? "Launch ready: every drill current." : "Launch readiness needs every drill current."),
+    el("p", {className: "muted small"}, "Click a drill to see what it measured."));
   if (!$("drillbtns").children.length)
-    $("drillbtns").replaceChildren(...Object.keys(sc).map(name => el("button", {className: "ghost",
-      onclick: guard(async () => { await api("POST", "/v1/platform/drills", {scenario: name}); await platformView(); })}, `Run ${name}`)));
+    $("drillbtns").replaceChildren(...Object.keys(sc).map(name => {
+      const b = el("button", {className: "ghost"}, `Run ${name}`);
+      b.onclick = guard(async () => {
+        document.querySelectorAll("#drillbtns button").forEach(x => x.disabled = true);
+        runningDrill = name; openDrill = name; b.textContent = `Running ${name}…`;
+        await platformView();
+        try { await api("POST", "/v1/platform/drills", {scenario: name}); }
+        finally {
+          runningDrill = null; b.textContent = `Run ${name}`;
+          document.querySelectorAll("#drillbtns button").forEach(x => x.disabled = false);
+          await platformView();
+        }
+      });
+      return b;
+    }));
   $("tenants").replaceChildren(...ts.items.map(t => { const tr = el("tr");
     cell(tr, t.name); cell(tr, t.slug, "mono muted"); cell(tr, t.effective_plan); cell(tr, t.home_region); cell(tr, t.verified ? "yes" : "no", "small");
     cell(tr, badge(t.state)); return tr; }));
