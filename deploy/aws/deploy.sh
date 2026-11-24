@@ -522,7 +522,9 @@ demo() {
   kubectl create configmap tour -n "$NS" --from-file=tour.py="$ROOT/demo/tour.py" --dry-run=client -o yaml \
     | kubectl apply -f - >/dev/null
   kubectl delete pod -n "$NS" tour-live --ignore-not-found --wait=true >/dev/null
-  sed "s#__IMAGE__#$image#; s#__PULL__#$pull#" "$HERE/k8s/tour-live.yaml" | kubectl apply -n "$NS" -f - >/dev/null
+  # The links the tour prints point where the presenter's browser finds the console.
+  sed "s#__IMAGE__#$image#; s#__PULL__#$pull#; s#__PUBLIC_URL__#$(console_url)#" "$HERE/k8s/tour-live.yaml" \
+    | kubectl apply -n "$NS" -f - >/dev/null
   kubectl wait -n "$NS" --for=condition=Ready pod/tour-live --timeout=5m >/dev/null
   printf '\n  \033[1mThe tour is ready.\033[0m Press Enter to start. It pauses before each chapter:\n'
   printf '  press Enter to go on. (Ctrl-C stops it.)\n\n'
@@ -572,12 +574,26 @@ tokens() {
   printf '%s\n' "$out"
 }
 
+# Where a presenter's browser finds the console (console-service): this machine's public address on
+# port 8080 when it is an EC2 instance (IMDSv2), else a placeholder that says so.
+console_url() {
+  local t ip=""
+  t="$(curl -s -m 2 -X PUT http://169.254.169.254/latest/api/token \
+    -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' 2>/dev/null || true)"
+  [ -n "$t" ] && ip="$(curl -s -m 2 -H "X-aws-ec2-metadata-token: $t" \
+    http://169.254.169.254/latest/meta-data/public-ipv4 2>/dev/null || true)"
+  case "$ip" in
+    *[!0-9.]*|"") echo "http://<this-machine-public-address>:8080" ;;
+    *) echo "http://$ip:8080" ;;
+  esac
+}
+
 # Keep the console reachable at http://<this machine>:8080/console: a systemd service on the machine
 # you present from (e.g. the EC2 instance) that runs the port-forward, restarts it whenever it drops
 # (a closed terminal, an API rollout) and starts it again after a reboot. Its port needs a firewall
 # rule that admits only the presenter's address (docs/demo-script.md).
 console_service() {  # console_service <install|remove|status>
-  local action=${1:-install} unit=/etc/systemd/system/cp-console.service kubectl_bin ip=""
+  local action=${1:-install} unit=/etc/systemd/system/cp-console.service kubectl_bin
   command -v systemctl >/dev/null || die "this needs systemd: run it on the Linux machine you present from (e.g. the EC2 instance)"
   case "$action" in
     install)
@@ -607,11 +623,7 @@ UNIT
       sudo systemctl restart cp-console
       sleep 4
       systemctl is-active --quiet cp-console || { systemctl --no-pager status cp-console | tail -n 15; die "the console service didn't start"; }
-      # This instance's public address, if it is an EC2 instance (IMDSv2).
-      local t
-      t="$(curl -s -m 2 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' 2>/dev/null || true)"
-      [ -n "$t" ] && ip="$(curl -s -m 2 -H "X-aws-ec2-metadata-token: $t" http://169.254.169.254/latest/meta-data/public-ipv4 2>/dev/null || true)"
-      log "console running: http://${ip:-<this machine public address>}:8080/console (kept running, also after a reboot)"
+      log "console running: $(console_url)/console (kept running, also after a reboot)"
       ;;
     remove)
       sudo systemctl disable --now cp-console >/dev/null 2>&1 || true
