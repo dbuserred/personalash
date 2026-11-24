@@ -358,7 +358,9 @@ monitoring() {
     --dry-run=client -o yaml | kubectl apply -f -
   rules_sum="$(cat "$ROOT"/deploy/monitoring/rules/*.yaml | python3 -c "import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:16])")"
   am_sum="$(printf '%s' "$am" | python3 -c "import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:16])")"
-  sed "s#__REGION__#$region#; s#__ENVIRONMENT__#$env_name#; s#__CP_NAMESPACE__#$NS#; s#__RULES_CHECKSUM__#\"$rules_sum\"#; s#__ALERTMANAGER_CHECKSUM__#\"$am_sum\"#" \
+  local engine_role=primary
+  [ "$mode" = recovery ] && [ -z "${AS_WRITER:-}" ] && engine_role=replica
+  sed "s#__REGION__#$region#; s#__ENVIRONMENT__#$env_name#; s#__CP_NAMESPACE__#$NS#; s#__ENGINE_ROLE__#$engine_role#; s#__RULES_CHECKSUM__#\"$rules_sum\"#; s#__ALERTMANAGER_CHECKSUM__#\"$am_sum\"#" \
     "$ROOT/deploy/monitoring/k8s/monitoring.yaml" | kubectl apply -f -
   for d in prometheus alertmanager kube-state-metrics; do
     kubectl rollout status -n cp-monitoring "deploy/$d" --timeout=5m

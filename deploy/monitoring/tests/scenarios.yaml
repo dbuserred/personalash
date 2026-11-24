@@ -145,3 +145,11 @@
     'cnpg_pg_stat_archiver_failed_count{pod="engine-1"}': '0+1x60'
     'cnpg_collector_last_available_backup_timestamp{pod="engine-1"}': '1x2000'
   fires: {EngineReplicationLag: 10m, EngineArchivingFailing: 40m, EngineBackupStale: 1700m}
+- name: the recovery replica a few minutes behind a quiet primary is normal
+  series:
+    'cnpg_pg_replication_lag{pod="engine-1",engine_role="replica"}': '0+60x30'
+  quiet: {EngineReplicationLag: 30m, EngineRecoveryReplicaBehind: 30m}
+- name: the recovery replica that stopped following warns
+  series:
+    'cnpg_pg_replication_lag{pod="engine-1",engine_role="replica"}': '1800+60x40'
+  fires: {EngineRecoveryReplicaBehind: 20m}
