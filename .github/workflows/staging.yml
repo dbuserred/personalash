@@ -76,6 +76,9 @@ jobs:
         run: bash deploy/aws/deploy.sh verify primary
       - name: Monitoring (targets up, rules loaded, nothing firing)
         run: bash deploy/aws/deploy.sh alerts-check primary
+      - name: Diagnostics (on failure)
+        if: failure()
+        run: bash deploy/aws/deploy.sh diagnose primary
 
   recovery:
     needs: [image, primary]
@@ -96,6 +99,9 @@ jobs:
         run: bash deploy/aws/deploy.sh recovery --image ${{ needs.image.outputs.tag }}
       - name: Monitoring (targets up, rules loaded, nothing firing)
         run: bash deploy/aws/deploy.sh alerts-check recovery
+      - name: Diagnostics (on failure)
+        if: failure()
+        run: bash deploy/aws/deploy.sh diagnose recovery
 
   report:
     if: vars.AWS_DEPLOY_ROLE_ARN != '' && github.event_name == 'schedule'
