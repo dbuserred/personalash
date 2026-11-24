@@ -156,8 +156,8 @@
         <table><thead><tr><th>Name</th><th>Slug</th><th>Plan</th><th>Region</th><th>Verified</th><th>State</th></tr></thead>
           <tbody id="tenants"></tbody></table></section>
     </div>
-    <p id="err" class="error"></p>
   </div>
+  <p id="err" class="error"></p>
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -406,7 +406,16 @@ async function platformView() {
 }
 
 const guard = (f) => async () => { try { await f(); } catch (e) { showErr(e.message); } };
-$("go").onclick = guard(async () => { token = $("token").value.trim(); sessionStorage.setItem("cp-token", token); await load(); });
+$("go").onclick = async () => {
+  token = $("token").value.trim();
+  try { await load(); sessionStorage.setItem("cp-token", token); }
+  catch (e) {
+    sessionStorage.removeItem("cp-token");
+    showErr(e.status === 401
+      ? "This token isn't valid (any more). A demo tour's tokens stop working when the next tour starts: use the latest one."
+      : e.message);
+  }
+};
 $("token").addEventListener("keydown", (e) => { if (e.key === "Enter") $("go").click(); });
 $("create").onclick = guard(create);
 $("backup").onclick = guard(backupNow);

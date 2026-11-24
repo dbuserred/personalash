@@ -564,9 +564,12 @@ tokens() {
   fi
   pod="$(kubectl get pods -n "$NS" -l cp-tour --sort-by=.metadata.creationTimestamp -o name 2>/dev/null | tail -n 1)"
   [ -n "$pod" ] || die "no tour has run yet: run  deploy/aws/deploy.sh demo"
-  out="$(kubectl logs -n "$NS" "$pod" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g; s/\r$//' \
-    | grep -E '^ *(Dana|Acme) \(' || true)"
-  [ -n "$out" ] || die "the last tour printed no tokens (still running, or it stopped early): run  deploy/aws/deploy.sh demo"
+  local logs
+  logs="$(kubectl logs -n "$NS" "$pod" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g; s/\r$//' || true)"
+  # The closing list, or while a tour is still running, the lines chapters 1 and 6 print.
+  out="$(grep -E '^ *(Dana|Acme) \(' <<<"$logs" || true)"
+  [ -n "$out" ] || out="$(grep -E 'console token for (Dana|Acme)' <<<"$logs" | sed 's/^ *//' || true)"
+  [ -n "$out" ] || die "the last tour printed no tokens yet (it prints Dana's in chapter 1): run  deploy/aws/deploy.sh demo"
   if grep -q 'hidden' <<<"$out"; then
     die "the last tour ran in GitHub Actions, which hides tokens: run  deploy/aws/deploy.sh demo  for usable ones"
   fi
