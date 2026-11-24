@@ -16,7 +16,7 @@ spec:
         - name: tour
           image: __IMAGE__
           imagePullPolicy: __PULL__
-          command: ["python", "/tour/tour.py", "--auto", "--reset",
+          command: ["python", "/tour/tour.py", "--auto", "--reset", "cleanup",
                     "intro", "signup", "branches", "scale", "guardrails", "agents", "pitr", "keys", "operator"]
           env:
             - {name: CP_URL, value: "http://cp-control-plane:8080"}
@@ -27,6 +27,8 @@ spec:
             - {name: DEMO_STATE, value: /tmp/tour.json}
             - {name: NO_COLOR, value: "1"}
             - {name: CP_TOUR_HIDE_SECRETS, value: "__HIDE_SECRETS__"}
+            # Offboard the tenants earlier runs left behind (and retire their keys).
+            - {name: CP_TOUR_CLEANUP, value: "1"}
             - {name: PYTHONUNBUFFERED, value: "1"}
           securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
           resources:

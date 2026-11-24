@@ -1,6 +1,7 @@
 # Staging test fixture: the Vault a test tenant connects as its customer-managed key service
 # (CMP-02), so the verification tour can revoke and restore a key. Dev mode, in-memory, its own
-# namespace. Not part of the platform.
+# namespace. Not part of the platform. A restart loses its keys, which cuts off that run's Acme
+# tenant; the next tour run offboards it (CP_TOUR_CLEANUP), which retires its key.
 apiVersion: v1
 kind: Namespace
 metadata:

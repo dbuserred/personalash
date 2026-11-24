@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import os
 import sys
 import time
@@ -599,6 +600,23 @@ def ch_outage_after() -> None:
     check(op["state"] == "succeeded", "management works again: a backup taken right after the restart succeeded")
 
 
+# Tenants an earlier run of the tour created (see ch_signup and ch_pitr): nothing else is named so.
+TOUR_TENANT = re.compile(r"^(dana-[0-9a-f]{6}-[0-9a-f]{6}|acme-[0-9a-f]{4})$")
+
+
+def ch_cleanup() -> None:
+    """Offboard what earlier runs of the tour left behind, so the console and the operator view show
+    only this run (staging: CP_TOUR_CLEANUP). Their customer-managed keys are retired with them."""
+    if os.environ.get("CP_TOUR_CLEANUP", "") in ("", "0"):
+        return
+    a = admin()
+    old = [t for t in a.get("/v1/tenants")["items"]
+           if TOUR_TENANT.match(t["slug"]) and t["state"] not in ("offboarding", "deleted")]
+    for t in old:
+        a.request("POST", f"/v1/tenants/{t['id']}:offboard", idempotency_key=f"tour-cleanup-{t['id']}")
+    note(f"earlier tour tenants offboarded: {len(old)}")
+
+
 def ch_operator() -> None:
     chapter(9, "What the operator sees", "HA-01 HA-06 HA-09 CMP-04",
             "Availability against target per function class, published degraded modes, recovery\n"
@@ -672,7 +690,7 @@ CHAPTERS = {
     "intro": ch_intro, "signup": ch_signup, "branches": ch_branches, "scale": ch_scale,
     "guardrails": ch_guardrails, "agents": ch_agents, "pitr": ch_pitr, "keys": ch_keys,
     "outage-prep": ch_outage_prep, "outage-check": ch_outage_check, "outage-after": ch_outage_after,
-    "operator": ch_operator, "tokens": ch_tokens,
+    "operator": ch_operator, "tokens": ch_tokens, "cleanup": ch_cleanup,
 }
 DEFAULT = ["intro", "signup", "branches", "scale", "guardrails", "agents", "pitr", "keys", "operator"]
 

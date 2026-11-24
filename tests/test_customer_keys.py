@@ -247,3 +247,32 @@ def test_a_backup_of_a_sealed_branch_fails_once_and_clearly(client, paid_tenant,
     out = corp.op(op_id)
     assert out["state"] == "failed" and out["failure"]["class"] != "internal", out
     assert "customer-managed key" in out["failure"]["reason"] and out["steps"][0]["attempts"] <= 1, out
+
+
+def test_offboarding_retires_a_cut_off_key(client, paid_tenant, run, platform, vault, admin):
+    """Found on AWS staging: a tour tenant whose key service lost its key stayed 'sealed' forever,
+    even after offboarding. The controller kept asking the key service every interval and the
+    platform kept reporting a key cutoff (CPCustomerKeyCutOff). Offboarding now retires the key:
+    no more checks, no longer counted as cut off."""
+    from control_plane.metrics import render
+
+    corp = paid_tenant(plan="committed")
+    pid, _ = corp.create_project(run=run)
+    _connect(client, corp, vault, run)
+    vault.mode = "revoked"
+    clock.advance(CHECK_INTERVAL_S + 1)
+    run()
+    assert _state(platform, corp.tenant_id)[0] == "sealed"
+    r = client.post(f"/v1/tenants/{corp.tenant_id}:offboard", headers={**admin, "Idempotency-Key": uuid.uuid4().hex})
+    assert r.status_code == 202, r.text
+    run()
+    op = client.get(f"/v1/operations/{r.json()['operation']['id']}", headers=admin).json()
+    assert op["state"] == "succeeded", op  # the tenant's own credentials are revoked by now
+    state, k = _state(platform, corp.tenant_id)
+    assert state == "retired" and k.history[-1]["event"] == "retired", k.history
+    calls = len(vault.calls)
+    clock.advance(CHECK_INTERVAL_S * 3)
+    run()
+    assert len(vault.calls) == calls  # nobody asks the key service about an offboarded tenant
+    text = render(platform)
+    assert 'cp_customer_keys{state="sealed"} 0' in text and 'cp_customer_keys{state="retired"} 1' in text
