@@ -384,10 +384,15 @@ groups = get(P + "/api/v1/rules")["data"]["groups"]
 alerting = [r for g in groups for r in g["rules"] if r["type"] == "alerting"]
 broken = [r["name"] for g in groups for r in g["rules"] if r.get("health") != "ok"]
 time.sleep(35)  # one more evaluation with every target up
-firing = [a["labels"]["alertname"] for a in get(P + "/api/v1/alerts")["data"]["alerts"] if a["state"] == "firing"]
-pending = [a["labels"]["alertname"] for a in get(P + "/api/v1/alerts")["data"]["alerts"] if a["state"] == "pending"]
+alerts = get(P + "/api/v1/alerts")["data"]["alerts"]
+# info alerts state a tenant's own situation (a customer-managed key cut off), not the platform's
+# health; Alertmanager sends them nowhere, and they don't block a deploy.
+firing = [a["labels"]["alertname"] for a in alerts
+          if a["state"] == "firing" and a["labels"].get("severity") != "info"]
+info = [a["labels"]["alertname"] for a in alerts if a["state"] == "firing" and a["labels"].get("severity") == "info"]
+pending = [a["labels"]["alertname"] for a in alerts if a["state"] == "pending"]
 print(f"alert rules loaded: {len(alerting)} (expected {os.environ['RULES']}); unhealthy: {broken or 'none'}")
-print(f"firing: {firing or 'none'}; pending: {pending or 'none'}")
+print(f"firing: {firing or 'none'}; info: {info or 'none'}; pending: {pending or 'none'}")
 ok = not missing and len(alerting) == int(os.environ["RULES"]) and not broken and not firing
 sys.exit(0 if ok else 1)
 PY

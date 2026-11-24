@@ -39,7 +39,8 @@ What tells an operator, before a customer does, that something is wrong, and whe
     including overdue backups and a stopped controller.
 - **CI (`staging-rehearsal`), `deploy.sh alerts-check rehearsal --inject`** on the kind cluster:
   - every target is up (API, three engine instances, kube-state-metrics);
-  - every rule is loaded and healthy, and nothing fires at steady state;
+  - every rule is loaded and healthy, and nothing at `warning` or `page` fires at steady state (`info`
+    alerts describe a tenant's own situation, such as its customer-managed key being cut off);
   - then the controller is stopped, and `CPControllerStalled` must reach Alertmanager. That proves
     metrics → Prometheus → rule → Alertmanager end to end.
 - **Staging:** the deploy workflow runs `alerts-check` (without `--inject`) in each region after

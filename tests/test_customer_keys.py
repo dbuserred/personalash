@@ -215,3 +215,35 @@ def test_changing_keys_rewraps_without_re_encrypting(client, paid_tenant, run, p
         assert client.get(f"/v1/projects/{pid}/backups/{bid}/download", headers=corp.h).status_code == 200
     finally:
         other.close()
+
+
+def test_a_backup_of_a_sealed_branch_fails_once_and_clearly(client, paid_tenant, run, platform, vault):
+    """Found on AWS staging: a backup that started before a cutoff ran after its branch was sealed
+    (database dumped, encrypted and dropped), so it failed with "database does not exist" and was
+    retried as an internal error. It now ends at once, as customer_key_unavailable."""
+    from control_plane.authz import SYSTEM
+    from control_plane.operations import submit
+
+    corp = paid_tenant(plan="committed")
+    pid, _ = corp.create_project(run=run)
+    br = corp.one(pid, "branch", "main")
+    _connect(client, corp, vault, run)
+    vault.mode = "revoked"
+    clock.advance(CHECK_INTERVAL_S + 1)
+    run()
+    assert _state(platform, corp.tenant_id)[0] == "sealed"
+    with platform.sessions() as db:  # a backup submitted before the cutoff, running after it
+        b = Backup(tenant_id=corp.tenant_id, workspace_id=br["workspace_id"], project_id=pid,
+                   resource_id=br["id"], service="mercury", kind="automatic", region=br["region"])
+        db.add(b)
+        db.flush()
+        op = submit(db, SYSTEM, type="backup.create", tenant_id=corp.tenant_id, scope_id=pid,
+                    request={"slot": "late", "resource_id": br["id"]}, params={"backup_id": b.id},
+                    ttl_hours=24, project_id=pid, workspace_id=br["workspace_id"], resource_id=br["id"])
+        b.operation_id = op.id
+        db.commit()
+        op_id = op.id
+    run()
+    out = corp.op(op_id)
+    assert out["state"] == "failed" and out["failure"]["class"] != "internal", out
+    assert "customer-managed key" in out["failure"]["reason"] and out["steps"][0]["attempts"] <= 1, out
