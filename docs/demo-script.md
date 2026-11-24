@@ -221,7 +221,8 @@ Switch to the **tour** window and press **Enter** to run the command. After a fe
 
 **How each chapter goes:** the tour stops at a line like `⏎ next chapter: 1. Sign-up to a query in
 seconds`. **Say the "Before Enter" lines below, then press Enter.** The chapter runs: lines with
-**✓** are checks that passed. Point out the "When it prints" details, then the tour pauses again
+**✓** are checks that passed, and lines with **⊘** are requests the platform was *meant* to refuse
+(a guardrail working). A real failure is a red **✗ FAILED**. Point out the "When it prints" details, then the tour pauses again
 before the next chapter. Take as long as you like at each pause.
 
 Press **Enter** once to start: the tour first removes the previous tour's test tenants
