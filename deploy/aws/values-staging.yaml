@@ -6,8 +6,16 @@ regions: [us-east-1, us-west-2]
 api:
   replicas: 3
   workers: 2
+  # CPU budget (three m7i.large nodes, about 1.93 cores each for pods): the engine 3 x 500m,
+  # system pods, monitoring and fixtures about 1 core, API 3 and controller 2 at 250m. A rolling
+  # upgrade adds one pod before stopping an old one, so a node needs 250m free; at the chart's
+  # default 500m none had room and the first upgrade waited until Helm timed out.
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
 controller:
   replicas: 2
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
 
 config:
   CP_REQUIRE_DB_TLS: "1"         # RDS forces TLS; the engine (CloudNativePG) serves it too
