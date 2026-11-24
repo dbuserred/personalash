@@ -14,6 +14,7 @@
 #                                   monitoring works: targets up, rules loaded, nothing firing;
 #                                   --inject also stops the controller until its alert fires
 #   deploy/aws/deploy.sh sql       <primary|recovery|rehearsal> [-c "SQL"]   psql on the control plane's store
+#   deploy/aws/deploy.sh diagnose  <primary|recovery|rehearsal>  controller errors, heartbeats, pods, warning events
 #
 # Needs kubectl, helm, python3; for staging also the AWS CLI with credentials (the deploy role,
 # or an operator's), and the deploy config Terraform wrote to SSM (/cp-<env>/deploy-config).
@@ -579,6 +580,30 @@ store_sql() {
     sh -c 'exec psql "$(printf %s "$CP_DATABASE_URL" | sed "s/+psycopg//")" "$@"' psql ${query:+-c "$query"}
 }
 
+# What a failed deploy or monitoring check needs to be understood (the staging workflow runs it when
+# a job fails): controller errors, each controller replica's pass record, pods and recent events.
+# Error lines only: request logs and credentials aren't printed.
+diagnose() {
+  local mode=${1:-primary}
+  if [ "$mode" != rehearsal ]; then
+    load_config
+    use_cluster "$mode"
+  fi
+  log "pods"
+  kubectl get pods -n "$NS" -o wide || true
+  log "controller errors in the last hour (each replica, and its previous run if it restarted)"
+  local pod
+  for pod in $(kubectl get pods -n "$NS" -l app.kubernetes.io/component=controller -o name 2>/dev/null); do
+    echo "--- $pod"
+    { kubectl logs -n "$NS" "$pod" --since=1h --previous 2>/dev/null; kubectl logs -n "$NS" "$pod" --since=1h 2>/dev/null; } \
+      | grep -E -A25 'Traceback|ERROR|Exception|failed' | grep -v -i -E 'password|token|secret' | tail -n 150 || true
+  done
+  log "controller heartbeats"
+  store_sql "$mode" "select replica, role, passes, failures, last_pass_at, last_pass_s from controller_heartbeats order by last_pass_at desc limit 10" || true
+  log "recent warning events"
+  kubectl get events -n "$NS" --field-selector type=Warning --sort-by=.lastTimestamp 2>/dev/null | tail -n 20 || true
+}
+
 proxy() {
   load_config
   use_cluster "${1:-primary}"
@@ -601,9 +626,10 @@ case "$cmd" in
   primary|recovery|rehearsal) deploy "$cmd" "$image" ;;
   verify) verify "${arg:-primary}" ;;
   demo) demo "${arg:-primary}" ;;
+  diagnose) diagnose "${arg:-primary}" ;;
   proxy) proxy "${arg:-primary}" ;;
   report) report "${arg:-primary}" ;;
   alerts-check) alerts_check "${arg:-primary}" "${inject:-}" ;;
   sql) store_sql "${arg:-primary}" "${query:-}" ;;
-  *) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
