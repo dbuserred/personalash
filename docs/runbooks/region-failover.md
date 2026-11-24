@@ -26,7 +26,7 @@ A single zone isn't a reason: see [zone loss](zone-loss.md).
 ## Procedure
 
 1. **Declare it.**
-   `POST /v1/platform/incidents {"region": "us-east-1", "title": "Region failover to us-west-2"}`
+   `POST /v1/platform/incidents {"region": "us-east-1", "title": "Region failover to us-east-2"}`
    on whichever control plane still answers.
 2. **Promote the standby control plane.** It fences the old writer first: the writer lease lives
    in the recovery store, so the old region can't confirm another write even if it comes back.
@@ -35,7 +35,7 @@ A single zone isn't a reason: see [zone loss](zone-loss.md).
    deploy/aws/deploy.sh proxy recovery            # in another terminal
    curl -X POST localhost:8080/v1/platform/failover:promote \
      -H "Authorization: Bearer $CP_ADMIN_TOKEN" -H 'content-type: application/json' \
-     -d '{"served_by": "us-west-2"}'
+     -d '{"served_by": "us-east-2"}'
    ```
 
    The response reports the recovery time, the epoch, and the tombstones it enforced (deleted
@@ -47,7 +47,7 @@ A single zone isn't a reason: see [zone loss](zone-loss.md).
    deploy/aws/deploy.sh recovery --image <current tag> --as-writer
    ```
 
-   This turns off the engine's replica mode, so us-west-2's engine accepts writes, and runs the
+   This turns off the engine's replica mode, so us-east-2's engine accepts writes, and runs the
    control plane there as the writer for us-east-1.
 4. **Verify:** run `deploy/aws/deploy.sh verify recovery`, or at least check that
    `/healthz` reports `role: writer`, then create a project and query it.
@@ -58,7 +58,7 @@ A single zone isn't a reason: see [zone loss](zone-loss.md).
 ## Afterwards: fail back
 
 Fail back later as a planned failover, in the other direction:
-1. Rebuild us-east-1 as the standby: deploy it as the recovery role, pointing at us-west-2's
+1. Rebuild us-east-1 as the standby: deploy it as the recovery role, pointing at us-east-2's
    archive. This needs the roles swapped in the deploy config.
 2. Let it catch up.
 3. Promote it.

@@ -265,6 +265,19 @@ ensure_directory_db() {
       || psql "$URL?sslmode=require" -c "CREATE DATABASE cp_directory"'
 }
 
+# A new recovery region (moved, or its store replaced) starts empty. Before the primary writes to
+# it, copy the primary's confirmed writes and re-register the directory's names and tombstones.
+# Does nothing once the recovery store has data: the primary keeps it current from then on.
+seed_recovery() {
+  local image=$1
+  log "recovery region: seeded from the primary if its store is empty"
+  kubectl delete pod -n "$NS" cp-seed --ignore-not-found >/dev/null
+  secret_json "$PRIMARY_REGION" \
+    | python3 -c "import json,sys; c=json.load(sys.stdin); print(c['PRIMARY_STORE_URL']); print(c['RECOVERY_STORE_URL']); print(c['DIRECTORY_URL'])" \
+    | kubectl run cp-seed -n "$NS" --rm -i --restart=Never --image="$image" --env=CP_REQUIRE_DB_TLS=1 \
+        --command -- python -m control_plane seed-recovery --if-empty
+}
+
 control_plane() {
   local mode=$1 image=$2 repo tag
   repo="${image%:*}"; tag="${image##*:}"
@@ -384,10 +397,15 @@ groups = get(P + "/api/v1/rules")["data"]["groups"]
 alerting = [r for g in groups for r in g["rules"] if r["type"] == "alerting"]
 broken = [r["name"] for g in groups for r in g["rules"] if r.get("health") != "ok"]
 time.sleep(35)  # one more evaluation with every target up
-firing = [a["labels"]["alertname"] for a in get(P + "/api/v1/alerts")["data"]["alerts"] if a["state"] == "firing"]
-pending = [a["labels"]["alertname"] for a in get(P + "/api/v1/alerts")["data"]["alerts"] if a["state"] == "pending"]
+alerts = get(P + "/api/v1/alerts")["data"]["alerts"]
+# info alerts state a tenant's own situation (a customer-managed key cut off), not the platform's
+# health; Alertmanager sends them nowhere, and they don't block a deploy.
+firing = [a["labels"]["alertname"] for a in alerts
+          if a["state"] == "firing" and a["labels"].get("severity") != "info"]
+info = [a["labels"]["alertname"] for a in alerts if a["state"] == "firing" and a["labels"].get("severity") == "info"]
+pending = [a["labels"]["alertname"] for a in alerts if a["state"] == "pending"]
 print(f"alert rules loaded: {len(alerting)} (expected {os.environ['RULES']}); unhealthy: {broken or 'none'}")
-print(f"firing: {firing or 'none'}; pending: {pending or 'none'}")
+print(f"firing: {firing or 'none'}; info: {info or 'none'}; pending: {pending or 'none'}")
 ok = not missing and len(alerting) == int(os.environ["RULES"]) and not broken and not firing
 sys.exit(0 if ok else 1)
 PY
@@ -447,6 +465,7 @@ deploy() {
   wait_cluster engine
   control_plane_secret "$mode"
   [ "$mode" = primary ] && ensure_directory_db "$image"
+  [ "$mode" = primary ] && seed_recovery "$image"
   control_plane "$mode" "$image"
   monitoring "$mode"
   if [ "$mode" = primary ]; then

@@ -613,6 +613,13 @@ def _backup(w: W):
     if b.state == "ready":
         return None
     res = w.db.get(Resource, b.resource_id)
+    if (res.observed or {}).get("sealed"):
+        # Sealed at a customer-key cutoff: the database was dumped, encrypted under the customer's
+        # key and dropped, and the data key purged. Nothing can be read until the key is back.
+        raise errors.KeyUnavailable("this branch is sealed because the tenant's customer-managed key is "
+                                    "unavailable, so it can't be backed up",
+                                    next_step="Restore the control plane's access to the key; backups resume "
+                                              "on schedule.")
     artifact = w.adapter(res).backup(w.snapshot(res), b.id)
     b.artifact, b.size_bytes, b.state = artifact, int(artifact.get("size_bytes", 0)), "ready"
     w.log(f"backup {b.id} of {res.kind} {res.name} completed ({b.size_bytes} bytes, encrypted)", res=res)

@@ -15,7 +15,7 @@ infrastructure. It is where the requirements that need real infrastructure get t
 ## What it builds
 
 ```
- us-east-1 (primary)                                 us-west-2 (recovery)
+ us-east-1 (primary)                                 us-east-2 (recovery)
  ┌───────────────────────────────────────┐ peering  ┌───────────────────────────────────────┐
  │ VPC 10.10/16, 3 AZs                   │◄────────►│ VPC 10.20/16, 3 AZs                   │
  │ EKS: nodes in every AZ                │          │ EKS: nodes in every AZ                │
@@ -28,7 +28,7 @@ infrastructure. It is where the requirements that need real infrastructure get t
  │ EFS: backups, sealed data, analytics ─┼─ sync ──►│   store (cp_replica) and the global   │
  │ KMS key: RDS, EFS, EBS, S3, secrets   │  writes  │   directory (cp_directory)            │
  └───────────────────────────────────────┘          └───────────────────────────────────────┘
- ECR (images replicated to us-west-2) · Secrets Manager (replicated) · GitHub OIDC deploy role
+ ECR (images replicated to us-east-2) · Secrets Manager (replicated) · GitHub OIDC deploy role
 ```
 
 **Why the engine runs on CloudNativePG, not RDS.** The engine adapter needs real superuser
@@ -39,12 +39,11 @@ stores need none of this, so they run on RDS.
 
 **Latency of confirmed changes.** A critical change (HA-05) is confirmed only once the recovery
 region's store has it. Each statement of that synchronous write is a round trip between the
-regions: about 65 ms from us-east-1 to us-west-2. The write is batched: the fence, one statement per
-changed table, and the commit. Even so, a change costs at least four or five round trips (about
-300–400 ms) before any of its own work, against a 500 ms target. Measured on the first deploy,
-before batching: project deletes took 580–620 ms. If changes still miss their target, choose a
-closer recovery region (us-east-2 is about 12 ms from us-east-1). That is a `terraform apply` that
-replaces the recovery region.
+regions. The write is batched: the fence, one statement per changed table, and the commit, so a
+change costs four or five round trips before any of its own work. That is why the recovery region is
+us-east-2, about 12 ms from us-east-1. Measured with us-west-2 (about 65 ms) as the recovery region:
+project deletes took 580–620 ms before batching and 444–475 ms after, and heavier changes 640–700 ms,
+against a 500 ms target.
 
 **Cost:** roughly **$900 a month** at on-demand prices. That is two EKS control planes, six
 m7i.large nodes, four RDS db.t4g.medium instances (two Multi-AZ pairs), two NAT gateways, EBS,
@@ -155,9 +154,9 @@ usually the EKS clusters, the RDS stores, and perhaps a route. The next apply th
 
    ```bash
    terraform import -var deployer_role_arn=$ARN 'module.primary.module.eks.aws_eks_cluster.this[0]'  cp-staging-use1
-   terraform import -var deployer_role_arn=$ARN 'module.recovery.module.eks.aws_eks_cluster.this[0]' cp-staging-usw2
+   terraform import -var deployer_role_arn=$ARN 'module.recovery.module.eks.aws_eks_cluster.this[0]' cp-staging-use2
    terraform import -var deployer_role_arn=$ARN 'module.primary.aws_db_instance.store'               cp-staging-use1-store
-   terraform import -var deployer_role_arn=$ARN 'module.recovery.aws_db_instance.store'              cp-staging-usw2-store
+   terraform import -var deployer_role_arn=$ARN 'module.recovery.aws_db_instance.store'              cp-staging-use2-store
    ```
 
    For a route the error names, the import ID is `<route table id>_<destination>`.
@@ -169,6 +168,33 @@ usually the EKS clusters, the RDS stores, and perhaps a route. The next apply th
    `bootstrap_self_managed_addons` to `true` on the two clusters and `engine_version` to `"16"` on
    the two stores, increase `serial` by one, then `terraform state push`.
 4. Plan again. It should show nothing to destroy or replace. Then apply.
+
+### Move the recovery region
+
+The recovery region is `recovery_region` (and `recovery_short`, `recovery_azs`) in
+`terraform/staging/variables.tf`. Moving it builds a new region and removes the old one. Staging
+moved from us-west-2 to us-east-2 this way.
+
+1. **Remove the old recovery region first, with the current configuration** (in `terraform/staging`,
+   before changing the region). Changing the region first would leave the old one running, and
+   billing, outside Terraform's state.
+
+   ```bash
+   terraform destroy -var deployer_role_arn=$ARN -target=module.recovery \
+     -target=aws_vpc_peering_connection.pair -target=aws_ssm_parameter.deploy_config_recovery
+   ```
+
+   Terraform also removes what depends on those: the peering routes, the credentials secret's
+   current version and the primary's deploy config. Check the plan lists nothing else in the primary
+   region. Until step 3, the primary refuses critical changes: it can't confirm them in a recovery
+   region (HA-05, failing closed). Reads and the data plane keep working.
+2. **Build the new one** with the new region: `terraform plan` (it should add, not destroy), then
+   `terraform apply`. About 25 minutes.
+3. **Deploy** (the staging workflow, or `deploy.sh primary`). Before upgrading the primary, the deploy
+   seeds the new recovery store from the primary: every confirmed write, and every tenant name and
+   deletion tombstone into the global directory (`python -m control_plane seed-recovery`). It
+   checks that the two stores match, and does nothing once the recovery store has data. Then it
+   deploys the recovery region.
 
 ### Tear down
 

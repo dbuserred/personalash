@@ -34,7 +34,7 @@ Procedures: [region failover](region-failover.md) · [zone loss](zone-loss.md)
 ## Tools every runbook uses
 
 Every command assumes the staging setup in [`deploy/aws`](../../deploy/aws/README.md). Replace
-`primary` with `recovery` for the us-west-2 region.
+`primary` with `recovery` for the us-east-2 region.
 
 | | |
 |---|---|

@@ -25,18 +25,20 @@ variable "primary_cidr" {
 }
 
 variable "recovery_region" {
+  # About 12 ms from us-east-1. A confirmed critical change waits for its synchronous write here,
+  # several round trips; from us-west-2 (about 65 ms) heavier changes missed the 500 ms target.
   type    = string
-  default = "us-west-2"
+  default = "us-east-2"
 }
 
 variable "recovery_short" {
   type    = string
-  default = "usw2"
+  default = "use2"
 }
 
 variable "recovery_azs" {
   type    = list(string)
-  default = ["us-west-2a", "us-west-2b", "us-west-2c"]
+  default = ["us-east-2a", "us-east-2b", "us-east-2c"]
 }
 
 variable "recovery_cidr" {

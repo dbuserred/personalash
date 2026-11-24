@@ -91,6 +91,29 @@ def main(argv: list[str]) -> None:
         if len(argv) < 3:
             raise SystemExit("usage: python -m control_plane rebuild <source-url> <target-url>")
         print(json.dumps(rebuild(argv[1], argv[2], settings), indent=2))
+    elif cmd == "seed-recovery":
+        # URLs on stdin, one per line (primary, new recovery store, new directory): never in argv.
+        import json
+        import sys
+
+        from .seed import seed_recovery
+
+        from .seed import NotEmpty
+
+        lines = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip()]
+        if len(lines) != 3:
+            raise SystemExit("usage: printf '%s\\n' <primary-url> <recovery-url> <directory-url> | "
+                             "python -m control_plane seed-recovery [--if-empty]")
+        try:
+            out = seed_recovery(*lines, settings)
+        except NotEmpty as exc:
+            if "--if-empty" in argv:
+                print(f"nothing to do: {exc}")
+                return
+            raise SystemExit(str(exc)) from None
+        print(json.dumps(out, indent=2))
+        if not out["confirmed_writes_match"]:
+            raise SystemExit("the recovery store does not match the primary")
     elif cmd == "drill":
         import json
 
