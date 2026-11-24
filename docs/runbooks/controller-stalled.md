@@ -15,6 +15,11 @@ The API still accepts requests; their operations wait. Customer databases keep s
 
 ## Check
 
+Start with `deploy/aws/deploy.sh diagnose <primary|recovery>`. It prints each replica's recent
+errors with their tracebacks, the heartbeats below, the pods and warning events. The staging
+workflow runs it whenever a deploy or monitoring step fails. The steps below are the same checks
+done by hand.
+
 1. Replicas: `kubectl -n cp get pods -l app.kubernetes.io/component=controller -o wide`. Are any
    not Ready or restarting? Liveness follows the heartbeat file, so a stuck replica is restarted
    automatically.
@@ -41,6 +46,8 @@ The API still accepts requests; their operations wait. Customer databases keep s
 | Store unreachable | See [api-down](api-down.md): the store is shared. |
 | Engine unreachable (passes hang on Postgres actions) | See [engine-degraded](engine-degraded.md). |
 | One replica wedged | `kubectl -n cp delete pod <name>`. Its leases expire and another replica resumes its operations exactly once. |
+| `UniqueViolation` in `ship` (shipping to the recovery region) | A row in the recovery store clashes with the writer's on a unique key. Since the fix for this, shipping replaces the clashing row; on an older release, upgrade. |
+| `UniqueViolation` on `uq_idempotency` in `run_schedules` | Two replicas took the same scheduled run. Since the fix for this, a replica skips schedules another holds; on an older release, upgrade. |
 | Passes slow from volume | Raise `CP_SWEEP_EVERY_S` and `CP_METER_EVERY_S` (periodic work runs less often), or add cells. |
 
 ## Verify

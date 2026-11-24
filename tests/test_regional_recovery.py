@@ -4,6 +4,7 @@ An in-process region pair: the us-east-1 control plane writes its own store and,
 the recovery store in us-west-2; a standby control plane in us-west-2 runs against that recovery
 store. Engines (the data plane) are shared, because they outlive a control-plane loss."""
 import dataclasses
+from datetime import timedelta
 import os
 import time
 import uuid
@@ -354,3 +355,76 @@ def test_a_new_recovery_region_is_seeded_from_the_primary(tmp_path, settings):
     assert rows[(pid,)]["name"] == "app"
     with pytest.raises(NotEmpty):  # never on top of data
         seed_recovery(primary, replica, directory, s)
+
+
+def test_shipping_survives_a_row_the_copy_holds_under_another_id(pair):
+    """Found on AWS staging (CPControllerPassesFailing): the standby control plane runs with the
+    primary's region name, and its API counted its own health probes into SLI counters in the
+    recovery store. The writer's counter for the same region, class and minute then clashed with it
+    on uq_sli_minute, the upsert (keyed on id) failed, and every Tier 2 shipping pass, and with it
+    the whole controller pass, failed every five minutes. The standby no longer counts requests, and
+    shipping replaces a clashing row in the copy with the writer's (the writer is authoritative)."""
+    from control_plane.app import _flush_sli
+    from control_plane.models import SliCounter
+
+    # A standby's own requests are not the region's availability.
+    for _ in range(3):
+        assert pair.cb.get("/healthz").status_code == 200
+    _flush_sli(pair.b, pair.b.state.platform)
+    assert not _rows(pair.url["replica"], ["sli_counters"])["sli_counters"]
+
+    # A clashing row already in the copy (written there before this fix) doesn't stop shipping.
+    minute = clock.now().replace(second=0, microsecond=0)
+    region = pair.a_settings.region
+    eng = create_engine(pair.url["replica"])
+    with eng.begin() as c:
+        c.execute(SliCounter.__table__.insert().values(id=99999, region=region, function_class="critical",
+                                                       minute=minute, total=7, good=7))
+    eng.dispose()
+    pa = pair.a.state.platform
+    with pa.sessions() as db:
+        db.add(SliCounter(region=region, function_class="critical", minute=minute, total=40, good=39))
+        db.commit()
+    pa.replicator.ship(pa.sessions, (2,))
+    copy = _rows(pair.url["replica"], ["sli_counters"])["sli_counters"]
+    mine = [r for r in copy.values() if r["function_class"] == "critical" and r["region"] == region
+            and clock.as_utc(r["minute"]) == minute]
+    assert len(mine) == 1 and mine[0]["id"] != 99999 and (mine[0]["total"], mine[0]["good"]) == (40, 39)
+
+
+@pytest.mark.skipif(not PG, reason="row locks need Postgres (CP_TEST_REGION_PG)")
+def test_two_controller_replicas_never_take_the_same_scheduled_run(pair):
+    """Found on AWS staging: both controller replicas found the same schedule due, both submitted its
+    run under one idempotency key, and the second one's whole pass failed on uq_idempotency. A
+    replica now takes a due schedule with FOR UPDATE SKIP LOCKED: the other skips it."""
+    from control_plane.models import Operation, Schedule
+
+    pa = pair.a.state.platform
+    with pa.sessions() as db:
+        sch = db.scalars(select(Schedule)).first()
+        assert sch is not None
+        sch.next_run_at = clock.now() - timedelta(seconds=1)
+        sid = sch.id
+        db.commit()
+    ctl = pair.a.state.controller
+    # Another replica holds the due schedule while this one runs its pass.
+    other = pa.sessions()
+    other.scalars(select(Schedule).where(Schedule.id == sid).with_for_update()).first()
+    import threading
+
+    try:
+        # Skips the locked row instead of submitting it a second time (before the fix, it waited on
+        # the lock, then failed on the other replica's idempotency key).
+        t = threading.Thread(target=ctl.run_schedules, daemon=True)
+        t.start()
+        t.join(20)
+        assert not t.is_alive(), "the pass waited on a schedule another replica holds"
+    finally:
+        other.rollback()
+        other.close()
+    with pa.sessions() as db:
+        assert db.get(Schedule, sid).next_run_at <= clock.now()  # still due: this pass didn't take it
+    assert ctl.run_schedules() >= 1  # once released, it runs exactly once
+    with pa.sessions() as db:
+        runs = db.scalars(select(Operation).where(Operation.idempotency_key.like(f"sched:{sid}:%"))).all()
+        assert len(runs) == 1

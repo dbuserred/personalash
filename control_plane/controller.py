@@ -208,7 +208,11 @@ class Controller:
         n = 0
         now = clock.now()
         with self.p.sessions() as db:
-            for sch in db.scalars(select(Schedule).where(Schedule.enabled.is_(True), Schedule.next_run_at <= now)):
+            # Each due schedule is taken by one controller replica: the others skip the rows it has
+            # locked (Postgres), so two replicas never submit the same run and fail on its key.
+            due = select(Schedule).where(Schedule.enabled.is_(True), Schedule.next_run_at <= now) \
+                .with_for_update(skip_locked=True)
+            for sch in db.scalars(due):
                 svc = sch.id.split(":", 1)[0]
                 slot = sch.next_run_at.isoformat()
                 if self._submit(db, type="adapter.workflow", key=f"sched:{sch.id}:{slot}", tenant_id=None,

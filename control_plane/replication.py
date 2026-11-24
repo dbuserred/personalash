@@ -179,7 +179,7 @@ class Replicator:
                     if ok != 1:
                         self.fenced = True
                         return shipped
-                    _upsert_many(rc, table, rows)
+                    _upsert_many(rc, table, rows, resolve_unique=True)
                 last = rows[-1][store.watermark]
                 if wm is None:
                     db.add(ReplicationWatermark(table_name=tname, value=_encode(last)))
@@ -197,8 +197,10 @@ def _upsert(conn, table: Table, row: dict) -> None:
         conn.execute(insert(table).values(**values))
 
 
-def _upsert_many(conn, table: Table, rows: list[dict]) -> None:
-    """Insert or update every row in one statement (per chunk) on Postgres and SQLite."""
+def _upsert_many(conn, table: Table, rows: list[dict], resolve_unique: bool = False) -> None:
+    """Insert or update every row in one statement (per chunk) on Postgres and SQLite.
+    `resolve_unique` (asynchronous shipping only; it costs a statement per unique key) first removes
+    rows in the copy that clash with these on another unique key."""
     dialect = conn.dialect.name
     if dialect == "postgresql":
         from sqlalchemy.dialects.postgresql import insert as dialect_insert
@@ -213,11 +215,42 @@ def _upsert_many(conn, table: Table, rows: list[dict]) -> None:
     chunk = max(1, 30_000 // max(1, len(cols)))  # stay under the bound-parameter limits
     for i in range(0, len(rows), chunk):
         part = [{c: r.get(c) for c in cols} for r in rows[i:i + chunk]]
+        if resolve_unique:
+            _drop_unique_clashes(conn, table, pk, part)
         stmt = dialect_insert(table).values(part)
         rest = {c: stmt.excluded[c] for c in cols if c not in pk}
         stmt = stmt.on_conflict_do_update(index_elements=pk, set_=rest) if rest \
             else stmt.on_conflict_do_nothing(index_elements=pk)
         conn.execute(stmt)
+
+
+def _unique_keys(table: Table) -> list[list[str]]:
+    """Column sets other than the primary key that must be unique (constraints and unique indexes)."""
+    from sqlalchemy import UniqueConstraint
+
+    pk = {c.name for c in table.primary_key.columns}
+    keys = [[c.name for c in uc.columns] for uc in table.constraints if isinstance(uc, UniqueConstraint)]
+    keys += [[c.name for c in ix.columns] for ix in table.indexes if ix.unique]
+    return [k for k in keys if k and set(k) != pk]
+
+
+def _drop_unique_clashes(conn, table: Table, pk: list[str], rows: list[dict]) -> None:
+    """The writer's rows are authoritative: a row in the copy that holds one of their unique values
+    under a different primary key (written there by something else, or left behind) is removed first,
+    so the upsert can't fail on it and stop shipping for good."""
+    from sqlalchemy import and_, not_, or_
+
+    def match(cols: list[str], values: list[tuple]):
+        if len(cols) == 1:
+            return table.c[cols[0]].in_([v[0] for v in values])
+        return or_(*[and_(*[table.c[c] == v for c, v in zip(cols, vals)]) for vals in values])
+
+    ids = [tuple(r[c] for c in pk) for r in rows]
+    for key in _unique_keys(table):
+        values = list({tuple(r[c] for c in key) for r in rows if all(r[c] is not None for c in key)})
+        for j in range(0, len(values), 200):
+            part = values[j:j + 200]
+            conn.execute(delete(table).where(match(key, part), not_(match(pk, ids))))
 
 
 def _delete_many(conn, table: Table, pks: list[tuple]) -> None:

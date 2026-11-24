@@ -200,7 +200,10 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
                 or settings.public_url.startswith("https://"):
             response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
         elapsed_ms = (_t.perf_counter() - started) * 1000
-        sli.observe(request.url.path, request.method, response.status_code, elapsed_ms)
+        if not platform.standby:
+            # A standby serves nothing until promoted: its probes aren't the region's availability,
+            # and its store is the recovery copy the writer ships SLI counters into.
+            sli.observe(request.url.path, request.method, response.status_code, elapsed_ms)
         m = PROJECT_PATH.match(request.url.path)
         if m:
             # Written after the response is sent: the caller doesn't wait for its own request log.
