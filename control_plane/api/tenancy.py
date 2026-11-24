@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from typing import Annotated
 
 from pydantic import BaseModel, Field, StringConstraints
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from .. import clock, errors
@@ -223,10 +223,29 @@ def create_tenant(body: TenantCreate, request: Request, db: DB, ctx: CTX, key: I
     return resp
 
 
+GONE_STATES = ("offboarding", "deleted")
+
+
 @router.get("/tenants", tags=["tenants"])
-def list_tenants(db: DB, ctx: CTX):
+def list_tenants(db: DB, ctx: CTX, active: bool = False, newest: bool = False, limit: int | None = None):
+    """Operators see every tenant. `active=true` leaves out offboarded ones (a staging canary
+    creates and offboards one every few minutes), `newest=true` lists the most recent first, and
+    `limit` caps the list (1-1000)."""
     if ctx.is_platform:
-        return {"items": [tenant_view(t) for t in db.scalars(select(Tenant).order_by(Tenant.created_at))]}
+        q = select(Tenant)
+        if active:
+            q = q.where(Tenant.state.notin_(GONE_STATES))
+        q = q.order_by(Tenant.created_at.desc() if newest else Tenant.created_at)
+        if limit is not None:
+            if not 1 <= limit <= 1000:
+                raise errors.InvalidRequest("limit must be between 1 and 1000")
+            q = q.limit(limit)
+        out = {"items": [tenant_view(t) for t in db.scalars(q)]}
+        out["counts"] = {"active": db.scalar(select(func.count()).select_from(Tenant)
+                                             .where(Tenant.state.notin_(GONE_STATES))) or 0,
+                         "offboarded": db.scalar(select(func.count()).select_from(Tenant)
+                                                 .where(Tenant.state.in_(GONE_STATES))) or 0}
+        return out
     t = db.get(Tenant, ctx.tenant_id) if ctx.tenant_id else None
     return {"items": [tenant_view(t)] if t else []}
 

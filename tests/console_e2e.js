@@ -62,6 +62,10 @@ const { chromium } = require("playwright");
       await page.waitForSelector("#drills tr[data-drill='region_loss'] >> text=▾ region_loss");
       await page.click("#drills tr[data-drill='region_loss']");
       await page.waitForSelector("#drills .drill", { state: "detached" });
+      // Tenants: active ones by default, with counts; offboarded ones on request.
+      await page.waitForSelector("#tcount >> text=active");
+      await page.check("#showgone");
+      await page.waitForSelector("#tenants tr");
     }
     if (errors.length) throw new Error("page errors: " + errors.join("; "));
     console.log("CONSOLE-OK");

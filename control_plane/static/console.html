@@ -157,7 +157,9 @@
         <section class="panel"><h2>Recovery drills</h2><div id="drills"></div>
           <div class="row" style="margin-top:8px" id="drillbtns"></div></section>
       </div>
-      <section class="panel"><h2>Tenants</h2>
+      <section class="panel"><div class="row"><h2 class="grow">Tenants</h2>
+        <span id="tcount" class="muted small"></span>
+        <label class="live"><input type="checkbox" id="showgone"> show offboarded</label></div>
         <table><thead><tr><th>Name</th><th>Slug</th><th>Plan</th><th>Region</th><th>Verified</th><th>State</th></tr></thead>
           <tbody id="tenants"></tbody></table></section>
     </div>
@@ -421,7 +423,9 @@ async function tenantView() {
 // ---- platform (operators)
 async function platformView() {
   const [av, rec, ts] = await Promise.all([api("GET", "/v1/platform/availability"),
-    api("GET", "/v1/platform/recovery-tests"), api("GET", "/v1/tenants")]);
+    api("GET", "/v1/platform/recovery-tests"),
+    // Active tenants, newest first; offboarded ones (a canary's, earlier demo tours') on request.
+    api("GET", $("showgone").checked ? "/v1/tenants?newest=true&limit=200" : "/v1/tenants?active=true&newest=true&limit=500")]);
   $("avail").replaceChildren(...Object.entries(av.classes).map(([cls, v]) => el("div", {style: "margin-bottom:10px"},
     el("div", {className: "row"}, el("span", {className: "big " + (v.met ? "s-ready" : "s-failed")}, `${(v.availability * 100).toFixed(3)}%`),
       el("span", {className: "muted"}, `${cls} · target ${(v.target * 100).toFixed(1)}%`)),
@@ -464,7 +468,9 @@ async function platformView() {
       });
       return b;
     }));
-  $("tenants").replaceChildren(...ts.items.map(t => { const tr = el("tr");
+  if (ts.counts) $("tcount").textContent = `${ts.counts.active} active · ${ts.counts.offboarded} offboarded`;
+  if (!ts.items.length) $("tenants").replaceChildren(el("tr", {}, el("td", {colSpan: 6, className: "muted"}, "No active tenants.")));
+  else $("tenants").replaceChildren(...ts.items.map(t => { const tr = el("tr");
     cell(tr, t.name); cell(tr, t.slug, "mono muted"); cell(tr, t.effective_plan); cell(tr, t.home_region); cell(tr, t.verified ? "yes" : "no", "small");
     cell(tr, badge(t.state)); return tr; }));
 }
@@ -484,6 +490,7 @@ $("token").addEventListener("keydown", (e) => { if (e.key === "Enter") $("go").c
 $("create").onclick = guard(create);
 $("backup").onclick = guard(backupNow);
 $("copy").onclick = () => navigator.clipboard && navigator.clipboard.writeText($("connstr").textContent.replace(/^psql "|"$/g, ""));
+$("showgone").onchange = () => tab === "platform" && refresh();
 $("showreads").onchange = () => current && guard(() => detail(current, true))();
 document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => show(b.dataset.tab));
 $("signout").onclick = () => { sessionStorage.removeItem("cp-token"); location.reload(); };

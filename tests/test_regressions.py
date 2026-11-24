@@ -224,3 +224,28 @@ def test_the_staging_tour_offboards_only_its_own_earlier_tenants(monkeypatch):
     assert [p for _, p, _ in offboarded] == ["/v1/tenants/t1:offboard", "/v1/tenants/t2:offboard",
                                              "/v1/tenants/t3:offboard"]
     assert all(m == "POST" and k == f"tour-cleanup-{p.split('/')[3].split(':')[0]}" for m, p, k in offboarded)
+
+
+def test_operators_list_active_tenants_newest_first(client, signup, run, admin):
+    """Found in the staging demo: the operator's tenant list returned every tenant ever created,
+    oldest first. A canary creates and offboards one every five minutes, so the list grew without
+    bound and buried the tenants that matter. Operators can now ask for active tenants, newest
+    first, with a limit, and see how many are active and offboarded."""
+    old, gone, new = signup(), signup(), signup()
+    r = client.post(f"/v1/tenants/{gone.tenant_id}:offboard", headers=gone.h)
+    assert r.status_code == 202, r.text
+    run()
+    every = client.get("/v1/tenants", headers=admin).json()
+    ids = [t["id"] for t in every["items"]]
+    assert gone.tenant_id in ids and ids.index(old.tenant_id) < ids.index(new.tenant_id)  # unchanged default
+    active = client.get("/v1/tenants", params={"active": "true", "newest": "true"}, headers=admin).json()
+    ids = [t["id"] for t in active["items"]]
+    assert gone.tenant_id not in ids and ids.index(new.tenant_id) < ids.index(old.tenant_id)
+    assert active["counts"]["offboarded"] >= 1 and active["counts"]["active"] >= 2
+    one = client.get("/v1/tenants", params={"newest": "true", "limit": 1}, headers=admin).json()
+    assert [t["id"] for t in one["items"]] == [new.tenant_id]
+    bad = client.get("/v1/tenants", params={"limit": 0}, headers=admin)
+    assert bad.status_code == 422 and bad.json()["error"]["code"] == "invalid_request"
+    # A tenant still sees only itself, whatever it asks for.
+    mine = client.get("/v1/tenants", params={"active": "false"}, headers=old.h).json()["items"]
+    assert [t["id"] for t in mine] == [old.tenant_id]
