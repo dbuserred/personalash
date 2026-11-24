@@ -2,7 +2,11 @@
 # (POST /v1/platform/failover:promote). Its store is the recovery store the primary writes Tier 0 to.
 api:
   replicas: 2
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}  # see the CPU budget in values-staging.yaml
 controller:
   replicas: 1
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
 config:
   CP_STANDBY: "1"
