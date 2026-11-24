@@ -39,6 +39,29 @@ from control_plane.sdk import ApiError, Client
 CP_URL = os.environ.get("CP_URL", "http://localhost:8080").rstrip("/")
 PUBLIC_URL = os.environ.get("DEMO_PUBLIC_URL", CP_URL).rstrip("/")
 ADMIN_TOKEN = os.environ.get("CP_ADMIN_TOKEN", "demo-admin")
+# Set when the tour's output is kept somewhere others can read (a CI log): credentials are shown
+# shortened, never in full.
+HIDE_SECRETS = os.environ.get("CP_TOUR_HIDE_SECRETS", "") not in ("", "0")
+
+
+def shown(secret: str | None) -> str | None:
+    """A credential as the tour prints it: in full for a presenter, shortened in a CI log."""
+    if not secret or not HIDE_SECRETS:
+        return secret
+    return secret[:12] + "… (hidden; run the tour by hand to see it)"
+
+
+def shown_uri(uri: str) -> str:
+    if not HIDE_SECRETS:
+        return uri
+    from urllib.parse import urlsplit, urlunsplit
+
+    u = urlsplit(uri)
+    netloc = u.netloc
+    if "@" in netloc:
+        cred, host = netloc.rsplit("@", 1)
+        netloc = f"{cred.split(':', 1)[0]}:***@{host}"
+    return urlunsplit((u.scheme, netloc, u.path, u.query, u.fragment))
 PG_ADDR = os.environ.get("DEMO_PG_ADDR", "")
 VAULT_ADDR = os.environ.get("VAULT_ADDR", "http://localhost:8200").rstrip("/")
 VAULT_FOR_CP = os.environ.get("VAULT_ADDR_FOR_CP", VAULT_ADDR).rstrip("/")
@@ -223,14 +246,14 @@ def ch_signup() -> None:
     ep = one(dev, pid, "endpoint")["id"]
     step("POST …/credentials:reveal  (an audited editor action)")
     c = creds(dev, pid, ep)
-    print(f"      {dim('psql')} {bold(repr(c['connection_uri']))}")
+    print(f"      {dim('psql')} {bold(repr(shown_uri(c['connection_uri'])))}")
     with pg(c["connection_uri"]) as db:
         db.execute("CREATE TABLE todos (id serial PRIMARY KEY, title text NOT NULL, done boolean DEFAULT false)")
         db.execute("INSERT INTO todos (title) VALUES ('rehearse the demo'), ('book the room'), ('ship it')")
         n = db.execute("SELECT count(*) FROM todos").fetchone()[0]
         version = db.execute("SHOW server_version").fetchone()[0]
     check(n == 3, f"first SQL result {secs(t0)} after sign-up (Postgres {version}, {n} rows)")
-    print(f"      {dim('console token for Dana')} {bold(tok)}")
+    print(f"      {dim('console token for Dana')} {bold(shown(tok))}")
     save(dev={"token": tok, "tenant_id": tid, "workspace_id": ws, "project_id": pid, "endpoint_id": ep,
               "email": email})
 
@@ -445,7 +468,7 @@ def ch_pitr() -> None:
     with pg(uri) as db:
         m = db.execute("SELECT count(*) FROM orders").fetchone()[0]
     ok(f"main still shows {m} rows: the restore never overwrites without confirmation")
-    print(f"      {dim('console token for Acme')} {bold(out['token'])}")
+    print(f"      {dim('console token for Acme')} {bold(shown(out['token']))}")
     save(acme={"token": out["token"], "tenant_id": tid, "project_id": pid, "branch_id": br, "endpoint_id": ep,
                "slug": slug})
 
@@ -621,7 +644,10 @@ def ch_tokens() -> None:
             ("Acme (committed plan, own key)", s.get("acme", {}).get("token")),
             ("Platform operator", ADMIN_TOKEN)]
     for who, tok in rows:
-        print(f"  {who:32} {tok or dim('— run the tour first')}")
+        if HIDE_SECRETS and who == "Platform operator":
+            print(f"  {who:32} {dim('CP_ADMIN_TOKEN in the control plane secret (not printed here)')}")
+            continue
+        print(f"  {who:32} {shown(tok) or dim('— run the tour first')}")
 
 
 def print_uri(who: str) -> int:

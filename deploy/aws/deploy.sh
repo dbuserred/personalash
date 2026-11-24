@@ -499,7 +499,11 @@ verify() {
   log "verification tour against $(kubectl config current-context)"
   kubectl create configmap tour -n "$NS" --from-file=tour.py="$ROOT/demo/tour.py" --dry-run=client -o yaml | kubectl apply -f -
   kubectl delete job -n "$NS" tour --ignore-not-found
-  sed "s#__IMAGE__#$image#; s#__PULL__#$pull#" "$HERE/k8s/tour-job.yaml" | kubectl apply -n "$NS" -f -
+  # In CI the tour's output goes to the workflow log, so it shows no credentials there.
+  local hide=0
+  [ -n "${GITHUB_ACTIONS:-}" ] && hide=1
+  sed "s#__IMAGE__#$image#; s#__PULL__#$pull#; s#__HIDE_SECRETS__#$hide#" "$HERE/k8s/tour-job.yaml" \
+    | kubectl apply -n "$NS" -f -
   # The tour waits for real key checks (60 s in staging), so allow it time.
   local status=""
   for _ in $(seq 180); do

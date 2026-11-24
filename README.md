@@ -280,7 +280,7 @@ curl -X POST localhost:8080/v1/oauth/token -H 'content-type: application/json' \
   region. CI stops a controller in the kind rehearsal and checks its alert reaches Alertmanager.
   Every alert links a runbook in [`docs/runbooks/`](docs/runbooks/README.md).
 - [`docs/security-review.md`](docs/security-review.md): an adversarial review of the whole
-  codebase. It has 39 findings: 34 fixed, each with a regression test that failed before its fix,
+  codebase. It has 40 findings: 35 fixed, each with a regression test that failed before its fix,
   and 5 accepted or documented.
 - [`loadtest/`](loadtest/README.md): `python -m loadtest` seeds 100,000 projects, times the
   controller, drives API traffic and checks budgets.
