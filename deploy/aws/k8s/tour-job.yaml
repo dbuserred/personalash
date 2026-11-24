@@ -26,6 +26,7 @@ spec:
             - {name: VAULT_TOKEN, value: staging-root}
             - {name: DEMO_STATE, value: /tmp/tour.json}
             - {name: NO_COLOR, value: "1"}
+            - {name: CP_TOUR_HIDE_SECRETS, value: "__HIDE_SECRETS__"}
             - {name: PYTHONUNBUFFERED, value: "1"}
           securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
           resources:

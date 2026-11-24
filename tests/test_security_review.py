@@ -500,3 +500,43 @@ def test_demo_ports_and_monitoring_are_not_open_to_the_network():
     assert "--web.enable-lifecycle" not in str(docs)
     assert {d["metadata"]["name"] for d in docs if d and d["kind"] == "NetworkPolicy"} == \
         {"monitoring-ingress", "kube-state-metrics-ingress"}
+
+
+def test_the_tour_shows_no_credentials_in_ci_logs(tmp_path):
+    """SR-48, found on AWS staging: the verification tour printed the platform operator token and the
+    test tenants' tokens, and deploy.sh copies the tour's output into the GitHub Actions log. Under
+    CI (CP_TOUR_HIDE_SECRETS) it prints a short prefix of tenant tokens and no operator token; run by
+    hand, a presenter still sees them in full."""
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    state = tmp_path / "tour.json"
+    state.write_text(json.dumps({"dev": {"token": "cpk_aaaaaaaaaaaa_DANASECRET"},
+                                 "acme": {"token": "cpk_bbbbbbbbbbbb_ACMESECRET"}}))
+
+    def tokens(hide: str) -> str:
+        env = {**os.environ, "PYTHONPATH": str(root), "DEMO_STATE": str(state), "NO_COLOR": "1",
+               "CP_ADMIN_TOKEN": "OPERATORSECRET", "CP_TOUR_HIDE_SECRETS": hide}
+        return subprocess.run([sys.executable, str(root / "demo/tour.py"), "tokens"], env=env,
+                              capture_output=True, text=True, timeout=60, check=True).stdout
+
+    shown = tokens("0")
+    assert "DANASECRET" in shown and "ACMESECRET" in shown and "OPERATORSECRET" in shown
+    hidden = tokens("1")
+    for secret in ("DANASECRET", "ACMESECRET", "OPERATORSECRET"):
+        assert secret not in hidden, hidden
+    assert "cpk_aaaaaaaa" in hidden  # enough to tell the tokens apart
+
+
+def test_the_staging_tour_job_hides_credentials_under_github_actions():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    job = (root / "deploy/aws/k8s/tour-job.yaml").read_text()
+    script = (root / "deploy/aws/deploy.sh").read_text()
+    assert "CP_TOUR_HIDE_SECRETS" in job and "__HIDE_SECRETS__" in job
+    assert 'GITHUB_ACTIONS:-' in script and "s#__HIDE_SECRETS__#$hide#" in script

@@ -31,7 +31,7 @@ that file unless another file is named.
 
 | | High | Medium | Low | Total |
 |---|---|---|---|---|
-| Fixed | 8 | 16 | 10 | 34 |
+| Fixed | 8 | 17 | 10 | 35 |
 | Accepted / documented | – | 1 | 4 | 5 |
 
 ## Fixed
@@ -95,6 +95,7 @@ Every request to an address a tenant chooses goes through [`control_plane/outbou
 | SR-44 | Low | Mail went over plain SMTP even to relays that offer STARTTLS, and sign-up returned the relay's exception text. | `control_plane/mail.py`: STARTTLS when offered (`CP_SMTP_TLS=auto`), or required (`required`). Generic errors. | `test_mail_refuses_a_relay_without_tls_when_required`, `test_sign_up_does_not_return_the_mail_relays_error` |
 | SR-45 | Medium | Prometheus ran with `--web.enable-lifecycle`, so anything in the cluster could shut it down and silence every alert. Alertmanager accepted silences from anywhere in the cluster. | No lifecycle API. NetworkPolicies allow only the monitoring namespace and the control plane's namespace. | `test_demo_ports_and_monitoring_are_not_open_to_the_network` |
 | SR-46 | Medium | `deploy.sh` put every credential on command lines, which any local process can read in `/proc/<pid>/cmdline`, and put a store URL in a pod's env. | Secrets go through stdin and file descriptors (`--from-env-file=<(…)`, `read -r URL`). | `test_deploy_script_keeps_secrets_off_command_lines` |
+| SR-48 | Medium | Found on AWS staging: the verification tour printed the platform operator token and the test tenants' tokens and database passwords, and `deploy.sh verify` copies the tour's output into the GitHub Actions log. | Under CI (`CP_TOUR_HIDE_SECRETS`, set by `deploy.sh` when `GITHUB_ACTIONS` is set) the tour prints a short token prefix, masks passwords and doesn't print the operator token. Run by hand, it still shows them. Tokens already in old logs: rotate (staging README, "Rotate the operator token"). | `test_the_tour_shows_no_credentials_in_ci_logs`, `test_the_staging_tour_job_hides_credentials_under_github_actions` |
 | SR-47 | Medium | The Mac demo published Postgres, Vault (dev mode, root token), Mailpit and the API on **every interface**, so anyone on the same café Wi-Fi could reach them. | Bound to `127.0.0.1`. | `test_demo_ports_and_monitoring_are_not_open_to_the_network` |
 
 ## Accepted or documented
