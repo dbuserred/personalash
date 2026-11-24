@@ -49,10 +49,19 @@ def make_engine(url: str, require_tls: bool = False, pool_size: int = 20, max_ov
 
     if url.startswith("sqlite"):
 
+        in_memory = ":memory:" in url or url == "sqlite://"
+
         @event.listens_for(engine, "connect")
         def _fk_on(dbapi_conn, _):  # pragma: no cover - trivial
             cur = dbapi_conn.cursor()
             cur.execute("PRAGMA foreign_keys=ON")
+            if not in_memory:
+                # A file database shared by concurrent requests (development, tests): in the default
+                # journal mode a reader that then writes is refused at once ("database is locked")
+                # whenever another connection is writing, without waiting. WAL lets readers and the
+                # writer proceed together, and a writer waits its turn.
+                cur.execute("PRAGMA journal_mode=WAL")
+                cur.execute("PRAGMA busy_timeout=30000")
             cur.close()
 
     return engine

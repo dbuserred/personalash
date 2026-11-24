@@ -1,6 +1,5 @@
 """Suspension, offboarding, residency and compliance: TEN-05, CX-10, DAT-05, CMP-03, CMP-04."""
 import dataclasses
-import shutil
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -65,7 +64,12 @@ def test_deleted_tenant_cannot_reappear_after_a_restore(tmp_path, settings):
     dev = Dev(c, r.json())
     pid, _ = dev.create_project("doomed", run=run)
     old_pk = c.get(f"/v1/projects/{pid}", headers=dev.h).json()["publishable_key"]
-    shutil.copy(tmp_path / "cp.db", tmp_path / "snapshot.db")  # a backup taken before offboarding
+    # A backup taken before offboarding: SQLite's backup API, which includes writes still in the WAL
+    # (a plain file copy of a live database doesn't).
+    import sqlite3
+
+    with sqlite3.connect(tmp_path / "cp.db") as live, sqlite3.connect(tmp_path / "snapshot.db") as snap:
+        live.backup(snap)
     c.post(f"/v1/tenants/{dev.tenant_id}:offboard", headers=dev.h)
     run()
     # Disaster: the regional store is restored from the older snapshot.
