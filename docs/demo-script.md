@@ -5,8 +5,16 @@ says what to show, in what order, what to say, and exactly what to type. Plan fo
 minutes**: 5 to set up before the audience joins, 15 for the demo, and 5 for questions.
 
 You don't need to understand Kubernetes or AWS to run it. Copy each command exactly as written. Where
-a command contains something in `<angle brackets>`, replace the **whole thing, brackets included**,
-with your own value. For example, `<your-key.pem>` becomes `~/Downloads/staging.pem`.
+an instruction contains something in `<angle brackets>`, replace the **whole thing, brackets
+included**, with your own value. For example, `http://<public-ip>:8080` becomes
+`http://3.91.20.15:8080`.
+
+The script assumes you use **EC2 Instance Connect**, the terminal that opens in a browser tab from
+the AWS console, to work on the EC2 instance you deploy from.
+
+**Copying and pasting in an EC2 Instance Connect terminal:** select text with the mouse, then press
+`Ctrl C` (`⌘ C` on a Mac). To paste, press `Ctrl Shift V` (`⌘ V` on a Mac), or right-click and
+choose **Paste**. If your browser asks for permission to use the clipboard, click **Allow**.
 
 > Running the demo on a laptop with no AWS? That is a different, offline demo: see
 > [`demo/README.md`](../demo/README.md). This script is for the real AWS staging deployment.
@@ -65,21 +73,17 @@ while there is still time to fix it.
 
 ### 2.1 Check that staging is healthy
 
-1. Open a terminal on your laptop (on a Mac: press `⌘ Space`, type `Terminal`, press Enter).
-2. Connect to the EC2 instance you have been deploying from, as you normally do. For example:
-
-   ```bash
-   ssh -i <your-key.pem> ec2-user@<ec2-public-address>
-   ```
-
-3. Get the latest code:
+1. In the AWS console, go to **EC2 → Instances**, select the instance you deploy from, click
+   **Connect**, choose the **EC2 Instance Connect** tab, and click **Connect**. A terminal opens in a
+   new browser tab.
+2. Get the latest code:
 
    ```bash
    cd /home/ec2-user/multitenantcontorlplane/personalash
    git checkout main && git pull
    ```
 
-4. Check monitoring in both regions:
+3. Check monitoring in both regions:
 
    ```bash
    bash deploy/aws/deploy.sh alerts-check primary
@@ -111,12 +115,38 @@ while there is still time to fix it.
 Each run first offboards the test tenants that earlier runs created, so the console only ever shows
 the latest run.
 
-### 2.3 Rehearse the console
+### 2.3 Let your browser reach the console (one-time setup)
+
+The console runs inside the cluster on AWS. During the demo, the EC2 instance passes it on to your
+browser on port 8080. For that, the instance's firewall (its *security group*) must let **your
+computer, and only your computer,** in on port 8080:
+
+1. In the AWS console, go to **EC2 → Instances** and click your instance.
+2. In the **Details** tab, find **Public IPv4 address** and write it down. This is your
+   `<public-ip>`.
+3. Click the **Security** tab, then the link under **Security groups** (it starts with `sg-`).
+4. Click **Edit inbound rules**, then **Add rule**, and set:
+   - **Type:** `Custom TCP`
+   - **Port range:** `8080`
+   - **Source:** `My IP` (AWS fills in your computer's internet address)
+   - **Description:** `control plane demo`
+5. Click **Save rules**.
+
+> **Present from somewhere else, such as an office or conference Wi-Fi?** Your internet address
+> changes with the network. On the demo day, edit this rule again and pick **My IP** again, while
+> connected to that network.
+>
+> **Why only your IP?** The console is served over plain HTTP, without encryption. That's fine for
+> the demo's test tenants, which are deleted on the next tour run, but it is why you **never sign
+> in to it with the platform operator token**. The operator view is shown in the tour's output
+> instead (chapter 9).
+
+### 2.4 Rehearse the console
 
 Do [Part 3](#part-3-30-minutes-before-the-audience-joins) once now, end to end, so you have seen the
-console work from your laptop's browser.
+console work in your browser.
 
-### 2.4 Make sure nothing else runs the tour at demo time
+### 2.5 Make sure nothing else runs the tour at demo time
 
 The staging GitHub workflow runs the same tour every day at its scheduled time, and two tours at
 once get in each other's way. On the day of the demo, **don't press "Run workflow"** in GitHub
@@ -127,94 +157,70 @@ time in winter): don't present between 06:15 and 06:45 UTC.
 
 ## Part 3: 30 minutes before the audience joins
 
-You will use **two terminal windows** on your laptop and **one browser window**:
+You will use **two EC2 Instance Connect tabs** and **one console tab**, all in your browser:
 
-| Window | Purpose | Shared on screen? |
+| Browser tab | Purpose | Shared on screen? |
 |---|---|---|
-| Terminal 1, "tunnel" | Connects your browser to the console on AWS. Leave it running. | **No** |
-| Terminal 2, "tour" | Runs the guided tour | Yes |
-| Browser | The web console | Yes |
+| Instance Connect #1, "console link" | Passes the console on to your browser. Leave it running. | No |
+| Instance Connect #2, "tour" | Runs the guided tour | Yes |
+| Console | The web console, at `http://<public-ip>:8080/console` | Yes |
 
-### 3.1 Terminal 1: open the tunnel to the console
+Tip: drag the "tour" tab and the "console" tab into **two separate browser windows**, side by
+side, so the audience sees both at once.
 
-1. Open a new terminal window on your laptop.
-2. Connect to the EC2 instance **with port forwarding**. This is the same SSH command as usual,
-   plus `-L 8080:localhost:8080`:
+### 3.1 Tab #1: start the console link
 
-   ```bash
-   ssh -i <your-key.pem> -L 8080:localhost:8080 ec2-user@<ec2-public-address>
-   ```
-
-   This makes `http://localhost:8080` on your laptop reach port 8080 on the EC2 instance.
-
-3. On the EC2 instance, get the **operator token**. It is the platform operator's password for the
-   console, so keep this window off the shared screen:
+1. Open **EC2 Instance Connect** (EC2 → Instances → your instance → **Connect** → **Connect**).
+2. Paste and run:
 
    ```bash
    cd /home/ec2-user/multitenantcontorlplane/personalash
-   kubectl --context cp-staging-primary get secret -n cp cp-secrets \
-     -o jsonpath='{.data.CP_ADMIN_TOKEN}' | base64 -d; echo
+   aws eks update-kubeconfig --region us-east-1 --name cp-staging-use1 --alias cp-staging-primary
+   kubectl --context cp-staging-primary port-forward --address 0.0.0.0 -n cp svc/cp-control-plane 8080:8080
    ```
 
-   It prints one long line. Select it and copy it (`⌘ C`); you'll paste it in step 3.3.
+3. It prints `Forwarding from 0.0.0.0:8080 -> 8080`. **Leave this tab running for the whole
+   demo.** A line such as `Handling connection for 8080` appears each time the browser loads
+   something. That's normal.
 
-4. Start the connection from the EC2 instance to the control plane:
+### 3.2 Open the console
 
-   ```bash
-   bash deploy/aws/deploy.sh proxy primary
-   ```
-
-   It prints `API at http://localhost:8080 (console: /console) — Ctrl-C to stop` and then
-   `Forwarding from 127.0.0.1:8080 -> 8080`. **Leave this window running for the whole demo.** It
-   prints a line such as `Handling connection for 8080` each time the browser loads something.
-   That's normal.
-
-### 3.2 Open the console in the browser
-
-1. In your browser, go to **http://localhost:8080/console**.
-2. You should see a page titled **Control Plane**, with a **Sign in** box.
-3. Also open **http://localhost:8080/docs** in a second tab. It is the interactive API reference,
-   which helps if someone asks "what does the API look like?"
+1. Open a new browser tab and go to **`http://<public-ip>:8080/console`**. Type `http://`, not
+   `https://`.
+2. You should see a page titled **Control Plane**, with a **Sign in** box. Leave it there: you
+   sign in after the tour has created its tenants.
+3. Optionally, open **`http://<public-ip>:8080/docs`** in another tab. It is the interactive API
+   reference, which helps if someone asks "what does the API look like?"
 
 > If the page doesn't load, see [Troubleshooting](#troubleshooting).
 
-### 3.3 Sign in as the platform operator
+### 3.3 Tab #2: get ready to run the tour
 
-1. Click the token box in the console, paste the operator token (`⌘ V`), and click **Sign in**.
-2. You'll see the **Platform** tab. It shows **Availability this month**, **Recovery drills** and
-   **Tenants**.
-3. Leave the browser on this page. When the tour runs, new tenants appear in the **Tenants** list by
-   themselves (the console refreshes every 3 seconds while **live** is ticked, top right).
-
-### 3.4 Terminal 2: get ready to run the tour
-
-1. Open a second terminal window on your laptop and connect to the EC2 instance as usual (without
-   `-L`):
+1. Open a **second** EC2 Instance Connect tab, the same way as in 3.1.
+2. Paste and run:
 
    ```bash
-   ssh -i <your-key.pem> ec2-user@<ec2-public-address>
    cd /home/ec2-user/multitenantcontorlplane/personalash
+   clear
    ```
 
-2. Make the text large enough for the audience to read: on a Mac, press `⌘ +` a few times.
-3. Type the command below, but **don't press Enter yet**:
+3. Make the text large enough for the audience: press `Ctrl +` (`⌘ +` on a Mac) a few times.
+4. Type the command below, but **don't press Enter yet**:
 
    ```bash
    bash deploy/aws/deploy.sh demo
    ```
 
-4. Arrange your screen: Terminal 2 on the left, the browser on the right. Share only those two
-   windows, or your whole screen with Terminal 1 minimized.
+5. Share your screen, showing the tour tab and the console tab. Keep tab #1 out of view.
 
-You are ready.
-
----
+You are ready. Instance Connect tabs disconnect after a while with no typing. If tab #2 shows a
+"connection closed" message just before you start, reload the tab and repeat 3.3.
 
 ## Part 4: The demo (15 minutes)
 
 ### Act 1: Introduction (2 minutes, no commands)
 
-Show the browser on the operator's **Platform** tab and say:
+Show the console's sign-in page (or the API reference at `/docs`) and say:
 
 > "This is a control plane for a multi-tenant database platform. It is running on AWS right now: a
 > primary region in Virginia, us-east-1, and a recovery region in Ohio, us-east-2. Each one is a
@@ -229,7 +235,7 @@ Show the browser on the operator's **Platform** tab and say:
 
 ### Act 2: Run the tour (6 minutes)
 
-Switch to **Terminal 2** and press **Enter**.
+Switch to the **tour** tab (Instance Connect #2) and press **Enter**.
 
 The first lines are setup (`configmap/tour configured`, `job.batch/tour created`). Then the tour
 prints chapter after chapter. Lines with **✓** are checks that passed. Narrate each chapter as it
@@ -243,8 +249,6 @@ appears:
 > "A developer, Dana, signs up with just an email: no credit card. She creates a project from the
 > web-app template and runs real SQL against a real Postgres database. Look at the timing: from
 > sign-up to the first query result is a few seconds."
-
-Point to the browser: a tenant named `dana-…` has appeared in the **Tenants** list.
 
 **Chapter 2: Environments are branches**
 > "Production is the main branch. Dana makes a development environment, which is a copy of
@@ -285,8 +289,6 @@ Point to the browser: a tenant named `dana-…` has appeared in the **Tenants** 
 >
 > Then Acme restores access, and every row comes back: the same endpoint, the same password."
 
-While you wait here, you can point to the browser: the `acme-…` tenant is in the **Tenants** list.
-
 **Chapter 9: What the operator sees** (about 30 seconds)
 > "Finally, the operator's view. Availability against target for each kind of request. Then four
 > recovery drills, each run right now in a sandbox built from this exact release: losing a zone,
@@ -307,23 +309,17 @@ Every check passed.
 > on AWS."
 
 The very end of the output also lists **console tokens** for Dana and Acme. You need them in the
-next act. The operator line says `(not printed here)` on purpose: that token never goes on screen.
+next act. The operator line says `(not printed here)` on purpose: that token never goes on screen,
+and you don't use it in the console.
 
 ### Act 3: The same story in the console (5 minutes)
 
-**1. The operator's view (you are already signed in)**
+**1. Dana's view (a developer)**
 
-- Click the **Platform** tab. Show **Tenants**: `dana-…` (free plan) and `acme-…` (committed plan).
-- Show **Recovery drills**: the four drills the tour just ran, each with today's date.
-- Optional: click one of the **Run …** buttons (for example **Run zone_loss**) and watch it pass.
-
-**2. Dana's view (a developer)**
-
-1. Click **Sign out** (top right).
-2. In Terminal 2, find the line `Dana (developer, free plan)   cpk_…`. Select the token that starts
+1. In the tour tab, find the line `Dana (developer, free plan)   cpk_…`. Select the token that starts
    with `cpk_` (the whole word, up to the end of the line) and copy it.
-3. Paste it into the console's token box and click **Sign in**.
-4. Show:
+2. Switch to the console tab, paste it into the token box and click **Sign in**.
+3. Show:
    - **Projects**: `weekend-app`. Click it.
    - **Environments**: `production` and `development`.
    - **Resources**: the branch and endpoint. The endpoint state (`running` or `suspended`) is scale
@@ -333,13 +329,13 @@ next act. The operator line says `(not printed here)` on purpose: that token nev
 
 > "Everything the tour did is visible to the customer, and every decision is in the audit log."
 
-**3. Acme's view (a business customer with its own key)**
+**2. Acme's view (a business customer with its own key)**
 
-1. **Sign out**, copy the token on the line `Acme (committed plan, own key)`, paste it, **Sign in**.
+1. Click **Sign out** (top right), copy the token on the line `Acme (committed plan, own key)`, paste it, **Sign in**.
 2. Open the project **orders**. Under **Resources**, the branch **before-delete** is the restored
    copy from chapter 6.
-3. Click the **Tenant** tab. **Customer-managed key** shows the key's recent history, newest first:
-   `refused` → `access cut` → `sealed` → `accepted again` → `restored`, each with its time.
+3. Click the **Tenant** tab. **Customer-managed key** shows the key's recent history, each with its time.
+   Read it from the bottom up: `refused` → `access cut` → `sealed` → `accepted again` → `restored`.
 
 > "That's the cut-off and the recovery you just watched, recorded for Acme and for its auditors."
 
@@ -369,8 +365,10 @@ Show the GitHub repository in the browser:
 
 ## Part 5: After the demo
 
-1. In **Terminal 1**, press `Ctrl C` to stop the tunnel, then type `exit`.
-2. In **Terminal 2**, type `exit`.
+1. In **tab #1**, press `Ctrl C` to stop the console link. Close both Instance Connect tabs.
+2. If you won't demo again soon, remove the port 8080 rule: EC2 → your instance → **Security** →
+   the security group → **Edit inbound rules** → **Delete** next to the `control plane demo` rule →
+   **Save rules**.
 3. Nothing else needs cleaning up. The test tenants stay until the next tour run (daily, or the next
    `deploy.sh demo`), which offboards them and retires Acme's key.
 
@@ -394,9 +392,10 @@ Show the GitHub repository in the browser:
 
 | What you see | What to do |
 |---|---|
-| The browser says "This site can't be reached" at `localhost:8080` | Terminal 1 must be running `deploy.sh proxy primary`, and you must have connected with `-L 8080:localhost:8080`. If Terminal 1 shows its prompt again (`$`), run `bash deploy/aws/deploy.sh proxy primary` again. If SSH itself dropped, redo step 3.1. |
-| `bind: address already in use` when you SSH with `-L` | Something on your laptop already uses port 8080, such as the laptop demo (`demo/demo.sh down` stops it). Or use another port: `-L 9090:localhost:8080`, and then open `http://localhost:9090/console`. |
-| Terminal 1 printed `lost connection to pod` | The API restarted (for example, because a deploy ran). Press `Ctrl C` if needed, then run `bash deploy/aws/deploy.sh proxy primary` again and reload the page. |
+| The browser keeps loading and then says "This site can't be reached" or "took too long to respond" | (1) Tab #1 must still be running the `port-forward` command. If it shows its prompt (`$`) again, run the last command of step 3.1 again. (2) Check the address: `http://` (not `https`), the instance's **current** Public IPv4 address (it changes if the instance was stopped and started), and `:8080`. (3) The security group rule must allow **your current** IP: edit it and choose **My IP** again (step 2.3). (4) Some office and venue networks block port 8080: try a phone hotspot. |
+| Tab #1 printed `lost connection to pod` or `error: ...`, and the page stopped working | The API restarted (for example, because a deploy ran). Run the last command of step 3.1 again and reload the page. |
+| `unable to listen on any of the requested ports` or `address already in use` in tab #1 | An earlier console link is still running in another tab. Close the other Instance Connect tabs, or run `pkill -f port-forward`, then try again. |
+| An Instance Connect tab shows that the connection closed | It timed out after a while with no typing. Reload the tab (or reconnect from the EC2 console) and run that tab's commands again. |
 | The console says the token is invalid | Copy it again with nothing extra: no spaces and no line break. Tenant tokens start with `cpk_`. Dana's and Acme's tokens stop working when the next tour run offboards them, so use the tokens from the **latest** run. |
 | The tour prints `✗` or `FAILED` | Stay calm: "This is a live system, and the tour checks itself; here's the check that failed." Carry on to the console. Afterwards, run `bash deploy/aws/deploy.sh alerts-check primary` and look up the alert in `docs/runbooks/`. |
 | The tour seems stuck at chapter 7 for a minute | That's normal: the platform checks the key every 60 seconds. Keep talking (see the chapter 7 script). |
