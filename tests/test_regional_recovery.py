@@ -309,3 +309,48 @@ def test_a_confirmed_change_costs_few_round_trips_to_the_recovery_region(pair):
     # and what was confirmed is in the recovery store
     rows = _rows(pair.url["replica"], ["projects"])["projects"]
     assert rows[(pids[0],)]["state"] == "deleting"
+
+
+def test_a_new_recovery_region_is_seeded_from_the_primary(tmp_path, settings):
+    """Moving the recovery region (staging: us-west-2 -> us-east-2) starts with an empty recovery
+    store and an empty global directory. Seeding copies every confirmed write and re-registers
+    tenant names and deletion tombstones, so a failover after the move loses nothing and a deleted
+    tenant can't come back."""
+    from control_plane.directory import Deletion, Directory, DirectoryEntry
+    from control_plane.seed import NotEmpty, seed_recovery
+
+    primary = f"sqlite:///{tmp_path}/primary.db"
+    s = dataclasses.replace(settings, database_url=primary)
+    app = create_app(s)
+    with TestClient(app) as c:
+        def run():
+            app.state.controller.run_until_idle()
+
+        def signup():
+            r = c.post("/v1/signup", json={"email": f"{uuid.uuid4().hex[:6]}@x.example", "name": "D"})
+            assert r.status_code == 202, r.text
+            run()
+            return Dev(c, r.json())
+
+        keep, gone = signup(), signup()
+        pid, _ = keep.create_project("app", run=run)
+        dropped, _ = keep.create_project("old", run=run)
+        assert c.delete(f"/v1/projects/{dropped}", headers=keep.headers(key=uuid.uuid4().hex)).status_code == 202
+        assert c.post(f"/v1/tenants/{gone.tenant_id}:offboard",
+                      headers=gone.headers(key=uuid.uuid4().hex)).status_code == 202
+        run()
+
+    replica, directory = f"sqlite:///{tmp_path}/new-replica.db", f"sqlite:///{tmp_path}/new-directory.db"
+    out = seed_recovery(primary, replica, directory, s)
+    assert out["confirmed_writes_match"], out["confirmed_write_comparison"]
+    assert out["directory"] == {"names": 2, "tombstones": 2}, out["directory"]
+    d = Directory(directory)
+    with d.sessions() as db:
+        assert {e.tenant_id for e in db.scalars(select(DirectoryEntry))} == {keep.tenant_id, gone.tenant_id}
+        kinds = {(x.kind, x.id) for x in db.scalars(select(Deletion))}
+    d.engine.dispose()
+    assert kinds == {("tenant", gone.tenant_id), ("project", dropped)}
+    rows = _rows(replica, ["projects"])["projects"]
+    assert rows[(pid,)]["name"] == "app"
+    with pytest.raises(NotEmpty):  # never on top of data
+        seed_recovery(primary, replica, directory, s)

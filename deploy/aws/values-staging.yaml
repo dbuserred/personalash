@@ -1,7 +1,7 @@
 # Staging, both regions (deploy.sh adds the region, image, and the standby overlay where needed).
 # Secrets come from the `cp-secrets` Secret deploy.sh builds from Secrets Manager and the engine's
 # credentials; nothing secret is in this file.
-regions: [us-east-1, us-west-2]
+regions: [us-east-1, us-east-2]
 
 api:
   replicas: 3
