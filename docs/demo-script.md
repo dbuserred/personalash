@@ -120,9 +120,9 @@ your computer,** in on port 8080:
 > while connected to that network, and save.
 >
 > **Why only your IP?** The console is served over plain HTTP, without encryption. That's fine for
-> the demo's test tenants, which are deleted on the next tour run, but it is why you **never sign
-> in to it with the platform operator token**. The operator view is shown in the tour's output
-> instead (chapter 9).
+> the demo's test tenants, which are deleted on the next tour run. The platform operator token is
+> different: it controls every tenant. If you sign in as the operator (Act 3, optional), do it only
+> from your own network, never public Wi-Fi, and rotate the token after your demos.
 
 ### 2.3 Keep the console running for good
 
@@ -546,8 +546,8 @@ Every check passed.
 > on AWS, and the tour checked each result as it went."
 
 Just above that, it lists **console tokens** for Dana and Acme. You need them in the next act. The
-operator line says `(not printed here)` on purpose: that token never goes on screen, and you don't
-use it in the console.
+operator line says `(not printed here)` on purpose: the operator token never goes on the shared
+screen. To show the operator view, see step 3 of Act 3.
 
 ### Act 3: The same story in the console (5 minutes)
 
@@ -577,6 +577,35 @@ use it in the console.
    Read it from the bottom up: `refused` → `access cut` → `sealed` → `accepted again` → `restored`.
 
 > "That's the cut-off and the recovery you just watched, recorded for Acme and for its auditors."
+
+**3. The operator's view (optional, 2 minutes)**
+
+The operator token is the platform's master key: it can do anything to every tenant. Get it where
+the audience can't see it:
+
+1. Open a **second** Instance Connect tab and keep it **off the shared screen**. Run:
+
+   ```bash
+   cd /home/ec2-user/multitenantcontorlplane/personalash
+   bash deploy/aws/deploy.sh operator-token
+   ```
+
+2. Copy the last line it prints (the token), then **close that tab**.
+3. In the console, click **Sign out**, paste the token (the box shows dots) and click **Sign in**.
+   You land on the **Platform** tab.
+4. Show:
+   - **Availability this month**: each kind of request against its target, and the error budget
+     left.
+   - **Recovery drills**: the four drills the tour just ran, each with today's date. Click one of
+     the **Run …** buttons (for example **Run zone_loss**) and watch it pass live.
+   - **Tenants**: every tenant on the platform, including the Dana and Acme this tour created,
+     their plans, regions and whether they're verified.
+
+> "This is the view of the team that runs the platform: is it meeting its targets, are the
+> disaster drills current, and who are the customers. Customers never see this, and the operator
+> can't see inside customers' databases from here."
+
+5. Click **Sign out** before you take questions, so the operator session isn't left open.
 
 ### Act 4: Two regions, and how this was built (2 minutes, optional)
 
@@ -617,6 +646,9 @@ bash deploy/aws/deploy.sh tokens
 They stay valid until the next tour runs (your next `deploy.sh demo`, or a staging **Run
 workflow**). If it says the last tour ran in GitHub Actions, which hides tokens, run
 `bash deploy/aws/deploy.sh demo` once to get usable ones.
+
+**Signed in as the operator during a demo?** Rotate the operator token once you're done with demos
+for a while: `deploy/aws/README.md`, section "Rotate the operator token".
 
 **Done with demos for good?**
 1. Stop the console service: `bash deploy/aws/deploy.sh console-service remove`.

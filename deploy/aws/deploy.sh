@@ -9,6 +9,7 @@
 #   deploy/aws/deploy.sh demo      [primary|rehearsal]  the same tour for a live audience: pauses before each
 #                                                       chapter, no operator token printed (docs/demo-script.md)
 #   deploy/aws/deploy.sh tokens    [primary|rehearsal]  the console tokens the last tour printed
+#   deploy/aws/deploy.sh operator-token [primary|rehearsal]  the platform operator token (off-screen only)
 #   deploy/aws/deploy.sh console-service <install|remove|status>
 #                                   keep the console reachable on this machine's port 8080 (systemd)
 #   deploy/aws/deploy.sh proxy     <primary|recovery>   port-forward the API to localhost:8080
@@ -577,6 +578,25 @@ tokens() {
   printf '%s\n' "$out"
 }
 
+# The platform operator token, for signing in to the console's operator view during a demo. It is
+# the platform's master key, so it is printed only here, on request: never by the tour, and never in
+# CI (where the output is kept in a log). Run it in a terminal the audience can't see.
+operator_token() {
+  local mode=${1:-primary}
+  [ -z "${GITHUB_ACTIONS:-}" ] || die "not in GitHub Actions: its log would keep the platform operator token"
+  if [ "$mode" != rehearsal ]; then
+    load_config
+    use_cluster primary
+  fi
+  {
+    printf '\033[1m==> the platform operator token\033[0m: full control of every tenant.\n'
+    printf '    Keep this tab off the shared screen, sign in at %s/console (the box shows dots),\n' "$(console_url)"
+    printf '    then close this tab. Rotate it after the demos: deploy/aws/README.md, "Rotate the operator token".\n'
+  } >&2
+  kubectl get secret -n "$NS" cp-secrets -o jsonpath='{.data.CP_ADMIN_TOKEN}' | base64 -d
+  echo
+}
+
 # Where a presenter's browser finds the console (console-service): this machine's public address on
 # port 8080 when it is an EC2 instance (IMDSv2), else a placeholder that says so.
 console_url() {
@@ -764,11 +784,12 @@ case "$cmd" in
   verify) verify "${arg:-primary}" ;;
   demo) demo "${arg:-primary}" ;;
   tokens) tokens "${arg:-primary}" ;;
+  operator-token) operator_token "${arg:-primary}" ;;
   console-service) console_service "${arg:-install}" ;;
   diagnose) diagnose "${arg:-primary}" ;;
   proxy) proxy "${arg:-primary}" ;;
   report) report "${arg:-primary}" ;;
   alerts-check) alerts_check "${arg:-primary}" "${inject:-}" ;;
   sql) store_sql "${arg:-primary}" "${query:-}" ;;
-  *) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
