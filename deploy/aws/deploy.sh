@@ -527,7 +527,11 @@ demo() {
   printf '\n  \033[1mThe tour is ready.\033[0m Press Enter to start. It pauses before each chapter:\n'
   printf '  press Enter to go on. (Ctrl-C stops it.)\n\n'
   if [ -n "$pipe" ]; then
-    yes '' | kubectl attach -n "$NS" -i -q tour-live -c tour || true
+    # The pod has a TTY, so attach as a presenter does (-it), through a pseudo-terminal (script);
+    # attaching to a TTY container without -t fails ("error stream protocol error"). Enter is
+    # pressed more often than there are pauses, and the input stays open until the tour ends.
+    script -qefc "kubectl attach -n $NS -it -q tour-live -c tour" /dev/null \
+      < <(printf '\n%.0s' $(seq 40); sleep 1800) || true
   else
     kubectl attach -n "$NS" -it -q tour-live -c tour || true
   fi
