@@ -35,6 +35,24 @@ variable "github_repository" {
   type        = string
 }
 
+variable "github_owner_id" {
+  description = <<-EOT
+    The numeric id of the repository's owner. GitHub's newer OIDC subject format names owner and
+    repository by name and id (repo:owner@123/name@456:environment:staging), and the ids never change
+    even if a name is later taken by someone else. Find both with
+    `curl -s https://api.github.com/repos/<owner>/<name>` (owner.id and id), or read the subject a
+    failed attempt sent in CloudTrail (AssumeRoleWithWebIdentity, userIdentity.userName).
+  EOT
+  type        = string
+  default     = ""
+}
+
+variable "github_repository_id" {
+  description = "The repository's numeric id; see github_owner_id."
+  type        = string
+  default     = ""
+}
+
 variable "github_environment" {
   description = "Only jobs that run in this GitHub environment may assume the role."
   type        = string
@@ -100,6 +118,17 @@ locals {
   oidc_provider_arn = var.create_github_oidc_provider ? aws_iam_openid_connect_provider.github[0].arn : "${local.arn}:iam::${local.account}:oidc-provider/token.actions.githubusercontent.com"
 }
 
+locals {
+  github_owner = split("/", var.github_repository)[0]
+  github_name  = split("/", var.github_repository)[1]
+  github_subjects = concat(
+    ["repo:${var.github_repository}:environment:${var.github_environment}"],
+    var.github_owner_id != "" && var.github_repository_id != "" ? [
+      "repo:${local.github_owner}@${var.github_owner_id}/${local.github_name}@${var.github_repository_id}:environment:${var.github_environment}"
+    ] : []
+  )
+}
+
 data "aws_iam_policy_document" "trust" {
   statement {
     actions = ["sts:AssumeRoleWithWebIdentity"]
@@ -113,10 +142,11 @@ data "aws_iam_policy_document" "trust" {
       values   = ["sts.amazonaws.com"]
     }
     # Only jobs in the protected GitHub environment, so required reviewers can gate deploys.
+    # Both subject formats GitHub issues are accepted: by name, and by name and immutable id.
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_repository}:environment:${var.github_environment}"]
+      values   = local.github_subjects
     }
   }
 }

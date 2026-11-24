@@ -141,3 +141,44 @@ def test_platform_operations_use_the_resources_plan(platform):
         db.add(r)
         db.flush()
         assert W(db, Operation(tenant_id=None, type="rollout.run"), platform).plan_name(r) == "payg"
+
+
+def test_backup_scheduler_survives_a_failed_point_in_time_base_backup(client, paid_tenant, run, app, platform):
+    """Found on the first AWS staging deploy: the controller checked for an earlier automatic
+    backup with one request ({slot, resource_id}) but stored another (with backup_id), so seeing the
+    same key again raised IdempotencyMismatch, and that aborted the controller's whole pass for every
+    tenant. It happens when a journaling branch still needs its base backup after one was submitted,
+    e.g. because that backup failed. A failed base backup is retried, at most once an hour."""
+    from sqlalchemy import select
+
+    from control_plane import clock
+    from control_plane.models import Backup, Operation
+
+    corp = paid_tenant()
+    pid, _ = corp.create_project(run=run)
+    br = corp.one(pid, "branch", "main")
+    assert br["observed"]["pitr_since"]
+    ctl = app.state.controller
+
+    def base_ops(db):
+        return db.scalars(select(Operation).where(Operation.type == "backup.create",
+                                                  Operation.resource_id == br["id"],
+                                                  Operation.idempotency_key.like("pitrbase:%"))).all()
+
+    with platform.sessions() as db:
+        assert len(base_ops(db)) == 1
+        for b in db.scalars(select(Backup).where(Backup.resource_id == br["id"])):
+            b.state = "failed"  # the base backup failed: the branch still needs one
+        db.commit()
+    with platform.sessions() as db:
+        ctl._backups(db)  # raised IdempotencyMismatch
+        db.commit()
+        assert len(base_ops(db)) == 1  # the same hour: no second attempt yet
+    clock.advance(3600)
+    with platform.sessions() as db:
+        assert ctl._backups(db) == 1
+        db.commit()
+        assert len(base_ops(db)) == 2  # retried
+    run()
+    with platform.sessions() as db:
+        assert ctl._backups(db) == 0  # the retry succeeded: nothing more needed

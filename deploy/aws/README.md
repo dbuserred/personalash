@@ -37,6 +37,15 @@ creates, grants `pg_read_all_data`, and keeps its own maintenance out of the poi
 by checking for superuser sessions. RDS's admin user is not a superuser. The control plane's own
 stores need none of this, so they run on RDS.
 
+**Latency of confirmed changes.** A critical change (HA-05) is confirmed only once the recovery
+region's store has it. Each statement of that synchronous write is a round trip between the
+regions: about 65 ms from us-east-1 to us-west-2. The write is batched: the fence, one statement per
+changed table, and the commit. Even so, a change costs at least four or five round trips (about
+300–400 ms) before any of its own work, against a 500 ms target. Measured on the first deploy,
+before batching: project deletes took 580–620 ms. If changes still miss their target, choose a
+closer recovery region (us-east-2 is about 12 ms from us-east-1). That is a `terraform apply` that
+replaces the recovery region.
+
 **Cost:** roughly **$900 a month** at on-demand prices. That is two EKS control planes, six
 m7i.large nodes, four RDS db.t4g.medium instances (two Multi-AZ pairs), two NAT gateways, EBS,
 EFS and S3. This is an estimate from list prices, so check it with the AWS Pricing Calculator for
@@ -52,8 +61,15 @@ replication.
 
    ```bash
    cd deploy/aws/terraform/bootstrap
-   terraform init && terraform apply -var github_repository=dbuserred/personalash
+   terraform init && terraform apply -var github_repository=dbuserred/personalash \
+     -var github_owner_id=135758235 -var github_repository_id=1467321240
    ```
+
+   GitHub may identify workflows by name and numeric id (`repo:owner@id/name@id:…`). The role
+   accepts that form only for the ids given here. For another repository, find its ids with
+   `curl -s https://api.github.com/repos/<owner>/<name>` (`owner.id` and `id`). If a deploy fails
+   with "Not authorized to perform sts:AssumeRoleWithWebIdentity", CloudTrail's
+   AssumeRoleWithWebIdentity event shows the subject GitHub sent (`userIdentity.userName`).
 
    It prints two outputs:
    - `state_bucket`, where the staging state lives.
@@ -71,9 +87,19 @@ replication.
 
    Narrow `api_allowed_cidrs` to your own and CI's egress addresses if you can.
 
+   Run the apply inside `tmux` (or with `nohup`): it takes 35–45 minutes. If the session dies,
+   Terraform dies with it. If that happens, see [If an apply is interrupted](#if-an-apply-is-interrupted).
+
+   New accounts often allow only 8 vCPUs per region. That is enough to create staging (6 vCPUs of
+   nodes per region), but EKS adds nodes during upgrades, so ask for 16 in both regions
+   (Service Quotas → EC2 → Running On-Demand Standard instances).
+
 3. **GitHub:** in the repository, go to Settings → Environments → **New environment `staging`**.
    - Add yourself as a required reviewer.
-   - Add the environment variable `AWS_DEPLOY_ROLE_ARN` = `<deployer_role_arn>`.
+   - Under Settings → Secrets and variables → Actions → **Variables**, add the **repository**
+     variable `AWS_DEPLOY_ROLE_ARN` = `<deployer_role_arn>`. It must be a repository variable: the
+     workflow checks it before a job enters the environment, where environment variables aren't
+     visible yet.
 
    Until that variable exists, the `staging` workflow does nothing.
 
@@ -117,6 +143,32 @@ Follow [docs/runbooks/region-failover.md](../../docs/runbooks/region-failover.md
 
 It hasn't been run against AWS yet; a staged failover is the next thing to do after the burn-in
 starts.
+
+### If an apply is interrupted
+
+A killed `terraform apply` leaves what AWS was creating at that moment out of Terraform's state:
+usually the EKS clusters, the RDS stores, and perhaps a route. The next apply then fails with
+"already exists". To recover:
+
+1. `terraform plan` shows the stale lock's ID. Clear it with `terraform force-unlock -force <ID>`.
+2. Wait until the clusters are `ACTIVE` and the databases `available`, then import them:
+
+   ```bash
+   terraform import -var deployer_role_arn=$ARN 'module.primary.module.eks.aws_eks_cluster.this[0]'  cp-staging-use1
+   terraform import -var deployer_role_arn=$ARN 'module.recovery.module.eks.aws_eks_cluster.this[0]' cp-staging-usw2
+   terraform import -var deployer_role_arn=$ARN 'module.primary.aws_db_instance.store'               cp-staging-use1-store
+   terraform import -var deployer_role_arn=$ARN 'module.recovery.aws_db_instance.store'              cp-staging-usw2-store
+   ```
+
+   For a route the error names, the import ID is `<route table id>_<destination>`.
+3. Import can't read two attributes back, and the next plan reacts to that:
+   - EKS `bootstrap_self_managed_addons`: the plan wants to **replace both clusters**;
+   - RDS `engine_version`: the plan wants to "modify" to `16`.
+
+   **Don't apply that plan.** Correct the state instead: `terraform state pull`, set
+   `bootstrap_self_managed_addons` to `true` on the two clusters and `engine_version` to `"16"` on
+   the two stores, increase `serial` by one, then `terraform state push`.
+4. Plan again. It should show nothing to destroy or replace. Then apply.
 
 ### Tear down
 
