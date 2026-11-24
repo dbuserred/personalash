@@ -21,7 +21,7 @@ customer-managed key cutoff and a control-plane outage.
 demo/demo.sh          # http://localhost:8080/console while it runs
 ```
 
-See [`demo/README.md`](demo/README.md) for the presenter's guide. CI runs the same demo on every
+See [`demo/README.md`](demo/README.md) for the presenter's guide, and [`docs/demo-script.md`](docs/demo-script.md) for a step-by-step demo on AWS staging. CI runs the same demo on every
 pull request.
 
 ## The model

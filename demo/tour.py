@@ -41,8 +41,11 @@ CP_URL = os.environ.get("CP_URL", "http://localhost:8080").rstrip("/")
 PUBLIC_URL = os.environ.get("DEMO_PUBLIC_URL", CP_URL).rstrip("/")
 ADMIN_TOKEN = os.environ.get("CP_ADMIN_TOKEN", "demo-admin")
 # Set when the tour's output is kept somewhere others can read (a CI log): credentials are shown
-# shortened, never in full.
-HIDE_SECRETS = os.environ.get("CP_TOUR_HIDE_SECRETS", "") not in ("", "0")
+# shortened, never in full. "operator" (a live demo on a shared screen, `deploy.sh demo`) shows the
+# test tenants' tokens, for signing in to the console, but never the platform operator token.
+_HIDE = os.environ.get("CP_TOUR_HIDE_SECRETS", "")
+HIDE_SECRETS = _HIDE not in ("", "0", "operator")
+HIDE_OPERATOR = HIDE_SECRETS or _HIDE == "operator"
 
 
 def shown(secret: str | None) -> str | None:
@@ -662,7 +665,7 @@ def ch_tokens() -> None:
             ("Acme (committed plan, own key)", s.get("acme", {}).get("token")),
             ("Platform operator", ADMIN_TOKEN)]
     for who, tok in rows:
-        if HIDE_SECRETS and who == "Platform operator":
+        if HIDE_OPERATOR and who == "Platform operator":
             print(f"  {who:32} {dim('CP_ADMIN_TOKEN in the control plane secret (not printed here)')}")
             continue
         print(f"  {who:32} {shown(tok) or dim('— run the tour first')}")
