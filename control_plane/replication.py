@@ -237,20 +237,22 @@ def _unique_keys(table: Table) -> list[list[str]]:
 def _drop_unique_clashes(conn, table: Table, pk: list[str], rows: list[dict]) -> None:
     """The writer's rows are authoritative: a row in the copy that holds one of their unique values
     under a different primary key (written there by something else, or left behind) is removed first,
-    so the upsert can't fail on it and stop shipping for good."""
-    from sqlalchemy import and_, not_, or_
+    so the upsert can't fail on it and stop shipping for good. Each value is matched to the key of
+    the writer's row that holds it: a stale row may share its id with a different row in this batch
+    (both stores hand out ids from their own sequences), and it still clashes."""
+    from sqlalchemy import and_, or_
 
-    def match(cols: list[str], values: list[tuple]):
-        if len(cols) == 1:
-            return table.c[cols[0]].in_([v[0] for v in values])
-        return or_(*[and_(*[table.c[c] == v for c, v in zip(cols, vals)]) for vals in values])
-
-    ids = [tuple(r[c] for c in pk) for r in rows]
     for key in _unique_keys(table):
-        values = list({tuple(r[c] for c in key) for r in rows if all(r[c] is not None for c in key)})
-        for j in range(0, len(values), 200):
-            part = values[j:j + 200]
-            conn.execute(delete(table).where(match(key, part), not_(match(pk, ids))))
+        owned = {}
+        for r in rows:
+            if all(r[c] is not None for c in key):
+                owned[tuple(r[c] for c in key)] = tuple(r[c] for c in pk)
+        items = list(owned.items())
+        for j in range(0, len(items), 200):
+            clash = or_(*[and_(*[table.c[c] == v for c, v in zip(key, vals)],
+                               or_(*[table.c[c] != v for c, v in zip(pk, ids)]))
+                          for vals, ids in items[j:j + 200]])
+            conn.execute(delete(table).where(clash))
 
 
 def _delete_many(conn, table: Table, pks: list[tuple]) -> None:

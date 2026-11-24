@@ -373,23 +373,33 @@ def test_shipping_survives_a_row_the_copy_holds_under_another_id(pair):
     _flush_sli(pair.b, pair.b.state.platform)
     assert not _rows(pair.url["replica"], ["sli_counters"])["sli_counters"]
 
-    # A clashing row already in the copy (written there before this fix) doesn't stop shipping.
-    minute = clock.now().replace(second=0, microsecond=0)
+    # Clashing rows already in the copy (written there before this fix) don't stop shipping. The
+    # standby's rows took ids from the copy's own sequence, so one can share its id with one of the
+    # writer's rows and its minute with another (as on staging).
+    now = clock.now().replace(second=0, microsecond=0)
+    m1, m2, m3 = (now - timedelta(minutes=k) for k in (3, 2, 1))
     region = pair.a_settings.region
-    eng = create_engine(pair.url["replica"])
-    with eng.begin() as c:
-        c.execute(SliCounter.__table__.insert().values(id=99999, region=region, function_class="critical",
-                                                       minute=minute, total=7, good=7))
-    eng.dispose()
     pa = pair.a.state.platform
     with pa.sessions() as db:
-        db.add(SliCounter(region=region, function_class="critical", minute=minute, total=40, good=39))
+        a = SliCounter(region=region, function_class="critical", minute=m1, total=40, good=39)
+        b = SliCounter(region=region, function_class="critical", minute=m2, total=50, good=50)
+        db.add_all([a, b])
         db.commit()
+        ids = {m1: a.id, m2: b.id}
+    eng = create_engine(pair.url["replica"])
+    with eng.begin() as c:
+        ins = SliCounter.__table__.insert()
+        # Rows are written in id order: this one's minute is taken by the first, its id by the second.
+        c.execute(ins.values(id=ids[m2], region=region, function_class="critical", minute=m1, total=7, good=7))
+        c.execute(ins.values(id=99999, region=region, function_class="critical", minute=m2, total=1, good=1))
+        c.execute(ins.values(id=99998, region=region, function_class="critical", minute=m3, total=2, good=2))
+    eng.dispose()
     pa.replicator.ship(pa.sessions, (2,))
     copy = _rows(pair.url["replica"], ["sli_counters"])["sli_counters"]
-    mine = [r for r in copy.values() if r["function_class"] == "critical" and r["region"] == region
-            and clock.as_utc(r["minute"]) == minute]
-    assert len(mine) == 1 and mine[0]["id"] != 99999 and (mine[0]["total"], mine[0]["good"]) == (40, 39)
+    got = {clock.as_utc(r["minute"]): (r["id"], r["total"], r["good"]) for r in copy.values()
+           if r["function_class"] == "critical" and r["region"] == region}
+    assert got[m1] == (ids[m1], 40, 39) and got[m2] == (ids[m2], 50, 50)
+    assert got[m3] == (99998, 2, 2)  # a row that clashes with nothing the writer sent is left alone
 
 
 @pytest.mark.skipif(not PG, reason="row locks need Postgres (CP_TEST_REGION_PG)")
