@@ -529,9 +529,10 @@ demo() {
   if [ -n "$pipe" ]; then
     # The pod has a TTY, so attach as a presenter does (-it), through a pseudo-terminal (script);
     # attaching to a TTY container without -t fails ("error stream protocol error"). Enter is
-    # pressed more often than there are pauses, and the input stays open until the tour ends.
-    script -qefc "kubectl attach -n $NS -it -q tour-live -c tour" /dev/null \
-      < <(printf '\n%.0s' $(seq 40); sleep 1800) || true
+    # pressed every 2 s, like a presenter would: a burst sent up front can be discarded by the
+    # terminal before the tour reads it, leaving it waiting at a pause.
+    timeout 900 script -qefc "kubectl attach -n $NS -it -q tour-live -c tour" /dev/null \
+      < <(for _ in $(seq 600); do sleep 2; printf '\n'; done) || true
   else
     kubectl attach -n "$NS" -it -q tour-live -c tour || true
   fi
@@ -543,7 +544,10 @@ demo() {
   case "$phase" in
     Succeeded) log "tour finished: deploy.sh tokens shows the console tokens again" ;;
     Failed) die "the tour stopped or a check failed (kubectl -n $NS logs tour-live shows it all)" ;;
-    *) [ -n "$pipe" ] && die "the tour didn't finish (${phase:-no pod})"
+    *) if [ -n "$pipe" ]; then
+         kubectl logs -n "$NS" tour-live --tail=40 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' || true
+         die "the tour didn't finish (${phase:-no pod})"
+       fi
        log "the tour is still running: attach again with  kubectl -n $NS attach -it tour-live -c tour" ;;
   esac
 }
