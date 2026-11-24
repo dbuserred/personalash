@@ -6,8 +6,11 @@
 #                                  [--as-writer]        after a failover: the engine and control plane here write
 #   deploy/aws/deploy.sh rehearsal                      the same on the current kubectl context (kind)
 #   deploy/aws/deploy.sh verify    <primary|rehearsal>  run the guided tour in the cluster; fails on any failed check
-#   deploy/aws/deploy.sh demo      [primary|rehearsal]  the same tour for a live audience: output streams as it
-#                                                       runs, no operator token printed (docs/demo-script.md)
+#   deploy/aws/deploy.sh demo      [primary|rehearsal]  the same tour for a live audience: pauses before each
+#                                                       chapter, no operator token printed (docs/demo-script.md)
+#   deploy/aws/deploy.sh tokens    [primary|rehearsal]  the console tokens the last tour printed
+#   deploy/aws/deploy.sh console-service <install|remove|status>
+#                                   keep the console reachable on this machine's port 8080 (systemd)
 #   deploy/aws/deploy.sh proxy     <primary|recovery>   port-forward the API to localhost:8080
 #   deploy/aws/deploy.sh report    [primary|rehearsal]  this month's measured availability and drill record (markdown)
 #   deploy/aws/deploy.sh alerts-check <primary|recovery|rehearsal> [--inject]
@@ -498,10 +501,121 @@ verify() {
   run_tour "${1:-primary}" "$hide" ""
 }
 
-# The same tour for a live audience (docs/demo-script.md): its output streams as it runs, and the
-# platform operator token is never printed (the test tenants' tokens are, to sign in to the console).
+# The same tour for a live audience (docs/demo-script.md). In a terminal it is interactive: it waits
+# for Enter, then pauses before every chapter so the presenter can narrate. Without a terminal it
+# streams without pauses. The platform operator token is never printed (the test tenants' tokens are,
+# to sign in to the console; `tokens` shows them again later).
 demo() {
-  run_tour "${1:-primary}" operator follow
+  local mode=${1:-primary} image pull=IfNotPresent phase="" pipe=${CP_DEMO_PIPE:-}
+  # CP_DEMO_PIPE=1 (CI): the interactive pod, with Enter pressed at every pause.
+  if [ -z "$pipe" ] && { [ ! -t 0 ] || [ ! -t 1 ]; }; then
+    run_tour "$mode" operator follow
+    return
+  fi
+  if [ "$mode" != rehearsal ]; then
+    load_config
+    use_cluster primary
+  fi
+  image="$(kubectl get deploy -n "$NS" cp-control-plane-api -o jsonpath='{.spec.template.spec.containers[0].image}')"
+  [ "$mode" = rehearsal ] && pull=Never
+  log "guided tour against $(kubectl config current-context)"
+  kubectl create configmap tour -n "$NS" --from-file=tour.py="$ROOT/demo/tour.py" --dry-run=client -o yaml \
+    | kubectl apply -f - >/dev/null
+  kubectl delete pod -n "$NS" tour-live --ignore-not-found --wait=true >/dev/null
+  sed "s#__IMAGE__#$image#; s#__PULL__#$pull#" "$HERE/k8s/tour-live.yaml" | kubectl apply -n "$NS" -f - >/dev/null
+  kubectl wait -n "$NS" --for=condition=Ready pod/tour-live --timeout=5m >/dev/null
+  printf '\n  \033[1mThe tour is ready.\033[0m Press Enter to start. It pauses before each chapter:\n'
+  printf '  press Enter to go on. (Ctrl-C stops it.)\n\n'
+  if [ -n "$pipe" ]; then
+    yes '' | kubectl attach -n "$NS" -i -q tour-live -c tour || true
+  else
+    kubectl attach -n "$NS" -it -q tour-live -c tour || true
+  fi
+  for _ in $(seq 30); do
+    phase="$(kubectl get pod -n "$NS" tour-live -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+    case "$phase" in Succeeded|Failed) break ;; esac
+    sleep 1
+  done
+  case "$phase" in
+    Succeeded) log "tour finished: deploy.sh tokens shows the console tokens again" ;;
+    Failed) die "the tour stopped or a check failed (kubectl -n $NS logs tour-live shows it all)" ;;
+    *) [ -n "$pipe" ] && die "the tour didn't finish (${phase:-no pod})"
+       log "the tour is still running: attach again with  kubectl -n $NS attach -it tour-live -c tour" ;;
+  esac
+}
+
+# The console tokens the last tour printed (deploy.sh demo or verify), so a presenter can sign in for
+# as many demos as they like without running the tour again. Valid until the next tour runs.
+tokens() {
+  local mode=${1:-primary} pod out
+  if [ "$mode" != rehearsal ]; then
+    load_config
+    use_cluster primary
+  fi
+  pod="$(kubectl get pods -n "$NS" -l cp-tour --sort-by=.metadata.creationTimestamp -o name 2>/dev/null | tail -n 1)"
+  [ -n "$pod" ] || die "no tour has run yet: run  deploy/aws/deploy.sh demo"
+  out="$(kubectl logs -n "$NS" "$pod" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g; s/\r$//' \
+    | grep -E '^ *(Dana|Acme) \(' || true)"
+  [ -n "$out" ] || die "the last tour printed no tokens (still running, or it stopped early): run  deploy/aws/deploy.sh demo"
+  if grep -q 'hidden' <<<"$out"; then
+    die "the last tour ran in GitHub Actions, which hides tokens: run  deploy/aws/deploy.sh demo  for usable ones"
+  fi
+  log "console tokens from the last tour; valid until the next tour runs"
+  printf '%s\n' "$out"
+}
+
+# Keep the console reachable at http://<this machine>:8080/console: a systemd service on the machine
+# you present from (e.g. the EC2 instance) that runs the port-forward, restarts it whenever it drops
+# (a closed terminal, an API rollout) and starts it again after a reboot. Its port needs a firewall
+# rule that admits only the presenter's address (docs/demo-script.md).
+console_service() {  # console_service <install|remove|status>
+  local action=${1:-install} unit=/etc/systemd/system/cp-console.service kubectl_bin ip=""
+  command -v systemctl >/dev/null || die "this needs systemd: run it on the Linux machine you present from (e.g. the EC2 instance)"
+  case "$action" in
+    install)
+      load_config
+      use_cluster primary
+      kubectl_bin="$(command -v kubectl)"
+      log "installing $unit"
+      sudo tee "$unit" >/dev/null <<UNIT
+[Unit]
+Description=Control plane console on port 8080 (deploy/aws/deploy.sh console-service)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$(id -un)
+Environment=HOME=$HOME
+Environment=PATH=$PATH
+ExecStart=$kubectl_bin --context cp-$ENV_NAME-primary port-forward --address 0.0.0.0 -n $NS svc/cp-control-plane 8080:8080
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+      sudo systemctl daemon-reload
+      sudo systemctl enable --now cp-console >/dev/null 2>&1
+      sudo systemctl restart cp-console
+      sleep 4
+      systemctl is-active --quiet cp-console || { systemctl --no-pager status cp-console | tail -n 15; die "the console service didn't start"; }
+      # This instance's public address, if it is an EC2 instance (IMDSv2).
+      local t
+      t="$(curl -s -m 2 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' 2>/dev/null || true)"
+      [ -n "$t" ] && ip="$(curl -s -m 2 -H "X-aws-ec2-metadata-token: $t" http://169.254.169.254/latest/meta-data/public-ipv4 2>/dev/null || true)"
+      log "console running: http://${ip:-<this machine public address>}:8080/console (kept running, also after a reboot)"
+      ;;
+    remove)
+      sudo systemctl disable --now cp-console >/dev/null 2>&1 || true
+      sudo rm -f "$unit"
+      sudo systemctl daemon-reload
+      log "console service removed; also delete the port 8080 firewall rule"
+      ;;
+    status)
+      systemctl --no-pager status cp-console | head -n 15 || true
+      ;;
+    *) die "usage: deploy/aws/deploy.sh console-service <install|remove|status>" ;;
+  esac
 }
 
 run_tour() {  # run_tour <primary|rehearsal> <hide: 0|1|operator> <follow: ""|follow>
@@ -626,10 +740,12 @@ case "$cmd" in
   primary|recovery|rehearsal) deploy "$cmd" "$image" ;;
   verify) verify "${arg:-primary}" ;;
   demo) demo "${arg:-primary}" ;;
+  tokens) tokens "${arg:-primary}" ;;
+  console-service) console_service "${arg:-install}" ;;
   diagnose) diagnose "${arg:-primary}" ;;
   proxy) proxy "${arg:-primary}" ;;
   report) report "${arg:-primary}" ;;
   alerts-check) alerts_check "${arg:-primary}" "${inject:-}" ;;
   sql) store_sql "${arg:-primary}" "${query:-}" ;;
-  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

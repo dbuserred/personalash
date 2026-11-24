@@ -337,6 +337,17 @@ jobs:
         run: bash deploy/aws/deploy.sh rehearsal
       - name: Verify (as staging does)
         run: bash deploy/aws/deploy.sh verify rehearsal
+      - name: The live demo (pauses at every chapter; Enter pressed by CI), then its console tokens
+        run: |
+          CP_DEMO_PIPE=1 bash deploy/aws/deploy.sh demo rehearsal
+          log="$(kubectl -n cp logs tour-live)"
+          pauses="$(grep -c 'next chapter' <<<"$log" || true)"
+          echo "pauses: $pauses"
+          [ "$pauses" -ge 9 ]
+          admin="$(kubectl -n cp get secret cp-secrets -o jsonpath='{.data.CP_ADMIN_TOKEN}' | base64 -d)"
+          ! grep -qF "$admin" <<<"$log"   # the operator token never reaches the screen
+          bash deploy/aws/deploy.sh tokens rehearsal | tee tokens.txt
+          [ "$(grep -c 'cpk_' tokens.txt)" -eq 2 ]
       - name: Alerting end to end (stop the controller; its alert must reach Alertmanager)
         run: bash deploy/aws/deploy.sh alerts-check rehearsal --inject
       - name: Availability report
