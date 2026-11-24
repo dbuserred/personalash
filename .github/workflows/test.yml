@@ -1,25 +1,53 @@
 name: tests
 
+# Runs on pull requests (and by hand). Not again on main after a merge: a squash merge of a green
+# pull request is the same code, and every run costs about an hour of Actions minutes.
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  changes:
+    # What the change touches. Docs, alert rules and their tests, and Terraform are covered by the
+    # light jobs (one test run, infra); anything else runs everything. A manual run runs everything.
+    runs-on: ubuntu-latest
+    outputs:
+      full: ${{ steps.c.outputs.full }}
+      matrix: ${{ steps.c.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: c
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          full=true
+          if [ -n "$base" ]; then
+            files="$(git diff --name-only "$base" HEAD)"
+            printf '%s\n' "$files"
+            printf '%s\n' "$files" \
+              | grep -qvE '(\.md$|^docs/|^deploy/monitoring/(rules|tests)/|^deploy/aws/terraform/)' || full=false
+          fi
+          if [ "$full" = true ]; then
+            m='{"include":[{"python-version":"3.11","metadata-store":"sqlite"},{"python-version":"3.12","metadata-store":"sqlite"},{"python-version":"3.13","metadata-store":"sqlite"},{"python-version":"3.13","metadata-store":"postgres"}]}'
+          else
+            m='{"include":[{"python-version":"3.13","metadata-store":"postgres"}]}'
+          fi
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+          echo "matrix=$m" >> "$GITHUB_OUTPUT"
+          echo "full run: $full"
+
   pytest:
+    needs: changes
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      matrix:
-        python-version: ["3.11", "3.12", "3.13"]
-        metadata-store: ["sqlite"]
-        include:
-          # One job also keeps the control plane's own metadata in Postgres.
-          - python-version: "3.13"
-            metadata-store: "postgres"
+      # Every supported Python on SQLite, and one job with the control plane's own metadata in
+      # Postgres; a light change runs only the Postgres job.
+      matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
     services:
       postgres:
         image: postgres:16
@@ -63,6 +91,8 @@ jobs:
 
   clients:
     # API-01: the Terraform provider and the web console, end to end against a live control plane.
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -99,6 +129,8 @@ jobs:
   deploy:
     # HA-02 on Kubernetes: the Helm chart on a three-zone kind cluster, then a rolling upgrade and a
     # zone loss under continuous client load, with no failed request and no lost operation.
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -136,6 +168,8 @@ jobs:
 
   loadtest:
     # The load-test harness at 20,000 projects: controller pass and API latency against budgets.
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
@@ -178,6 +212,8 @@ jobs:
     # The laptop demo exactly as a presenter runs it: `demo/demo.sh` brings up the Docker Compose
     # stack, runs the guided tour, stops and restarts the control plane mid-tour, and fails if any
     # check in the tour fails.
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -207,6 +243,8 @@ jobs:
   image-arm64:
     # Apple-silicon Macs run the image as linux/arm64: build it for that platform and import
     # every dependency with native code (cryptography, psycopg, DuckDB) under emulation.
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -277,6 +315,8 @@ jobs:
     # The staging deployment (deploy/aws/deploy.sh) end to end on a three-zone kind cluster: the
     # CloudNativePG engine (three instances, one per zone, a synchronous standby), the same chart and
     # values, then the verification tour staging runs after every deploy.
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:

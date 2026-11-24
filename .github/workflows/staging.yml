@@ -3,11 +3,12 @@ name: staging
 # Deploys main to the AWS staging region pair, then verifies it; a daily run reports availability
 # for the burn-in (HA-01). Inert until the repository variable AWS_DEPLOY_ROLE_ARN is set (see
 # deploy/aws/README.md). Jobs run in the `staging` GitHub environment: the deploy role trusts only
-# that environment, and required reviewers there gate every deploy.
+# that environment, and the environment admits only main.
+#
+# Deploys run when someone starts one (Actions → staging → Run workflow), not on every merge:
+# starting it is the approval (required reviewers on a private repository need GitHub Enterprise).
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
   schedule:
     - cron: "17 6 * * *"   # daily availability report

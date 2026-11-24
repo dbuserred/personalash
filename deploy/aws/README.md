@@ -94,7 +94,9 @@ replication.
    (Service Quotas → EC2 → Running On-Demand Standard instances).
 
 3. **GitHub:** in the repository, go to Settings → Environments → **New environment `staging`**.
-   - Add yourself as a required reviewer.
+   - Under **Deployment branches and tags**, choose **Selected branches and tags** and add `main`,
+     so only `main` can deploy. (Required reviewers aren't available for private repositories
+     below GitHub Enterprise.)
    - Under Settings → Secrets and variables → Actions → **Variables**, add the **repository**
      variable `AWS_DEPLOY_ROLE_ARN` = `<deployer_role_arn>`. It must be a repository variable: the
      workflow checks it before a job enters the environment, where environment variables aren't
@@ -102,8 +104,9 @@ replication.
 
    Until that variable exists, the `staging` workflow does nothing.
 
-4. **First deploy:** run the `staging` workflow (Actions → staging → Run workflow), or merge to
-   `main`. It runs:
+4. **Deploy:** run the `staging` workflow (Actions → staging → Run workflow, branch `main`).
+   Merging to `main` doesn't deploy: starting the workflow is the approval. (On a private
+   repository, required reviewers on an environment need GitHub Enterprise.) It runs:
    1. Build the image and push it to ECR, tagged with the commit.
    2. Primary region: install the CloudNativePG operator and the encrypted storage classes; bring
       up the engine (three instances, one per AZ) and wait for its first base backup; create the
