@@ -182,3 +182,45 @@ def test_backup_scheduler_survives_a_failed_point_in_time_base_backup(client, pa
     run()
     with platform.sessions() as db:
         assert ctl._backups(db) == 0  # the retry succeeded: nothing more needed
+
+
+def test_the_staging_tour_offboards_only_its_own_earlier_tenants(monkeypatch):
+    """Found on AWS staging: every tour run left a Dana and an Acme behind, and an Acme whose key the
+    test Vault later lost stayed cut off for good. With CP_TOUR_CLEANUP (the staging tour job), the
+    tour first offboards tenants an earlier run created, and nothing else."""
+    import importlib.util
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("tour_under_test", root / "demo/tour.py")
+    tour = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tour)
+
+    tenants = [
+        {"id": "t1", "slug": "dana-59f086-31b58c", "state": "ready"},
+        {"id": "t2", "slug": "acme-a015", "state": "ready"},
+        {"id": "t3", "slug": "acme-1524", "state": "suspended"},
+        {"id": "t4", "slug": "acme-6ac2", "state": "offboarding"},   # already on its way out
+        {"id": "t5", "slug": "acme-corp", "state": "ready"},         # a real tenant: never
+        {"id": "t6", "slug": "dana-example-com", "state": "ready"},  # not the tour's pattern
+        {"id": "t7", "slug": "canary-1a2b3c", "state": "ready"},
+    ]
+    offboarded = []
+
+    class Admin:
+        def get(self, path):
+            assert path == "/v1/tenants"
+            return {"items": tenants}
+
+        def request(self, method, path, **kw):
+            offboarded.append((method, path, kw.get("idempotency_key")))
+
+    monkeypatch.setattr(tour, "admin", lambda: Admin())
+    monkeypatch.delenv("CP_TOUR_CLEANUP", raising=False)
+    tour.ch_cleanup()
+    assert offboarded == []  # off unless asked: the Mac demo keeps its tenants
+    monkeypatch.setenv("CP_TOUR_CLEANUP", "1")
+    tour.ch_cleanup()
+    assert [p for _, p, _ in offboarded] == ["/v1/tenants/t1:offboard", "/v1/tenants/t2:offboard",
+                                             "/v1/tenants/t3:offboard"]
+    assert all(m == "POST" and k == f"tour-cleanup-{p.split('/')[3].split(':')[0]}" for m, p, k in offboarded)

@@ -554,6 +554,17 @@ def _offboard_revoke(w: W):
                  .values(revoked_at=now))
     w.db.execute(update(Delegation).where(Delegation.tenant_id == t.id, Delegation.revoked_at.is_(None))
                  .values(revoked_at=now))
+    # A customer-managed key is retired with its tenant: nobody checks it again, and a key that was
+    # cut off no longer counts as a live cutoff. The record (and its history) stays for audit.
+    from .keys import _note
+    from .models import TenantKey
+
+    k = w.db.get(TenantKey, t.id)
+    if k is not None and k.state != "retired":
+        previous = k.state
+        k.state, k.state_reason = "retired", "the tenant was offboarded"
+        _note(k, "retired", previous=previous)
+        w.p.keyring.purge(t.id)
 
 
 def _offboard_projects(w: W):
