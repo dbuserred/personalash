@@ -114,7 +114,8 @@ def refused(e: ApiError, what: str = "refused") -> None:
     reason = " ".join(str(e).split(": ", 1)[-1].split(" (next step")[0].split())
     if len(reason) > 100 and " (" in reason:  # keep the sentence, drop the key service's raw detail
         reason = reason.split(" (", 1)[0]
-    print(f"    {yellow('✗')} {what}: {bold(e.code)} — {reason[:150]}")
+    # ⊘, not ✗: a refusal the tour expects (a guardrail doing its job). A failed check is ✗ FAILED.
+    print(f"    {yellow('⊘')} {what}: {bold(e.code)} — {reason[:150]}")
     if e.next_step:
         print(f"      {dim('next step:')} {e.next_step}")
 

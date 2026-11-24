@@ -1,8 +1,8 @@
 # Demo script: the control plane on AWS staging
 
 This is a step-by-step script for a live demo of the control plane running on AWS staging. It
-says what to show, in what order, what to say, and exactly what to type. Plan for **about 25
-minutes**: 2 to get ready, 18 for the demo, and 5 for questions.
+says what to show, in what order, what to say, and exactly what to type. Plan for **about 27
+minutes**: 2 to get ready, 20 for the demo, and 5 for questions.
 
 Setup is done **once** ([Part 2](#part-2-one-time-setup-20-minutes)). After that, every demo is the
 short checklist in [Part 3](#part-3-before-each-demo-2-minutes), as many times as you like.
@@ -120,9 +120,9 @@ your computer,** in on port 8080:
 > while connected to that network, and save.
 >
 > **Why only your IP?** The console is served over plain HTTP, without encryption. That's fine for
-> the demo's test tenants, which are deleted on the next tour run, but it is why you **never sign
-> in to it with the platform operator token**. The operator view is shown in the tour's output
-> instead (chapter 9).
+> the demo's test tenants, which are deleted on the next tour run. The platform operator token is
+> different: it controls every tenant. If you sign in as the operator (Act 3, optional), do it only
+> from your own network, never public Wi-Fi, and rotate the token after your demos.
 
 ### 2.3 Keep the console running for good
 
@@ -148,7 +148,7 @@ Open that address in your browser: you should see a page titled **Control Plane*
 
 ### 2.4 Rehearse the demo once
 
-Run through [Part 3](#part-3-before-each-demo-2-minutes) and [Part 4](#part-4-the-demo-18-minutes)
+Run through [Part 3](#part-3-before-each-demo-2-minutes) and [Part 4](#part-4-the-demo-20-minutes)
 on your own once, so you know what each chapter looks like and how long it takes.
 
 ### 2.5 Know when not to present
@@ -193,7 +193,7 @@ You will use two browser windows, side by side, both shared on screen:
 You are ready. Instance Connect tabs disconnect after a while with no typing. If the tour window
 shows a "connection closed" message before you start, reload the tab and repeat steps 2 to 4.
 
-## Part 4: The demo (18 minutes)
+## Part 4: The demo (20 minutes)
 
 ### Act 1: Introduction (2 minutes, no commands)
 
@@ -210,7 +210,7 @@ Show the console's sign-in page (or the API reference at `/docs`) and say:
 > only the public API, the same API this console uses. Every step is checked, and if any check fails
 > the tour says so."
 
-### Act 2: The guided tour (9 minutes)
+### Act 2: The guided tour (12 minutes)
 
 Switch to the **tour** window and press **Enter** to run the command. After a few seconds it says:
 
@@ -220,77 +220,320 @@ Switch to the **tour** window and press **Enter** to run the command. After a fe
 ```
 
 **How each chapter goes:** the tour stops at a line like `⏎ next chapter: 1. Sign-up to a query in
-seconds`. **Say the "Before Enter" lines below, then press Enter.** The chapter runs: lines with
-**✓** are checks that passed. Point out the "When it prints" details, then the tour pauses again
-before the next chapter. Take as long as you like at each pause.
+seconds`. Every chapter below has the same five parts:
 
-Press **Enter** once to start: the tour first removes the previous tour's test tenants
+1. **The use case:** the one idea this chapter proves. Know it; you don't have to read it out.
+2. **Before Enter:** what you say at the pause, to set the scene. Then press **Enter**.
+3. **What the audience sees:** the lines the tour prints, and what to say about each. Lines with
+   **✓** are checks that passed. Lines with **⊘** are requests the platform was *meant* to refuse, a
+   guardrail working (older versions of the tour show these as a yellow ✗). A real failure is a red
+   **✗ FAILED**.
+4. **The takeaway:** one sentence to land the point before you press Enter again.
+5. **If someone asks:** short answers to likely questions.
+
+Take as long as you like at each pause; nothing runs until you press Enter. Numbers such as
+timings, IDs and counts differ from run to run: read them off the screen.
+
+Press **Enter** once to start. The tour first removes the previous tour's test tenants
 (`earlier tour tenants offboarded: …`), then pauses before chapter 0.
 
-**Chapter 0: The platform**
-- *Before Enter:* "First, what we're talking to."
-- *When it prints:* "It's the primary region, us-east-1, in the writer role. The engines
-  (Postgres, analytics, auth, storage) all plug into the control plane through one adapter
-  contract."
+---
 
-**Chapter 1: Sign-up to a query in seconds**
-- *Before Enter:* "A developer, Dana, signs up with just an email address: no credit card. She'll
-  create a project from a template and run real SQL. Watch the clock."
-- *When it prints:* "Sign-up, a project from the web-app template, and a real query against a real
-  Postgres database, in a few seconds." Point at the `first SQL result … after sign-up` line.
+#### Chapter 0: The platform
 
-**Chapter 2: Environments are branches**
-- *Before Enter:* "Production is the main branch. Dana wants a development environment to
-  experiment in."
-- *When it prints:* "Development is a copy of production with its own endpoint and credentials.
-  Dana dropped a table there, and production still has all its rows."
+**The use case:** one regional control plane, and every engine and service plugs into it the same
+way.
 
-**Chapter 3: Scale to zero, resume on connect**
-- *Before Enter:* "Databases that sit idle shouldn't cost anything."
-- *When it prints:* "Suspended: no compute running, nothing billed, and logins are refused. The next
-  connection woke it up in about a second, with the same address and password. Those last lines
-  are the metered usage."
+**Before Enter:**
+> "Before any customer shows up, let's see what we're talking to. Everything in this demo goes
+> through one public API, the same one our console, CLI, SDK, Terraform provider and AI agents use.
+> No back doors."
 
-**Chapter 4: Guardrails explain themselves**
-- *Before Enter:* "What happens when someone asks for something they can't have?"
-- *When it prints:* "Every refusal says why and what to do next. An estimate comes first. A
-  database too big for the free plan is refused, and so is a region outside the tenant's policy.
-  Another tenant's project looks exactly like one that doesn't exist: tenants can't even confirm
-  that each other exist."
+**What the audience sees:**
 
-**Chapter 5: Agents act with a person's delegation**
-- *Before Enter:* "AI agents are first-class. Dana gives an agent read-only access and lets it act
-  for her."
-- *When it prints:* "The agent reaches the platform through MCP, the protocol AI assistants use. It
-  can list projects, but its attempt to suspend one is refused: an agent can never do more than
-  both it and the person it acts for may do."
+| Line | What to say |
+|---|---|
+| `✓ region us-east-1, role writer, release …` | "This is the primary region in Virginia. *Writer* means it's the one accepting changes; Ohio is the standby. The release ID is the exact build that's running." |
+| `✓ engines and services joined through one adapter contract: analytics, auth, data_api, mercury, storage, workspace` | "Six services: Postgres (we call it Mercury), analytics, authentication, a data API, file storage and workspaces. Each one plugs in through the **same adapter contract**: one way to create, change, observe, meter and delete. Adding a new engine means writing one adapter, not rebuilding the platform." |
+| `console … API docs …` | "The web console and the full API reference. We'll open the console after the tour." |
 
-**Chapter 6: Point-in-time restore** (about 15 seconds)
-- *Before Enter:* "Now a business customer, Acme, on a contract. Acme is about to have a very bad
-  day."
-- *When it prints:* "500 orders, a backup, 25 more orders, and then `DELETE FROM orders` with no
-  WHERE clause. Acme restores to the second before the mistake, into a new branch: all 525 orders
-  are back. The live database is never overwritten without confirmation."
+**The takeaway:**
+> "One control plane, one contract, one API. Everything you're about to see is a client calling it."
 
-**Chapter 7: Customer-managed keys** (about 2 minutes: the platform checks the key every 60 seconds)
-- *Before Enter:* "Some customers must hold their own encryption key, so that even we can't read
-  their data without them. Acme keeps its key in its own Vault. Acme is about to take our access
-  away."
-- *While it waits:* "The platform checks the key every 60 seconds. When it sees the refusal, it cuts
-  Acme off and seals the data. The promise is: within 10 minutes of a refusal, Acme's data is
-  unreadable, even to us."
-- *When it prints:* "Sealed: the database and the API both refuse. Then Acme gives access back, and
-  every invoice returns, with the same endpoint and the same password."
+**If someone asks:**
+- *"Where is the data?"* The customer databases run on Postgres in this cluster; the control
+  plane's own records are in a managed AWS database (RDS), copied to Ohio.
 
-**Chapter 9: What the operator sees** (about 30 seconds)
-- *Before Enter:* "Finally, the view from the people who run the platform."
-- *When it prints:* "Availability against target for each kind of request. Then four recovery
-  drills, each run right now in a sandbox built from this exact release: losing a zone, losing a
-  whole region with zero confirmed writes lost, losing a dependency, and databases keeping running
-  while the control plane is down. 'Launch-ready' means every drill is current."
+---
+
+#### Chapter 1: Sign-up to a query in seconds
+
+**The use case:** a developer goes from nothing to running SQL on a real database in a few seconds,
+with no credit card and no ticket.
+
+**Before Enter:**
+> "Meet Dana, a developer with a weekend project. She has an email address and a few minutes. No
+> credit card, no sales call, no waiting for someone to provision a database. Watch the clock."
+
+**What the audience sees:**
+
+| Line | What to say |
+|---|---|
+| `▸ POST /v1/signup  dana+…@example.com` | "Dana signs up with an email address. That's all." |
+| `✓ free tenant dana-… ready in … — private workspace, no card` | "In about a second she has her own **tenant**: an isolated account, with a private workspace, on the free plan." |
+| `a verification email went out; until it's followed, the account has restricted egress` | "A verification email is on its way. Until she clicks it, her account can't send data out to the internet. That stops someone signing up with a throwaway address to abuse free compute." |
+| `▸ POST /v1/projects  template=web-app` and `✓ project ready in …` | "She creates a project from the **web-app template**: one request." |
+| `operation op_…: … → …` | "Every change is an **operation** with named steps. If any step fails, it says which one and why, and it can be retried safely." |
+| `created: auth:…, data_api:…, mercury:…, storage:…` | "One template gave her a Postgres database, user authentication, a data API and file storage with an uploads bucket: a whole backend." |
+| `▸ POST …/credentials:reveal  (an audited editor action)` and the `psql "postgresql://…"` line | "She asks for the connection string. Revealing a password is **audited**: there's a record of who saw it, and when." |
+| `✓ first SQL result … s after sign-up (Postgres 17.5 …, 3 rows)` | **Point at the time.** "From sign-up to her first query result on a real Postgres 17 database: that number. She created a table, inserted three to-dos, and read them back." |
+| `console token for Dana  cpk_…` | "That's Dana's sign-in token. We'll use it in the console later." |
+
+**The takeaway:**
+> "Sign-up to a real SQL result in a few seconds, with no card and no human in the loop. That's
+> the bar for a developer platform."
+
+**If someone asks:**
+- *"Is it really Postgres?"* Yes: Postgres 17, running on AWS with three copies across three data
+  centres.
+- *"What stops abuse of the free plan?"* Hard limits (chapter 4), restricted egress until the
+  email is verified, and per-tenant rate limits.
+
+---
+
+#### Chapter 2: Environments are branches
+
+**The use case:** a safe copy of production for development, created in seconds, where mistakes
+can't reach production.
+
+**Before Enter:**
+> "Dana's app has real users now, so she can't experiment on production. In most setups, a
+> development copy means a new server, a dump and a restore: an afternoon's work. Here,
+> environments are **branches** of the database, like branches in Git."
+
+**What the audience sees:**
+
+| Line | What to say |
+|---|---|
+| `▸ POST /v1/projects/…/environments  development, from production` | "She asks for a development environment, copied from production." |
+| `✓ development ready in …: branch env-development, endpoint ep-…` | "In seconds she has a new branch with its own **endpoint**, its own address to connect to." |
+| `✓ the branch starts with production's data (3 rows)` | "It starts with production's data: the same three to-dos." |
+| `✓ on development: DROP TABLE todos; CREATE TABLE experiments` | "Now the scary part. On development, she drops the to-dos table entirely, and creates a new one." |
+| `✓ production is untouched (3 todos)` | "Production still has all three to-dos. The branch is a real copy, not a view." |
+| `✓ separate credentials per environment` | "And the two environments have **different passwords**, so a development script can't accidentally connect to production." |
+
+**The takeaway:**
+> "A production-like environment in seconds, fully isolated, so developers can break things
+> without breaking customers."
+
+**If someone asks:**
+- *"Does copying a big database take long?"* Branches are made from the engine's storage, not by
+  copying row by row, which is why it's seconds rather than hours.
+
+---
+
+#### Chapter 3: Scale to zero, resume on connect
+
+**The use case:** idle databases cost nothing, and wake up by themselves when someone connects.
+
+**Before Enter:**
+> "Most databases sit idle most of the time: overnight, at weekends, between test runs. Paying for
+> idle compute is the biggest waste in the cloud. Watch what happens to Dana's database when
+> nobody is using it."
+
+**What the audience sees:**
+
+| Line | What to say |
+|---|---|
+| `▸ POST …/resources/{endpoint}:suspend` and `✓ endpoint is suspended — no compute running, nothing billed` | "We suspend it, as the platform does by itself after a few idle minutes. **No compute is running, and nothing is billed.** The data stays safely stored." |
+| `✓ Postgres refuses the login: …` | "While it's asleep, it really is off: a login is refused." |
+| `▸ a client connects (the connection layer asks the control plane)` and `202 resuming: target … s` | "Now Dana's app connects, as normal. The connection layer notices the database is asleep, checks Dana is within her limits and budget, and wakes it." |
+| `✓ resumed and queried in … (3 rows, same endpoint and password)` | **Point at the time.** "Awake and answering in about a second, with the **same address and the same password**. Her app didn't need to change anything." |
+| `usage mercury compute.cu_s …` and `usage mercury backup.byte_hour …` | "And this is the meter: compute measured in compute-unit-seconds, storage in byte-hours. Customers pay for what they actually use." |
+
+**The takeaway:**
+> "Idle costs zero, and waking up is invisible to the application. That's what makes a free plan
+> affordable to run, and a paid plan cheap to buy."
+
+**If someone asks:**
+- *"What about the first user after a quiet night?"* Their first connection waits about a second;
+  everything after that is normal speed.
+- *"Can a customer keep a database always on?"* Yes: the idle window is a per-project setting, and
+  paid plans can turn suspension off.
+
+---
+
+#### Chapter 4: Guardrails explain themselves
+
+**The use case:** limits and policies are enforced on every request, and every refusal says why
+and what to do next.
+
+**Before Enter:**
+> "A platform also has to say no: to things that cost too much, break policy, or belong to someone
+> else. The difference is *how* it says no. Watch Dana ask for four things."
+
+**What the audience sees:**
+
+| Line | What to say |
+|---|---|
+| `▸ POST …/resources?dry_run=true  a 2 CU read replica` and `✓ estimate: {'compute.cu_s': 3600.0} → $0.00 (first hour at the requested size); nothing started` | "First she asks: *what would a read replica cost?* A dry run gives her the estimate, an hour of compute and $0 on the free plan, **before anything is created**. Costs come before commitments." |
+| `▸ POST …/resources  max_cu=64 on the free plan` and `⊘ refused: invalid_request — max_cu 64 exceeds the free plan limit of 2` / `next step: Lower max_cu or upgrade.` | "Then she asks for a machine 32 times bigger than her plan allows. Refused, and look at the message: **which limit** (2 on the free plan), **why**, and **what to do next**: lower it, or upgrade." |
+| `▸ POST /v1/projects  region=us-west-2 (outside the tenant's policy)` and `⊘ refused: … region us-west-2 is not allowed for this tenant` / `next step: Use one of ['us-east-1'], or ask an administrator to allow it.` | "She tries to put a project in Oregon. Her organization's **data residency policy** only allows Virginia, so it's refused, and it tells her which regions she *can* use, and who can change the rule. This is how a company keeps EU data in the EU." |
+| `▸ GET another tenant's project` and `⊘ indistinguishable from a missing project: not_found — not found` | "Finally, she tries to read a project that belongs to **another company**. She gets exactly the same answer as for a project that doesn't exist. She can't even find out that it exists, so she can't probe for other customers' IDs." |
+
+**The takeaway:**
+> "Every refusal names the reason and the next step, costs come before commitments, and tenants
+> can't see each other, not even by guessing IDs."
+
+**If someone asks:**
+- *"Are these marks failures?"* No: **⊘** means the platform correctly refused. A real failure is a
+  red **✗ FAILED**.
+- *"Where are the limits defined?"* In the plan (free, pro, committed) and the tenant's own
+  policies; every limit is reported back the same way.
+
+---
+
+#### Chapter 5: Agents act with a person's delegation
+
+**The use case:** AI agents get their own identity and can act for a person, but never with more
+power than both the agent and that person have.
+
+**Before Enter:**
+> "Dana wants an AI assistant to keep an eye on her project. The risk with AI agents is giving them
+> your full password: then the agent can do anything you can. Here, an agent is a first-class
+> identity with its own permissions, and it acts *on behalf of* Dana, with limits."
+
+**What the audience sees:**
+
+| Line | What to say |
+|---|---|
+| `▸ create agent 'ops-copilot', grant it viewer on weekend-app, delegate` and `✓ delegation dlg_…: person usr_… → agent …` | "Dana creates an agent called *ops-copilot* and gives it **viewer** access: it can look, not change. Then she **delegates** to it: it may act for her." |
+| `▸ POST /v1/oauth/token  RFC 8693 exchange, audience cp-mcp` and `✓ access_token for cp-mcp, expires in 300 s` | "The agent exchanges its credentials for a **short-lived token** that only works on the AI-agent interface, using the industry-standard token exchange (RFC 8693). It expires in **5 minutes**, not months." |
+| `✓ MCP server control-plane-management: 5 tools this agent may use — list_projects, get_project, list_resources, get_operation, query_database` | "The agent connects through **MCP**, the protocol AI assistants such as Claude use to call tools. It sees only the **5 read-only tools** its viewer role allows: no suspend, no delete, no create." |
+| `✓ tools/call list_projects → ['weekend-app']` | "It lists Dana's projects: allowed, because viewing is within its grant." |
+| `✓ suspend_project refused: 'project.suspend' requires editor access` and `the person could suspend it; the agent holds only viewer, so the delegated call is denied` | "Then it tries to **suspend** the project. Dana herself could do that, but the agent only holds viewer, so it's refused. A delegated call is allowed only where **both** the person and the agent may act." |
+
+**The takeaway:**
+> "AI agents are welcome, as accountable identities with their own permissions and short-lived
+> tokens, never with more power than they were given. Every call they make is in the audit log
+> under both names."
+
+**If someone asks:**
+- *"Can Dana see what the agent did?"* Yes: the audit log records the agent, the person it acted
+  for, and every decision (Act 3 shows the log).
+- *"Can she revoke it?"* Yes, at any time: delete the delegation or the agent, and its tokens stop
+  working.
+
+---
+
+#### Chapter 6: Point-in-time restore
+
+**The use case:** undo a human mistake by restoring the database to the exact second before it,
+without touching the live database.
+
+**Before Enter:**
+> "Now a business customer: Acme, on a committed contract. An operator onboards them. Acme loads
+> its orders, and then someone has a very bad day: they run `DELETE FROM orders` and forget the
+> `WHERE` clause. Every order is gone. Let's see how bad that really is."
+
+**What the audience sees:**
+
+| Line | What to say |
+|---|---|
+| `▸ operator: POST /v1/tenants  acme-…, plan committed` and `✓ Acme ready: plan committed` | "Our operator onboards Acme on a contract plan: higher limits, longer backup retention, a support commitment." |
+| `✓ 500 orders loaded` | "Acme loads 500 orders." |
+| `▸ nightly base backup` and `✓ backup bk_… (encrypted: True)` | "The nightly backup runs: encrypted, as every backup is." |
+| `✓ 25 more orders after the backup (only in the change journal)` | "Business goes on: 25 more orders come in. These are *not* in the backup. They exist only in the database's **change journal**, which records every change as it happens." |
+| `✗ DELETE FROM orders; — oops, at HH:MM:SS+1s` | **Pause here.** "And there it is: every order deleted, at that exact second." |
+| `recovery window: … days, earliest …, latest …` | "Acme's recovery window: any second in the last several days can be restored." |
+| `▸ POST …/resources/{branch}:restore-to-point  at=HH:MM:SS` | "Acme asks for the database **as it was one second before the mistake**." |
+| `✓ restored branch 'before-delete' has 525 orders (500 from the backup + 25 replayed) in …` | **The key moment.** "**525 orders.** 500 came from last night's backup, and the 25 that arrived afterwards were **replayed from the change journal**, up to the second before the DELETE. Nothing lost." |
+| `✓ main still shows 0 rows: the restore never overwrites without confirmation` | "And notice: the restore went into a **new branch**, *before-delete*. The live database was not overwritten. Acme can check the restored data first, then switch over, or copy back only what it needs." |
+
+**The takeaway:**
+> "A backup alone would have lost the 25 newest orders. Point-in-time restore loses nothing, down
+> to the second, and it never overwrites live data without a person confirming."
+
+**If someone asks:**
+- *"How far back can you go?"* The recovery window depends on the plan; the tour prints Acme's.
+- *"How long does it take?"* Seconds here; it grows with the database's size and the number of
+  changes to replay.
+
+---
+
+#### Chapter 7: Customer-managed keys
+
+**The use case:** a customer holds the encryption key to its own data. If it takes the key away,
+its data becomes unreadable, even to us, within a published time; giving it back restores
+everything.
+
+**Before Enter:**
+> "Banks, hospitals and governments often require that the *customer* holds the encryption key,
+> not the cloud provider. Acme keeps its key in its own key vault. We never see the key: we can
+> only ask Acme's vault to lock and unlock Acme's data. And Acme can take that permission away at
+> any time. Let's see what happens when it does."
+
+**What the audience sees:**
+
+| Line | What to say |
+|---|---|
+| `▸ Acme, in its own Vault: enable Transit, create key cp-acme-…, a policy, a token for the platform` and `✓ Vault token …… may only encrypt/decrypt with cp-acme-…` | "In **Acme's own** vault, Acme creates a key and gives us a token that can only use that one key, only to lock and unlock." |
+| `▸ PUT /v1/tenants/{tenant}/keys` and `✓ key active; existing backups re-encrypted under Acme's key: …` | "Acme connects the key to its account. Even the backups we already had are **re-encrypted under Acme's key**." |
+| `published: checked every 60 s, cutoff within 10 min of a refusal` | "Our promise, published: we check the key every minute, and if Acme refuses us, its data is cut off **within 10 minutes**." |
+| `✓ Acme writes 1000 invoices (sum 500500)` | "Acme writes 1,000 invoices. Remember the sum: 500,500." |
+| `▸ Acme revokes the platform's access in Vault (policy → deny), at HH:MM:SS` | "Now Acme pulls the plug: it changes its vault's policy to deny us." |
+| *(the tour waits; lines like `… s  key …` appear)* | **This takes about a minute.** "We're waiting for the next key check. When it sees the refusal, the platform cuts Acme off: it stops Acme's databases, locks the stored data with Acme's key, and **throws away** the unlocked copy of the key it was using." |
+| `✓ cut off and sealed in … s (bound 10 min)` | "Sealed, well inside the 10-minute promise." |
+| `⊘ API: customer_key_unavailable — …` | "Ask the platform for Acme's database password: refused, with a clear reason." |
+| `✓ Postgres refuses the connection: …` | "Try to connect to the database directly: refused. The data is not reachable." |
+| `the branch was dumped, encrypted under the data key, verified and dropped; that key is purged` | "Under the hood: the database was saved, encrypted, checked, and removed from the running engine. Without Acme's key, **nobody can read it, including us**." |
+| `▸ Acme restores the policy` and `✓ key accepted again; data restored in … s` | "Acme changes its mind and gives access back. The platform notices at the next check, unlocks, and restores the database." |
+| `✓ every invoice is back (1000, sum 500500), same endpoint and credentials` | "All 1,000 invoices, **same sum, same address, same password**. Nothing to reconfigure." |
+
+**The takeaway:**
+> "Acme holds the key. If Acme says stop, its data goes dark within a published time, even to us.
+> If Acme says go, everything comes back intact. That's what *customer-controlled* really means."
+
+**If someone asks:**
+- *"Why does it take a minute?"* The key is checked every 60 seconds on staging; the published
+  bound is 10 minutes.
+- *"Which key services work?"* HashiCorp Vault here; the design takes any key service that can
+  wrap and unwrap a key.
+
+---
+
+#### Chapter 9: What the operator sees
+
+**The use case:** the people running the platform can prove it's reliable: measured availability,
+recovery drills run against this exact release, documented failure behaviour, and compliance
+evidence.
+
+**Before Enter:**
+> "So far we've been customers. Now let's look from the other side: the team that runs the
+> platform, and the auditors who check them. *Reliable* has to be measured, not claimed."
+
+**What the audience sees:**
+
+| Line | What to say |
+|---|---|
+| `✓ critical  availability …% over … requests (target 99.9%, error budget left … min)` and the `standard` line | "Availability is measured on every real request, against a target: 99.9% for critical operations. The **error budget** is how much downtime is left this month before we'd miss it. It guides decisions: when the budget is low, we slow down risky changes." |
+| `▸ POST /v1/platform/drills  — each in a sandbox built from this release` | "Now four disaster drills, each run **right now** in an isolated copy built from **this exact release**, not from last quarter's version." |
+| `✓ zone_loss  … workloads recovered in … s, endpoints unchanged` | "**A data centre fails.** Its databases move to another one in a fraction of a second, with the same addresses." |
+| `✓ region_loss  standby promoted, Tier 0 recovered in … s, 0 confirmed writes lost, old writer fenced` | "**A whole AWS region fails.** The standby is promoted, **zero confirmed writes lost**, and the old region is *fenced*: blocked from writing, so the two regions can never both accept changes." |
+| `✓ dependency_loss  behaviour matches what is published; 0 usage events lost` | "**A dependency fails**, such as identity or metering. The platform behaves exactly as documented, and no billing data is lost." |
+| `✓ data_plane_independence  new connections served and suspended projects resumed with the control plane down` | "**The control plane itself goes down.** Customers' databases keep serving, and even sleeping databases still wake up." |
+| `✓ every drill current: the region's recovery record says launch-ready` | "Every drill is current, so this region counts as launch-ready." |
+| `✓ 6 dependencies with a published degraded mode, e.g. identity: fail closed: …` | "For each of six dependencies, we've published how the platform behaves when it's unavailable. For example, if identity checks can't be made, we **refuse** requests rather than let anyone in." |
+| `✓ 10 controls mapped to SOC 2 (2017 TSC), ISO/IEC 27001:2022 Annex A; evidence on request` | "And for auditors: controls mapped to SOC 2 and ISO 27001, with evidence generated on request." |
 
 (There is no chapter 8 on staging: it stops the control plane, which is the laptop demo's job. The
-`data_plane_independence` drill in chapter 9 shows the same thing.)
+`data_plane_independence` drill above shows the same thing.)
+
+**The takeaway:**
+> "We don't just say it's reliable. We measure it on every request, rehearse every disaster against
+> the code that's running, and can hand an auditor the evidence."
+
+---
 
 The tour ends with:
 
@@ -300,11 +543,11 @@ Every check passed.
 ```
 
 > "Every check passed. Everything you just saw went through the public API, against real Postgres
-> on AWS."
+> on AWS, and the tour checked each result as it went."
 
 Just above that, it lists **console tokens** for Dana and Acme. You need them in the next act. The
-operator line says `(not printed here)` on purpose: that token never goes on screen, and you don't
-use it in the console.
+operator line says `(not printed here)` on purpose: the operator token never goes on the shared
+screen. To show the operator view, see step 3 of Act 3.
 
 ### Act 3: The same story in the console (5 minutes)
 
@@ -334,6 +577,35 @@ use it in the console.
    Read it from the bottom up: `refused` → `access cut` → `sealed` → `accepted again` → `restored`.
 
 > "That's the cut-off and the recovery you just watched, recorded for Acme and for its auditors."
+
+**3. The operator's view (optional, 2 minutes)**
+
+The operator token is the platform's master key: it can do anything to every tenant. Get it where
+the audience can't see it:
+
+1. Open a **second** Instance Connect tab and keep it **off the shared screen**. Run:
+
+   ```bash
+   cd /home/ec2-user/multitenantcontorlplane/personalash
+   bash deploy/aws/deploy.sh operator-token
+   ```
+
+2. Copy the last line it prints (the token), then **close that tab**.
+3. In the console, click **Sign out**, paste the token (the box shows dots) and click **Sign in**.
+   You land on the **Platform** tab.
+4. Show:
+   - **Availability this month**: each kind of request against its target, and the error budget
+     left.
+   - **Recovery drills**: the four drills the tour just ran, each with today's date. Click one of
+     the **Run …** buttons (for example **Run zone_loss**) and watch it pass live.
+   - **Tenants**: every tenant on the platform, including the Dana and Acme this tour created,
+     their plans, regions and whether they're verified.
+
+> "This is the view of the team that runs the platform: is it meeting its targets, are the
+> disaster drills current, and who are the customers. Customers never see this, and the operator
+> can't see inside customers' databases from here."
+
+5. Click **Sign out** before you take questions, so the operator session isn't left open.
 
 ### Act 4: Two regions, and how this was built (2 minutes, optional)
 
@@ -375,6 +647,9 @@ They stay valid until the next tour runs (your next `deploy.sh demo`, or a stagi
 workflow**). If it says the last tour ran in GitHub Actions, which hides tokens, run
 `bash deploy/aws/deploy.sh demo` once to get usable ones.
 
+**Signed in as the operator during a demo?** Rotate the operator token once you're done with demos
+for a while: `deploy/aws/README.md`, section "Rotate the operator token".
+
 **Done with demos for good?**
 1. Stop the console service: `bash deploy/aws/deploy.sh console-service remove`.
 2. Remove the port 8080 rule: EC2 → your instance → **Security** → the security group → **Edit
@@ -401,9 +676,11 @@ workflow**). If it says the last tour ran in GitHub Actions, which hides tokens,
 | What you see | What to do |
 |---|---|
 | The browser keeps loading and then says "This site can't be reached" or "took too long to respond" | (1) Check the service: `bash deploy/aws/deploy.sh console-service status` should say `active (running)`. If it doesn't, run `bash deploy/aws/deploy.sh console-service install` again. (2) Check the address: `http://` (not `https`), the instance's **current** Public IPv4 address (it changes if the instance was stopped and started), and `:8080`. (3) The security group rule must allow **your current** IP: edit it and choose **My IP** again (step 2.2). (4) Some office and venue networks block port 8080: try a phone hotspot. |
+| The browser says "This site can't be reached" for `cp-control-plane:8080` | That is the console's address inside the cluster, which older versions of the tour printed. Use `http://<public-ip>:8080/console`, and bookmark it. |
 | The page worked, then stopped right after a deploy | The API restarted and the console link follows it within a few seconds. Reload the page. If it still fails, see the row above. |
 | `console-service install` says the service didn't start | Usually a console link you started by hand is still using port 8080: close other Instance Connect tabs, run `pkill -f port-forward`, then install again. |
 | An Instance Connect tab shows that the connection closed | It timed out after a while with no typing. Reload the tab (or reconnect from the EC2 console). If it happened during the tour, run `kubectl -n cp attach -it tour-live -c tour` to rejoin it where it was, and press Enter. |
+| Sign-in says the token isn't valid, or nothing happens when you click **Sign in** | The token is from an earlier tour: each tour removes the previous tour's tenants. Run `bash deploy/aws/deploy.sh tokens` (in a second Instance Connect tab if the tour is still running) and paste the token it prints. |
 | The console says the token is invalid | Copy it again with nothing extra: no spaces and no line break. Tenant tokens start with `cpk_`. Tokens stop working when the next tour removes their tenants: run `bash deploy/aws/deploy.sh tokens` for the current ones. |
 | `deploy.sh tokens` says the last tour ran in GitHub Actions | GitHub Actions hides tokens in its log. Run `bash deploy/aws/deploy.sh demo` once, and use the tokens it prints. |
 | The tour prints `✗` or `FAILED` | Stay calm: "This is a live system, and the tour checks itself; here's the check that failed." Carry on to the console. Afterwards, run `bash deploy/aws/deploy.sh alerts-check primary` and look up the alert in `docs/runbooks/`. |

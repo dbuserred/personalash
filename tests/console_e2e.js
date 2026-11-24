@@ -14,6 +14,10 @@ const { chromium } = require("playwright");
   page.on("pageerror", (e) => errors.push(String(e)));
   try {
     await page.goto(url + "/console");
+    // A token that no longer works says so on the sign-in page (it used to fail silently).
+    await page.fill("#token", "cpk_notarealtoken_0000000000000000");
+    await page.click("#go");
+    await page.waitForSelector("#err:has-text('isn\\'t valid')", { timeout: 10000 });
     await page.fill("#token", token);
     await page.click("#go");
     await page.waitForSelector("#app:not([hidden])");

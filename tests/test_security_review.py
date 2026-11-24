@@ -548,3 +548,7 @@ def test_the_staging_tour_job_hides_credentials_under_github_actions():
     live = (root / "deploy/aws/k8s/tour-live.yaml").read_text()
     assert "{name: CP_TOUR_HIDE_SECRETS, value: operator}" in live and "NO_COLOR" not in live
     assert 'run_tour "$mode" operator follow' in script
+    # The operator token is printed only on request (deploy.sh operator-token), and never in CI.
+    assert "operator-token) operator_token" in script
+    body = script.split("operator_token() {", 1)[1].split("\n}\n", 1)[0]
+    assert 'GITHUB_ACTIONS:-' in body and "die " in body

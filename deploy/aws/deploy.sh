@@ -9,6 +9,7 @@
 #   deploy/aws/deploy.sh demo      [primary|rehearsal]  the same tour for a live audience: pauses before each
 #                                                       chapter, no operator token printed (docs/demo-script.md)
 #   deploy/aws/deploy.sh tokens    [primary|rehearsal]  the console tokens the last tour printed
+#   deploy/aws/deploy.sh operator-token [primary|rehearsal]  the platform operator token (off-screen only)
 #   deploy/aws/deploy.sh console-service <install|remove|status>
 #                                   keep the console reachable on this machine's port 8080 (systemd)
 #   deploy/aws/deploy.sh proxy     <primary|recovery>   port-forward the API to localhost:8080
@@ -522,7 +523,9 @@ demo() {
   kubectl create configmap tour -n "$NS" --from-file=tour.py="$ROOT/demo/tour.py" --dry-run=client -o yaml \
     | kubectl apply -f - >/dev/null
   kubectl delete pod -n "$NS" tour-live --ignore-not-found --wait=true >/dev/null
-  sed "s#__IMAGE__#$image#; s#__PULL__#$pull#" "$HERE/k8s/tour-live.yaml" | kubectl apply -n "$NS" -f - >/dev/null
+  # The links the tour prints point where the presenter's browser finds the console.
+  sed "s#__IMAGE__#$image#; s#__PULL__#$pull#; s#__PUBLIC_URL__#$(console_url)#" "$HERE/k8s/tour-live.yaml" \
+    | kubectl apply -n "$NS" -f - >/dev/null
   kubectl wait -n "$NS" --for=condition=Ready pod/tour-live --timeout=5m >/dev/null
   printf '\n  \033[1mThe tour is ready.\033[0m Press Enter to start. It pauses before each chapter:\n'
   printf '  press Enter to go on. (Ctrl-C stops it.)\n\n'
@@ -562,9 +565,12 @@ tokens() {
   fi
   pod="$(kubectl get pods -n "$NS" -l cp-tour --sort-by=.metadata.creationTimestamp -o name 2>/dev/null | tail -n 1)"
   [ -n "$pod" ] || die "no tour has run yet: run  deploy/aws/deploy.sh demo"
-  out="$(kubectl logs -n "$NS" "$pod" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g; s/\r$//' \
-    | grep -E '^ *(Dana|Acme) \(' || true)"
-  [ -n "$out" ] || die "the last tour printed no tokens (still running, or it stopped early): run  deploy/aws/deploy.sh demo"
+  local logs
+  logs="$(kubectl logs -n "$NS" "$pod" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g; s/\r$//' || true)"
+  # The closing list, or while a tour is still running, the lines chapters 1 and 6 print.
+  out="$(grep -E '^ *(Dana|Acme) \(' <<<"$logs" || true)"
+  [ -n "$out" ] || out="$(grep -E 'console token for (Dana|Acme)' <<<"$logs" | sed 's/^ *//' || true)"
+  [ -n "$out" ] || die "the last tour printed no tokens yet (it prints Dana's in chapter 1): run  deploy/aws/deploy.sh demo"
   if grep -q 'hidden' <<<"$out"; then
     die "the last tour ran in GitHub Actions, which hides tokens: run  deploy/aws/deploy.sh demo  for usable ones"
   fi
@@ -572,12 +578,45 @@ tokens() {
   printf '%s\n' "$out"
 }
 
+# The platform operator token, for signing in to the console's operator view during a demo. It is
+# the platform's master key, so it is printed only here, on request: never by the tour, and never in
+# CI (where the output is kept in a log). Run it in a terminal the audience can't see.
+operator_token() {
+  local mode=${1:-primary}
+  [ -z "${GITHUB_ACTIONS:-}" ] || die "not in GitHub Actions: its log would keep the platform operator token"
+  if [ "$mode" != rehearsal ]; then
+    load_config
+    use_cluster primary
+  fi
+  {
+    printf '\033[1m==> the platform operator token\033[0m: full control of every tenant.\n'
+    printf '    Keep this tab off the shared screen, sign in at %s/console (the box shows dots),\n' "$(console_url)"
+    printf '    then close this tab. Rotate it after the demos: deploy/aws/README.md, "Rotate the operator token".\n'
+  } >&2
+  kubectl get secret -n "$NS" cp-secrets -o jsonpath='{.data.CP_ADMIN_TOKEN}' | base64 -d
+  echo
+}
+
+# Where a presenter's browser finds the console (console-service): this machine's public address on
+# port 8080 when it is an EC2 instance (IMDSv2), else a placeholder that says so.
+console_url() {
+  local t ip=""
+  t="$(curl -s -m 2 -X PUT http://169.254.169.254/latest/api/token \
+    -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' 2>/dev/null || true)"
+  [ -n "$t" ] && ip="$(curl -s -m 2 -H "X-aws-ec2-metadata-token: $t" \
+    http://169.254.169.254/latest/meta-data/public-ipv4 2>/dev/null || true)"
+  case "$ip" in
+    *[!0-9.]*|"") echo "http://<this-machine-public-address>:8080" ;;
+    *) echo "http://$ip:8080" ;;
+  esac
+}
+
 # Keep the console reachable at http://<this machine>:8080/console: a systemd service on the machine
 # you present from (e.g. the EC2 instance) that runs the port-forward, restarts it whenever it drops
 # (a closed terminal, an API rollout) and starts it again after a reboot. Its port needs a firewall
 # rule that admits only the presenter's address (docs/demo-script.md).
 console_service() {  # console_service <install|remove|status>
-  local action=${1:-install} unit=/etc/systemd/system/cp-console.service kubectl_bin ip=""
+  local action=${1:-install} unit=/etc/systemd/system/cp-console.service kubectl_bin
   command -v systemctl >/dev/null || die "this needs systemd: run it on the Linux machine you present from (e.g. the EC2 instance)"
   case "$action" in
     install)
@@ -607,11 +646,7 @@ UNIT
       sudo systemctl restart cp-console
       sleep 4
       systemctl is-active --quiet cp-console || { systemctl --no-pager status cp-console | tail -n 15; die "the console service didn't start"; }
-      # This instance's public address, if it is an EC2 instance (IMDSv2).
-      local t
-      t="$(curl -s -m 2 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' 2>/dev/null || true)"
-      [ -n "$t" ] && ip="$(curl -s -m 2 -H "X-aws-ec2-metadata-token: $t" http://169.254.169.254/latest/meta-data/public-ipv4 2>/dev/null || true)"
-      log "console running: http://${ip:-<this machine public address>}:8080/console (kept running, also after a reboot)"
+      log "console running: $(console_url)/console (kept running, also after a reboot)"
       ;;
     remove)
       sudo systemctl disable --now cp-console >/dev/null 2>&1 || true
@@ -749,11 +784,12 @@ case "$cmd" in
   verify) verify "${arg:-primary}" ;;
   demo) demo "${arg:-primary}" ;;
   tokens) tokens "${arg:-primary}" ;;
+  operator-token) operator_token "${arg:-primary}" ;;
   console-service) console_service "${arg:-install}" ;;
   diagnose) diagnose "${arg:-primary}" ;;
   proxy) proxy "${arg:-primary}" ;;
   report) report "${arg:-primary}" ;;
   alerts-check) alerts_check "${arg:-primary}" "${inject:-}" ;;
   sql) store_sql "${arg:-primary}" "${query:-}" ;;
-  *) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
