@@ -6,6 +6,8 @@
 #                                  [--as-writer]        after a failover: the engine and control plane here write
 #   deploy/aws/deploy.sh rehearsal                      the same on the current kubectl context (kind)
 #   deploy/aws/deploy.sh verify    <primary|rehearsal>  run the guided tour in the cluster; fails on any failed check
+#   deploy/aws/deploy.sh demo      [primary|rehearsal]  the same tour for a live audience: output streams as it
+#                                                       runs, no operator token printed (docs/demo-script.md)
 #   deploy/aws/deploy.sh proxy     <primary|recovery>   port-forward the API to localhost:8080
 #   deploy/aws/deploy.sh report    [primary|rehearsal]  this month's measured availability and drill record (markdown)
 #   deploy/aws/deploy.sh alerts-check <primary|recovery|rehearsal> [--inject]
@@ -489,7 +491,20 @@ deploy() {
 }
 
 verify() {
-  local mode=${1:-primary} image pull=IfNotPresent
+  # In CI the tour's output goes to the workflow log, so it shows no credentials there.
+  local hide=0
+  [ -n "${GITHUB_ACTIONS:-}" ] && hide=1
+  run_tour "${1:-primary}" "$hide" ""
+}
+
+# The same tour for a live audience (docs/demo-script.md): its output streams as it runs, and the
+# platform operator token is never printed (the test tenants' tokens are, to sign in to the console).
+demo() {
+  run_tour "${1:-primary}" operator follow
+}
+
+run_tour() {  # run_tour <primary|rehearsal> <hide: 0|1|operator> <follow: ""|follow>
+  local mode=$1 hide=$2 follow=$3 image pull=IfNotPresent
   if [ "$mode" != rehearsal ]; then
     load_config
     use_cluster primary
@@ -499,11 +514,12 @@ verify() {
   log "verification tour against $(kubectl config current-context)"
   kubectl create configmap tour -n "$NS" --from-file=tour.py="$ROOT/demo/tour.py" --dry-run=client -o yaml | kubectl apply -f -
   kubectl delete job -n "$NS" tour --ignore-not-found
-  # In CI the tour's output goes to the workflow log, so it shows no credentials there.
-  local hide=0
-  [ -n "${GITHUB_ACTIONS:-}" ] && hide=1
   sed "s#__IMAGE__#$image#; s#__PULL__#$pull#; s#__HIDE_SECRETS__#$hide#" "$HERE/k8s/tour-job.yaml" \
     | kubectl apply -n "$NS" -f -
+  if [ -n "$follow" ]; then
+    log "the tour is starting; its output follows (about 5 minutes)"
+    kubectl logs -n "$NS" -f job/tour --pod-running-timeout=5m || true
+  fi
   # The tour waits for real key checks (60 s in staging), so allow it time.
   local status=""
   for _ in $(seq 180); do
@@ -511,7 +527,7 @@ verify() {
     case "$status" in *Complete*|*Failed*) break ;; esac
     sleep 5
   done
-  kubectl logs -n "$NS" job/tour --tail=-1 || true
+  [ -z "$follow" ] && { kubectl logs -n "$NS" job/tour --tail=-1 || true; }
   case "$status" in
     *Complete*) log "verification passed" ;;
     *) die "verification failed (${status:-timed out})" ;;
@@ -584,9 +600,10 @@ done
 case "$cmd" in
   primary|recovery|rehearsal) deploy "$cmd" "$image" ;;
   verify) verify "${arg:-primary}" ;;
+  demo) demo "${arg:-primary}" ;;
   proxy) proxy "${arg:-primary}" ;;
   report) report "${arg:-primary}" ;;
   alerts-check) alerts_check "${arg:-primary}" "${inject:-}" ;;
   sql) store_sql "${arg:-primary}" "${query:-}" ;;
-  *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

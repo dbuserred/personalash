@@ -530,6 +530,9 @@ def test_the_tour_shows_no_credentials_in_ci_logs(tmp_path):
     for secret in ("DANASECRET", "ACMESECRET", "OPERATORSECRET"):
         assert secret not in hidden, hidden
     assert "cpk_aaaaaaaa" in hidden  # enough to tell the tokens apart
+    # A live demo on a shared screen (deploy.sh demo): the test tenants' tokens, never the operator's.
+    demo = tokens("operator")
+    assert "DANASECRET" in demo and "ACMESECRET" in demo and "OPERATORSECRET" not in demo
 
 
 def test_the_staging_tour_job_hides_credentials_under_github_actions():
@@ -540,3 +543,4 @@ def test_the_staging_tour_job_hides_credentials_under_github_actions():
     script = (root / "deploy/aws/deploy.sh").read_text()
     assert "CP_TOUR_HIDE_SECRETS" in job and "__HIDE_SECRETS__" in job
     assert 'GITHUB_ACTIONS:-' in script and "s#__HIDE_SECRETS__#$hide#" in script
+    assert 'run_tour "${1:-primary}" operator follow' in script  # deploy.sh demo
