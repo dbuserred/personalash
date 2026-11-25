@@ -75,3 +75,55 @@ def test_promtool_scenarios(tmp_path):
     out.write_text(yaml.safe_dump(generate.build(), sort_keys=False))
     r = subprocess.run(["promtool", "test", "rules", str(out)], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def _alerts_check_script() -> str:
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parents[1] / "deploy/aws/deploy.sh").read_text()
+    body = src[src.index("alerts_check() {"):]
+    start = body.index("python - <<'PY'\n") + len("python - <<'PY'\n")
+    return body[start:body.index("\nPY\n", start)]
+
+
+def test_alerts_check_waits_for_every_rule_to_be_evaluated_after_a_restart():
+    """Found on staging (run 21): adding two rules restarted us-east-2's Prometheus, and the check
+    read rule health before every group had been evaluated. Six rules were still "unknown", which
+    it called unhealthy. It now waits for each rule's first evaluation; only "err" is broken."""
+    import json
+    import subprocess
+    import sys
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    calls = {"rules": 0}
+
+    class Prom(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path.startswith("/api/v1/targets"):
+                data = {"activeTargets": [{"health": "up", "labels": {"job": j}}
+                                          for j in ("cp-api", "engine", "engine", "engine", "kube-state-metrics")]}
+            elif self.path.startswith("/api/v1/rules"):
+                calls["rules"] += 1
+                health = "unknown" if calls["rules"] < 3 else "ok"   # not yet evaluated, then evaluated
+                data = {"groups": [{"rules": [{"type": "alerting", "name": "CPApiDown", "health": health}]}]}
+            else:
+                data = {"alerts": []}
+            body = json.dumps({"data": data}).encode()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = HTTPServer(("127.0.0.1", 0), Prom)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    script = _alerts_check_script().replace("http://prometheus.cp-monitoring.svc:9090",
+                                            f"http://127.0.0.1:{srv.server_port}")
+    prelude = "import time\ntime.sleep = lambda s: None\n"
+    r = subprocess.run([sys.executable, "-c", prelude + script], env={"RULES": "1", "PATH": ""},
+                       capture_output=True, text=True, timeout=60)
+    srv.shutdown()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "unhealthy: none" in r.stdout and calls["rules"] >= 3
