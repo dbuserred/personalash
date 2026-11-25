@@ -4,6 +4,7 @@ __pycache__/
 *.db
 .venv/
 *.egg-info/
+build/
 data/
 .coverage
 htmlcov/
