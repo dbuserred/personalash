@@ -343,10 +343,123 @@ def _check_dependencies_of(w: W, res: Resource) -> None:
                                             next_step=f"Enable {dep} first.")
 
 
-workflow("service.enable",
-         Step("dependencies", _check_dependencies),
-         Step("enable", lambda w: bring_up(w, w.resource())),
-         on_fail=_fail_resource)
+# ---- cross-engine orchestration (a durable, Temporal-style workflow) -----------------------------
+#
+# Enabling an engine starts the engines it depends on first, in the declared order, under the one
+# operation: one step per engine ("ec: start", "vector: start"), then a readiness check of them all.
+# Each step is durable: a crash, restart or lost lease resumes at the step it reached, and a failed
+# operation can be retried under the same ID from the step that failed (POST /operations/{id}:retry).
+# A step that already completed is never run again, so a retry reuses the EC allocation it made, and
+# the allocation charge is recorded once (keyed by the allocation).
+
+READY_CHECK = "all engines: readiness check"
+
+
+def engine_chain_steps(chain: list[str]) -> list[str]:
+    return [f"{svc}: start" for svc in chain] + [READY_CHECK]
+
+
+def _plan_enable(db, req: dict) -> list[str]:
+    return engine_chain_steps(req.get("chain") or [req["service"]])
+
+
+def _service_resource(w: W, svc: str) -> Resource:
+    res = w.db.scalars(select(Resource).where(
+        Resource.project_id == w.op.project_id, Resource.kind == "service", Resource.service == svc,
+        Resource.deleted_at.is_(None))).first()
+    if res is None:
+        raise errors.PermanentStepError(f"{svc} is no longer enabled in this project", "not_found",
+                                        next_step=f"Enable {svc} again.")
+    return res
+
+
+def _start_engine(w: W, svc: str):
+    """Start one engine of the chain and wait until it passes its readiness check."""
+    res = _service_resource(w, svc)
+    if res.state == "ready":
+        return None  # already running (a dependency enabled earlier, or a retried step)
+    if res.state == "failed":
+        w.transition(res, "creating", "retrying setup")
+    for dep in w.adapter(res).manifest.dependencies:
+        dep_res = _service_resource(w, dep)
+        if dep_res.state != "ready":
+            raise errors.PermanentStepError(f"{svc} needs {dep} to be ready first", "dependency",
+                                            next_step=f"Retry the operation once {dep} is ready.")
+        if dep == "ec":  # engines that run on EC are placed on the project's allocation
+            res.spec = {**res.spec, "ec_allocation_id": dep_res.outputs.get("allocation_id")}
+    if res.internal_state not in ("booting",) or res.observed.get("error"):
+        res.observed = {**res.observed, "error": None}
+        w.apply(res, "create")
+    obs = w.observe(res)
+    if w.published(res, obs.internal_state) == "failed":
+        raise errors.PermanentStepError(obs.detail or f"{svc} setup failed", "engine",
+                                        next_step="Retry the operation; completed engines are kept.")
+    if not obs.ready:
+        return Wait(1, f"{svc}: {obs.detail or 'readiness check pending'}")
+    w.transition(res, "ready")
+    res.observed_generation = res.generation
+    w.emit("resource.created", res, kind=res.kind)
+    w.log(f"{svc} is ready", res=res)
+    out = {"engines": {**w.op.result.get("engines", {}), svc: {"resource_id": res.id, "state": "ready"}}}
+    if svc == "ec":
+        alloc = res.outputs.get("allocation_id")
+        # The allocation is charged once: the event is keyed by it, so a replay is not billed again.
+        w.p.ledger.record(w.db, event_id=f"ec.allocation:{alloc}", tenant_id=res.tenant_id,
+                          workspace_id=res.workspace_id, project_id=res.project_id, service="ec",
+                          resource_id=res.id, operation_id=w.op.id, unit="ec.allocation", quantity=1.0,
+                          region=res.region, isolation=res.isolation, occurred_at=clock.now())
+        out["engines"]["ec"]["allocation_id"] = alloc
+    return out
+
+
+def _check_chain_ready(w: W):
+    """Ready only when every engine in the chain passes its readiness check now."""
+    chain = w.op.request.get("chain") or [w.op.request["service"]]
+    for svc in chain:
+        res = _service_resource(w, svc)
+        obs = w.observe(res)
+        if res.state != "ready" or not obs.ready:
+            return Wait(1, f"{svc}: readiness check pending")
+    return {"ready": chain}
+
+
+def _resolve_enable(name: str) -> Step:
+    if name == "dependencies":  # operations accepted before steps were planned per engine
+        return Step(name, _check_dependencies)
+    if name == "enable":
+        return Step(name, lambda w: bring_up(w, w.resource()))
+    if name == READY_CHECK:
+        return Step(name, _check_chain_ready)
+    svc = name.split(": ", 1)[0]
+    return Step(name, lambda w: _start_engine(w, svc), max_waits=300)
+
+
+def _fail_chain(w: W, exc: Exception) -> None:
+    """The engine that failed is marked failed; engines already ready stay ready (and charged once)
+    for the retry to reuse."""
+    chain = w.op.request.get("chain") or [w.op.request.get("service")]
+    i = w.op.current_step
+    name = w.op.steps[i]["name"] if i < len(w.op.steps) else ""
+    svc = name.split(": ", 1)[0] if name.endswith(": start") else None
+    for s in chain:
+        res = w.db.scalars(select(Resource).where(
+            Resource.project_id == w.op.project_id, Resource.kind == "service", Resource.service == s,
+            Resource.deleted_at.is_(None))).first()
+        if res is not None and res.state == "creating" and (s == svc or res.id == w.op.resource_id):
+            w.transition(res, "failed", f"{getattr(exc, 'failure_class', 'error')}: {exc}"[:500])
+
+
+def _retry_chain(w: W) -> None:
+    for s in w.op.request.get("chain") or [w.op.request.get("service")]:
+        res = w.db.scalars(select(Resource).where(
+            Resource.project_id == w.op.project_id, Resource.kind == "service", Resource.service == s,
+            Resource.deleted_at.is_(None))).first()
+        if res is not None and res.state == "failed":
+            w.transition(res, "creating", "retrying setup")
+
+
+workflow("service.enable", plan=_plan_enable, resolve=_resolve_enable, on_fail=_fail_chain,
+         on_retry=_retry_chain)
 workflow("service.disable", Step("disable", _delete), on_fail=_fail_resource)
 
 

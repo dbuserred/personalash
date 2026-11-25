@@ -132,6 +132,39 @@ def collect(platform) -> str:
         out.metric("cp_operation_oldest_active_age_seconds", "gauge",
                    "Age of the oldest accepted or running operation (0 when none). Awaiting approval is excluded.",
                    max(0.0, (now - clock.as_utc(oldest)).total_seconds()) if oldest else 0.0)
+        # -- durable workflows: where active operations are, step by step
+        step_states = {"running": 0, "waiting": 0, "error": 0, "retrying": 0}
+        oldest_step = 0.0
+        for steps, cur in db.execute(select(Operation.steps, Operation.current_step)
+                                     .where(Operation.state.in_(("accepted", "running")))):
+            if not steps or cur >= len(steps):
+                continue
+            st = steps[cur]
+            if st.get("state") in step_states:
+                step_states[st["state"]] += 1
+            if st.get("started_at") and st.get("state") in ("running", "waiting", "error"):
+                oldest_step = max(oldest_step, (now - clock.as_utc(datetime.fromisoformat(st["started_at"]))).total_seconds())
+        for state, n in step_states.items():
+            out.metric("cp_operation_steps", "gauge",
+                       "The current step of each accepted or running operation, by state.", n, state=state)
+        out.metric("cp_operation_step_oldest_age_seconds", "gauge",
+                   "How long the longest-running current step of an active operation has been at it (0 when none).",
+                   oldest_step)
+        retried = db.scalar(select(func.count()).select_from(Operation).where(
+            Operation.updated_at >= now - timedelta(days=1), Operation.result["retries"].isnot(None))) or 0
+        out.metric("cp_operations_retried_24h", "gauge",
+                   "Operations retried from a failed step in the last 24 hours (POST /operations/{id}:retry).",
+                   retried)
+
+        # -- engines (services) by state: the orchestrated engines' health
+        engines = db.execute(select(Resource.service, Resource.state, func.count()).where(
+            Resource.kind == "service", Resource.deleted_at.is_(None)).group_by(Resource.service, Resource.state)).all()
+        seen = {(svc, st): n for svc, st, n in engines}
+        for svc in sorted({svc for svc, _ in seen} | {"ec", "vector"}):
+            for st in ("creating", "ready", "failed", "degraded"):
+                out.metric("cp_engines", "gauge", "Engines (project services) by service and state.",
+                           seen.get((svc, st), 0), service=svc, state=st)
+
         finished = dict(db.execute(select(Operation.state, func.count()).where(Operation.state.in_(TERMINAL_OPS))
                                    .group_by(Operation.state)).all())
         for state in TERMINAL_OPS:  # every outcome, zero included: an absent series can't alert

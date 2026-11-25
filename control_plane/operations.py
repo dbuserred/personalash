@@ -54,19 +54,46 @@ class Step:
 
 @dataclass(frozen=True)
 class Workflow:
+    """A durable workflow (Temporal-style): an ordered list of steps whose progress is recorded
+    before the next step starts, so it survives crashes, restarts and lost leases.
+
+    Most workflows have fixed steps. One with `plan` decides its steps when it is submitted (one
+    per engine, in dependency order, for an orchestration) and `resolve` maps each planned step
+    name back to its function. Either way every step keeps a history of what happened to it, and
+    a failed operation can be retried under the same ID from the step that failed (`retry`)."""
     type: str
     steps: tuple[Step, ...]
     on_fail: Callable[["W", Exception], None] | None = None
     on_cancel: Callable[["W"], None] | None = None
+    plan: Callable[[Session, dict], list[str]] | None = None
+    resolve: Callable[[str], Step] | None = None
+    on_retry: Callable[["W"], None] | None = None
+
+    def step(self, op: "Operation", i: int | None = None) -> Step:
+        i = op.current_step if i is None else i
+        if self.resolve is not None:
+            return self.resolve(op.steps[i]["name"])
+        return self.steps[i]
 
 
 WORKFLOWS: dict[str, Workflow] = {}
 
 
-def workflow(type: str, *steps: Step, on_fail=None, on_cancel=None) -> Workflow:
-    wf = Workflow(type, tuple(steps), on_fail, on_cancel)
+def workflow(type: str, *steps: Step, on_fail=None, on_cancel=None, plan=None, resolve=None,
+             on_retry=None) -> Workflow:
+    wf = Workflow(type, tuple(steps), on_fail, on_cancel, plan, resolve, on_retry)
     WORKFLOWS[type] = wf
     return wf
+
+
+HISTORY_LIMIT = 40  # events kept per step; the oldest are dropped first
+
+
+def step_event(steps: list[dict], i: int, event: str, detail: str | None = None) -> None:
+    """Append to a step's event history (the operation's timeline)."""
+    h = list(steps[i].get("history", []))
+    h.append({"at": clock.now().isoformat(), "event": event, **({"detail": detail[:300]} if detail else {})})
+    steps[i]["history"] = h[-HISTORY_LIMIT:]
 
 
 # ---- submission and idempotency ---------------------------------------------------------------------
@@ -105,10 +132,11 @@ def submit(db: Session, ctx: Ctx, *, type: str, tenant_id: str | None, scope_id:
     """`request` is what the client sent: the idempotency key's hash covers exactly that, so a retry
     of the same request matches. `params` carries internal workflow data and is never hashed."""
     wf = WORKFLOWS[type]
+    names = wf.plan(db, {**request, **(params or {})}) if wf.plan else [s.name for s in wf.steps]
     op = Operation(
         tenant_id=tenant_id, workspace_id=workspace_id, project_id=project_id, resource_id=resource_id,
         type=type, state="awaiting_approval" if requires_approval else "accepted",
-        steps=[{"name": s.name, "state": "pending", "attempts": 0, "waits": 0} for s in wf.steps],
+        steps=[{"name": n, "state": "pending", "attempts": 0, "waits": 0} for n in names],
         request={**request, **(params or {})}, trigger=trigger, requester_id=ctx.principal_id,
         on_behalf_of=ctx.person_id if ctx.is_delegated else None, actor_id=ctx.agent_id,
         delegation_id=ctx.delegation_id, client=ctx.client,
@@ -352,10 +380,24 @@ class Engine:
                 if op.cancel_requested:
                     self._cancel(db, op, wf)
                     return
-                if op.current_step >= len(wf.steps):
+                if op.current_step >= len(op.steps):
                     self._succeed(db, op)
                     return
-                step = wf.steps[op.current_step]
+                step = wf.step(op)
+                cur = op.steps[op.current_step]
+                if cur["state"] in ("pending", "running", "retrying", "error"):
+                    steps = [dict(x) for x in op.steps]
+                    if cur["state"] == "running":  # it was running when its worker stopped
+                        step_event(steps, op.current_step, "resumed", "the previous attempt was interrupted")
+                    elif cur["state"] == "error":
+                        step_event(steps, op.current_step, f"attempt {cur['attempts'] + 1}")
+                    else:
+                        step_event(steps, op.current_step, "started")
+                    steps[op.current_step]["state"] = "running"
+                    steps[op.current_step].setdefault("started_at", clock.now().isoformat())
+                    op.steps = steps
+                    db.commit()
+                    op = db.get(Operation, op_id)
                 w = W(db, op, self.p)
                 try:
                     outcome = step.fn(w)
@@ -376,18 +418,24 @@ class Engine:
                             f"{step.name} timed out: {outcome.reason}", "timeout",
                             next_step="Retry the operation; if it persists, contact support."))
                         return
+                    if steps[op.current_step]["state"] != "waiting" or \
+                            steps[op.current_step].get("waiting_for") != outcome.reason:
+                        step_event(steps, op.current_step, "waiting", outcome.reason)
                     steps[op.current_step]["state"] = "waiting"
+                    steps[op.current_step]["waiting_for"] = outcome.reason
                     op.steps = steps
                     op.next_attempt_at = clock.now() + timedelta(seconds=outcome.seconds)
                     op.lease_owner = op.lease_until = None
                     db.commit()
                     return
                 steps[op.current_step].update(state="done", finished_at=clock.now().isoformat())
+                steps[op.current_step].pop("waiting_for", None)
+                step_event(steps, op.current_step, "completed")
                 if isinstance(outcome, dict):
                     op.result = {**op.result, **outcome}
                 op.steps = steps
                 op.current_step += 1
-                op.progress = int(100 * op.current_step / len(wf.steps))
+                op.progress = int(100 * op.current_step / len(op.steps))
                 op.lease_until = clock.now() + self.lease
                 db.commit()
 
@@ -427,6 +475,8 @@ class Engine:
                 steps[op.current_step]["waits"] += 1
                 steps[op.current_step]["state"] = "waiting"
                 steps[op.current_step]["last_error"] = public_error(exc)[:500]
+                steps[op.current_step]["waiting_for"] = f"dependency unavailable: {public_error(exc)}"[:300]
+                step_event(steps, op.current_step, "waiting", steps[op.current_step]["waiting_for"])
                 op.steps = steps
                 op.lease_owner = op.lease_until = None
                 op.next_attempt_at = clock.now() + timedelta(
@@ -436,10 +486,12 @@ class Engine:
             steps[op.current_step]["attempts"] += 1
             steps[op.current_step]["state"] = "error"
             steps[op.current_step]["last_error"] = public_error(exc)[:500]
+            will_retry = retryable and op.attempts + 1 < self.p.settings.max_attempts
+            step_event(steps, op.current_step, "retry scheduled" if will_retry else "failed", public_error(exc))
             op.steps = steps
             op.attempts += 1
             op.lease_owner = op.lease_until = None
-            if retryable and op.attempts < self.p.settings.max_attempts:
+            if will_retry:
                 op.next_attempt_at = clock.now() + timedelta(
                     seconds=min(self.p.settings.backoff_base * 2 ** (op.attempts - 1), 300))
                 op.failure_reason = public_error(exc)[:1000]
@@ -464,6 +516,28 @@ class Engine:
             audit(db, SYSTEM, f"{op.type}.failed", tenant_id=op.tenant_id, project_id=op.project_id,
                   resource_id=op.resource_id, operation_id=op.id, result="failed", failure_class=klass)
             db.commit()
+
+
+def retry(db: Session, op: Operation, platform) -> Operation:
+    """Retry a failed operation under the same ID, from the step that failed (Temporal's "reset
+    to the failed activity"). Completed steps are not run again, so what they did (an engine
+    allocation, a charge) is reused, not repeated."""
+    if op.state != "failed":
+        raise errors.Conflict(f"only a failed operation can be retried; this one is {op.state}", scope=op.id,
+                              next_step="Wait for it to finish, or read its steps.")
+    wf = WORKFLOWS[op.type]
+    i = min(op.current_step, len(op.steps) - 1)
+    steps = [dict(s) for s in op.steps]
+    steps[i].update(state="retrying", waits=0)
+    step_event(steps, i, "retried", "retry requested; completed steps are kept")
+    op.steps = steps
+    op.state, op.finished_at, op.attempts = "running", None, 0
+    op.failure_class = op.failure_reason = op.next_step = None
+    op.next_attempt_at = op.lease_owner = op.lease_until = None
+    op.result = {**op.result, "retries": int(op.result.get("retries", 0)) + 1}
+    if wf.on_retry:
+        wf.on_retry(W(db, op, platform))
+    return op
 
 
 def release_stale_keys(db: Session) -> int:

@@ -16,7 +16,8 @@ def test_list_services_shows_enabled_services_and_the_catalog(client, dev, run):
     body = client.get(f"/v1/projects/{pid}/services", headers=dev.h).json()
     assert sorted(s["service"] for s in body["items"]) == ["auth", "mercury"]
     catalog = {c["service"]: c for c in body["catalog"]}
-    assert set(catalog) == {"mercury", "auth", "data_api", "storage", "analytics"}
+    assert set(catalog) == {"mercury", "auth", "data_api", "storage", "analytics", "ec", "vector"}
+    assert catalog["vector"]["dependencies"] == ["ec"]
     assert catalog["auth"]["enabled"] and not catalog["storage"]["enabled"]
     assert catalog["data_api"]["dependencies"] == ["mercury"] and catalog["mercury"]["entitled"]
     assert catalog["mercury"]["limits"]["connections_per_endpoint"] == 20

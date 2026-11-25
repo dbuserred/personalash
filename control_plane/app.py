@@ -14,6 +14,7 @@ from .adapters.analytics import AnalyticsAdapter
 from .adapters.base import Adapter, AdapterRegistry
 from .adapters.mercury import MercuryAdapter
 from .adapters.services import WorkspaceAdapter, auth_adapter, data_api_adapter, storage_adapter
+from .adapters.engines import ElasticComputeAdapter, VectorAdapter
 from .capacity import Capacity
 from .config import Settings
 from .controller import Controller
@@ -34,7 +35,7 @@ def default_adapters(settings: Settings, vault: Vault) -> list[Adapter]:
     return [MercuryAdapter(vault, settings.data_dir, settings.mercury_admin_url, require_tls=settings.require_db_tls,
                            public_address=settings.mercury_public_address),
             AnalyticsAdapter(vault, settings.data_dir), auth_adapter(), data_api_adapter(), storage_adapter(),
-            WorkspaceAdapter()]
+            WorkspaceAdapter(), ElasticComputeAdapter(), VectorAdapter()]
 
 
 def create_app(settings: Settings | None = None, adapters: list[Adapter] | None = None,

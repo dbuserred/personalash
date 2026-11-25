@@ -85,7 +85,8 @@ def test_the_whole_tour_passes(live, tmp_path):
     assert "Every check passed." in out
     for marker in ("first SQL result", "production is untouched", "resumed and queried",
                    "customer_key_unavailable", "every invoice is back", "500 from the backup + 25 replayed",
-                   "launch-ready"):
+                   "launch-ready", "the customer sees the pending step: vector: start",
+                   "Vector runs on the existing EC allocation", "EC allocation charged once"):
         assert marker in out, out
 
 

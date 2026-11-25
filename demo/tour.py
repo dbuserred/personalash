@@ -659,6 +659,59 @@ def ch_operator() -> None:
     ch_tokens()
 
 
+def ch_orchestration() -> None:
+    d = need("dev", ch_signup)
+    chapter(10, "Engines start in order, as one durable workflow", "ORCH-01",
+            "Enabling Vector search starts Elastic Compute (EC) first, under one operation ID, and reports\n"
+            "Ready only when both pass their readiness checks. If it is interrupted, the customer sees the\n"
+            "pending step, and it finishes on the same EC allocation, charged once.")
+    dev, a = as_user(d["token"]), admin()
+    pid = d["project_id"]
+    enabled = {s["service"]: s for s in dev.get(f"/v1/projects/{pid}/services")["items"]}
+    if "vector" in enabled:
+        note("vector is already enabled in this project (an earlier run): showing its state")
+        check(enabled["vector"]["state"] == "ready", f"vector {enabled['vector']['state']}")
+        return
+    impair = {"dependency": "engine", "service": "vector"}
+    step("operator: impair Vector's engine API (an outage in the middle of the setup)")
+    a.request("POST", "/v1/platform/impairments", json={**impair, "impaired": True})
+    try:
+        step("POST /v1/projects/{project}/services  service=vector")
+        t0 = time.perf_counter()
+        op = dev.request("POST", f"/v1/projects/{pid}/services", json={"service": "vector"},
+                         idempotency_key=f"tour-vector-{pid}")["operation"]
+        ok(f"operation {op['id']}: " + " → ".join(s["name"] for s in op["steps"]))
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            op = dev.get(f"/v1/operations/{op['id']}")
+            if op["steps"][0]["state"] == "done" and op["steps"][1]["state"] == "waiting":
+                break
+            time.sleep(0.5)
+        svcs = {s["service"]: s for s in dev.get(f"/v1/projects/{pid}/services")["items"]}
+        alloc = svcs.get("ec", {}).get("outputs", {}).get("allocation_id")
+        check(op["steps"][0]["state"] == "done" and svcs["ec"]["state"] == "ready",
+              f"EC ready in {secs(t0)}: allocation {alloc}, charged once")
+        check(op["pending_step"] == "vector: start",
+              f"the customer sees the pending step: {bold(op['pending_step'] or '-')} "
+              f"({op['steps'][1].get('waiting_for', op['steps'][1]['state'])})")
+        check(svcs["vector"]["state"] == "creating", "Vector not ready, so the operation isn't Ready either")
+    finally:
+        step("operator: the Vector engine API is back")
+        a.request("POST", "/v1/platform/impairments", json={**impair, "impaired": False})
+    done = wait_op(dev, op["id"], timeout=180)
+    svcs = {s["service"]: s for s in dev.get(f"/v1/projects/{pid}/services")["items"]}
+    check(done["state"] == "succeeded" and done["id"] == op["id"],
+          f"the same operation finished: ready = {', '.join(done['result'].get('ready', []))}")
+    check(svcs["vector"]["outputs"].get("ec_allocation_id") == alloc,
+          f"Vector runs on the existing EC allocation {alloc}")
+    charges = [ln for ln in dev.get(f"/v1/projects/{pid}/usage")["lines"] if ln["unit"] == "ec.allocation"]
+    check(sum(ln["quantity"] for ln in charges) == 1, "EC allocation charged once, not again on the resume")
+    ev = dev.get(f"/v1/operations/{op['id']}/events")["events"]
+    note(f"timeline (GET /v1/operations/{{id}}/events): {len(ev)} events, e.g. " +
+         "; ".join(f"{e['step']} {e['event']}" for e in ev if e["event"] in ("completed", "waiting"))[:160])
+    note("a step that fails instead is retried under the same ID: POST /v1/operations/{id}:retry")
+
+
 def ch_tokens() -> None:
     s = load()
     print(bold(f"Console: {PUBLIC_URL}/console") + dim("  (paste a token to sign in)"))
@@ -694,15 +747,17 @@ CHAPTERS = {
     "intro": ch_intro, "signup": ch_signup, "branches": ch_branches, "scale": ch_scale,
     "guardrails": ch_guardrails, "agents": ch_agents, "pitr": ch_pitr, "keys": ch_keys,
     "outage-prep": ch_outage_prep, "outage-check": ch_outage_check, "outage-after": ch_outage_after,
-    "operator": ch_operator, "tokens": ch_tokens, "cleanup": ch_cleanup,
+    "operator": ch_operator, "orchestration": ch_orchestration, "tokens": ch_tokens, "cleanup": ch_cleanup,
 }
-DEFAULT = ["intro", "signup", "branches", "scale", "guardrails", "agents", "pitr", "keys", "operator"]
+DEFAULT = ["intro", "signup", "branches", "scale", "guardrails", "agents", "pitr", "keys", "operator",
+           "orchestration"]
 # What the presenter is about to show, named at each pause.
 TITLES = {"intro": "0. The platform", "signup": "1. Sign-up to a query in seconds",
           "branches": "2. Environments are branches", "scale": "3. Scale to zero, resume on connect",
           "guardrails": "4. Guardrails explain themselves", "agents": "5. Agents act with a person's delegation",
           "pitr": "6. Point-in-time restore", "keys": "7. Customer-managed keys",
-          "outage-prep": "8. The data plane outlives the control plane", "operator": "9. What the operator sees"}
+          "outage-prep": "8. The data plane outlives the control plane", "operator": "9. What the operator sees",
+          "orchestration": "10. Engines start in order, as one durable workflow"}
 
 
 def main() -> int:

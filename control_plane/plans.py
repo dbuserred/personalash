@@ -45,7 +45,7 @@ class Plan:
     customer_managed_keys: bool = False  # CMP-02
 
 
-ALL_SERVICES = frozenset({"mercury", "auth", "data_api", "storage", "analytics"})
+ALL_SERVICES = frozenset({"mercury", "auth", "data_api", "storage", "analytics", "ec", "vector"})
 
 PLANS: dict[str, Plan] = {
     "free": Plan(
