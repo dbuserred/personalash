@@ -26,6 +26,9 @@ config:
   # Staging only: the test tenant's Vault (deploy/aws/k8s/test-vault.yaml) is an in-cluster
   # address. Production keeps the default and requires https to public addresses.
   CP_ALLOW_PRIVATE_WEBHOOKS: "1"
+  # Staging only: there's no mail relay, so Strata's sign-up shows the confirmation link on the
+  # page instead of emailing it. Anyone can then sign up with any address; never in production.
+  CP_STRATA_SHOW_LINKS: "1"
 
 secrets:
   existingSecret: cp-secrets

@@ -70,6 +70,10 @@ class Settings:
     smtp_from: str = "alerts@control-plane.invalid"
     smtp_tls: str = "auto"  # required | auto | off (see control_plane/mail.py)
     allow_private_webhooks: bool = False
+    # Strata (the developer product, control_plane/strata): when no mail relay is configured,
+    # show the email-confirmation link in the sign-up reply instead. For demos and local
+    # development only: it means anyone can sign up with any address.
+    strata_show_links: bool = False
     notification_target_s: int = 60
     # Git-provider sign-in (TEN-02): a GitHub OAuth app. The URLs point at GitHub by default and
     # can point at GitHub Enterprise.
@@ -143,6 +147,7 @@ class Settings:
             smtp_from=e("CP_SMTP_FROM", cls.smtp_from),
             smtp_tls=e("CP_SMTP_TLS", cls.smtp_tls),
             allow_private_webhooks=_bool(e("CP_ALLOW_PRIVATE_WEBHOOKS", "0")),
+            strata_show_links=_bool(e("CP_STRATA_SHOW_LINKS", "0")),
             github_client_id=e("CP_GITHUB_CLIENT_ID", ""),
             github_client_secret=e("CP_GITHUB_CLIENT_SECRET", ""),
             github_oauth_url=e("CP_GITHUB_OAUTH_URL", cls.github_oauth_url),
