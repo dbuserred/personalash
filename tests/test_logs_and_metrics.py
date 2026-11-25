@@ -86,6 +86,17 @@ def test_request_rate_latency_and_errors_match_the_services_own_measurements(cli
     api = dev.one(pid, "service", "data_api")
     rng = random.Random(7)
     measured = [round(rng.lognormvariate(3.0, 0.8), 3) for _ in range(5000)]  # ~20 ms median, long tail
+    # Start just after a minute (and 5-minute) boundary. The series is stored per minute; the five
+    # posts below take about a second, and on CI they once straddled a minute boundary, leaving 4000
+    # of the 5000 in the last 5-minute point.
+    clock.advance(300 - clock.now().timestamp() % 300 + 1)
+    try:
+        _post_and_check(client, dev, pid, api, measured)
+    finally:
+        clock.reset()
+
+
+def _post_and_check(client, dev, pid, api, measured):
     for i in range(0, len(measured), 1000):
         r = client.post("/v1/dataplane/metrics", headers=DP, json={"points": [
             {"resource_id": api["id"], "metric": "data_api.requests", "latencies_ms": measured[i:i + 1000],
