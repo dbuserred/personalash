@@ -267,6 +267,11 @@ curl -X POST localhost:8080/v1/oauth/token -H 'content-type: application/json' \
   - Primary and standby region profiles are included.
   - CI proves HA-02 on a three-zone kind cluster: a rolling upgrade and a zone loss under load,
     with no failed requests and no lost operations.
+- [`docs/strata.md`](docs/strata.md): **Strata**, a developer product built on the control plane.
+  - It has a website and dashboard at `/`: sign up with an emailed link, create organizations
+    (tenants) and projects.
+  - Each project's real Postgres gets a table editor, a SQL editor, a REST API generated from its
+    tables, end-user auth and file storage, with row-level security deciding access.
 - [`deploy/aws/`](deploy/aws/README.md): a staging region pair on AWS, defined in Terraform.
   - Each region has EKS across three AZs, a CloudNativePG engine with a synchronous standby, RDS
     Multi-AZ stores, EFS, and a per-region KMS key.
