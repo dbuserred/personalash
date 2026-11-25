@@ -880,7 +880,7 @@
       : h('div', { class: 'notice' }, h('strong', { text: 'Free plan' }), h('span', { class: 'small', text: 'Up to 2 projects and 1 GB of storage. The database pauses after a period of inactivity and wakes on the next request.' }));
     const form = h('form', { class: 'card', novalidate: true },
       h('h1', { text: 'Create a new project' }),
-      h('p', { class: 'muted' }, 'Your project gets a dedicated Postgres database with an API, auth and storage in ', h('strong', { text: org.name }), '.'),
+      h('p', { class: 'muted' }, 'Your project gets its own Postgres database with an API, auth and storage in ', h('strong', { text: org.name }), '.'),
       h('div', { class: 'field' }, h('label', { for: 'p-name', text: 'Project name' }), name, slugLine),
       h('div', { class: 'field' }, h('label', { for: 'p-region', text: 'Region' }), h('input', { type: 'text', id: 'p-region', readOnly: true, value: org.region || 'Default region' }),
         h('div', { class: 'hint', text: "Projects run in your organization's home region." })),
@@ -916,7 +916,7 @@
       const data = await cp(org.id, '/v1/projects');
       const n = ((data && data.items) || []).filter(function (p) { return p.state !== 'deleted'; }).length;
       const limit = org.plan === 'pro' ? 100 : 2;
-      if (alive(my)) mount(usage, h('p', { class: 'small muted', text: 'You are using ' + n + ' of ' + limit + ' projects.' }));
+      if (alive(my)) mount(usage, h('p', { class: 'small muted mt-s', text: 'You are using ' + n + ' of ' + limit + ' projects.' }));
     } catch (e) { /* only informational */ }
   }
 
@@ -1402,8 +1402,8 @@
     }
     let placeholder = '';
     if (!editing) {
-      if (c.default) placeholder = 'Default: ' + c.default;
-      else if (c.primary_key && k === 'num') placeholder = 'Generated automatically if this is an identity column';
+      if (c.identity) placeholder = 'Generated automatically';
+      else if (c.default) placeholder = 'Default: ' + c.default;
       else if (c.nullable) placeholder = 'NULL';
       else placeholder = 'Required';
     }
@@ -1859,7 +1859,7 @@
     if (n === 'name' || n === 'title') return 'Example ' + n;
     return 'example';
   }
-  function isAuto(c) { return !!c.default || (c.primary_key && typeKind(c.type) === 'num'); }
+  function isAuto(c) { return !!c.identity || !!c.default; }
 
   TAB_FN.docs = async function (ctx, el) {
     mount(el, loading('Generating docs from your tables…'));
@@ -1921,7 +1921,7 @@
           h('thead', null, h('tr', null, h('th', { text: 'Column' }), h('th', { text: 'Type' }), h('th', { text: 'Required' }), h('th', { text: 'Default' }))),
           h('tbody', null, t.columns.map(function (c) {
             return h('tr', null, h('td', null, h('span', { class: 'cell mono' }, c.primary_key ? icon('key', 'pk') : null, h('span', { text: c.name }))), h('td', null, h('span', { class: 'cell mono muted', text: shortType(c.type) })),
-              h('td', null, h('span', { class: 'cell', text: !c.nullable && !isAuto(c) ? 'Yes' : 'No' })), h('td', null, h('span', { class: 'cell mono small', text: c.default || (c.primary_key && typeKind(c.type) === 'num' ? 'identity' : '—') })));
+              h('td', null, h('span', { class: 'cell', text: !c.nullable && !isAuto(c) ? 'Yes' : 'No' })), h('td', null, h('span', { class: 'cell mono small', text: c.identity ? 'identity' : (c.default || '—') })));
           }))));
         tableSecs.push(section('t-' + t.name, t.name, [
           h('div', { class: 'row small' }, h('code', { text: 'GET POST PATCH DELETE ' + path }),

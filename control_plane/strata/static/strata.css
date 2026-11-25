@@ -92,9 +92,9 @@ img, svg { max-width: 100%; }
 .logo { display: inline-flex; align-items: center; gap: 9px; color: var(--text); font-weight: 700; font-size: 18px; letter-spacing: -0.02em; }
 .logo:hover { text-decoration: none; }
 .logo svg { width: 28px; height: 28px; flex: none; }
-.logo .l1 { fill: var(--accent); }
-.logo .l2 { fill: var(--accent); opacity: .62; }
-.logo .l3 { fill: var(--text); opacity: .28; }
+.l1 { fill: var(--accent); }
+.l2 { fill: var(--accent); opacity: .62; }
+.l3 { fill: var(--text); opacity: .28; }
 
 /* Buttons */
 .btn {
