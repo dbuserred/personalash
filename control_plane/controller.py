@@ -383,6 +383,8 @@ class Controller:
             plan = plans.get(br.project_id)
             if plan is None or not adapter.manifest.backup_coverage or not self._mine(db, br.tenant_id):
                 continue
+            if (br.observed or {}).get("sealed"):
+                continue  # a customer-key cutoff: nothing can be read until the key is back (CMP-02)
             needs_base = self._needs_pitr_base(br, last_any.get(br.id))
             last = last_auto.get(br.id)
             if last is not None and clock.as_utc(last) > now - timedelta(seconds=plan.backup_interval_s) \
