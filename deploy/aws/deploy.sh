@@ -629,8 +629,9 @@ deploy() {
 }
 
 verify() {
-  # In CI the tour's output goes to the workflow log, so it shows no credentials there.
-  local hide=0
+  # In CI the tour's output goes to the workflow log, so it shows no credentials there. Elsewhere it
+  # shows the test tenants' console tokens, but never the platform operator token (operator-token).
+  local hide=operator
   [ -n "${GITHUB_ACTIONS:-}" ] && hide=1
   run_tour "${1:-primary}" "$hide" ""
 }
@@ -793,7 +794,7 @@ run_tour() {  # run_tour <primary|rehearsal> <hide: 0|1|operator> <follow: ""|fo
   log "verification tour against $(kubectl config current-context)"
   kubectl create configmap tour -n "$NS" --from-file=tour.py="$ROOT/demo/tour.py" --dry-run=client -o yaml | kubectl apply -f -
   kubectl delete job -n "$NS" tour --ignore-not-found
-  sed "s#__IMAGE__#$image#; s#__PULL__#$pull#; s#__HIDE_SECRETS__#$hide#" "$HERE/k8s/tour-job.yaml" \
+  sed "s#__IMAGE__#$image#; s#__PULL__#$pull#; s#__HIDE_SECRETS__#$hide#; s#__PUBLIC_URL__#$(console_url)#" "$HERE/k8s/tour-job.yaml" \
     | kubectl apply -n "$NS" -f -
   if [ -n "$follow" ]; then
     log "the tour is starting; its output follows (about 5 minutes)"
@@ -996,7 +997,7 @@ PY
   deploy "$from" "$tag"
   switch_lock off
   log "switched over in $(( (SECONDS - t0) / 60 )) min; checking"
-  run_tour primary 0 ""
+  run_tour primary operator ""
   alerts_check "$to"
   alerts_check "$from"
   log "the $to region ($(region_of "$to")) writes. Next: deploy/aws/deploy.sh console-service install (the console follows the writer)"

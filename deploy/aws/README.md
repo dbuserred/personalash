@@ -215,7 +215,7 @@ terraform apply -var deployer_role_arn=$ARN -replace=random_password.admin_token
 cd ../../../..
 deploy/aws/deploy.sh primary  --image <deployed tag>    # rewrites cp-secrets from the new value
 deploy/aws/deploy.sh recovery --image <deployed tag>
-for ctx in cp-primary cp-recovery; do
+for ctx in cp-staging-primary cp-staging-recovery; do
   kubectl --context $ctx -n cp rollout restart deploy/cp-control-plane-api deploy/cp-control-plane-controller
 done
 ```

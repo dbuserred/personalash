@@ -552,3 +552,29 @@ def test_the_staging_tour_job_hides_credentials_under_github_actions():
     assert "operator-token) operator_token" in script
     body = script.split("operator_token() {", 1)[1].split("\n}\n", 1)[0]
     assert 'GITHUB_ACTIONS:-' in body and "die " in body
+
+
+def test_no_deploy_command_prints_the_operator_token_with_the_tour():
+    """Found in the staging failover exercise: the tour that `deploy.sh switchover` runs at the end,
+    and `deploy.sh verify` outside CI, printed the platform operator token on the presenter's
+    screen. Only `deploy.sh operator-token` prints it, on request."""
+    import re
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parents[1] / "deploy/aws/deploy.sh").read_text()
+    calls = re.findall(r"^\s+run_tour \S+ (\S+)", src, re.M)
+    assert calls and all(hide in ('operator', '"$hide"') for hide in calls), calls
+    verify = src[src.index("verify() {"):src.index("\n}\n", src.index("verify() {"))]
+    assert "local hide=operator" in verify
+
+
+def test_every_tour_prints_the_console_address_the_presenter_can_open():
+    """Found in the failover exercise: the tour that verify and switchover run printed
+    http://cp-control-plane:8080/console, a name only resolvable inside the cluster."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    src = (root / "deploy/aws/deploy.sh").read_text()
+    for manifest in ("tour-job.yaml", "tour-live.yaml"):
+        assert "DEMO_PUBLIC_URL" in (root / "deploy/aws/k8s" / manifest).read_text(), manifest
+        assert f's#__PUBLIC_URL__#$(console_url)#" "$HERE/k8s/{manifest}"' in src, manifest
