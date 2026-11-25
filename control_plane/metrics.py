@@ -152,9 +152,13 @@ def collect(platform) -> str:
                    "Of those, branches with no backup in twice their plan's backup interval.", overdue)
         # A backup of a branch sealed at a customer-key cutoff can't be taken by design (CMP-02): the
         # customer withdrew the key. Counted apart, so it doesn't read as the platform's failure.
+        # Only branches that still exist: a failed backup of a since-deleted branch (the canary's,
+        # which lives for seconds) puts no restore at risk.
         failed = db.execute(select(Operation.failure_class, func.count()).select_from(Backup)
+                            .join(Resource, Resource.id == Backup.resource_id)
                             .outerjoin(Operation, Operation.id == Backup.operation_id)
-                            .where(Backup.state == "failed", Backup.created_at >= now - timedelta(days=1))
+                            .where(Backup.state == "failed", Backup.created_at >= now - timedelta(days=1),
+                                   Resource.deleted_at.is_(None))
                             .group_by(Operation.failure_class)).all()
         key_cutoff = sum(n for klass, n in failed if klass == "customer_key_unavailable")
         out.metric("cp_backups_failed_24h", "gauge", "Backups that failed in the last 24 hours.",

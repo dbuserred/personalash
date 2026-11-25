@@ -8,7 +8,11 @@
 Neither counts a branch sealed at a customer-key cutoff: the customer withdrew the key, so nothing
 can be read and no backup is attempted until it is back (for example, during the guided tour's
 key-revocation chapter). Those show in `cp_backups_key_unavailable_24h` and in
-[CPCustomerKeyCutOff](customer-key-cutoff.md).
+[CPCustomerKeyCutOff](customer-key-cutoff.md). Nor does a backup of a branch deleted after it was
+scheduled: it is skipped (the canary deletes its project within seconds, every five minutes).
+
+**First:** `deploy/aws/deploy.sh diagnose <region>` lists the failed backups of the last 24 hours
+by failure class, with an example reason.
 
 **Impact:** a restore would lose more than the plan promises. Point-in-time restore still works
 from the change journal back to the last good backup.
