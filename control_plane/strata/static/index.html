@@ -23,7 +23,7 @@
   body.nav-open .mobile-nav { display: block; }
 
   .hero { padding: 88px 0 72px; position: relative; overflow: hidden; }
-  .hero .wrap { display: grid; grid-template-columns: 1.1fr .9fr; gap: 56px; align-items: center; }
+  .hero .wrap { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, .9fr); gap: 56px; align-items: center; }
   .eyebrow { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: var(--accent-text); background: var(--accent-soft); padding: 5px 12px; border-radius: 999px; margin-bottom: 22px; }
   .hero h1 { font-size: clamp(38px, 6vw, 62px); line-height: 1.04; letter-spacing: -0.035em; margin-bottom: 22px; }
   .hero h1 span { color: var(--accent); }
@@ -57,7 +57,7 @@
   .grid.platform .feature { background: transparent; }
   .grid.platform .feature .icon { background: var(--surface); border: 1px solid var(--border); }
 
-  .split { display: grid; grid-template-columns: 1fr 1fr; gap: 48px; align-items: center; }
+  .split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 48px; align-items: center; }
   .split ol { padding-left: 20px; color: var(--text-2); }
   .split ol li { margin-bottom: 10px; }
   .split ol li b { color: var(--text); }
@@ -86,7 +86,7 @@
   footer.site .cols a:hover { color: var(--text); }
 
   @media (max-width: 900px) {
-    .hero .wrap, .split { grid-template-columns: 1fr; }
+    .hero .wrap, .split { grid-template-columns: minmax(0, 1fr); }
     .hero { padding: 56px 0 48px; }
     .stack-art { height: 330px; }
     .grid { grid-template-columns: 1fr 1fr; }
@@ -98,7 +98,7 @@
   @media (max-width: 620px) {
     .wrap { padding: 0 16px; }
     .mobile-nav { padding: 8px 16px 16px; }
-    .grid, .pricing { grid-template-columns: 1fr; }
+    .grid, .pricing { grid-template-columns: minmax(0, 1fr); }
     section { padding: 56px 0; }
     .slab.s1 { transform: translateX(24px); width: calc(100% - 24px); }
     .slab.s2 { transform: translateX(12px); width: calc(100% - 24px); }

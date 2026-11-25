@@ -35,7 +35,8 @@
   /* ---------- auth */
   .auth { min-height: 100vh; display: grid; grid-template-columns: minmax(320px, 440px) 1fr; }
   .auth-side { background: var(--surface-2); border-right: 1px solid var(--border); padding: 36px 40px; display: flex; flex-direction: column; justify-content: space-between; gap: 32px; position: relative; overflow: hidden; }
-  .auth-side::after { content: ""; position: absolute; right: -80px; bottom: 90px; width: 260px; height: 64px; border-radius: 14px; background: var(--accent); opacity: .12; box-shadow: -40px 80px 0 var(--accent), -80px 160px 0 var(--text); }
+  .auth-side > * { position: relative; z-index: 1; }
+  .auth-side::after { content: ""; position: absolute; right: -150px; bottom: 200px; width: 260px; height: 64px; border-radius: 14px; background: var(--accent); opacity: .12; box-shadow: -40px 80px 0 var(--accent), -80px 160px 0 var(--text); }
   .auth-pitch h2 { font-size: 26px; letter-spacing: -0.02em; margin-bottom: 22px; }
   .ticks { list-style: none; padding: 0; margin: 0; }
   .ticks li { padding: 7px 0 7px 28px; position: relative; color: var(--text-2); }
@@ -166,7 +167,7 @@
   .rls.on { color: var(--ok); }
   .rls.off { color: var(--warn); }
   .table-main { min-width: 0; }
-  .table-main > .notice { margin-bottom: 12px; }
+  .table-main > .notice, .rls-host:not(:empty) { margin-bottom: 12px; }
   .table-head { display: flex; align-items: flex-start; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
   .table-head h2 { margin-bottom: 6px; }
   .grid-wrap { overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); max-height: 62vh; }

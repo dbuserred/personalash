@@ -61,6 +61,7 @@
     ext: '<path d="M13.5 4.5h6v6M19.5 4.5l-9 9M17.5 13.5v6h-13v-13h6"/>',
     folder: '<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
     file: '<path d="M6 3.5h8.5L19 8v12.5H6z"/><path d="M14 3.5V8h5"/>',
+    mail: '<rect x="3.5" y="5.5" width="17" height="13" rx="2"/><path d="m4 7 8 6 8-6"/>',
     globe: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.5 2.6 3.5 5.4 3.5 8.5s-1 5.9-3.5 8.5c-2.5-2.6-3.5-5.4-3.5-8.5s1-5.9 3.5-8.5z"/>'
   };
   function icon(name, cls) {
@@ -145,6 +146,7 @@
   function toast(msg, kind) {
     const t = h('div', { class: 'toast ' + (kind || 'ok') }, icon(kind === 'error' ? 'x' : 'check'), h('span', { text: msg }));
     toastHost.appendChild(t);
+    while (toastHost.children.length > 3) toastHost.firstChild.remove();
     setTimeout(function () { t.classList.add('out'); setTimeout(function () { t.remove(); }, 300); }, kind === 'error' ? 6000 : 3200);
   }
   const wakeBanner = h('div', { class: 'wake-banner', hidden: true, role: 'status' }, h('span', { class: 'spinner' }), h('span', { text: 'Waking up your database…' }));
@@ -620,7 +622,7 @@
   function checkEmail(card, email, r) {
     setTitle('Check your email');
     mount(card,
-      h('div', { class: 'big-icon' }, icon('docs')),
+      h('div', { class: 'big-icon' }, icon('mail')),
       h('h1', { text: 'Check your email' }),
       h('p', null, 'We sent a confirmation link to ', h('strong', { text: email }), '. Open it to finish creating your account.'),
       r && r.message ? h('p', { class: 'muted small', text: r.message }) : null,
@@ -653,7 +655,7 @@
           go(next || '/dashboard', true);
         } catch (e) {
           if (e.status === 403) {
-            mount(err, h('div', { class: 'stack' }, h('div', { class: 'notice warn', role: 'alert' }, h('strong', { text: 'Confirm your email first' }),
+            mount(err, h('div', { class: 'stack' }, h('div', { class: 'notice warn', role: 'alert' }, h('strong', { text: 'Your email address isn\'t confirmed yet' }),
               h('p', { class: 'small', text: cap(e.message) + (e.next_step ? '. ' + e.next_step : '') })), demoBox(e.details && e.details.delivery)));
             return;
           }
@@ -1215,7 +1217,7 @@
       const pks = pkCols(t);
       const rowsHost = h('div', { class: 'grid-wrap' }, loading('Loading rows…'));
       const pager = h('div', { class: 'pager' });
-      const rlsHost = h('div');
+      const rlsHost = h('div', { class: 'rls-host' });
       if (!t.rls_enabled) {
         mount(rlsHost, h('div', { class: 'notice warn' },
           h('strong', { text: 'Row-level security is off for this table' }),
@@ -1736,6 +1738,7 @@
     function openBucket(b) {
       session.set('strata.bucket.' + ctx.pid, b.name);
       const files = h('div', null, loading('Loading files…'));
+      const meta = h('span', { text: (b.objects || 0) + ' files · ' + fmtBytes(b.size) });
       const fileInput = h('input', { type: 'file', multiple: true, class: 'sr-only', id: 'up-' + b.name });
       const folder = h('input', { type: 'text', placeholder: 'Folder (optional), e.g. avatars/2026', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Folder' });
       const overwrite = h('input', { type: 'checkbox' });
@@ -1753,7 +1756,7 @@
         h('div', { class: 'table-head' },
           h('div', { class: 'grow' }, h('h2', { class: 'ellipsis', text: b.name }),
             h('div', { class: 'row small muted' }, b.public ? h('span', { class: 'badge accent', text: 'Public' }) : h('span', { class: 'badge', text: 'Private' }),
-              h('span', { text: (b.objects || 0) + ' files · ' + fmtBytes(b.size) }), h('span', { text: 'Created ' + fmtDate(b.created_at) }))),
+              meta, h('span', { text: 'Created ' + fmtDate(b.created_at) }))),
           h('div', { class: 'row' },
             h('button', { class: 'btn btn-sm', type: 'button', onclick: function () { loadFiles(); } }, icon('refresh'), h('span', { text: 'Refresh' })),
             h('button', { class: 'btn btn-sm danger-text', type: 'button', onclick: function (ev) { delBucket(ev.currentTarget); } }, icon('trash'), h('span', { text: 'Delete bucket' })))),
@@ -1766,6 +1769,8 @@
         catch (e) { if (e instanceof Halt) throw e; mount(files, errorBox(e)); return; }
         if (!files.isConnected) return;
         b.objects = items.length;
+        b.size = items.reduce(function (n, f) { return n + (Number(f.size) || 0); }, 0);
+        meta.textContent = b.objects + (b.objects === 1 ? ' file · ' : ' files · ') + fmtBytes(b.size);
         if (!items.length) { mount(files, h('div', { class: 'empty small-empty' }, h('p', { class: 'muted', text: 'This bucket is empty. Upload a file to get started.' }))); return; }
         mount(files, h('div', { class: 'grid-wrap' }, h('table', { class: 'grid' },
           h('thead', null, h('tr', null, h('th', { text: 'Name' }), h('th', { text: 'Size' }), h('th', { text: 'Type' }), h('th', { text: 'Updated' }), h('th', { class: 'actions-col' }, h('span', { class: 'sr-only', text: 'Actions' })))),
