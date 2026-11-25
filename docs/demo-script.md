@@ -281,10 +281,10 @@ with no credit card and no ticket.
 |---|---|
 | `▸ POST /v1/signup  dana+…@example.com` | "Dana signs up with an email address. That's all." |
 | `✓ free tenant dana-… ready in … — private workspace, no card` | "In about a second she has her own **tenant**: an isolated account, with a private workspace, on the free plan." |
-| `a verification email went out; until it's followed, the account has restricted egress` | "A verification email is on its way. Until she clicks it, her account can't send data out to the internet. That stops someone signing up with a throwaway address to abuse free compute." |
+| `a verification email went out; until it's followed, the account has restricted egress` (only where email is set up; staging doesn't send email, so it doesn't appear there) | "A verification email is on its way. Until she clicks it, her account can't send data out to the internet. That stops someone signing up with a throwaway address to abuse free compute." On staging, say it anyway if you like: *"Dana's account starts unverified, so it can't send data out to the internet until she confirms her email."* |
 | `▸ POST /v1/projects  template=web-app` and `✓ project ready in …` | "She creates a project from the **web-app template**: one request." |
 | `operation op_…: … → …` | "Every change is an **operation** with named steps. If any step fails, it says which one and why, and it can be retried safely." |
-| `created: auth:…, data_api:…, mercury:…, storage:…` | "One template gave her a Postgres database, user authentication, a data API and file storage with an uploads bucket: a whole backend." |
+| `created: mercury:branch, mercury:database, mercury:endpoint, storage:bucket` | "One template gave her a Postgres database with its main branch and a compute endpoint to connect to, plus a file storage bucket for uploads. The template also switched on user authentication and a data API: a whole backend from one request." |
 | `▸ POST …/credentials:reveal  (an audited editor action)` and the `psql "postgresql://…"` line | "She asks for the connection string. Revealing a password is **audited**: there's a record of who saw it, and when." |
 | `✓ first SQL result … s after sign-up (Postgres 17.5 …, 3 rows)` | **Point at the time.** "From sign-up to her first query result on a real Postgres 17 database: that number. She created a table, inserted three to-dos, and read them back." |
 | `console token for Dana  cpk_…` | "That's Dana's sign-in token. We'll use it in the console later." |
@@ -447,7 +447,7 @@ without touching the live database.
 | `✗ DELETE FROM orders; — oops, at HH:MM:SS+1s` | **Pause here.** "And there it is: every order deleted, at that exact second." |
 | `recovery window: … days, earliest …, latest …` | "Acme's recovery window: any second in the last several days can be restored." |
 | `▸ POST …/resources/{branch}:restore-to-point  at=HH:MM:SS` | "Acme asks for the database **as it was one second before the mistake**." |
-| `✓ restored branch 'before-delete' has 525 orders (500 from the backup + 25 replayed) in …` | **The key moment.** "**525 orders.** 500 came from last night's backup, and the 25 that arrived afterwards were **replayed from the change journal**, up to the second before the DELETE. Nothing lost." |
+| `✓ restored branch 'before-delete' has 525 orders (500 from the backup + 25 replayed) in … s` | **The key moment.** "**525 orders.** 500 came from last night's backup, and the 25 that arrived afterwards were **replayed from the change journal**, up to the second before the DELETE. Nothing lost." |
 | `✓ main still shows 0 rows: the restore never overwrites without confirmation` | "And notice: the restore went into a **new branch**, *before-delete*. The live database was not overwritten. Acme can check the restored data first, then switch over, or copy back only what it needs." |
 
 **The takeaway:**
@@ -516,7 +516,7 @@ evidence.
 
 | Line | What to say |
 |---|---|
-| `✓ critical  availability …% over … requests (target 99.9%, error budget left … min)` and the `standard` line | "Availability is measured on every real request, against a target: 99.9% for critical operations. The **error budget** is how much downtime is left this month before we'd miss it. It guides decisions: when the budget is low, we slow down risky changes." |
+| `✓ critical  availability …% over … requests (target 99.9%, error budget left … min)` and the `standard` line | "Availability is measured on every real request, against a target: 99.9% for critical operations. The **error budget** is how much downtime is left this month before we'd miss it. It guides decisions: when the budget is low, we slow down risky changes." The ✓ means the measurement worked, not that the target was met: if the figure is below target, say so (*"real measurements, including our own incidents this month"*). |
 | `▸ POST /v1/platform/drills  — each in a sandbox built from this release` | "Now four disaster drills, each run **right now** in an isolated copy built from **this exact release**, not from last quarter's version." |
 | `✓ zone_loss  … workloads recovered in … s, endpoints unchanged` | "**A data centre fails.** Its databases move to another one in a fraction of a second, with the same addresses." |
 | `✓ region_loss  standby promoted, Tier 0 recovered in … s, 0 confirmed writes lost, old writer fenced` | "**A whole AWS region fails.** The standby is promoted, **zero confirmed writes lost**, and the old region is *fenced*: blocked from writing, so the two regions can never both accept changes." |
@@ -603,8 +603,10 @@ the audience can't see it:
      - a **measured / target** table: for example, for region loss, how long Tier 0 took to recover
        and how many confirmed writes were lost (0), each against its target;
      - **earlier runs**, and the raw **details** if anyone asks.
-   - **Tenants**: every tenant on the platform, including the Dana and Acme this tour created,
-     their plans, regions and whether they're verified.
+   - **Tenants**: the active tenants, newest first, so the Dana and Acme this tour created are at
+     the top, with their plans, regions and whether they're verified. The counter shows how many
+     are active and offboarded; **show offboarded** lists the removed ones too (mostly the canary,
+     a health check that signs up and offboards a test tenant every five minutes).
 
 > "This is the view of the team that runs the platform: is it meeting its targets, are the
 > disaster drills current, and who are the customers. Customers never see this, and the operator
