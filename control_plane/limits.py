@@ -46,7 +46,8 @@ class RateLimiter:
             self._b[key] = (tokens - 1, now)
 
 
-ANONYMOUS_PATHS = ("/v1/signup", "/v1/oauth/token", "/v1/auth/")
+ANONYMOUS_PATHS = ("/v1/signup", "/v1/oauth/token", "/v1/auth/", "/strata/v1/signup", "/strata/v1/signin",
+                   "/strata/v1/verify")
 
 
 class AnonymousLimiter:

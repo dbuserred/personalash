@@ -849,3 +849,58 @@ class TenantKey(TimestampMixin, Base):
     sealed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     restored_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     history: Mapped[list] = mapped_column(JSON, default=list)
+
+
+# ---- Strata: the developer product built on the control plane (strata/) ----------------------------
+# A Strata account is a person: one email and password, across any number of organizations.
+# An organization is a control-plane tenant; the account acts in it as that tenant's principal.
+
+class StrataAccount(TimestampMixin, Base):
+    __tablename__ = "strata_accounts"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("acc"))
+    email: Mapped[str] = mapped_column(String(320), unique=True)
+    password_hash: Mapped[str] = mapped_column(String(300))
+    verified_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    failed_signins: Mapped[int] = mapped_column(Integer, default=0)
+    locked_until: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StrataSession(Base):
+    __tablename__ = "strata_sessions"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(32), index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class StrataEmailToken(Base):
+    """A link sent by email: confirming a new account's address."""
+    __tablename__ = "strata_email_tokens"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(32), index=True)
+    purpose: Mapped[str] = mapped_column(String(16), default="signup")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, index=True)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StrataMembership(TimestampMixin, Base):
+    """An account's place in an organization (a tenant), as that tenant's principal."""
+    __tablename__ = "strata_memberships"
+    __table_args__ = (UniqueConstraint("account_id", "tenant_id", name="uq_strata_membership"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("mem"))
+    account_id: Mapped[str] = mapped_column(String(32), index=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    principal_id: Mapped[str] = mapped_column(String(32))
+    role: Mapped[str] = mapped_column(String(16), default="owner")
+    # Optional answers given when the organization was created ("who is it for", ...).
+    profile: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class StrataProjectKey(TimestampMixin, Base):
+    """A project's API-key signing secret (held in the regional secret store, by reference)."""
+    __tablename__ = "strata_project_keys"
+    project_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    secret_ref: Mapped[str] = mapped_column(String(200))
+    generation: Mapped[int] = mapped_column(Integer, default=1)

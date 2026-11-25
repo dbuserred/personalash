@@ -1,0 +1,1067 @@
+"""Each Strata project's backend, on the project's own Postgres (its Mercury `main` branch).
+
+Served under /p/{project_id}:
+  * /rest/v1      a REST API generated from the tables and functions in schema `public`
+  * /auth/v1      end-user sign-up and sign-in (users live in the project's `auth.users`)
+  * /storage/v1   buckets and files (metadata in `storage.*`, bytes on the platform's disk)
+  * /pg/v1        tables and SQL, for the dashboard (service key only)
+
+Keys. Every request carries an API key (`apikey` header, or `Authorization: Bearer`). Keys are
+JWTs signed with the project's secret: `anon` (safe in a browser) and `service_role` (a server's,
+bypasses row-level security). A signed-in end user also sends their access token as
+`Authorization: Bearer`, and acts as `authenticated` with `auth.uid()` = their ID.
+
+Roles. Requests run on the project's read-write endpoint login, as one of three database roles:
+  * service_role  -> the database owner role (owns the tables; row-level security doesn't apply)
+  * authenticated -> `<owner>_authenticated`
+  * anon          -> `<owner>_anon`
+Tables created in `public` grant reads and writes to anon and authenticated by default, so
+row-level security policies are what protect them, as the dashboard reminds you; `auth.uid()`,
+`auth.role()` and `auth.jwt()` read the caller's claims inside a policy.
+
+The engine must be real Postgres (CP_MERCURY_ADMIN_URL); on the in-memory simulation every
+route answers 503.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import secrets
+import time
+from pathlib import Path
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Header, Request
+from fastapi.responses import JSONResponse, Response
+from sqlalchemy import select
+
+from .. import clock, errors
+from ..api.deps import CTX, DB
+from ..models import Project, Resource, StrataProjectKey
+from . import tokens
+
+router = APIRouter(prefix="/p/{ref}", tags=["strata data plane"])
+manage = APIRouter(prefix="/strata/v1", tags=["strata"])
+
+KEY_TTL_S = 10 * 365 * 86400
+ACCESS_TTL_S = 3600
+STATEMENT_TIMEOUT = "15s"
+MAX_ROWS = 1000
+MAX_OBJECT_BYTES = 50 * 1024 ** 2
+STORAGE_QUOTA = {"free": 1024 ** 3, "payg": 100 * 1024 ** 3, "committed": 1024 ** 4}
+IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
+WAKE_EVERY_S = 30  # how often a busy project's activity is reported to the control plane
+
+
+# ---- the project's database --------------------------------------------------------------------------
+
+class ProjectDB:
+    """How to reach one project's database, and as whom."""
+
+    def __init__(self, project: Project, dsn: str, owner: str, endpoint: Resource, secret: str, plan: str,
+                 data_dir: Path):
+        self.project, self.dsn, self.owner, self.endpoint = project, dsn, owner, endpoint
+        self.anon, self.authenticated = f"{owner}_anon", f"{owner}_authenticated"
+        self.secret, self.plan, self.files = secret, plan, data_dir / "strata" / project.id
+
+    def connect(self, role: str, claims: dict):
+        """A connection in a transaction, acting as `role` with `claims` visible to policies."""
+        import psycopg
+
+        conn = psycopg.connect(self.dsn, autocommit=False, connect_timeout=10)
+        try:
+            conn.execute(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'")
+            db_role = {"service_role": self.owner, "authenticated": self.authenticated, "anon": self.anon}[role]
+            conn.execute(f'SET LOCAL ROLE "{db_role}"')
+            conn.execute("SELECT set_config('request.jwt.claims', %s, true)", (json.dumps(claims),))
+        except Exception:
+            conn.close()
+            raise
+        return conn
+
+
+def _engine(request: Request):
+    mercury = request.app.state.platform.registry.get("mercury")
+    if not getattr(mercury, "real", False):
+        raise errors.Unavailable("this server's Postgres engine is simulated, so project databases can't be "
+                                 "queried", next_step="Run with a real engine (CP_MERCURY_ADMIN_URL).")
+    return mercury.backend
+
+
+def _cache(request: Request) -> dict:
+    st = request.app.state
+    if not hasattr(st, "strata_cache"):
+        st.strata_cache, st.strata_ready = {}, set()
+    return st.strata_cache
+
+
+def project_secret(db, platform, proj: Project, *, create: bool = True) -> tuple[StrataProjectKey | None, str | None]:
+    from ..crypto import put_secret, read_secret, secret_ref
+
+    row = db.get(StrataProjectKey, proj.id)
+    if row is None:
+        if not create:
+            return None, None
+        value = secrets.token_urlsafe(48)
+        sec = put_secret(db, platform.vault, tenant_id=proj.tenant_id, project_id=proj.id, region=proj.region,
+                         name="strata-jwt-secret", value=value)
+        row = StrataProjectKey(project_id=proj.id, tenant_id=proj.tenant_id, secret_ref=secret_ref(sec))
+        db.add(row)
+        db.flush()
+        return row, value
+    return row, read_secret(db, platform.vault, row.secret_ref, tenant_id=proj.tenant_id)
+
+
+def api_keys(proj: Project, secret: str, generation: int) -> dict:
+    now = int(time.time())
+    base = {"iss": "strata", "ref": proj.id, "gen": generation, "iat": now, "exp": now + KEY_TTL_S}
+    return {"anon": tokens.sign({**base, "role": "anon"}, secret),
+            "service_role": tokens.sign({**base, "role": "service_role"}, secret)}
+
+
+def _main_endpoint(db, proj: Project) -> Resource:
+    ep = db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.service == "mercury",
+                                           Resource.kind == "endpoint", Resource.name == "main-rw",
+                                           Resource.deleted_at.is_(None))).first()
+    if ep is None or ep.state in ("creating", "failed", "deleting"):
+        raise errors.Unavailable("the project's database isn't ready yet", retry_after=5,
+                                 next_step="Wait for the project to finish setting up.")
+    return ep
+
+
+def _wake(request: Request, db, ep: Resource) -> None:
+    """Report activity, and resume a suspended database on the way in (scale to zero)."""
+    from ..states import ACTIVE_COMPUTE
+
+    recent = ep.last_activity_at and (clock.now() - ep.last_activity_at).total_seconds() < WAKE_EVERY_S
+    if ep.state in ACTIVE_COMPUTE and recent:
+        return
+    from ..api.projects import ConnectIn, connect
+    from ..crypto import read_secret
+
+    pw = read_secret(db, request.app.state.platform.vault, ep.outputs["secret_refs"]["password"],
+                     tenant_id=ep.tenant_id)
+    out = connect(ConnectIn(endpoint_id=ep.id, user=ep.outputs["user"], password=pw), request, db)
+    if isinstance(out, JSONResponse):  # resuming, or not available yet
+        raise errors.Unavailable("the project's database is waking up", retry_after=2,
+                                 next_step="Retry in a couple of seconds.")
+
+
+def project_db(request: Request, db, ref: str) -> ProjectDB:
+    from ..crypto import read_secret
+    from ..keys import require_key
+
+    platform = request.app.state.platform
+    backend = _engine(request)
+    proj = db.get(Project, ref)
+    if proj is None or proj.deleted_at is not None:
+        raise errors.NotFound("project not found")
+    # A suspended project (scaled to zero) is resumed by the next connection, like a database client's.
+    if proj.state not in ("ready", "updating", "degraded", "suspended", "suspending", "resuming"):
+        raise errors.Unavailable(f"the project is {proj.state}", retry_after=5,
+                                 next_step="Wait for it to be ready, or resume it from the dashboard.")
+    require_key(db, proj.tenant_id)  # CMP-02: no data served while the tenant's key is unavailable
+    ep = _main_endpoint(db, proj)
+    _wake(request, db, ep)
+    cache = _cache(request)
+    hit = cache.get(proj.id)
+    if hit and hit[0] > time.monotonic():
+        return hit[1]
+    branch = db.get(Resource, ep.parent_id)
+    from ..adapters.mercury import owner_role
+
+    owner = owner_role(branch.parent_id)
+    pw = read_secret(db, platform.vault, ep.outputs["secret_refs"]["password"], tenant_id=proj.tenant_id)
+    from psycopg.conninfo import make_conninfo
+
+    dsn = make_conninfo(host=backend.host, port=backend.port, dbname=ep.outputs["database"],
+                        user=ep.outputs["user"], password=pw, **backend._tls())
+    row, secret = project_secret(db, platform, proj)
+    db.commit()
+    from ..metering import tenant_plan
+    from ..models import Tenant
+
+    pdb = ProjectDB(proj, dsn, owner, ep, secret, tenant_plan(db.get(Tenant, proj.tenant_id)).name,
+                    Path(platform.settings.data_dir))
+    pdb.generation = row.generation
+    key = (ep.outputs["database"], ep.outputs["user"], owner)
+    if key not in request.app.state.strata_ready:
+        bootstrap(backend, ep.outputs["database"], owner, ep.outputs["user"])
+        request.app.state.strata_ready.add(key)
+    cache[proj.id] = (time.monotonic() + 60, pdb)
+    return pdb
+
+
+def bootstrap(backend, database: str, owner: str, login: str) -> None:
+    """Prepare a project database once: the anon and authenticated roles, and the auth and
+    storage schemas. Idempotent."""
+    anon, authn = f"{owner}_anon", f"{owner}_authenticated"
+    for role in (anon, authn):
+        backend._run(f"""DO $$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN
+              CREATE ROLE "{role}" NOLOGIN NOINHERIT;
+            END IF; END $$""")
+        backend._run(f'GRANT "{role}" TO "{login}"')
+    backend._run(BOOTSTRAP_SQL.format(owner=owner, anon=anon, authn=authn), dbname=database)
+
+
+BOOTSTRAP_SQL = r"""
+SET ROLE "{owner}";
+CREATE SCHEMA IF NOT EXISTS auth;
+CREATE SCHEMA IF NOT EXISTS storage;
+GRANT USAGE ON SCHEMA public, auth, storage TO "{anon}", "{authn}";
+
+CREATE TABLE IF NOT EXISTS auth.users (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  email text UNIQUE NOT NULL,
+  encrypted_password text NOT NULL,
+  raw_user_meta_data jsonb NOT NULL DEFAULT '{{}}',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  last_sign_in_at timestamptz
+);
+CREATE TABLE IF NOT EXISTS auth.refresh_tokens (
+  token_hash text PRIMARY KEY,
+  user_id uuid NOT NULL REFERENCES auth.users ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  revoked boolean NOT NULL DEFAULT false
+);
+CREATE OR REPLACE FUNCTION auth.jwt() RETURNS jsonb LANGUAGE sql STABLE AS
+  $f$ SELECT coalesce(nullif(current_setting('request.jwt.claims', true), ''), '{{}}')::jsonb $f$;
+CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS
+  $f$ SELECT nullif(auth.jwt() ->> 'sub', '')::uuid $f$;
+CREATE OR REPLACE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS
+  $f$ SELECT auth.jwt() ->> 'role' $f$;
+GRANT EXECUTE ON FUNCTION auth.jwt(), auth.uid(), auth.role() TO "{anon}", "{authn}";
+
+CREATE TABLE IF NOT EXISTS storage.buckets (
+  id text PRIMARY KEY,
+  public boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS storage.objects (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  bucket_id text NOT NULL REFERENCES storage.buckets ON DELETE CASCADE,
+  name text NOT NULL,
+  owner uuid DEFAULT auth.uid(),
+  size bigint NOT NULL,
+  content_type text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (bucket_id, name)
+);
+ALTER TABLE storage.buckets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+GRANT SELECT, INSERT, UPDATE, DELETE ON storage.buckets, storage.objects TO "{anon}", "{authn}";
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO "{anon}", "{authn}";
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO "{anon}", "{authn}";
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO "{anon}", "{authn}";
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "{anon}", "{authn}";
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO "{anon}", "{authn}";
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO "{anon}", "{authn}";
+RESET ROLE;
+"""
+
+
+# ---- who is calling ------------------------------------------------------------------------------------
+
+class Caller:
+    def __init__(self, role: str, claims: dict, user_id: str | None = None):
+        self.role, self.claims, self.user_id = role, claims, user_id
+
+
+def caller(pdb: ProjectDB, apikey: str | None, authorization: str | None, *, allow_keyless: bool = False) -> Caller:
+    """The API key decides the project and the base role; a user's access token (Bearer) makes
+    the caller `authenticated`."""
+    bearer = authorization[7:].strip() if (authorization or "").lower().startswith("bearer ") else None
+    key = apikey or bearer
+    if not key:
+        if allow_keyless:
+            return Caller("anon", {"role": "anon"})
+        raise errors.Unauthorized("no API key", next_step="Send your project's anon key in the apikey header.")
+    claims = tokens.verify(key, pdb.secret)
+    if not claims or claims.get("ref") != pdb.project.id or claims.get("role") not in ("anon", "service_role") \
+            or claims.get("gen") != pdb.generation:
+        raise errors.Unauthorized("invalid API key", next_step="Use a current key from the project's API page.")
+    if claims["role"] == "service_role":
+        return Caller("service_role", {"role": "service_role"})
+    if bearer and bearer != key:
+        user = tokens.verify(bearer, pdb.secret)
+        if not user or user.get("ref") != pdb.project.id or user.get("role") != "authenticated" \
+                or user.get("gen") != pdb.generation:
+            raise errors.Unauthorized("invalid or expired access token", next_step="Sign in again.")
+        return Caller("authenticated", user, user_id=user["sub"])
+    return Caller("anon", {"role": "anon"})
+
+
+Key = Annotated[str | None, Header(alias="apikey")]
+Auth = Annotated[str | None, Header()]
+
+
+def _pg_error(exc) -> errors.ControlPlaneError:
+    import psycopg
+
+    code = getattr(getattr(exc, "diag", None), "sqlstate", None) or ""
+    msg = (getattr(getattr(exc, "diag", None), "message_primary", None) or str(exc)).strip()
+    if isinstance(exc, psycopg.errors.InsufficientPrivilege) or code == "42501":
+        return errors.Forbidden(msg, next_step="Check the table's row-level security policies and grants.",
+                                pg_code=code)
+    if code == "57014":
+        return errors.InvalidRequest(f"the statement took longer than {STATEMENT_TIMEOUT} and was cancelled",
+                                     pg_code=code)
+    if code in ("42P01", "42883"):
+        return errors.NotFound(msg, pg_code=code)
+    if code.startswith("23"):
+        return errors.Conflict(msg, pg_code=code)
+    return errors.InvalidRequest(msg, pg_code=code)
+
+
+def _run(pdb: ProjectDB, who: Caller, fn):
+    """Run `fn(conn)` in one transaction as the caller; database errors become API errors."""
+    import psycopg
+
+    try:
+        conn = pdb.connect(who.role, who.claims)
+    except psycopg.OperationalError as exc:
+        raise errors.Unavailable("the project's database can't be reached", retry_after=2) from exc
+    try:
+        with conn:
+            return fn(conn)
+    except psycopg.Error as exc:
+        raise _pg_error(exc) from None
+    finally:
+        conn.close()
+
+
+# ---- REST: /rest/v1 --------------------------------------------------------------------------------------
+
+def _q(name: str) -> str:
+    if not IDENT.match(name):
+        raise errors.InvalidRequest(f"invalid name {name[:80]!r}", next_step="Use letters, digits and underscores.")
+    return '"' + name + '"'
+
+
+def _columns(conn, table: str) -> dict[str, str]:
+    rows = conn.execute("""SELECT a.attname, format_type(a.atttypid, a.atttypmod)
+        FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relname = %s AND c.relkind IN ('r','v','m','p','f')
+          AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum""", (table,)).fetchall()
+    if not rows:
+        raise errors.NotFound(f"table public.{table} not found",
+                              next_step="Create it in the table editor, or check the name.")
+    return dict(rows)
+
+
+OPS = {"eq": "=", "neq": "<>", "gt": ">", "gte": ">=", "lt": "<", "lte": "<=", "like": "LIKE", "ilike": "ILIKE"}
+RESERVED = {"select", "order", "limit", "offset", "on_conflict", "columns"}
+
+
+def _where(params, cols: dict[str, str]) -> tuple[str, list]:
+    parts, args = [], []
+    for col, raw in params.multi_items():
+        if col in RESERVED:
+            continue
+        if col not in cols:
+            raise errors.InvalidRequest(f"unknown column {col!r}", next_step=f"Columns: {', '.join(cols)}.")
+        neg = raw.startswith("not.")
+        op, _, val = (raw[4:] if neg else raw).partition(".")
+        c = _q(col)
+        if op in OPS:
+            v = val.replace("*", "%") if op in ("like", "ilike") else val
+            expr, a = f"{c} {OPS[op]} %s", [v]
+        elif op == "is":
+            lit = {"null": "NULL", "true": "TRUE", "false": "FALSE"}.get(val.lower())
+            if lit is None:
+                raise errors.InvalidRequest("is. takes null, true or false")
+            expr, a = f"{c} IS {lit}", []
+        elif op == "in":
+            items = [x.strip().strip('"') for x in val.strip("()").split(",") if x.strip()]
+            if not items:
+                expr, a = "FALSE", []
+            else:
+                expr, a = f"{c} IN ({', '.join(['%s'] * len(items))})", items
+        else:
+            raise errors.InvalidRequest(f"unknown filter {op!r} on {col}",
+                                        next_step="Use eq, neq, gt, gte, lt, lte, like, ilike, is or in.")
+        parts.append(f"NOT ({expr})" if neg else expr)
+        args += a
+    return (" WHERE " + " AND ".join(parts)) if parts else "", args
+
+
+def _select_list(params, cols) -> str:
+    sel = params.get("select", "*").strip()
+    if sel in ("", "*"):
+        return "*"
+    names = [s.strip() for s in sel.split(",") if s.strip()]
+    for n in names:
+        if n not in cols:
+            raise errors.InvalidRequest(f"unknown column {n!r} in select")
+    return ", ".join(_q(n) for n in names)
+
+
+def _order(params, cols) -> str:
+    out = []
+    for item in [x for x in params.get("order", "").split(",") if x]:
+        col, *mods = item.split(".")
+        if col not in cols:
+            raise errors.InvalidRequest(f"unknown column {col!r} in order")
+        d = " DESC" if "desc" in mods else " ASC"
+        n = " NULLS FIRST" if "nullsfirst" in mods else (" NULLS LAST" if "nullslast" in mods else "")
+        out.append(_q(col) + d + n)
+    return (" ORDER BY " + ", ".join(out)) if out else ""
+
+
+def _int(params, name, default, hi=None):
+    try:
+        v = int(params.get(name, default))
+    except ValueError:
+        raise errors.InvalidRequest(f"{name} must be a number") from None
+    if v < 0:
+        raise errors.InvalidRequest(f"{name} can't be negative")
+    return min(v, hi) if hi else v
+
+
+def _prefer(request: Request) -> dict:
+    out = {}
+    for part in request.headers.get("prefer", "").split(","):
+        k, _, v = part.strip().partition("=")
+        if k:
+            out[k] = v
+    return out
+
+
+def _json(data, status=200, headers=None) -> Response:
+    return Response(json.dumps(data, default=str), status_code=status, media_type="application/json",
+                    headers=headers)
+
+
+@router.get("/rest/v1/")
+def rest_schema(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
+    """The tables and functions the REST API serves, with their columns."""
+    pdb = project_db(request, db, ref)
+    who = caller(pdb, apikey, authorization)
+    return _run(pdb, who, lambda conn: {"tables": _tables(conn), "functions": _functions(conn)})
+
+
+@router.get("/rest/v1/{table}")
+def rest_read(ref: str, table: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
+    pdb = project_db(request, db, ref)
+    who = caller(pdb, apikey, authorization)
+    params, prefer = request.query_params, _prefer(request)
+
+    def go(conn):
+        cols = _columns(conn, table)
+        where, args = _where(params, cols)
+        limit, offset = _int(params, "limit", MAX_ROWS, MAX_ROWS), _int(params, "offset", 0)
+        sql_ = (f"SELECT {_select_list(params, cols)} FROM public.{_q(table)}{where}{_order(params, cols)}"
+                f" LIMIT {limit} OFFSET {offset}")
+        rows = conn.execute(f"SELECT coalesce(json_agg(r), '[]'::json) FROM ({sql_}) r", args).fetchone()[0]
+        headers = {}
+        if prefer.get("count") == "exact":
+            total = conn.execute(f"SELECT count(*) FROM public.{_q(table)}{where}", args).fetchone()[0]
+            end = offset + len(rows) - 1
+            headers["Content-Range"] = f"{offset}-{end}/{total}" if rows else f"*/{total}"
+        return rows, headers
+
+    rows, headers = _run(pdb, who, go)
+    if request.headers.get("accept", "").startswith("application/vnd.pgrst.object"):
+        if len(rows) != 1:
+            raise errors.NotFound(f"expected one row, found {len(rows)}")
+        return _json(rows[0], headers=headers)
+    return _json(rows, headers=headers)
+
+
+@router.post("/rest/v1/{table}")
+async def rest_insert(ref: str, table: str, request: Request, db: DB, apikey: Key = None,
+                      authorization: Auth = None):
+    pdb = project_db(request, db, ref)
+    who = caller(pdb, apikey, authorization)
+    body = await _body_json(request)
+    rows = body if isinstance(body, list) else [body]
+    if not rows or not all(isinstance(r, dict) and r for r in rows):
+        raise errors.InvalidRequest("send a JSON object, or an array of objects, with column values")
+    prefer, params = _prefer(request), request.query_params
+
+    def go(conn):
+        cols = _columns(conn, table)
+        names = sorted({k for r in rows for k in r})
+        for n in names:
+            if n not in cols:
+                raise errors.InvalidRequest(f"unknown column {n!r}", next_step=f"Columns: {', '.join(cols)}.")
+        ql = ", ".join(_q(n) for n in names)
+        conflict = ""
+        if prefer.get("resolution") in ("merge-duplicates", "ignore-duplicates"):
+            target = [c.strip() for c in params.get("on_conflict", "").split(",") if c.strip()] or \
+                _primary_key(conn, table)
+            for c in target:
+                if c not in cols:
+                    raise errors.InvalidRequest(f"unknown column {c!r} in on_conflict")
+            if prefer["resolution"] == "ignore-duplicates":
+                conflict = f" ON CONFLICT ({', '.join(_q(c) for c in target)}) DO NOTHING"
+            else:
+                sets = ", ".join(f"{_q(n)} = EXCLUDED.{_q(n)}" for n in names if n not in target)
+                conflict = (f" ON CONFLICT ({', '.join(_q(c) for c in target)}) "
+                            + (f"DO UPDATE SET {sets}" if sets else "DO NOTHING"))
+        sql_ = (f"INSERT INTO public.{_q(table)} ({ql}) SELECT {ql} FROM "
+                f"json_populate_recordset(NULL::public.{_q(table)}, %s){conflict}")
+        if prefer.get("return") == "representation":
+            return conn.execute(f"WITH ins AS ({sql_} RETURNING *) SELECT coalesce(json_agg(ins), '[]'::json) FROM ins",
+                                (json.dumps(rows),)).fetchone()[0]
+        conn.execute(sql_, (json.dumps(rows),))
+        return None
+
+    out = _run(pdb, who, go)
+    return _json(out, 201) if out is not None else Response(status_code=201)
+
+
+@router.patch("/rest/v1/{table}")
+async def rest_update(ref: str, table: str, request: Request, db: DB, apikey: Key = None,
+                      authorization: Auth = None):
+    pdb = project_db(request, db, ref)
+    who = caller(pdb, apikey, authorization)
+    body = await _body_json(request)
+    if not isinstance(body, dict) or not body:
+        raise errors.InvalidRequest("send a JSON object with the columns to change")
+    params, prefer = request.query_params, _prefer(request)
+
+    def go(conn):
+        cols = _columns(conn, table)
+        for n in body:
+            if n not in cols:
+                raise errors.InvalidRequest(f"unknown column {n!r}")
+        where, args = _where(params, cols)
+        if not where:
+            raise errors.InvalidRequest("an update needs a filter", next_step="Add one, e.g. ?id=eq.1.")
+        names = list(body)
+        ql = ", ".join(_q(n) for n in names)
+        sql_ = (f"UPDATE public.{_q(table)} SET ({ql}) = (SELECT {ql} FROM "
+                f"json_populate_record(NULL::public.{_q(table)}, %s)){where}")
+        a = [json.dumps(body), *args]
+        if prefer.get("return") == "representation":
+            return conn.execute(f"WITH u AS ({sql_} RETURNING *) SELECT coalesce(json_agg(u), '[]'::json) FROM u",
+                                a).fetchone()[0]
+        conn.execute(sql_, a)
+        return None
+
+    out = _run(pdb, who, go)
+    return _json(out) if out is not None else Response(status_code=204)
+
+
+@router.delete("/rest/v1/{table}")
+def rest_delete(ref: str, table: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
+    pdb = project_db(request, db, ref)
+    who = caller(pdb, apikey, authorization)
+    params, prefer = request.query_params, _prefer(request)
+
+    def go(conn):
+        cols = _columns(conn, table)
+        where, args = _where(params, cols)
+        if not where:
+            raise errors.InvalidRequest("a delete needs a filter", next_step="Add one, e.g. ?id=eq.1.")
+        sql_ = f"DELETE FROM public.{_q(table)}{where}"
+        if prefer.get("return") == "representation":
+            return conn.execute(f"WITH d AS ({sql_} RETURNING *) SELECT coalesce(json_agg(d), '[]'::json) FROM d",
+                                args).fetchone()[0]
+        conn.execute(sql_, args)
+        return None
+
+    out = _run(pdb, who, go)
+    return _json(out) if out is not None else Response(status_code=204)
+
+
+@router.post("/rest/v1/rpc/{fn}")
+async def rest_rpc(ref: str, fn: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
+    """Call a function in schema public with named arguments."""
+    pdb = project_db(request, db, ref)
+    who = caller(pdb, apikey, authorization)
+    body = await _body_json(request, default={})
+    if not isinstance(body, dict):
+        raise errors.InvalidRequest("send the arguments as a JSON object")
+
+    def go(conn):
+        rows = conn.execute("""SELECT p.proargnames, array(SELECT format_type(t, NULL) FROM unnest(p.proargtypes) t),
+                   p.proretset, t.typtype
+            FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace JOIN pg_type t ON t.oid = p.prorettype
+            WHERE n.nspname = 'public' AND p.proname = %s""", (fn,)).fetchall()
+        match = [r for r in rows if set(body) <= set((r[0] or [])[:len(r[1])])]
+        if not match:
+            raise errors.NotFound(f"function public.{fn} with arguments {sorted(body)} not found")
+        names, types, setof, typtype = match[0]
+        args = ", ".join(f"{_q(n)} => %s::{t}" for n, t in zip(names, types) if n in body)
+        vals = [json.dumps(body[n]) if isinstance(body[n], (dict, list)) else body[n]
+                for n, t in zip(names, types) if n in body]
+        if setof or typtype == "c":
+            sql_ = f"SELECT coalesce(json_agg(x), '[]'::json) FROM public.{_q(fn)}({args}) x"
+            out = conn.execute(sql_, vals).fetchone()[0]
+            return out if setof else (out[0] if out else None)
+        return conn.execute(f"SELECT to_json(public.{_q(fn)}({args}))", vals).fetchone()[0]
+
+    return _json(_run(pdb, who, go))
+
+
+async def _body_json(request: Request, default=None):
+    raw = await request.body()
+    if not raw:
+        if default is not None:
+            return default
+        raise errors.InvalidRequest("send a JSON body")
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        raise errors.InvalidRequest("the body isn't valid JSON") from None
+
+
+def _primary_key(conn, table: str) -> list[str]:
+    return [r[0] for r in conn.execute("""SELECT a.attname FROM pg_index i
+        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+        WHERE i.indrelid = ('public.' || quote_ident(%s))::regclass AND i.indisprimary""", (table,)).fetchall()]
+
+
+def _tables(conn) -> list[dict]:
+    rows = conn.execute("""SELECT c.relname, c.relrowsecurity, c.reltuples::bigint,
+          coalesce(json_agg(json_build_object('name', a.attname, 'type', format_type(a.atttypid, a.atttypmod),
+            'nullable', NOT a.attnotnull, 'default', pg_get_expr(d.adbin, d.adrelid),
+            'primary_key', coalesce(a.attnum = ANY(i.indkey), false)) ORDER BY a.attnum)
+            FILTER (WHERE a.attnum > 0), '[]'::json),
+          (SELECT count(*) FROM pg_policy pol WHERE pol.polrelid = c.oid)
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+        LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
+        LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisprimary
+        WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm')
+        GROUP BY c.oid, c.relname, c.relrowsecurity, c.reltuples ORDER BY c.relname""").fetchall()
+    return [{"name": n, "rls_enabled": rls, "policies": pol, "rows_estimate": max(int(est), 0), "columns": cols}
+            for n, rls, est, cols, pol in rows]
+
+
+def _functions(conn) -> list[dict]:
+    rows = conn.execute("""SELECT p.proname, pg_get_function_arguments(p.oid), pg_get_function_result(p.oid)
+        FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'public' AND p.prokind = 'f' ORDER BY 1""").fetchall()
+    return [{"name": n, "arguments": a, "returns": r} for n, a, r in rows]
+
+
+# ---- Auth: /auth/v1 --------------------------------------------------------------------------------------
+
+def _owner(pdb: ProjectDB) -> Caller:
+    return Caller("service_role", {"role": "service_role"})
+
+
+def _session(pdb: ProjectDB, conn, user: dict) -> dict:
+    now = int(time.time())
+    access = tokens.sign({"iss": "strata", "ref": pdb.project.id, "gen": pdb.generation, "role": "authenticated",
+                          "sub": str(user["id"]), "email": user["email"], "iat": now, "exp": now + ACCESS_TTL_S},
+                         pdb.secret)
+    refresh = secrets.token_urlsafe(32)
+    conn.execute("INSERT INTO auth.refresh_tokens (token_hash, user_id) VALUES (%s, %s)",
+                 (hashlib.sha256(refresh.encode()).hexdigest(), user["id"]))
+    return {"access_token": access, "token_type": "bearer", "expires_in": ACCESS_TTL_S, "expires_at": now + ACCESS_TTL_S,
+            "refresh_token": refresh, "user": _user_view(user)}
+
+
+def _user_view(u: dict) -> dict:
+    return {"id": str(u["id"]), "email": u["email"], "user_metadata": u.get("raw_user_meta_data") or {},
+            "created_at": str(u["created_at"]), "last_sign_in_at": str(u["last_sign_in_at"]) if u.get("last_sign_in_at") else None}
+
+
+USER_COLS = "id, email, encrypted_password, raw_user_meta_data, created_at, last_sign_in_at"
+
+
+def _fetch_user(conn, where: str, arg) -> dict | None:
+    cur = conn.execute(f"SELECT {USER_COLS} FROM auth.users WHERE {where}", (arg,))
+    row = cur.fetchone()
+    return dict(zip([c.name for c in cur.description], row)) if row else None
+
+
+@router.post("/auth/v1/signup")
+async def auth_signup(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
+    pdb = project_db(request, db, ref)
+    caller(pdb, apikey, authorization)
+    body = await _body_json(request)
+    email, password = _credentials(body)
+    meta = body.get("data") or {}
+
+    def go(conn):
+        if _fetch_user(conn, "email = %s", email):
+            raise errors.Conflict("a user with this email already exists", next_step="Sign in instead.")
+        conn.execute("INSERT INTO auth.users (email, encrypted_password, raw_user_meta_data, last_sign_in_at) "
+                     "VALUES (%s, %s, %s, now())", (email, tokens.hash_password(password), json.dumps(meta)))
+        return _session(pdb, conn, _fetch_user(conn, "email = %s", email))
+
+    return _run(pdb, _owner(pdb), go)
+
+
+def _credentials(body) -> tuple[str, str]:
+    if not isinstance(body, dict):
+        raise errors.InvalidRequest("send email and password")
+    email, password = str(body.get("email") or "").strip().lower(), str(body.get("password") or "")
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email) or len(email) > 320:
+        raise errors.InvalidRequest("a valid email is required")
+    if len(password) < 6 or len(password) > 200:
+        raise errors.InvalidRequest("the password must be 6 to 200 characters")
+    return email, password
+
+
+@router.post("/auth/v1/token")
+async def auth_token(ref: str, request: Request, db: DB, grant_type: str = "password", apikey: Key = None,
+                     authorization: Auth = None):
+    pdb = project_db(request, db, ref)
+    caller(pdb, apikey, authorization)
+    body = await _body_json(request)
+
+    def password_grant(conn):
+        email, password = str(body.get("email") or "").strip().lower(), str(body.get("password") or "")
+        user = _fetch_user(conn, "email = %s", email)
+        if not tokens.check_password(password, user["encrypted_password"] if user else None):
+            raise errors.Unauthorized("invalid email or password")
+        conn.execute("UPDATE auth.users SET last_sign_in_at = now() WHERE id = %s", (user["id"],))
+        return _session(pdb, conn, user)
+
+    def refresh_grant(conn):
+        h = hashlib.sha256(str(body.get("refresh_token") or "").encode()).hexdigest()
+        row = conn.execute("UPDATE auth.refresh_tokens SET revoked = true WHERE token_hash = %s AND NOT revoked "
+                           "RETURNING user_id", (h,)).fetchone()
+        if row is None:
+            raise errors.Unauthorized("invalid refresh token", next_step="Sign in again.")
+        return _session(pdb, conn, _fetch_user(conn, "id = %s", row[0]))
+
+    grants = {"password": password_grant, "refresh_token": refresh_grant}
+    if grant_type not in grants or not isinstance(body, dict):
+        raise errors.InvalidRequest("grant_type must be password or refresh_token")
+    return _run(pdb, _owner(pdb), grants[grant_type])
+
+
+def _signed_in(pdb, apikey, authorization) -> Caller:
+    who = caller(pdb, apikey, authorization)
+    if who.role != "authenticated":
+        raise errors.Unauthorized("sign in first", next_step="Send the user's access token as Authorization: Bearer.")
+    return who
+
+
+@router.get("/auth/v1/user")
+def auth_user(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
+    pdb = project_db(request, db, ref)
+    who = _signed_in(pdb, apikey, authorization)
+    user = _run(pdb, _owner(pdb), lambda conn: _fetch_user(conn, "id = %s", who.user_id))
+    if user is None:
+        raise errors.Unauthorized("this user no longer exists")
+    return _user_view(user)
+
+
+@router.post("/auth/v1/logout", status_code=204)
+def auth_logout(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
+    pdb = project_db(request, db, ref)
+    who = _signed_in(pdb, apikey, authorization)
+    _run(pdb, _owner(pdb), lambda conn: conn.execute(
+        "UPDATE auth.refresh_tokens SET revoked = true WHERE user_id = %s", (who.user_id,)))
+    return Response(status_code=204)
+
+
+def _service(pdb, apikey, authorization) -> Caller:
+    who = caller(pdb, apikey, authorization)
+    if who.role != "service_role":
+        raise errors.Forbidden("this needs the service_role key", next_step="Call it from your server, never a browser.")
+    return who
+
+
+@router.get("/auth/v1/admin/users")
+def admin_users(ref: str, request: Request, db: DB, page: int = 1, per_page: int = 50, apikey: Key = None,
+                authorization: Auth = None):
+    pdb = project_db(request, db, ref)
+    _service(pdb, apikey, authorization)
+    per_page = max(1, min(per_page, 200))
+
+    def go(conn):
+        cur = conn.execute(f"SELECT {USER_COLS} FROM auth.users ORDER BY created_at DESC LIMIT %s OFFSET %s",
+                           (per_page, (max(page, 1) - 1) * per_page))
+        users = [_user_view(dict(zip([c.name for c in cur.description], r))) for r in cur.fetchall()]
+        total = conn.execute("SELECT count(*) FROM auth.users").fetchone()[0]
+        return {"users": users, "total": total}
+
+    return _run(pdb, _owner(pdb), go)
+
+
+@router.post("/auth/v1/admin/users", status_code=201)
+async def admin_create_user(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
+    pdb = project_db(request, db, ref)
+    _service(pdb, apikey, authorization)
+    body = await _body_json(request)
+    email, password = _credentials(body)
+
+    def go(conn):
+        if _fetch_user(conn, "email = %s", email):
+            raise errors.Conflict("a user with this email already exists")
+        conn.execute("INSERT INTO auth.users (email, encrypted_password, raw_user_meta_data) VALUES (%s, %s, %s)",
+                     (email, tokens.hash_password(password), json.dumps(body.get("user_metadata") or {})))
+        return _user_view(_fetch_user(conn, "email = %s", email))
+
+    return _run(pdb, _owner(pdb), go)
+
+
+@router.delete("/auth/v1/admin/users/{user_id}", status_code=204)
+def admin_delete_user(ref: str, user_id: str, request: Request, db: DB, apikey: Key = None,
+                      authorization: Auth = None):
+    pdb = project_db(request, db, ref)
+    _service(pdb, apikey, authorization)
+    if not re.match(r"^[0-9a-f-]{36}$", user_id):
+        raise errors.NotFound("user not found")
+    n = _run(pdb, _owner(pdb), lambda conn: conn.execute("DELETE FROM auth.users WHERE id = %s", (user_id,)).rowcount)
+    if not n:
+        raise errors.NotFound("user not found")
+    return Response(status_code=204)
+
+
+# ---- Storage: /storage/v1 --------------------------------------------------------------------------------
+
+BUCKET = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+
+
+def _bucket_name(name: str) -> str:
+    if not BUCKET.match(name or "") or name in ("list", "public"):
+        raise errors.InvalidRequest("bucket names are 1-63 lowercase letters, digits, - and _")
+    return name
+
+
+def _object_name(path: str) -> str:
+    if not path or len(path) > 1024 or path.startswith("/") or ".." in path.split("/") or "\x00" in path:
+        raise errors.InvalidRequest("invalid object path")
+    return path
+
+
+def _blob(pdb: ProjectDB, bucket: str, name: str) -> Path:
+    return pdb.files / bucket / hashlib.sha256(name.encode()).hexdigest()
+
+
+@router.get("/storage/v1/bucket")
+def list_buckets(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
+    pdb = project_db(request, db, ref)
+    who = caller(pdb, apikey, authorization)
+    return _run(pdb, who, lambda conn: conn.execute(
+        """SELECT coalesce(json_agg(json_build_object('id', b.id, 'name', b.id, 'public', b.public,
+             'created_at', b.created_at, 'objects', (SELECT count(*) FROM storage.objects o WHERE o.bucket_id = b.id),
+             'size', (SELECT coalesce(sum(size), 0) FROM storage.objects o WHERE o.bucket_id = b.id))
+           ORDER BY b.id), '[]'::json) FROM storage.buckets b""").fetchone()[0])
+
+
+@router.post("/storage/v1/bucket", status_code=201)
+async def create_bucket(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
+    pdb = project_db(request, db, ref)
+    who = caller(pdb, apikey, authorization)
+    body = await _body_json(request)
+    name = _bucket_name(str(body.get("name") or body.get("id") or "") if isinstance(body, dict) else "")
+    _run(pdb, who, lambda conn: conn.execute("INSERT INTO storage.buckets (id, public) VALUES (%s, %s)",
+                                             (name, bool(body.get("public")))))
+    return {"name": name}
+
+
+@router.delete("/storage/v1/bucket/{bucket}")
+def delete_bucket(ref: str, bucket: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
+    pdb = project_db(request, db, ref)
+    who = caller(pdb, apikey, authorization)
+
+    def go(conn):
+        if conn.execute("SELECT 1 FROM storage.objects WHERE bucket_id = %s LIMIT 1", (bucket,)).fetchone():
+            raise errors.Conflict("the bucket isn't empty", next_step="Delete its files first.")
+        if not conn.execute("DELETE FROM storage.buckets WHERE id = %s", (bucket,)).rowcount:
+            raise errors.NotFound("bucket not found")
+
+    _run(pdb, who, go)
+    return {"message": "deleted"}
+
+
+@router.post("/storage/v1/object/list/{bucket}")
+async def list_objects(ref: str, bucket: str, request: Request, db: DB, apikey: Key = None,
+                       authorization: Auth = None):
+    pdb = project_db(request, db, ref)
+    who = caller(pdb, apikey, authorization)
+    body = await _body_json(request, default={})
+    prefix = str(body.get("prefix") or "")
+    limit, offset = max(1, min(int(body.get("limit") or 100), 1000)), max(0, int(body.get("offset") or 0))
+    return _run(pdb, who, lambda conn: conn.execute(
+        """SELECT coalesce(json_agg(json_build_object('id', id, 'name', name, 'size', size,
+             'content_type', content_type, 'created_at', created_at, 'updated_at', updated_at) ORDER BY name), '[]'::json)
+           FROM (SELECT * FROM storage.objects WHERE bucket_id = %s AND name LIKE %s ORDER BY name
+                 LIMIT %s OFFSET %s) o""",
+        (bucket, prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%", limit, offset)
+    ).fetchone()[0])
+
+
+@router.get("/storage/v1/object/public/{bucket}/{path:path}")
+def public_object(ref: str, bucket: str, path: str, request: Request, db: DB):
+    """Files in a public bucket, without a key (links in a web page)."""
+    pdb = project_db(request, db, ref)
+
+    def go(conn):
+        if not conn.execute("SELECT public FROM storage.buckets WHERE id = %s", (bucket,)).fetchone() == (True,):
+            raise errors.NotFound("object not found")
+        return conn.execute("SELECT content_type FROM storage.objects WHERE bucket_id = %s AND name = %s",
+                            (bucket, _object_name(path))).fetchone()
+
+    row = _run(pdb, _owner(pdb), go)
+    return _file(pdb, bucket, path, row)
+
+
+def _file(pdb, bucket, path, row) -> Response:
+    f = _blob(pdb, bucket, path)
+    if row is None or not f.exists():
+        raise errors.NotFound("object not found")
+    return Response(f.read_bytes(), media_type=row[0] or "application/octet-stream",
+                    headers={"X-Content-Type-Options": "nosniff",
+                             "Content-Disposition": "inline" if (row[0] or "").startswith("image/") else "attachment",
+                             "Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'"})
+
+
+@router.get("/storage/v1/object/{bucket}/{path:path}")
+def get_object(ref: str, bucket: str, path: str, request: Request, db: DB, apikey: Key = None,
+               authorization: Auth = None):
+    pdb = project_db(request, db, ref)
+    who = caller(pdb, apikey, authorization)
+    row = _run(pdb, who, lambda conn: conn.execute(
+        "SELECT content_type FROM storage.objects WHERE bucket_id = %s AND name = %s",
+        (bucket, _object_name(path))).fetchone())
+    return _file(pdb, bucket, path, row)
+
+
+@router.post("/storage/v1/object/{bucket}/{path:path}")
+@router.put("/storage/v1/object/{bucket}/{path:path}")
+async def put_object(ref: str, bucket: str, path: str, request: Request, db: DB, apikey: Key = None,
+                     authorization: Auth = None):
+    pdb = project_db(request, db, ref)
+    who = caller(pdb, apikey, authorization)
+    name = _object_name(path)
+    data = await request.body()
+    if len(data) > MAX_OBJECT_BYTES:
+        raise errors.InvalidRequest(f"files are limited to {MAX_OBJECT_BYTES // 1024 ** 2} MB")
+    ctype = (request.headers.get("content-type") or "application/octet-stream")[:200]
+    upsert = request.headers.get("x-upsert", "").lower() == "true" or request.method == "PUT"
+    quota = STORAGE_QUOTA.get(pdb.plan, STORAGE_QUOTA["free"])
+
+    def go(conn):
+        used = conn.execute("SELECT coalesce(sum(size), 0) FROM storage.objects").fetchone()[0]
+        if used + len(data) > quota:
+            raise errors.QuotaExceeded(f"this project's storage is full ({quota // 1024 ** 3} GB on its plan)",
+                                       next_step="Delete files, or upgrade the organization's plan.")
+        conflict = (" ON CONFLICT (bucket_id, name) DO UPDATE SET size = EXCLUDED.size, "
+                    "content_type = EXCLUDED.content_type, updated_at = now()") if upsert else ""
+        conn.execute("INSERT INTO storage.objects (bucket_id, name, size, content_type) VALUES (%s, %s, %s, %s)"
+                     + conflict, (bucket, name, len(data), ctype))
+        # Bytes are written inside the transaction: if the write fails, the row isn't committed.
+        f = _blob(pdb, bucket, name)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_suffix(".part")
+        tmp.write_bytes(data)
+        tmp.replace(f)
+
+    _run(pdb, who, go)
+    return {"Key": f"{bucket}/{name}", "size": len(data)}
+
+
+@router.delete("/storage/v1/object/{bucket}/{path:path}")
+def delete_object(ref: str, bucket: str, path: str, request: Request, db: DB, apikey: Key = None,
+                  authorization: Auth = None):
+    pdb = project_db(request, db, ref)
+    who = caller(pdb, apikey, authorization)
+    name = _object_name(path)
+    n = _run(pdb, who, lambda conn: conn.execute(
+        "DELETE FROM storage.objects WHERE bucket_id = %s AND name = %s", (bucket, name)).rowcount)
+    if not n:
+        raise errors.NotFound("object not found")
+    _blob(pdb, bucket, name).unlink(missing_ok=True)
+    return {"message": "deleted"}
+
+
+# ---- for the dashboard: /pg/v1 (service key) ------------------------------------------------------------
+
+@router.get("/pg/v1/tables")
+def pg_tables(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
+    pdb = project_db(request, db, ref)
+    _service(pdb, apikey, authorization)
+    return _run(pdb, _owner(pdb), lambda conn: {"tables": _tables(conn)})
+
+
+@router.post("/pg/v1/query")
+async def pg_query(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
+    """Run SQL as the project's owner (the SQL editor). Returns the last statement's rows."""
+    pdb = project_db(request, db, ref)
+    _service(pdb, apikey, authorization)
+    body = await _body_json(request)
+    sql_ = body.get("query") if isinstance(body, dict) else None
+    if not isinstance(sql_, str) or not sql_.strip() or len(sql_) > 100_000:
+        raise errors.InvalidRequest("send {\"query\": \"...\"}")
+    started = time.perf_counter()
+
+    def go(conn):
+        cur = conn.execute(sql_)
+        while cur.nextset():  # several statements: the last one's result is shown
+            pass
+        out: dict[str, Any] = {"command": cur.statusmessage, "rowcount": cur.rowcount}
+        if cur.description:
+            rows = cur.fetchmany(MAX_ROWS + 1)
+            out["columns"] = [c.name for c in cur.description]
+            out["rows"] = [[_cell(v) for v in r] for r in rows[:MAX_ROWS]]
+            out["truncated"] = len(rows) > MAX_ROWS
+        return out
+
+    out = _run(pdb, _owner(pdb), go)
+    out["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 1)
+    return out
+
+
+def _cell(v):
+    if v is None or isinstance(v, (bool, int, float, str, list, dict)):
+        return v
+    if isinstance(v, (bytes, memoryview)):
+        return "\\x" + bytes(v).hex()
+    return str(v)
+
+
+# ---- management: the project's API (control-plane token) ---------------------------------------------
+
+def _url(request: Request, proj: Project) -> str:
+    base = request.app.state.platform.settings.public_url or str(request.base_url).rstrip("/")
+    return f"{base}/p/{proj.id}"
+
+
+@manage.get("/projects/{project_id}/api")
+def project_api(project_id: str, request: Request, db: DB, ctx: CTX):
+    """The project's API URL and keys. Revealing the keys is an audited editor action."""
+    from ..api.projects import _project_for
+    from ..authz import EDITOR, audit
+
+    proj = _project_for(db, ctx, project_id, EDITOR, "credentials.reveal")
+    from ..keys import require_key
+
+    require_key(db, proj.tenant_id)
+    row, secret = project_secret(db, request.app.state.platform, proj)
+    audit(db, ctx, "credentials.reveal", tenant_id=proj.tenant_id, project_id=proj.id, result="ok", what="api-keys")
+    db.commit()
+    keys = api_keys(proj, secret, row.generation)
+    return {"url": _url(request, proj), "anon_key": keys["anon"], "service_role_key": keys["service_role"],
+            "generation": row.generation}
+
+
+@manage.post("/projects/{project_id}/api:rotate")
+def rotate_api_keys(project_id: str, request: Request, db: DB, ctx: CTX):
+    """New keys; the old ones, and every signed-in user's access token, stop working at once."""
+    from ..api.projects import _project_for
+    from ..authz import EDITOR, audit
+    from ..crypto import rotate_secret
+
+    proj = _project_for(db, ctx, project_id, EDITOR, "resource.rotate_credentials")
+    row, _ = project_secret(db, request.app.state.platform, proj)
+    from ..models import Secret
+
+    sec = db.get(Secret, row.secret_ref.split("/")[-1].split("#")[0])
+    value = secrets.token_urlsafe(48)
+    from ..crypto import secret_ref
+
+    sec = rotate_secret(db, request.app.state.platform.vault, sec, value)
+    row.secret_ref, row.generation = secret_ref(sec), row.generation + 1
+    audit(db, ctx, "resource.rotate_credentials", tenant_id=proj.tenant_id, project_id=proj.id, result="ok",
+          what="api-keys")
+    db.commit()
+    _cache(request).pop(proj.id, None)
+    keys = api_keys(proj, value, row.generation)
+    return {"url": _url(request, proj), "anon_key": keys["anon"], "service_role_key": keys["service_role"],
+            "generation": row.generation}
