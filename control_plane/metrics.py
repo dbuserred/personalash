@@ -239,9 +239,12 @@ def _backups_overdue(platform, db, now: datetime) -> tuple[int, int]:
     from .billing import effective
     from .models import Backup, Project, Resource, Tenant
 
+    from .controller import GONE_TENANT_STATES
+
     plans = {pid: effective(pplan or tplan, paid) for pid, pplan, tplan, paid in db.execute(
         select(Project.id, Project.plan, Tenant.plan, Tenant.paid_opt_in)
-        .join(Tenant, Tenant.id == Project.tenant_id).where(Project.deleted_at.is_(None)))}
+        .join(Tenant, Tenant.id == Project.tenant_id)
+        .where(Project.deleted_at.is_(None), Tenant.state.notin_(GONE_TENANT_STATES)))}
     last = dict(db.execute(select(Backup.resource_id, func.max(Backup.created_at))
                            .where(Backup.state == "ready", Backup.deleted_at.is_(None))
                            .group_by(Backup.resource_id)).all())

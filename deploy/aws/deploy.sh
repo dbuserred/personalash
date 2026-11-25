@@ -24,6 +24,7 @@
 #                                   --inject also stops the controller until its alert fires
 #   deploy/aws/deploy.sh sql       <primary|recovery|rehearsal> [-c "SQL"]   psql on the control plane's store
 #   deploy/aws/deploy.sh diagnose  <primary|recovery|rehearsal>  controller errors, heartbeats, pods, warning events
+#   deploy/aws/deploy.sh retry-operation <op_…>        retry a failed operation from the step that failed
 #
 # The tour, tokens, operator-token, report and console-service always use the region that writes.
 #
@@ -860,6 +861,37 @@ print(f"\nLaunch ready: {'yes' if rec['launch_ready'] else 'no'}")
 PY
 }
 
+# Retry a failed operation under the same ID, from the step that failed (POST /operations/{id}:retry),
+# as the platform operator, from inside an API pod of the region that writes: the operator token
+# isn't printed or passed on a command line. For example, an offboarding that failed while the
+# engine was unreachable, once it is back.
+retry_operation() {  # retry_operation <operation id> [primary|rehearsal]
+  local op=${1:-} mode=${2:-primary}
+  case "$op" in op_*) ;; *) die "usage: deploy/aws/deploy.sh retry-operation <op_…> (an operation ID)" ;; esac
+  [ "$mode" != rehearsal ] && use_writer
+  log "retrying $op from the step that failed"
+  kubectl exec -i -n "$NS" deploy/cp-control-plane-api -c api -- env OP="$op" python - <<'PY'
+import json, os, sys, time, urllib.error, urllib.request
+
+H = {"Authorization": "Bearer " + os.environ["CP_ADMIN_TOKEN"], "Content-Type": "application/json"}
+base = "http://127.0.0.1:8080/v1/operations/" + os.environ["OP"]
+try:
+    req = urllib.request.Request(base + ":retry", method="POST", headers=H, data=b"{}")
+    op = json.load(urllib.request.urlopen(req, timeout=30))
+except urllib.error.HTTPError as e:
+    print("  " + json.load(e).get("error", {}).get("message", e.reason))
+    sys.exit(1)
+print(f"  {op['id']} {op['type']}: {op['state']}, resuming at {op.get('pending_step')}")
+for _ in range(120):
+    time.sleep(5)
+    op = json.load(urllib.request.urlopen(urllib.request.Request(base, headers=H), timeout=30))
+    if op["state"] in ("succeeded", "failed", "cancelled"):
+        break
+print(f"  {op['state']}" + (f": {op['failure']['reason']}" if op.get("failure") else ""))
+sys.exit(0 if op["state"] == "succeeded" else 1)
+PY
+}
+
 # psql on the control plane's own store, from inside an API pod with its credentials (runbooks).
 store_sql() {
   local mode=${1:-primary} query=${2:-}
@@ -1074,5 +1106,6 @@ case "$cmd" in
   report) report "${arg:-primary}" ;;
   alerts-check) alerts_check "${arg:-primary}" "${inject:-}" ;;
   sql) store_sql "${arg:-primary}" "${query:-}" ;;
-  *) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  retry-operation) retry_operation "${arg:-}" ;;
+  *) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
