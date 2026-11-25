@@ -159,6 +159,38 @@ both regions redeployed; the tour and monitoring checks follow):
 
 Record each new exercise here, and rehearse at least once a quarter.
 
+### Staging results
+
+The latest state of staging, after a full deploy and checks. Update it after each exercise.
+
+**2026-11-25: staging run 22 (`main` at 86f2e34), us-east-1 writing.**
+
+| Check | us-east-1 (writer) | us-east-2 (standby) |
+|---|---|---|
+| Deploy (staging workflow) | passed | passed |
+| Guided tour, chapters 1–10 (`deploy.sh demo`) | every check passed | n/a (the tour runs where writes go) |
+| `alerts-check`: targets | cp-api, engine ×3, kube-state-metrics, prometheus up | the same |
+| `alerts-check`: rules | 26 of 26 loaded, none unhealthy | 26 of 26 loaded, none unhealthy |
+| `alerts-check`: firing | none | none |
+
+What the tour measured in us-east-1:
+
+| Chapter | Result |
+|---|---|
+| 8. Customer-managed key revoked, then restored | Cut off and sealed in 61 s (bound: 10 min). Postgres refused connections. Data restored 59 s after the key was restored: 1000 invoices, same sum, same endpoint and credentials. |
+| 9. What the operator sees | Availability 99.935% (critical, target 99.9%) and 100% (standard, target 99.5%). Zone loss, region loss (0 confirmed writes lost, old writer fenced), dependency loss and data-plane-independence drills passed. The operator token wasn't printed. |
+| 10. Engines start in order, as one durable workflow | Enabling Vector ran `ec: start → vector: start → all engines: readiness check` under one operation. EC was ready in 3 s and charged once. While Vector's engine API was impaired, the customer saw the pending step `vector: start (readiness check pending)` and the operation wasn't Ready. Once the API was back, the same operation finished, with Vector on the existing EC allocation and no second EC charge. |
+
+Found and fixed along the way, after the round trip:
+- **CPBackupsOverdue:** backups kept being scheduled for two tenants whose offboarding had failed
+  during the fail-back. Tenants being offboarded now get no new backups, and both offboardings
+  were finished with `deploy.sh retry-operation <op_id>` (PR #40).
+- **`alerts-check recovery` failed after a Prometheus restart:** rules not yet evaluated were
+  reported as broken. The check now waits for every rule's first evaluation (PR #41).
+- **CPOperationsFailing fired after those retries:** the failed-operations counter went down when
+  a failed operation was retried, and Prometheus read the drop as a counter reset. Failures before
+  a retry are now still counted (PR #41).
+
 ### If an apply is interrupted
 
 A killed `terraform apply` leaves what AWS was creating at that moment out of Terraform's state:
