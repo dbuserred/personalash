@@ -335,3 +335,16 @@ def test_no_other_deploy_runs_while_a_switchover_is_part_way(fake):
     assert r.returncode != 0 and "switchover is in progress" in r.stderr
     fake.run("switchover-unlock")
     fake.run("primary", "--image", "v1")
+
+
+def test_prometheus_restarts_when_a_switchover_changes_the_regions_role():
+    """Found in the staging failover exercise: after the switchover us-east-1's Prometheus still
+    labelled its engine `primary`, because it reads its config only at start and nothing changed in
+    its pod template. The new standby's normal archive lag fired EngineReplicationLag, and the new
+    writer's engine was still labelled `replica`, hiding its real lag."""
+    import re
+
+    text = (ROOT / "deploy/monitoring/k8s/monitoring.yaml").read_text()
+    deploy = text[text.index("metadata: {name: prometheus, namespace: cp-monitoring}"):]
+    template = deploy[deploy.index("template:"):deploy.index("spec:", deploy.index("template:"))]
+    assert re.search(r"annotations:.*__ENGINE_ROLE__", template), template
