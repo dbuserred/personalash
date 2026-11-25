@@ -875,6 +875,8 @@ diagnose() {
   done
   log "controller heartbeats"
   store_sql "$mode" "select replica, role, passes, failures, last_pass_at, last_pass_s from controller_heartbeats order by last_pass_at desc limit 10" || true
+  log "failed backups in the last 24 hours (CPBackupsFailing counts those of branches that still exist)"
+  store_sql "$mode" "select o.failure_class, coalesce(r.state, 'gone') as branch, (r.deleted_at is not null) as deleted, count(*), left(max(o.failure_reason), 160) as example from backups b left join operations o on o.id = b.operation_id left join resources r on r.id = b.resource_id where b.state = 'failed' and b.created_at > now() - interval '1 day' group by 1, 2, 3 order by 4 desc" || true
   log "recent warning events"
   kubectl get events -n "$NS" --field-selector type=Warning --sort-by=.lastTimestamp 2>/dev/null | tail -n 20 || true
 }

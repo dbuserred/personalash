@@ -624,6 +624,13 @@ def _backup(w: W):
     if b.state == "ready":
         return None
     res = w.db.get(Resource, b.resource_id)
+    if res is None or res.deleted_at is not None or res.state in ("deleting", TERMINAL):
+        # Deleted (or being deleted) after the backup was scheduled: nothing left to back up. Not a
+        # failure: the canary creates and deletes a project every five minutes, and its first
+        # automatic backup often loses that race.
+        b.state = "skipped"
+        w.log(f"backup {b.id} skipped: its branch was deleted", res=res)
+        return {"backup_id": b.id, "skipped": "branch deleted"}
     if (res.observed or {}).get("sealed"):
         # Sealed at a customer-key cutoff: the database was dumped, encrypted under the customer's
         # key and dropped, and the data key purged. Nothing can be read until the key is back.

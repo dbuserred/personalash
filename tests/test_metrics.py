@@ -165,3 +165,48 @@ def test_a_customer_key_cutoff_is_not_a_backup_failure(mapp):
             assert get(m, "cp_backups_overdue") == 0                     # a sealed branch isn't overdue
         finally:
             clock.reset()
+
+
+def test_a_backup_of_a_branch_deleted_meanwhile_is_skipped_not_failed(mapp):
+    """Found on AWS staging, still firing CPBackupsFailing after the key-cutoff fix: the canary creates
+    a project and deletes it within seconds, every five minutes. Its first automatic backup was
+    scheduled while the branch was ready and ran after it was deleted, so it failed: hundreds a day.
+    Such a backup is now skipped, and failures already recorded for since-deleted branches don't
+    count (no restore depends on them)."""
+    from sqlalchemy import select
+
+    from control_plane.models import Backup, Operation, Resource
+
+    with TestClient(mapp) as c:
+        from tests.conftest import Dev
+
+        dev = Dev(c, c.post("/v1/signup", json={"email": "d@example.com", "name": "D"}).json())
+        ctl = mapp.state.controller
+        ctl.run_until_idle(50)
+        pid, _ = dev.create_project(run=lambda: ctl.run_until_idle(100))
+        sessions = mapp.state.platform.sessions
+        clock.advance(2 * 86400)  # a backup comes due
+        try:
+            with sessions() as db:
+                assert ctl._backups(db) >= 1           # scheduled while the branch is ready
+                db.commit()
+            r = c.delete(f"/v1/projects/{pid}", headers=dev.headers(key="del-1"))
+            assert r.status_code == 202, r.text
+            ctl.run_until_idle(200)                  # the delete and the backup both run
+            with sessions() as db:
+                br = db.scalars(select(Resource).where(Resource.project_id == pid,
+                                                       Resource.kind == "branch")).first()
+                assert br.deleted_at is not None
+                states = [b.state for b in db.scalars(select(Backup).where(Backup.resource_id == br.id))]
+                assert "failed" not in states, states
+                # A failure recorded before this fix, on that since-deleted branch:
+                op = Operation(type="backup.create", state="failed", failure_class="internal", tenant_id=br.tenant_id)
+                db.add(op)
+                db.flush()
+                db.add(Backup(tenant_id=br.tenant_id, workspace_id=br.workspace_id, project_id=pid,
+                              resource_id=br.id, service=br.service, kind="automatic", region=br.region,
+                              state="failed", operation_id=op.id))
+                db.commit()
+            assert get(scrape(c), "cp_backups_failed_24h") == 0
+        finally:
+            clock.reset()
