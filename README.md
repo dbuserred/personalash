@@ -273,8 +273,11 @@ curl -X POST localhost:8080/v1/oauth/token -H 'content-type: application/json' \
   - The standby region follows the primary through the recovery store and the engine's WAL archive.
   - A GitHub Actions workflow deploys and verifies with the guided tour; a canary and a daily
     report run the availability burn-in.
-  - CI validates the Terraform and rehearses the whole Kubernetes layer on kind. It has not been
-    applied to an AWS account yet.
+  - CI validates the Terraform and rehearses the whole Kubernetes layer on kind.
+  - It runs on AWS (us-east-1 and us-east-2). On 2026-11-25 a planned round trip moved the writer
+    each way in 4 minutes with no data lost. Afterwards the guided tour passed every check, and
+    both regions' monitoring checks passed with nothing firing. The results are in
+    [Staging results](deploy/aws/README.md#staging-results).
 - [`deploy/monitoring/`](deploy/monitoring/README.md): operator metrics (`/metrics`, from the
   regional store), alert rules unit-tested with promtool, and Prometheus and Alertmanager per
   region. CI stops a controller in the kind rehearsal and checks its alert reaches Alertmanager.
