@@ -4,7 +4,7 @@ An in-process region pair: the us-east-1 control plane writes its own store and,
 the recovery store in us-west-2; a standby control plane in us-west-2 runs against that recovery
 store. Engines (the data plane) are shared, because they outlive a control-plane loss."""
 import dataclasses
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import os
 import time
 import uuid
@@ -357,6 +357,53 @@ def test_a_new_recovery_region_is_seeded_from_the_primary(tmp_path, settings):
         seed_recovery(primary, replica, directory, s)
 
 
+def test_a_fail_back_replaces_the_old_writers_stale_copy_but_never_a_newer_one(tmp_path, settings):
+    """A round-trip failover: once us-east-2 writes, us-east-1's store is stale and becomes the new
+    standby's copy. `seed-recovery --replace` empties it and copies the new writer over it. It must
+    refuse the other way round: a store holding a newer writer lease is the authoritative one, and
+    replacing it would throw away confirmed writes."""
+    from control_plane.models import WriterLease
+    from control_plane.seed import NewerLease, seed_recovery
+
+    writer = f"sqlite:///{tmp_path}/writer.db"
+    s = dataclasses.replace(settings, database_url=writer)
+    app = create_app(s)
+    with TestClient(app) as c:
+        r = c.post("/v1/signup", json={"email": "fb@x.example", "name": "D"})
+        assert r.status_code == 202, r.text
+        app.state.controller.run_until_idle()
+        dev = Dev(c, r.json())
+        pid, _ = dev.create_project("app", run=app.state.controller.run_until_idle)
+
+    def set_epoch(url, epoch):
+        eng = create_engine(url)
+        with eng.begin() as conn:
+            conn.execute(WriterLease.__table__.delete())
+            conn.execute(WriterLease.__table__.insert().values(
+                home_region="us-east-1", writer_region="us-east-2", epoch=epoch, updated_at=datetime.now(timezone.utc)))
+        eng.dispose()
+
+    stale, directory = f"sqlite:///{tmp_path}/stale.db", f"sqlite:///{tmp_path}/dir.db"
+    seed_recovery(writer, stale, directory, s)           # the old copy, from before the failover
+    eng = create_engine(stale)
+    with eng.begin() as conn:                             # something only the stale copy holds
+        conn.exec_driver_sql("UPDATE projects SET name = 'stale'")
+    eng.dispose()
+    set_epoch(stale, 1)
+    set_epoch(writer, 2)                                  # the failover bumped the epoch
+
+    out = seed_recovery(writer, stale, directory, s, replace=True)
+    assert out["confirmed_writes_match"], out["confirmed_write_comparison"]
+    assert out["replaced_tables"] > 0
+    assert _rows(stale, ["projects"])["projects"][(pid,)]["name"] == "app"
+    assert _rows(stale, ["writer_leases"])["writer_leases"][("us-east-1",)]["epoch"] == 2
+
+    set_epoch(writer, 3)
+    with pytest.raises(NewerLease):                       # never over the authoritative copy
+        seed_recovery(stale, writer, directory, s, replace=True)
+    assert _rows(writer, ["projects"])["projects"][(pid,)]["name"] == "app"
+
+
 def test_shipping_survives_a_row_the_copy_holds_under_another_id(pair):
     """Found on AWS staging (CPControllerPassesFailing): the standby control plane runs with the
     primary's region name, and its API counted its own health probes into SLI counters in the
@@ -438,3 +485,29 @@ def test_two_controller_replicas_never_take_the_same_scheduled_run(pair):
     with pa.sessions() as db:
         runs = db.scalars(select(Operation).where(Operation.idempotency_key.like(f"sched:{sid}:%"))).all()
         assert len(runs) == 1
+
+
+def test_a_planned_switchover_ships_everything_left_before_the_writer_stops(pair, monkeypatch, capsys):
+    """`python -m control_plane ship` runs just before a planned switchover stops the old writer:
+    it ships every pending Tier 1 and 2 change, so the region taking over starts with all of it.
+    A standby has nothing to ship and says so."""
+    from control_plane import __main__ as cli
+    from control_plane.config import Settings
+
+    pair.signup()
+    monkeypatch.setattr(Settings, "from_env", staticmethod(lambda: pair.a_settings))
+    from control_plane.models import SliCounter
+
+    with pair.a.state.platform.sessions() as db:          # a change only the writer has so far
+        db.add(SliCounter(region="us-east-1", function_class="standard", minute=clock.now().replace(year=2001),
+                          total=3, good=3))
+        db.commit()
+        before = {r.id for r in db.scalars(select(SliCounter))}
+    assert not {(i,) for i in before} <= set(_rows(pair.url["replica"], ["sli_counters"])["sli_counters"])
+    cli.main(["ship"])
+    assert "up to date" in capsys.readouterr().out
+    assert before and {(i,) for i in before} <= set(_rows(pair.url["replica"], ["sli_counters"])["sli_counters"])
+
+    monkeypatch.setattr(Settings, "from_env", staticmethod(lambda: pair.b_settings))
+    with pytest.raises(SystemExit, match="no recovery store"):
+        cli.main(["ship"])

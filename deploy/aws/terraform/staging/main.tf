@@ -42,6 +42,11 @@ module "primary" {
   db_name             = "cp"
   db_instance_class   = var.db_instance_class
   deletion_protection = var.deletion_protection
+
+  # After a failover the recovery region writes; to fail back, this region's engine follows the
+  # recovery region's archive until it is promoted again (docs/runbooks/region-failover.md).
+  engine_read_bucket_arns  = [module.recovery.engine_backup_bucket_arn]
+  engine_read_kms_key_arns = [module.recovery.kms_key_arn]
 }
 
 module "recovery" {
@@ -64,7 +69,8 @@ module "recovery" {
   db_instance_class   = var.db_instance_class
   deletion_protection = var.deletion_protection
 
-  # Its engine runs as a replica of the primary's, restored from the primary's archive.
+  # Its engine runs as a replica of the primary's, restored from the primary's archive (and is
+  # promoted in a failover).
   engine_read_bucket_arns  = [module.primary.engine_backup_bucket_arn]
   engine_read_kms_key_arns = [module.primary.kms_key_arn]
 }

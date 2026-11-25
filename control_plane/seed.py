@@ -10,6 +10,10 @@ recovery store) has no tenant names and no deletion tombstones. This copies them
     project, so a restore can't bring them back (TEN-05).
 
 Run it before the primary is pointed at the new store: the target must be empty.
+
+`replace=True` (a planned failover or fail-back) first empties a stale copy: the old writer's store,
+which the new writer will replicate to. It refuses when the target holds a newer writer lease than
+the source, so the authoritative store can't be overwritten by mistake.
 """
 from __future__ import annotations
 
@@ -23,14 +27,50 @@ class NotEmpty(Exception):
     pass
 
 
-def seed_recovery(primary_url: str, replica_url: str, directory_url: str, settings: Settings) -> dict:
+class NewerLease(Exception):
+    pass
+
+
+def _lease_epoch(engine) -> int:
+    """The highest writer-lease epoch a store holds (0 when it holds none)."""
+    from .models import WriterLease
+
+    if "writer_leases" not in inspect(engine).get_table_names():
+        return 0
+    with engine.connect() as c:
+        return c.execute(select(func.max(WriterLease.epoch))).scalar() or 0
+
+
+def _wipe(engine) -> list[str]:
+    from sqlalchemy import MetaData
+
+    md = MetaData()
+    md.reflect(engine)
+    names = sorted(md.tables)
+    md.drop_all(engine)
+    return names
+
+
+def seed_recovery(primary_url: str, replica_url: str, directory_url: str, settings: Settings,
+                  replace: bool = False) -> dict:
     from . import clock
     from .directory import Deletion, Directory, DirectoryEntry
     from .models import Operation, Project, Tenant
     from .rebuild import rebuild
 
     target = make_engine(replica_url, require_tls=settings.require_db_tls)
+    wiped: list[str] = []
     try:
+        if replace:
+            source = make_engine(primary_url, require_tls=settings.require_db_tls)
+            try:
+                have, want = _lease_epoch(target), _lease_epoch(source)
+            finally:
+                source.dispose()
+            if have > want:
+                raise NewerLease(f"the target holds a newer writer lease (epoch {have}) than the source "
+                                 f"(epoch {want}): it is the authoritative copy, not a stale one")
+            wiped = _wipe(target)
         if "tenants" in inspect(target).get_table_names():
             with target.connect() as c:
                 if c.execute(select(func.count()).select_from(Tenant.__table__)).scalar():
@@ -65,4 +105,6 @@ def seed_recovery(primary_url: str, replica_url: str, directory_url: str, settin
         src.dispose()
         directory.engine.dispose()
     out["directory"] = {"names": names, "tombstones": tombstones}
+    if replace:
+        out["replaced_tables"] = len(wiped)
     return out

@@ -6,6 +6,8 @@
     python -m control_plane downgrade <revision>
     python -m control_plane rebuild <source-url> <target-url>   # REC-02
     python -m control_plane digest                                # release digest
+    python -m control_plane seed-recovery [--if-empty|--replace]  # URLs on stdin (deploy.sh)
+    python -m control_plane ship                                  # ship Tier 1 and 2 now (a planned switchover)
     python -m control_plane drill <scenario>                      # HA-09 recovery drill
     python -m control_plane ship-logs <csvlog> --url U --token T [--follow]   # OBS-02 database logs
 """
@@ -96,16 +98,16 @@ def main(argv: list[str]) -> None:
         import json
         import sys
 
-        from .seed import seed_recovery
-
-        from .seed import NotEmpty
+        from .seed import NewerLease, NotEmpty, seed_recovery
 
         lines = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip()]
         if len(lines) != 3:
-            raise SystemExit("usage: printf '%s\\n' <primary-url> <recovery-url> <directory-url> | "
-                             "python -m control_plane seed-recovery [--if-empty]")
+            raise SystemExit("usage: printf '%s\\n' <writer-url> <standby-url> <directory-url> | "
+                             "python -m control_plane seed-recovery [--if-empty | --replace]")
         try:
-            out = seed_recovery(*lines, settings)
+            out = seed_recovery(*lines, settings, replace="--replace" in argv)
+        except NewerLease as exc:
+            raise SystemExit(f"refusing to replace: {exc}") from None
         except NotEmpty as exc:
             if "--if-empty" in argv:
                 print(f"nothing to do: {exc}")
@@ -114,6 +116,29 @@ def main(argv: list[str]) -> None:
         print(json.dumps(out, indent=2))
         if not out["confirmed_writes_match"]:
             raise SystemExit("the recovery store does not match the primary")
+    elif cmd == "ship":
+        # A planned switchover: ship every Tier 1 and 2 change to the recovery store now, so the
+        # region taking over starts with them (the controller otherwise ships them every few minutes).
+        import dataclasses
+
+        from . import create_app
+
+        app = create_app(dataclasses.replace(settings, controller_interval=0))
+        rep = app.state.platform.replicator
+        if rep is None:
+            raise SystemExit("this control plane has no recovery store to ship to (a standby, or no CP_REPLICA_URL)")
+        # Shipping resends each table's last row (its watermark is inclusive), so a pass never
+        # ships nothing: it is done once no table filled a whole batch.
+        total, limit = 0, 5000
+        for _ in range(100):
+            n = rep.ship(app.state.platform.sessions, (1, 2), limit=limit)
+            total += n
+            if rep.fenced:
+                raise SystemExit("fenced: another region holds the writer lease")
+            if n < limit:
+                break
+        app.state.close()
+        print(f"shipped {total} rows: the recovery store is up to date")
     elif cmd == "drill":
         import json
 

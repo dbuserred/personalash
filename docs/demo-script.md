@@ -749,7 +749,7 @@ for a while: `deploy/aws/README.md`, section "Rotate the operator token".
 | Question | Answer |
 |---|---|
 | "Is that a real database?" | Yes: Postgres 17 on AWS, running in Kubernetes with CloudNativePG, three instances across three zones. |
-| "What if us-east-1 goes down?" | us-east-2 has the control plane's data, synchronously for anything confirmed, and a replica of the engine. The operator follows `docs/runbooks/region-failover.md` and redeploys us-east-2 as the writer. The `region_loss` drill tests this on every run. |
+| "What if us-east-1 goes down?" | us-east-2 has the control plane's data, synchronously for anything confirmed, and a replica of the engine. The operator follows `docs/runbooks/region-failover.md`: `deploy.sh failover` moves the writer to us-east-2 with nothing confirmed lost, and `deploy.sh failback` brings it back. The `region_loss` drill tests the logic on every run; the real round trip is a planned exercise. |
 | "What happens to customers if the control plane is down?" | Their databases keep serving. They can't create or change things until it is back. |
 | "How do you keep tenants apart?" | Every request is checked against the tenant, workspace and project it touches, and other tenants' things look like they don't exist (chapter 4). Each environment has its own database credentials. |
 | "How long did sign-up to SQL take?" | Read it off chapter 1's output: it prints the time. |
