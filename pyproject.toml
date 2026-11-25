@@ -27,6 +27,7 @@ include = ["control_plane*"]
 [tool.setuptools.package-data]
 "control_plane.migrations" = ["script.py.mako"]
 "control_plane" = ["static/*.html"]
+"control_plane.strata" = ["static/*.html", "static/*.js", "static/*.css", "static/*.svg"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
