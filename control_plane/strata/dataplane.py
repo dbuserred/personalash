@@ -588,6 +588,7 @@ async def rest_rpc(ref: str, fn: str, request: Request, db: DB, apikey: Key = No
         if not match:
             raise errors.NotFound(f"function public.{fn} with arguments {sorted(body)} not found")
         names, types, setof, typtype = match[0]
+        names = names or []  # a function without arguments has no argument names (NULL)
         args = ", ".join(f"{_q(n)} => %s::{t}" for n, t in zip(names, types) if n in body)
         vals = [json.dumps(body[n]) if isinstance(body[n], (dict, list)) else body[n]
                 for n, t in zip(names, types) if n in body]

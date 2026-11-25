@@ -192,6 +192,9 @@ def test_rest_api_from_a_table_made_in_the_sql_editor(sc, project):
     # Functions are callable.
     sql(sc, p, "create function add(a int, b int) returns int language sql as $$ select a + b $$")
     assert sc.post(f"{b}/rest/v1/rpc/add", json={"a": 2, "b": 3}, headers=svc).json() == 5
+    sql(sc, p, "create function answer() returns int language sql as $$ select 42 $$")
+    r = sc.post(f"{b}/rest/v1/rpc/answer", json={}, headers=svc)
+    assert r.status_code == 200 and r.json() == 42, r.text      # no arguments: was a 500
     schema = sc.get(f"{b}/rest/v1/", headers=svc).json()
     assert [t["name"] for t in schema["tables"]] == ["todos"] and schema["functions"][0]["name"] == "add"
 
