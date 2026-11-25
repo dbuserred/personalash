@@ -210,3 +210,38 @@ def test_a_backup_of_a_branch_deleted_meanwhile_is_skipped_not_failed(mapp):
             assert get(scrape(c), "cp_backups_failed_24h") == 0
         finally:
             clock.reset()
+
+
+def test_a_tenant_being_offboarded_gets_no_new_backups_and_none_overdue(mapp):
+    """Found on staging after the failover exercise: the tour's cleanup started offboarding two old
+    tour tenants, but the offboarding stalled with their projects suspended. The controller kept
+    scheduling hourly backups for them. Acme's key was retired with the offboarding, so every backup
+    failed, and CPBackupsOverdue fired for a tenant on its way out. An offboarding tenant's data is
+    kept as it is (its existing backups until their retention ends): no new backups start, and
+    none are overdue."""
+    from sqlalchemy import select
+
+    from control_plane.models import Backup, Tenant
+
+    with TestClient(mapp) as c:
+        from tests.conftest import Dev
+
+        dev = Dev(c, c.post("/v1/signup", json={"email": "off@example.com", "name": "O"}).json())
+        ctl = mapp.state.controller
+        ctl.run_until_idle(50)
+        dev.create_project(run=lambda: ctl.run_until_idle(100))
+        sessions = mapp.state.platform.sessions
+        with sessions() as db:
+            before = len(db.scalars(select(Backup)).all())
+            t = db.get(Tenant, dev.tenant_id)
+            t.state = "offboarding"          # stalled part-way, as on staging
+            db.commit()
+        clock.advance(5 * 86400)             # well past every plan's backup interval
+        try:
+            with sessions() as db:
+                assert ctl._backups(db) == 0
+                db.commit()
+                assert len(db.scalars(select(Backup)).all()) == before
+            assert get(scrape(c), "cp_backups_overdue") == 0
+        finally:
+            clock.reset()

@@ -379,3 +379,16 @@ def test_the_writers_engine_always_has_its_own_superuser_password(fake):
     fake.run("recovery", "--image", "v1")                     # the standby's engine is left alone
     assert not any(_kube(c, "recovery", "stdin", stdin="ALTER ROLE") or
                    ("ALTER ROLE" in c.get("stdin", "")) for c in fake.calls())
+
+
+def test_retry_operation_retries_from_inside_the_api_pod_without_printing_the_token(fake):
+    """Staging's two offboardings failed while the engine's password was wrong; once it was fixed,
+    `deploy.sh retry-operation <id>` retries each under the same ID. It runs in an API pod with the
+    operator token that pod already holds, so the token is never printed or put in argv."""
+    fake.run("retry-operation", "op_cc171af3e147440f9ec5")
+    calls = [c for c in fake.calls() if _kube(c, "primary", "exec", "deploy/cp-control-plane-api")]
+    assert calls and "OP=op_cc171af3e147440f9ec5" in calls[-1]["argv"]
+    assert ":retry" in calls[-1]["stdin"] and "CP_ADMIN_TOKEN" in calls[-1]["stdin"]
+    assert not any("admin" == a for c in calls for a in c["argv"])   # the token's value is never in argv
+    r = fake.run("retry-operation", "not-an-op", check=False)
+    assert r.returncode != 0 and "usage" in r.stderr

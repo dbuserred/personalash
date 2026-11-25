@@ -11,6 +11,11 @@ key-revocation chapter). Those show in `cp_backups_key_unavailable_24h` and in
 [CPCustomerKeyCutOff](customer-key-cutoff.md). Nor does a backup of a branch deleted after it was
 scheduled: it is skipped (the canary deletes its project within seconds, every five minutes).
 
+A tenant being offboarded is not counted either: its existing backups are kept until their
+retention ends, and no new ones start. If its offboarding **failed** (for example while the engine
+was unreachable), it stays half-done until retried: find the `tenant.offboard` operation and run
+`deploy/aws/deploy.sh retry-operation <op_id>` once the cause is fixed.
+
 **First:** `deploy/aws/deploy.sh diagnose <region>` lists the failed backups of the last 24 hours
 by failure class, with an example reason.
 

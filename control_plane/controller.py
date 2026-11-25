@@ -17,6 +17,9 @@ from .platform import Platform
 from .states import ACTIVE_COMPUTE
 
 log = logging.getLogger(__name__)
+
+# Tenants whose projects get no new automatic backups (and aren't counted as overdue).
+GONE_TENANT_STATES = ("offboarding", "deleted")
 IN_FLIGHT = ("awaiting_approval", "accepted", "running")
 MIN_IDLE_WINDOW_S = 60  # the smallest idle window a project may set (ProjectPatch: ge=60)
 
@@ -252,11 +255,14 @@ class Controller:
                                  Resource.state == "ready")).all()
 
     def _plans(self, db) -> dict:
-        """Every live project's effective plan, in one query (a per-project lookup is two)."""
+        """Every live project's effective plan, in one query (a per-project lookup is two). A tenant
+        being offboarded has none: its data is kept as it is (existing backups until their
+        retention ends), so no new backups or journaling start for it."""
         from .billing import effective
 
         rows = db.execute(select(Project.id, Project.plan, Tenant.plan, Tenant.paid_opt_in)
-                          .join(Tenant, Tenant.id == Project.tenant_id).where(Project.deleted_at.is_(None)))
+                          .join(Tenant, Tenant.id == Project.tenant_id)
+                          .where(Project.deleted_at.is_(None), Tenant.state.notin_(GONE_TENANT_STATES)))
         return {pid: effective(pplan or tplan, paid) for pid, pplan, tplan, paid in rows}
 
     def sweep(self) -> int:
