@@ -234,6 +234,41 @@ seconds`. Every chapter below has the same five parts:
 Take as long as you like at each pause; nothing runs until you press Enter. Numbers such as
 timings, IDs and counts differ from run to run: read them off the screen.
 
+#### Console tabs that follow the tour live (recommended)
+
+Each browser tab keeps its own sign-in, so you can have the operator, Dana and Acme signed in at
+once, one tab each, and let the audience watch the console change while the tour runs. Each tab
+can only be opened once its tenant exists: the operator exists already, the tour creates Dana in
+chapter 1 and Acme in chapter 6. So sign in at three pauses:
+
+| At the pause before | Sign in tab | Token from | What the audience then sees live |
+|---|---|---|---|
+| **Chapter 1** (before pressing Enter to start, or at `⏎ next chapter: 1.`) | 3: the **operator** | `bash deploy/aws/deploy.sh operator-token` | **Tenants**: Dana appears in chapter 1, Acme in chapter 6 |
+| **Chapter 2** | 1: **Dana** | `bash deploy/aws/deploy.sh tokens` | **weekend-app**: the development environment appears (chapter 2); the endpoint goes `suspended`, then running again (chapter 3) |
+| **Chapter 7** | 2: **Acme** | `bash deploy/aws/deploy.sh tokens` (it now lists Acme too) | **Tenant** tab, **Customer-managed key**: `active` → `sealed` → `active` (chapter 7) |
+
+How to do each one:
+
+1. Keep a **second** Instance Connect tab open **off the shared screen**, in the repository folder:
+
+   ```bash
+   cd /home/ec2-user/multitenantcontorlplane/personalash
+   ```
+
+2. At each pause in the table, run its command there and copy the token (`tokens` prints the
+   `console token for …` lines; `operator-token` prints the token on its last line).
+3. Open a new browser tab at `http://<public-ip>:8080/console`, paste the token (the box shows dots,
+   so it never appears on the shared screen) and click **Sign in**. Then go back to the tour window
+   and press **Enter**.
+
+You can tell the audience: *"I'll open the console as each person as soon as they exist, so you
+can watch what the tour does from their side."* While Acme's key is cut off (chapter 7), Acme's
+tab shows errors for its data: that is the cutoff working; they clear when the key comes back.
+
+> Tokens belong to one tour. A new tour (`deploy.sh demo`) removes the previous tour's tenants:
+> close the Dana and Acme tabs and sign in again with the new tokens. The operator token doesn't
+> change. Close the off-screen tab when you're done with it.
+
 Press **Enter** once to start. The tour first removes the previous tour's test tenants
 (`earlier tour tenants offboarded: …`), then pauses before chapter 0.
 
@@ -502,43 +537,6 @@ everything.
 
 ---
 
-#### Before chapter 9: sign in to the console in three tabs (recommended, 2 minutes)
-
-At the pause `⏎ next chapter: 9. What the operator sees`, the tour has created both Dana and Acme.
-This is the moment to sign in to the console ahead of Act 3, so that afterwards you only switch
-tabs. **Each browser tab keeps its own sign-in**, so Dana, Acme and the operator can all be signed
-in at once.
-
-You can tell the audience: *"While the tour waits, I'll open the console as each of the people
-we've met, so we can see this from their side in a moment."*
-
-1. Open a **second** Instance Connect tab and keep it **off the shared screen**. Run:
-
-   ```bash
-   cd /home/ec2-user/multitenantcontorlplane/personalash
-   bash deploy/aws/deploy.sh tokens
-   bash deploy/aws/deploy.sh operator-token
-   ```
-
-   `tokens` prints this tour's Dana and Acme tokens (the `console token for …` lines from chapters 1
-   and 6). `operator-token` prints the operator token on its last line.
-
-2. In your browser, open **three tabs** at `http://<public-ip>:8080/console` and sign in to each:
-
-   | Tab | Sign in with | You'll show |
-   |---|---|---|
-   | 1 | Dana's token (`cpk_…`) | weekend-app, Suspend/Resume, the audit log |
-   | 2 | Acme's token (`cpk_…`) | the `before-delete` branch, the key history |
-   | 3 | The operator token | availability, recovery drills, tenants |
-
-   The token box shows dots, so the tokens never appear on the shared screen.
-
-3. **Close the off-screen Instance Connect tab**, go back to the tour window, and press **Enter**.
-
-> Tokens belong to one tour. If you start a new tour (`deploy.sh demo`), it removes the previous
-> tour's tenants: sign in to tabs 1 and 2 again with the new tokens. The operator token doesn't
-> change.
-
 #### Chapter 9: What the operator sees
 
 **The use case:** the people running the platform can prove it's reliable: measured availability,
@@ -588,9 +586,9 @@ screen. To show the operator view, see step 3 of Act 3.
 
 ### Act 3: The same story in the console (5 minutes)
 
-**If you signed in before chapter 9**, everything is ready: switch to tab 1 (Dana), tab 2 (Acme) and
-tab 3 (the operator) for the three parts below, and skip their sign-in steps. Otherwise, sign in as
-each part describes.
+**If you opened the console tabs during the tour**, everything is ready: switch to tab 1 (Dana),
+tab 2 (Acme) and tab 3 (the operator) for the three parts below, and skip their sign-in steps.
+Otherwise, sign in as each part describes.
 
 **1. Dana's view (a developer)**
 
@@ -622,7 +620,7 @@ each part describes.
 **3. The operator's view (optional, 2 minutes)**
 
 The operator token is the platform's master key: it can do anything to every tenant. If you
-didn't sign in before chapter 9, get it where the audience can't see it:
+didn't sign in during the tour, get it where the audience can't see it:
 
 1. Open a **second** Instance Connect tab and keep it **off the shared screen**. Run:
 
