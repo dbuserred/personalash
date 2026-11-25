@@ -313,6 +313,20 @@ secret_field() {  # secret_field <secret> <key>
   kubectl get secret -n "$NS" "$1" -o "jsonpath={.data.$2}" | base64 -d
 }
 
+# Both regions' engines are one replicated database, roles included, but each cluster has its own
+# superuser secret. A promotion of the other region's engine sets the postgres password to that
+# region's secret, and it replicates here; when this engine is promoted again, its operator doesn't
+# set it back. So the writer's engine is given its own cluster's password, which its control plane
+# connects with. The password goes on stdin, never in argv, and isn't logged.
+engine_own_superuser() {  # engine_own_superuser <kubectl and its flags...>
+  local k=("$@") pod pw
+  [ ${#k[@]} -gt 0 ] || k=(kubectl -n "$NS")
+  pod="$("${k[@]}" get cluster engine -o jsonpath='{.status.currentPrimary}')"
+  pw="$("${k[@]}" get secret engine-superuser -o jsonpath='{.data.password}' | base64 -d)"
+  printf "SET log_statement = 'none';\nALTER ROLE postgres PASSWORD \$cp_pw\$%s\$cp_pw\$;\n" "$pw" \
+    | "${k[@]}" exec -i "$pod" -c postgres -- psql -q -v ON_ERROR_STOP=1 >/dev/null
+}
+
 # Secrets never go on a command line (any process can read another's argv in /proc): they are
 # passed on stdin or through a file descriptor. printf is a shell builtin, so it has no argv.
 pg_url() {  # pg_url <driver> <user> <password> <host> <db>
@@ -600,6 +614,9 @@ deploy() {
   engine "$mode"
   [ "$mode" = rehearsal ] && wait_cluster store
   wait_cluster engine
+  if [ "$mode" != rehearsal ] && [ "$mode" = "$WRITER" ]; then
+    engine_own_superuser
+  fi
   control_plane_secret "$mode"
   if [ "$mode" != rehearsal ] && [ "$mode" = "$WRITER" ]; then
     ensure_directory_db "$image"
@@ -969,6 +986,7 @@ PY
     sleep 5
   done
   [ "$promoted" = t ] || die "$to's engine wasn't promoted in 20 minutes (kubectl describe cluster engine): see the runbook, \"If a step fails\""
+  engine_own_superuser "${tk[@]}"
 
   log "4/8 control plane: promote $to's (it takes the writer lease; $from's is fenced)"
   "${tk[@]}" exec -i deploy/cp-control-plane-api -c api -- env SERVED_BY="$(region_of "$to")" python - <<'PY' \
