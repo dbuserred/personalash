@@ -636,20 +636,60 @@ didn't sign in during the tour, get it where the audience can't see it:
    - **Availability this month**: each kind of request against its target, and the error budget
      left. If a figure is red, it is below target for the month so far. Say so plainly: *"These
      are real measurements, including our own incidents this month. That's what they're for."*
-   - **Recovery drills**: the four drills the tour just ran. Click **Run zone_loss**: its row shows
-     `running…`, then opens by itself with the result. Click any drill's row to open or close it:
-     - *passed · ran … ago · took … s*: the drill's own run, in a sandbox built from this release;
-     - a **measured / target** table: for example, for region loss, how long Tier 0 took to recover
-       and how many confirmed writes were lost (0), each against its target;
-     - **earlier runs**, and the raw **details** if anyone asks.
+   - **Recovery drills**: the four drills the tour just ran. Click any drill's row to open or close
+     it, and click a **Run …** button to run one live (its row shows `running…`, then opens with the
+     result). See *What a drill is* below for what to say.
    - **Tenants**: the active tenants, newest first, so the Dana and Acme this tour created are at
      the top, with their plans, regions and whether they're verified. The counter shows how many
-     are active and offboarded; **show offboarded** lists the removed ones too (mostly the canary,
-     a health check that signs up and offboards a test tenant every five minutes).
+     are active and offboarded; **show offboarded** lists the removed ones too.
 
 > "This is the view of the team that runs the platform: is it meeting its targets, are the
 > disaster drills current, and who are the customers. Customers never see this, and the operator
 > can't see inside customers' databases from here."
+
+**What a drill is (know this before anyone asks).** Clicking **Run region_loss** does **not** take
+a region down or fail over staging: us-east-1 stays the writer and nothing the audience sees is
+affected. It runs a **rehearsal in a sandbox**: the platform builds a throwaway, miniature copy of
+itself from **this exact release's code** (a primary and a standby control plane, each with its own
+temporary store, kept in sync like the real ones), plays out the disaster, checks the result
+against the promised targets, records it, and throws the sandbox away. It takes 2 to 3 seconds.
+
+| Drill | The disaster it rehearses | What it proves |
+|---|---|---|
+| **region_loss** | The primary region is lost: a test customer has a change in flight; the standby is promoted | Nothing confirmed is lost, the in-flight change finishes exactly once, the old region is locked out |
+| **zone_loss** | One data centre (availability zone) fails | Its databases move to another zone with the same addresses; other tenants unaffected |
+| **dependency_loss** | A supporting service fails (identity, secrets, metering, the engine) | The platform behaves exactly as published for each, and no billing data is lost |
+| **data_plane_independence** | The control plane itself goes down | Customers' databases keep serving, sleeping ones still wake up, and revoked access is still cut off within 60 s |
+
+Reading **region_loss** when it's open:
+
+| Row | What it means |
+|---|---|
+| **failover start (s)**: 0, target 300 | How long until failover starts. In the sandbox it starts at once; in real life the on-call engineer has up to 5 minutes to decide and start it. |
+| **tier0 recovery (s)**: e.g. 0.180, target 60 | How long the standby took to take over the most critical data (Tier 0: accounts, projects, credentials, operations). |
+| **confirmed writes lost**: 0, target 0 | Anything a customer was told "done" survived. **The key number.** |
+| **in flight completed once**: true | The change that was mid-flight finished on the new writer exactly once: not lost, not done twice. |
+| **old writer fenced**: true | The old primary is blocked from writing, so two regions can never both accept changes ("split brain"). |
+| **epoch**: 2 | A counter that goes up at every promotion: the writer is now generation 2, and anything from generation 1 is refused. |
+
+**Earlier runs** lists previous rehearsals, so the audience sees it passes every time.
+
+> "This is a disaster rehearsal, not a slide. When I click *Run region_loss*, the platform builds an
+> isolated copy of itself from the exact code that's running now, makes a whole region fail,
+> promotes the standby and checks the result: zero confirmed writes lost, in-flight work finished
+> exactly once, and the old region locked out so the two can never both write. It does this
+> without touching production, so we can rehearse disasters every day, and a release that fails a
+> drill isn't *launch ready*."
+
+**If someone asks "was that a real failover of AWS?"**, answer plainly: *"No. This proves the
+failover logic in this exact release. Failing over the real regions is a documented procedure (the
+region-failover runbook) that we run as a planned exercise, not in a live demo."* The drill proves
+the **software** behaves correctly; it doesn't exercise AWS itself (the network between regions,
+the real databases).
+
+**The tenant counter.** *"2 active · 343 offboarded"*: the active ones are this tour's Dana and
+Acme. *"The offboarded ones are mostly our canary: a robot customer that signs up, uses a database
+and leaves every five minutes, around the clock, to prove the whole path still works."*
 
 5. Click **Sign out** in the operator tab before you take questions, so the operator session isn't
    left open.
