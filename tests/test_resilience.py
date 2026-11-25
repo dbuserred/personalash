@@ -241,3 +241,26 @@ def test_controller_replicas_share_work_without_duplicates_or_loss(client, signu
         states = [db.get(Operation, o).state for o in ops]
         endpoints = db.scalar(select(func.count()).select_from(Resource).where(Resource.kind == "endpoint"))
     assert states == ["succeeded"] * 3 and endpoints == 3
+
+
+def test_an_offboarded_tenant_frees_its_place_in_a_full_cell(settings):
+    """A cell holds max_tenants_per_cell tenants that still exist. Offboarded (deleted) tenants
+    don't count, or a region whose canary signs up and offboards a tenant every few minutes
+    would eventually refuse every sign-up."""
+    app = create_app(dataclasses.replace(settings, cells=("cell-1",), max_tenants_per_cell=2))
+    with TestClient(app) as c:
+        ctl = app.state.controller
+
+        def signup():
+            return c.post("/v1/signup", json={"email": f"{uuid.uuid4().hex[:6]}@x.example", "name": "D"})
+
+        devs = [Dev(c, signup().json()) for _ in range(2)]
+        ctl.run_until_idle(100)
+        full = signup()
+        assert full.status_code == 503 and "every cell" in full.json()["error"]["message"]
+        r = c.post(f"/v1/tenants/{devs[0].tenant_id}:offboard", headers=devs[0].h)
+        assert r.status_code == 202, r.text
+        ctl.run_until_idle(200)
+        with app.state.platform.sessions() as db:
+            assert db.get(Tenant, devs[0].tenant_id).state == "deleted"
+        assert signup().status_code == 202

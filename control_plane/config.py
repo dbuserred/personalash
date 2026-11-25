@@ -142,6 +142,7 @@ class Settings:
             writer_region=e("CP_WRITER_REGION", ""),
             directory_url=e("CP_DIRECTORY_URL", ""),
             cells=tuple(c.strip() for c in e("CP_CELLS", "cell-1").split(",") if c.strip()),
+            max_tenants_per_cell=int(e("CP_MAX_TENANTS_PER_CELL", str(cls.max_tenants_per_cell))),
             smtp_host=e("CP_SMTP_HOST", ""),
             smtp_port=int(e("CP_SMTP_PORT", "25")),
             smtp_from=e("CP_SMTP_FROM", cls.smtp_from),

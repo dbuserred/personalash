@@ -121,7 +121,9 @@ def _assign_cell(db, settings) -> str:
     """The least-loaded cell with room (HA-07)."""
     from sqlalchemy import func
 
-    counts = dict(db.execute(select(Tenant.cell, func.count()).group_by(Tenant.cell)).all())
+    # Only tenants that still exist hold a place: an offboarded (deleted) tenant frees its slot.
+    counts = dict(db.execute(select(Tenant.cell, func.count()).where(Tenant.state != "deleted")
+                             .group_by(Tenant.cell)).all())
     open_cells = [c for c in settings.cells if counts.get(c, 0) < settings.max_tenants_per_cell]
     if not open_cells:
         raise errors.CapacityExhausted("every cell in this region is full", retry_after=3600,

@@ -29,6 +29,8 @@ config:
   # Staging only: there's no mail relay, so Strata's sign-up shows the confirmation link on the
   # page instead of emailing it. Anyone can then sign up with any address; never in production.
   CP_STRATA_SHOW_LINKS: "1"
+  # Room for scale tests (loadtest/strata_100.py --tenants 1000) beside staging's own tenants.
+  CP_MAX_TENANTS_PER_CELL: "5000"
 
 secrets:
   existingSecret: cp-secrets
