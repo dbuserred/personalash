@@ -1,12 +1,15 @@
-"""Strata at scale: create 100 projects (100 real Postgres databases), exercise each one a
-different way, then destroy everything it made.
+"""Strata at scale: create organizations (tenants) and projects (real Postgres databases),
+exercise each project a different way, then destroy everything it made.
 
-    python -m loadtest.strata_100 http://localhost:8080 [--projects 100] [--workers 8] [--keep]
+    python -m loadtest.strata_100 http://localhost:8080 [--tenants 3] [--projects 100] [--workers 8] [--keep]
+    python -m loadtest.strata_100 http://localhost:8080 --tenants 1000 --projects 100
 
 Needs a server whose sign-up shows the confirmation link (CP_STRATA_SHOW_LINKS=1, as on staging
-and in local development). It signs up one throwaway account, creates two Pro organizations and
-one Free one, and spreads the projects over them. The Free organization also checks its 2-project
-limit.
+and in local development). It signs up throwaway accounts (up to 100 organizations each) and
+creates the organizations, every 10th on Pro and the rest Free. Projects go one per organization
+while there are enough, then onto the Pro ones. It checks each account sees exactly its own
+organizations, that an organization's token can't read another tenant, and the Free plan's
+2-project limit.
 
 Every project runs one of eight scenarios, by its number:
   0 rest      CRUD, filters, ordering, counts
@@ -19,8 +22,8 @@ Every project runs one of eight scenarios, by its number:
   7 isolate   a key from one project is refused by another
 
 One project is paused and must wake on its next request. At the end every project is deleted
-and every organization offboarded (unless --keep), and each deleted project's API must answer
-404. The exit status is non-zero if any check failed.
+and every organization offboarded (unless --keep): each deleted project's API must answer 404,
+every tenant must end deleted, and the accounts must list no organizations. The exit status is non-zero if any check failed.
 """
 from __future__ import annotations
 
@@ -230,23 +233,68 @@ RUN = {"rest": s_rest, "rls": s_rls, "storage": s_storage, "sql": s_sql, "bulk":
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("base_url")
-    ap.add_argument("--projects", type=int, default=100)
+    ap.add_argument("--projects", type=int, default=100, help="projects (databases) to create")
+    ap.add_argument("--tenants", type=int, default=3,
+                    help="organizations (tenants) to create; projects go one per organization while "
+                         "there are enough")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--keep", action="store_true", help="don't delete what was made")
     a = ap.parse_args(argv)
+    if a.tenants < 2:
+        sys.exit("--tenants must be at least 2 (a Free organization and a Pro one)")
     c = Client(a.base_url)
     failures: list[str] = []
     t_start = time.monotonic()
 
-    acc = account(c)
-    print(f"account {acc['email']}")
-    free = org(c, acc, "strata100 free", "free")
-    pros = [org(c, acc, f"strata100 pro {i}", "pro") for i in range(2)]
-    orgs = [free, *pros]
-    # The Free org takes its 2 projects; the rest are spread over the Pro orgs.
-    plan = [(free, f"s100-free-{i}") for i in range(min(2, a.projects))]
-    plan += [(pros[i % 2], f"s100-{i:03d}") for i in range(a.projects - len(plan))]
+    def timed(fn, *args):
+        t0 = time.monotonic()
+        return fn(*args), time.monotonic() - t0
 
+    def pct(xs, q):
+        return sorted(xs)[max(0, int(len(xs) * q) - 1)] if xs else 0.0
+
+    # ---- tenants: up to 100 organizations per account, every 10th on Pro ------------------------
+    n_acc = (a.tenants + 99) // 100
+    accounts = [account(c) for _ in range(n_acc)]
+    print(f"{n_acc} account(s); creating {a.tenants} organizations (tenants) with {a.workers} workers ...")
+    plan_of = ["pro" if i % 10 == 1 else "free" for i in range(a.tenants)]
+    orgs: list[dict] = [None] * a.tenants  # type: ignore[list-item]
+    org_s = []
+    with cf.ThreadPoolExecutor(a.workers) as ex:
+        futs = {ex.submit(timed, org, c, accounts[i // 100], f"strata100 {plan_of[i]} {i:04d}", plan_of[i]): i
+                for i in range(a.tenants)}
+        for f in cf.as_completed(futs):
+            i = futs[f]
+            try:
+                o, s_ = f.result()
+                o["account"] = accounts[i // 100]
+                orgs[i] = o
+                org_s.append(s_)
+            except Exception as exc:  # noqa: BLE001
+                failures.append(f"org {i}: {exc}")
+    orgs = [o for o in orgs if o]
+    print(f"  {len(orgs)} ready: median {statistics.median(org_s):.1f}s, p95 {pct(org_s, .95):.1f}s"
+          if org_s else "  none ready")
+
+    # Each account sees exactly its own organizations.
+    for acc in accounts:
+        mine = {o["id"] for o in orgs if o["account"] is acc}
+        seen = {x["id"] for x in ok(c.call("GET", "/strata/v1/me", headers=acc["h"])).json()["organizations"]}
+        if seen != mine:
+            failures.append(f"{acc['email']} sees {len(seen)} organizations, owns {len(mine)}")
+    # Tenant isolation: an organization's token can't read another tenant (a sample of pairs).
+    pairs = [(orgs[i], orgs[(i * 7 + 3) % len(orgs)]) for i in range(0, len(orgs), max(1, len(orgs) // 50))]
+    leaks = sum(1 for x, y in pairs if x["id"] != y["id"]
+                and c.call("GET", f"/v1/tenants/{y['id']}", headers=x["h"]).status_code not in (403, 404))
+    if leaks:
+        failures.append(f"{leaks} organization tokens could read another tenant")
+    else:
+        print(f"  tenant isolation: {len(pairs)} cross-tenant reads refused: ok")
+
+    # ---- databases: one project per organization while there are enough, Pro ones take the rest --
+    pros = [o for o in orgs if o["plan"] == "pro"] or orgs
+    plan = [(orgs[i], f"s100-{i:03d}") for i in range(min(a.projects, len(orgs)))]
+    plan += [(pros[i % len(pros)], f"s100-x{i:03d}") for i in range(a.projects - len(plan))]
     print(f"creating {len(plan)} projects with {a.workers} workers ...")
     projects: list[dict] = []
     with cf.ThreadPoolExecutor(a.workers) as ex:
@@ -259,15 +307,24 @@ def main(argv=None) -> int:
     projects.sort(key=lambda p: p["name"])
     ready = [p["ready_s"] for p in projects]
     if ready:
-        print(f"  {len(projects)} ready: median {statistics.median(ready):.1f}s, "
-              f"p95 {sorted(ready)[int(len(ready) * 0.95) - 1]:.1f}s, max {max(ready):.1f}s")
+        print(f"  {len(projects)} ready: median {statistics.median(ready):.1f}s, p95 {pct(ready, .95):.1f}s, "
+              f"max {max(ready):.1f}s")
 
-    # The Free plan's limit holds.
-    r = c.call("POST", "/v1/projects", json={"workspace_id": free["ws"], "name": "s100-free-extra"}, headers=free["h"])
-    if r.status_code not in (403, 409, 422, 429):
-        failures.append(f"free plan allowed a 3rd project: {r.status_code}")
-    else:
-        print(f"  Free plan's 3rd project refused ({r.status_code}): ok")
+    # The Free plan's limit holds: a Free organization takes 2 projects, not 3.
+    free = next((o for o in orgs if o["plan"] == "free"), None)
+    if free is not None:
+        have = sum(1 for p in projects if p["org"] is free)
+        for k in range(have, 2):
+            try:
+                projects.append(create_project(c, free, f"s100-free-{k}"))
+            except Exception as exc:  # noqa: BLE001
+                failures.append(f"free plan project {k}: {exc}")
+        r = c.call("POST", "/v1/projects", json={"workspace_id": free["ws"], "name": "s100-free-extra"},
+                   headers=free["h"], tries=3)
+        if r.status_code not in (403, 409, 422, 429):
+            failures.append(f"free plan allowed a 3rd project: {r.status_code}")
+        else:
+            print(f"  Free plan's 3rd project refused ({r.status_code}): ok")
 
     print("running scenarios ...")
     results: dict[str, list[int]] = {s: [0, 0] for s in SCENARIOS}
@@ -326,11 +383,30 @@ def main(argv=None) -> int:
         print(f"  {len(projects) - len(pending)} projects deleted; {gone} answer 404 on their API")
         if gone != len(projects):
             failures.append(f"only {gone} of {len(projects)} deleted projects answer 404")
-        for o in orgs:
+
+        def offboard(o):
             r = c.call("POST", f"/v1/tenants/{o['id']}:offboard", headers=o["h"])
-            if r.status_code not in (200, 202):
-                failures.append(f"offboard {o['id']}: {r.status_code} {r.text[:200]}")
-        print(f"  {len(orgs)} organizations offboarded")
+            return None if r.status_code in (200, 202) else f"offboard {o['id']}: {r.status_code} {r.text[:200]}"
+
+        with cf.ThreadPoolExecutor(a.workers) as ex:
+            failures += [e for e in ex.map(offboard, orgs) if e]
+        # Every tenant ends deleted; its organization disappears from its account.
+        left = {o["id"]: o for o in orgs}
+        for _ in range(600):
+            for tid, o in list(left.items()):
+                r = c.call("GET", f"/v1/tenants/{tid}", headers=o["h"])
+                if r.status_code in (401, 403, 404) or r.json().get("state") == "deleted":
+                    left.pop(tid)
+            if not left:
+                break
+            time.sleep(2)
+        if left:
+            failures.append(f"{len(left)} tenants not offboarded after 20 minutes")
+        still = sum(len(ok(c.call("GET", "/strata/v1/me", headers=acc["h"])).json()["organizations"])
+                    for acc in accounts)
+        print(f"  {len(orgs) - len(left)} organizations offboarded; accounts now list {still}")
+        if still:
+            failures.append(f"accounts still list {still} organizations")
 
     print(f"done in {time.monotonic() - t_start:.0f}s: {len(failures)} failure(s)")
     for f in failures[:30]:
