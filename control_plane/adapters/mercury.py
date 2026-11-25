@@ -158,6 +158,10 @@ class MercuryAdapter(Adapter):
     def _database(self, req: ActionRequest) -> ApplyResult:
         role = owner_role(req.resource.id)
         if req.action == "delete":
+            # Roles derived from the owner's name (`<owner>_<suffix>`, e.g. the anon and
+            # authenticated roles a product such as Strata creates) go with it.
+            for derived in self.backend.roles_with_prefix(f"{role}_"):
+                self.backend.drop_role(derived)
             self.backend.drop_role(role)
             return ApplyResult("dropping")
         self.backend.ensure_owner_role(role)
@@ -384,6 +388,9 @@ class SimulatedPostgres:
     def drop_role(self, role: str, database: str | None = None) -> None:
         self.roles.pop(role, None)
 
+    def roles_with_prefix(self, prefix: str) -> list[str]:
+        return [r for r in self.roles if r.startswith(prefix)]
+
     def regrant(self, role: str, database: str, owner: str, read_only: bool) -> None:
         return None  # simulated roles name their database; nothing is lost when it is recreated
 
@@ -600,6 +607,10 @@ END $$""", dbname=database)
         for what, priv in (("TABLES", "SELECT"), ("SEQUENCES", "SELECT"), ("SCHEMAS", "USAGE")):
             self._run(f'ALTER DEFAULT PRIVILEGES FOR ROLE "{owner}" GRANT {priv} ON {what} TO "{role}"',
                       dbname=database)
+
+    def roles_with_prefix(self, prefix: str) -> list[str]:
+        like = prefix.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%") + "%"
+        return [r[0] for r in self._run("SELECT rolname FROM pg_roles WHERE rolname LIKE %s", (like,), fetch=True)]
 
     def drop_role(self, role: str, database: str | None = None) -> None:
         if not self._exists("SELECT 1 FROM pg_roles WHERE rolname = %s", role):

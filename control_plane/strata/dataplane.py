@@ -1020,6 +1020,24 @@ def _cell(v):
     return str(v)
 
 
+# ---- when a project is deleted --------------------------------------------------------------------------
+
+def purge(db, platform, proj: Project) -> None:
+    """Called as a project's deletion finishes: its API-key secret is retired and its stored files
+    are removed. (Its database and roles go with the engine resources.) Idempotent."""
+    import shutil
+
+    from ..models import Secret
+
+    row = db.get(StrataProjectKey, proj.id)
+    if row is not None:
+        sec = db.get(Secret, row.secret_ref.split("/")[-1].split("#")[0])
+        if sec is not None and sec.deleted_at is None:
+            sec.deleted_at = clock.now()
+        db.delete(row)
+    shutil.rmtree(Path(platform.settings.data_dir) / "strata" / proj.id, ignore_errors=True)
+
+
 # ---- management: the project's API (control-plane token) ---------------------------------------------
 
 def _url(request: Request, proj: Project) -> str:
