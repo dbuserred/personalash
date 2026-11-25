@@ -103,6 +103,14 @@ class _Operations(_Area):
     def get(self, op_id: str) -> dict:
         return self.c.get(f"/v1/operations/{op_id}")
 
+    def events(self, op_id: str) -> list[dict]:
+        """The operation's step-by-step timeline."""
+        return self.c.get(f"/v1/operations/{op_id}/events")["events"]
+
+    def retry(self, op_id: str) -> dict:
+        """Retry a failed operation under the same ID, from the step that failed."""
+        return self.c.request("POST", f"/v1/operations/{op_id}:retry")
+
     def wait(self, op_id: str, timeout: float = 600, poll: float = 0.5) -> dict:
         """Wait for an operation to finish; raise ApiError-like OperationFailed if it fails."""
         deadline = time.monotonic() + timeout

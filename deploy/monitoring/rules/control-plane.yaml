@@ -91,6 +91,20 @@ groups:
         annotations:
           summary: More than 10 operations failed in the last 30 minutes.
           runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/operations-stuck.md
+      - alert: CPWorkflowStepStuck
+        expr: max(cp_operation_step_oldest_age_seconds) > 900
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: A workflow step (for example an engine's readiness check) has been running or waiting for over 15 minutes.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/workflow-step-stuck.md
+      - alert: CPEngineSetupsFailing
+        expr: sum(cp_engines{state="failed"}) > 3
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: More than three engines (project services) are in the failed state.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/workflow-step-stuck.md
 
   - name: cp-data
     rules:

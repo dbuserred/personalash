@@ -36,6 +36,7 @@ PRICE_BOOK = (
         "compute.cu_s": 0.10 / 3600, "analytics.cu_s": 0.12 / 3600,
         "storage.byte_hour": 0.125 / (1024 ** 3) / 730, "backup.byte_hour": 0.05 / (1024 ** 3) / 730,
         "data_api.requests": 0.000002, "auth.mau": 0.003, "storage.egress_bytes": 0.09 / (1024 ** 3),
+        "ec.allocation": 0.50, "vector.queries": 0.000004,
     }),
 )
 

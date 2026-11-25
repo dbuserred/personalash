@@ -570,6 +570,49 @@ evidence.
 
 ---
 
+#### Chapter 10: Engines start in order, as one durable workflow
+
+**The use case:** a customer enables an engine that needs another one: Vector search runs on
+Elastic Compute (EC). The platform starts them in the right order, under one operation the
+customer can follow, and says Ready only when both work. If something breaks halfway, nothing is
+lost, nothing is charged twice, and it finishes from where it stopped. It works like a Temporal
+workflow, built into the control plane.
+
+**Before Enter:**
+> "Real products are made of several engines that depend on each other. What happens when
+> something breaks in the middle of setting them up? We'll break it on purpose."
+
+**What the audience sees:**
+
+| Line | What to say |
+|---|---|
+| `▸ operator: impair Vector's engine API` | "I'm the operator now, and I'm making Vector's engine refuse work, as if it had an outage, right in the middle of the setup." |
+| `✓ operation op_…: ec: start → vector: start → all engines: readiness check` | "The customer asks for Vector. The platform plans the work: EC first, because Vector runs on it, then Vector, then a check that both are actually ready. **One operation ID** for all of it." |
+| `✓ EC ready in … s: allocation eca_…, charged once` | "EC is up, with its own allocation, charged once." |
+| `✓ the customer sees the pending step: vector: start (dependency unavailable: vector engine API is impaired)` | "Vector can't start. The customer isn't left guessing: the operation says exactly which step is pending, and why." |
+| `✓ Vector not ready, so the operation isn't Ready either` | "And we don't pretend: until every engine passes its readiness check, it isn't Ready." |
+| `▸ operator: the Vector engine API is back` | "Now the outage ends." |
+| `✓ the same operation finished: ready = ec, vector` | "The **same** operation picks up where it stopped and finishes. Nobody re-ran anything." |
+| `✓ Vector runs on the existing EC allocation eca_…` | "Vector was placed on the EC allocation made before the outage, not a new one ..." |
+| `✓ EC allocation charged once, not again on the resume` | "... so the customer pays for EC once." |
+| `timeline (GET /v1/operations/{id}/events): …` | "Every step keeps its history: when it started, what it waited for, when it resumed. That's what you'd see in a Temporal UI, as an API." |
+
+**The takeaway:**
+> "Setting up several engines is one durable workflow: done in order, visible step by step,
+> resumed after any interruption, and never charged twice."
+
+**If someone asks:**
+- *"Is this Temporal?"* "It works the same way: durable steps, retries, resume from where it
+  stopped, an event history. But it's built into the control plane, so there's no extra system to
+  run in each region and fail over."
+- *"What if a step fails outright, rather than waiting?"* "The operation stops as **failed** at that
+  step, and the customer retries it with one call, `POST /v1/operations/{id}:retry`. It's the same
+  operation, and the steps that finished aren't run again."
+- *"How do you know if this gets stuck in production?"* "Two alerts: a step stuck for over 15
+  minutes, and engines failing their setup. Each has a runbook."
+
+---
+
 The tour ends with:
 
 ```

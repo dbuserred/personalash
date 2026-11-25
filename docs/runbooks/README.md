@@ -11,6 +11,7 @@ Alerts are defined in [`deploy/monitoring/rules`](../../deploy/monitoring/rules)
 | CPControllerStalled | page | [controller-stalled](controller-stalled.md) |
 | CPControllerPassSlow, CPControllerPassesFailing | warning | [controller-stalled](controller-stalled.md) |
 | CPOperationsStuck, CPOperationsFailing | warning | [operations-stuck](operations-stuck.md) |
+| CPWorkflowStepStuck, CPEngineSetupsFailing | warning | [workflow-step-stuck](workflow-step-stuck.md) |
 | CPBackupsOverdue, CPBackupsFailing | warning | [backups-overdue](backups-overdue.md) |
 | CPCustomerKeyCutOff | info | [customer-key-cutoff](customer-key-cutoff.md) |
 | CPCustomerKeyCutoffSlow | page | [customer-key-cutoff](customer-key-cutoff.md) |

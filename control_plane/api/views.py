@@ -70,7 +70,16 @@ def resource_view(r: Resource) -> dict:
 
 def operation_view(db: Session, op: Operation, replayed: bool = False) -> dict:
     v = {"id": op.id, "type": op.type, "state": op.state, "progress": op.progress,
-         "steps": [{"name": s["name"], "state": s["state"], "attempts": s["attempts"]} for s in op.steps],
+         "steps": [{"name": s["name"], "state": s["state"], "attempts": s["attempts"],
+                    **({"waiting_for": s["waiting_for"]} if s.get("state") == "waiting" and s.get("waiting_for") else {}),
+                    **({"last_error": s["last_error"]} if s.get("state") in ("error", "retrying") or
+                       (op.state == "failed" and i == op.current_step) else {}),
+                    **({"started_at": s["started_at"]} if s.get("started_at") else {}),
+                    **({"finished_at": s["finished_at"]} if s.get("finished_at") else {})}
+                   for i, s in enumerate(op.steps)],
+         # The step a customer is waiting on: running, waiting, or where a failed operation stopped.
+         "pending_step": (op.steps[op.current_step]["name"]
+                          if op.state not in ("succeeded", "cancelled") and op.current_step < len(op.steps) else None),
          "tenant_id": op.tenant_id, "workspace_id": op.workspace_id, "project_id": op.project_id,
          "resource_id": op.resource_id, "trigger": op.trigger, "requester_id": op.requester_id,
          "on_behalf_of": op.on_behalf_of, "actor_id": op.actor_id, "delegation_id": op.delegation_id,

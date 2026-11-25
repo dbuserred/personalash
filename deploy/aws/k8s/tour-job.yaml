@@ -19,7 +19,7 @@ spec:
           image: __IMAGE__
           imagePullPolicy: __PULL__
           command: ["python", "/tour/tour.py", "--auto", "--reset", "cleanup",
-                    "intro", "signup", "branches", "scale", "guardrails", "agents", "pitr", "keys", "operator"]
+                    "intro", "signup", "branches", "scale", "guardrails", "agents", "pitr", "keys", "operator", "orchestration"]
           env:
             - {name: CP_URL, value: "http://cp-control-plane:8080"}
             - name: CP_ADMIN_TOKEN

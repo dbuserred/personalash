@@ -300,12 +300,30 @@ def enable_service(project_id: str, body: ServiceIn, request: Request, db: DB, c
     if t.policy.get("forbid_logical_sharing") and not (tiers - {"shared-logical"}):
         raise errors.Forbidden(f"{body.service} is offered only as logically shared, which tenant policy forbids",
                                scope=t.id, next_step="Ask a tenant administrator to review the isolation policy.")
-    for dep in adapter.manifest.dependencies:
+    # Cross-engine orchestration: the engines this one depends on start first, in declared order,
+    # under this one operation. A missing dependency is enabled with it; one already ready is reused.
+    chain: list[str] = []
+
+    def visit(svc: str) -> None:
+        for dep in p.registry.get(svc).manifest.dependencies:
+            visit(dep)
+        if svc not in chain:
+            chain.append(svc)
+
+    visit(body.service)
+    new_deps: list[str] = []
+    for dep in chain[:-1]:
         dep_res = db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.kind == "service",
                                                     Resource.service == dep, Resource.deleted_at.is_(None))).first()
         if dep_res is None:
-            raise errors.Conflict(f"{body.service} needs {dep} enabled first", scope=proj.id,
-                                  next_step=f"Enable {dep}, then retry.")
+            if dep == "mercury" or dep not in plan.services:
+                raise errors.Conflict(f"{body.service} needs {dep} enabled first", scope=proj.id,
+                                      next_step=f"Enable {dep}, then retry.")
+            new_deps.append(dep)
+        elif dep_res.state not in ("ready", "failed"):
+            raise errors.Conflict(f"{dep}, which {body.service} needs, is being changed by another operation",
+                                  scope=proj.id, next_step="Wait for that operation to finish, then retry.",
+                                  operation_id=dep_res.last_operation_id)
     key_ = uniq_key(proj.id, None, "service", body.service)
     existing = db.scalars(select(Resource).where(Resource.tenant_id == proj.tenant_id, Resource.uniq_key == key_)).first()
     already = errors.Conflict(f"{body.service} is already enabled or being enabled", scope=proj.id,
@@ -319,6 +337,11 @@ def enable_service(project_id: str, body: ServiceIn, request: Request, db: DB, c
                    kind="service", name=body.service, region=proj.region, isolation=proj.isolation, uniq_key=key_,
                    adapter_version=adapter.manifest.version)
     db.add(res)
+    for dep in new_deps:
+        db.add(Resource(tenant_id=proj.tenant_id, workspace_id=proj.workspace_id, project_id=proj.id, service=dep,
+                        kind="service", name=dep, region=proj.region, isolation=proj.isolation,
+                        uniq_key=uniq_key(proj.id, None, "service", dep),
+                        adapter_version=p.registry.get(dep).manifest.version))
     try:
         db.flush()
     except IntegrityError:
@@ -327,8 +350,11 @@ def enable_service(project_id: str, body: ServiceIn, request: Request, db: DB, c
                                   type="service.enable", request=request_)
     resp = accept(db, ctx, p, type="service.enable", tenant_id=proj.tenant_id, scope_id=proj.id, request=request_,
                   key=key, workspace_id=proj.workspace_id, project_id=proj.id, resource_id=res.id,
-                  requires_approval=needs_approval(ctx, proj, "service.enable"))
+                  requires_approval=needs_approval(ctx, proj, "service.enable"), params={"chain": chain})
     res.last_operation_id = resp.headers.get("Operation-Id")
+    for r in db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.kind == "service",
+                                               Resource.service.in_(new_deps), Resource.deleted_at.is_(None))):
+        r.last_operation_id = res.last_operation_id
     db.commit()
     return resp
 
@@ -1000,7 +1026,7 @@ def cancel_operation(op_id: str, request: Request, db: DB, ctx: CTX):
         op.state, op.failure_class, op.finished_at = "cancelled", "cancelled", clock.now()
         op.failure_reason = "cancelled before any step ran"
         _revert_pending(db, op)
-    elif op.current_step < len(wf.steps) and wf.steps[op.current_step].cancellable:
+    elif op.current_step < len(op.steps) and wf.step(op).cancellable:
         op.cancel_requested = True
     else:
         raise errors.Conflict("the current step cannot be cancelled", scope=op.id,
@@ -1009,6 +1035,30 @@ def cancel_operation(op_id: str, request: Request, db: DB, ctx: CTX):
           result=op.state)
     db.commit()
     return operation_view(db, op)
+
+
+@router.post("/operations/{op_id}:retry", tags=["operations"])
+def retry_operation(op_id: str, request: Request, db: DB, ctx: CTX):
+    """Retry a failed operation under the same ID, from the step that failed. Steps that completed
+    are kept and not run again: what they allocated is reused and not charged again."""
+    from ..operations import retry
+
+    op = _op_for(db, ctx, op_id, EDITOR, "operation.retry")
+    retry(db, op, _p(request))
+    audit(db, ctx, "operation.retry", tenant_id=op.tenant_id, project_id=op.project_id, operation_id=op.id,
+          result="accepted")
+    db.commit()
+    return operation_view(db, op)
+
+
+@router.get("/operations/{op_id}/events", tags=["operations"])
+def operation_events(op_id: str, db: DB, ctx: CTX):
+    """The operation's timeline: what happened to each step, in order (started, waiting for what,
+    retry scheduled, interrupted and resumed, retried, completed, failed)."""
+    op = _op_for(db, ctx, op_id, VIEWER, "operation.read")
+    events = [{"step": s["name"], **e} for s in op.steps for e in s.get("history", [])]
+    events.sort(key=lambda e: e["at"])
+    return {"operation_id": op.id, "state": op.state, "events": events}
 
 
 def _revert_pending(db, op: Operation) -> None:

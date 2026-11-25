@@ -58,6 +58,25 @@
   fires: {CPOperationsStuck: 45m}
   quiet: {CPOperationsStuck: 30m}
 
+- name: a workflow step stuck for over 15 minutes warns
+  series:
+    'cp_operation_step_oldest_age_seconds': '0+60x40'
+  fires: {CPWorkflowStepStuck: 25m}
+  quiet: {CPWorkflowStepStuck: 15m}
+- name: a step that finishes in minutes does not
+  series:
+    'cp_operation_step_oldest_age_seconds': '0+60x5 0x30'
+  quiet: {CPWorkflowStepStuck: 30m}
+- name: several engines failing their setup warns
+  series:
+    'cp_engines{service="vector",state="failed"}': '4x30'
+    'cp_engines{service="ec",state="failed"}': '0x30'
+  fires: {CPEngineSetupsFailing: 20m}
+- name: one failed engine is the customer's to retry
+  series:
+    'cp_engines{service="vector",state="failed"}': '1x30'
+  quiet: {CPEngineSetupsFailing: 30m}
+
 - name: overdue backups warn after 30 minutes
   series:
     'cp_backups_overdue': '2x60'

@@ -114,7 +114,7 @@ psql_session() {
 show() {
   up
   pause "start the tour"
-  tour --reset intro signup branches scale guardrails agents pitr keys
+  tour --reset intro signup branches scale guardrails agents pitr keys orchestration
   pause "next: the control plane goes down"
   outage
   pause "next: the operator's view"

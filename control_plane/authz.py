@@ -142,7 +142,7 @@ ENV_ACTIONS = frozenset({
     "resource.suspend", "resource.resume", "resource.rotate_credentials", "credentials.reveal",
     "backup.list", "backup.create", "backup.restore", "backup.download", "backup.coverage", "backup.pitr",
     "environment.read", "environment.secret.read", "environment.secret.write", "operation.read",
-    "operation.cancel", "operation.list", "service.list",
+    "operation.cancel", "operation.retry", "operation.list", "service.list",
 })
 
 def tenant_role(db: Session, principal_id: str, tenant_id: str) -> str | None:
