@@ -142,14 +142,22 @@ Either region can write. `deploy/aws/deploy.sh topology` shows which one does no
 [docs/runbooks/region-failover.md](../../docs/runbooks/region-failover.md); it ends with a
 round-trip exercise checklist. In short:
 - **Planned, nothing lost:** `deploy/aws/deploy.sh failover --image <tag>` (us-east-2 writes), and
-  later `deploy/aws/deploy.sh failback --image <tag>`. Each takes about 15 to 30 minutes of
-  management downtime. It needs the Terraform change that lets us-east-1's engine read us-east-2's
+  later `deploy/aws/deploy.sh failback --image <tag>`. Each takes about 5 minutes of
+  management downtime, then about 10 minutes of checks (measured below). It needs the Terraform change that lets us-east-1's engine read us-east-2's
   archive (`terraform apply` once).
 - **Emergency (the writer's region is down):** promote the standby
   (`POST /v1/platform/failover:promote`), then
   `deploy/aws/deploy.sh recovery --image <tag> --as-writer`.
 
-Record each measured switchover time here.
+Measured switchover times (the `switched over in N min` line: from the old writer stopping to
+both regions redeployed; the tour and monitoring checks follow):
+
+| Date | Direction | Switchover | Data lost | Notes |
+|---|---|---|---|---|
+| 2026-11-25 | us-east-1 → us-east-2 (failover) | 4 min | none | First round-trip exercise. The run found the tour printing the operator token, and Prometheus keeping stale role labels (both fixed, PRs #34, #35). |
+| 2026-11-25 | us-east-2 → us-east-1 (fail-back) | 4 min | none | The first attempt stopped at step 2, on the promotion token the failover left; nothing changed, and us-east-2 was redeployed as the writer (PR #36). The second attempt switched; afterwards the engine's superuser password had to be reset (PR #37), and CPBackupsOverdue fired until backups caught up. The operator token was rotated afterwards. |
+
+Record each new exercise here, and rehearse at least once a quarter.
 
 ### If an apply is interrupted
 
