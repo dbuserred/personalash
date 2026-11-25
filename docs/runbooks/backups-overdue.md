@@ -5,6 +5,11 @@
   paid: hourly).
 - **Failing:** more than 3 backups failed in 24 hours.
 
+Neither counts a branch sealed at a customer-key cutoff: the customer withdrew the key, so nothing
+can be read and no backup is attempted until it is back (for example, during the guided tour's
+key-revocation chapter). Those show in `cp_backups_key_unavailable_24h` and in
+[CPCustomerKeyCutOff](customer-key-cutoff.md).
+
 **Impact:** a restore would lose more than the plan promises. Point-in-time restore still works
 from the change journal back to the last good backup.
 

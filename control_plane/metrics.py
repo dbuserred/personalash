@@ -150,9 +150,18 @@ def collect(platform) -> str:
         out.metric("cp_branches_backed_up", "gauge", "Ready branches that automatic backups cover.", branches)
         out.metric("cp_backups_overdue", "gauge",
                    "Of those, branches with no backup in twice their plan's backup interval.", overdue)
-        failed_24h = db.scalar(select(func.count()).select_from(Backup)
-                               .where(Backup.state == "failed", Backup.created_at >= now - timedelta(days=1))) or 0
-        out.metric("cp_backups_failed_24h", "gauge", "Backups that failed in the last 24 hours.", failed_24h)
+        # A backup of a branch sealed at a customer-key cutoff can't be taken by design (CMP-02): the
+        # customer withdrew the key. Counted apart, so it doesn't read as the platform's failure.
+        failed = db.execute(select(Operation.failure_class, func.count()).select_from(Backup)
+                            .outerjoin(Operation, Operation.id == Backup.operation_id)
+                            .where(Backup.state == "failed", Backup.created_at >= now - timedelta(days=1))
+                            .group_by(Operation.failure_class)).all()
+        key_cutoff = sum(n for klass, n in failed if klass == "customer_key_unavailable")
+        out.metric("cp_backups_failed_24h", "gauge", "Backups that failed in the last 24 hours.",
+                   sum(n for _, n in failed) - key_cutoff)
+        out.metric("cp_backups_key_unavailable_24h", "gauge",
+                   "Backups not taken in the last 24 hours because the tenant's customer-managed key was "
+                   "unavailable (by design).", key_cutoff)
 
         # -- notifications to customers (OBS-04) and usage held back (HA-06)
         for state, n in db.execute(select(Notification.state, func.count()).group_by(Notification.state)):
@@ -200,9 +209,11 @@ def _backups_overdue(platform, db, now: datetime) -> tuple[int, int]:
                            .where(Backup.state == "ready", Backup.deleted_at.is_(None))
                            .group_by(Backup.resource_id)).all())
     covered = overdue = 0
-    for rid, pid, service, created in db.execute(
-            select(Resource.id, Resource.project_id, Resource.service, Resource.created_at)
+    for rid, pid, service, created, observed in db.execute(
+            select(Resource.id, Resource.project_id, Resource.service, Resource.created_at, Resource.observed)
             .where(Resource.deleted_at.is_(None), Resource.kind == "branch", Resource.state == "ready")):
+        if (observed or {}).get("sealed"):
+            continue  # sealed at a customer-key cutoff: it can't be backed up until the key is back
         plan = plans.get(pid)
         try:
             adapter = platform.registry.get(service)

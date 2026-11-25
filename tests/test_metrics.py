@@ -1,6 +1,7 @@
 """Operator metrics (GET /metrics): read from the regional store, behind their own token, in the
 Prometheus text format. The alerts in deploy/monitoring are written against these names."""
 import dataclasses
+from datetime import timedelta
 import re
 
 import pytest
@@ -116,3 +117,51 @@ def test_a_standby_reports_metrics_as_a_standby(settings):
         m = scrape(c)
         assert any('role="standby"' in k for k in m if k.startswith("cp_info{"))
         assert any(k.startswith("cp_controller_last_pass_timestamp_seconds{") and 'role="standby"' in k for k in m)
+
+
+def test_a_customer_key_cutoff_is_not_a_backup_failure(mapp):
+    """Found on AWS staging: every guided tour revokes Acme's key for a minute, by design. The
+    scheduled backups that came due meanwhile failed ("sealed"), and once a few tours a day had run,
+    CPBackupsFailing fired, the monitoring check failed and the recovery region wasn't deployed. A
+    sealed branch is not backed up (nor overdue) until the key is back; the failures it did record
+    are counted apart from the platform's own."""
+    from sqlalchemy import select
+
+    from control_plane.models import Backup, Operation, Resource
+
+    with TestClient(mapp) as c:
+        from tests.conftest import Dev
+
+        dev = Dev(c, c.post("/v1/signup", json={"email": "k@example.com", "name": "K"}).json())
+        ctl = mapp.state.controller
+        ctl.run_until_idle(50)
+        dev.create_project(run=lambda: ctl.run_until_idle(100))
+        sessions = mapp.state.platform.sessions
+        with sessions() as db:
+            br = db.scalars(select(Resource).where(Resource.kind == "branch")).first()
+            br.observed = {**(br.observed or {}), "sealed": True}
+            db.commit()
+            br_id = br.id
+        clock.advance(3 * 86400)  # backups come due while it is sealed
+        try:
+            ctl.run_until_idle(100)
+            with sessions() as db:
+                assert not db.scalars(select(Backup).where(Backup.resource_id == br_id,
+                                                           Backup.created_at > clock.now() - timedelta(days=1))).all()
+                # Failures recorded before this fix: one for the cutoff, one a real failure.
+                proto = db.scalars(select(Backup).where(Backup.resource_id == br_id)).first()
+                for klass in ("customer_key_unavailable", "customer_key_unavailable", "customer_key_unavailable",
+                              "customer_key_unavailable", "internal"):
+                    op = Operation(type="backup.create", state="failed", failure_class=klass, tenant_id=proto.tenant_id)
+                    db.add(op)
+                    db.flush()
+                    db.add(Backup(tenant_id=proto.tenant_id, workspace_id=proto.workspace_id,
+                                  project_id=proto.project_id, resource_id=br_id, service=proto.service,
+                                  kind="automatic", region=proto.region, state="failed", operation_id=op.id))
+                db.commit()
+            m = scrape(c)
+            assert get(m, "cp_backups_failed_24h") == 1                  # only the platform's own
+            assert get(m, "cp_backups_key_unavailable_24h") == 4
+            assert get(m, "cp_backups_overdue") == 0                     # a sealed branch isn't overdue
+        finally:
+            clock.reset()
