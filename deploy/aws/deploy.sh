@@ -528,10 +528,19 @@ while True:
     time.sleep(5)
 print("targets up:", up)
 missing = {j: n for j, n in want.items() if up.get(j, 0) < n}
-groups = get(P + "/api/v1/rules")["data"]["groups"]
-alerting = [r for g in groups for r in g["rules"] if r["type"] == "alerting"]
-broken = [r["name"] for g in groups for r in g["rules"] if r.get("health") != "ok"]
 time.sleep(35)  # one more evaluation with every target up
+# A rule is "unknown" until its group's first evaluation: right after Prometheus restarts (a rules or
+# role change restarts it), some groups haven't run yet. Wait for them; only "err" is a broken rule.
+deadline = time.time() + 120
+while True:
+    groups = get(P + "/api/v1/rules")["data"]["groups"]
+    pending_eval = [r["name"] for g in groups for r in g["rules"] if r.get("health") == "unknown"]
+    if not pending_eval or time.time() > deadline:
+        break
+    time.sleep(5)
+alerting = [r for g in groups for r in g["rules"] if r["type"] == "alerting"]
+broken = [f"{r['name']} ({r.get('health')}: {r.get('lastError') or 'never evaluated'})"
+          for g in groups for r in g["rules"] if r.get("health") != "ok"]
 alerts = get(P + "/api/v1/alerts")["data"]["alerts"]
 # info alerts state a tenant's own situation (a customer-managed key cut off), not the platform's
 # health; Alertmanager sends them nowhere, and they don't block a deploy.

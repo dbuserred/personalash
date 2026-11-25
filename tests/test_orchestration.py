@@ -200,3 +200,45 @@ def test_workflow_and_engine_metrics_show_a_stuck_step(client, dev, run, app, se
         assert vals["cp_operation_step_oldest_age_seconds"] >= 500
         assert vals['cp_engines{service="ec",state="ready"}'] == 1
         assert vals['cp_engines{service="vector",state="creating"}'] == 1
+
+
+def test_retrying_a_failed_operation_never_lowers_the_failed_counter(client, dev, run, app, settings):
+    """cp_operations_finished_total is a counter: CPOperationsFailing takes increase() of it. If a
+    retry took a failure off it, Prometheus would read the drop as a reset and count every failed
+    operation again, firing the alert (as two offboarding retries on staging did)."""
+    import dataclasses
+
+    from fastapi.testclient import TestClient
+
+    from control_plane import create_app, metrics
+
+    a = create_app(dataclasses.replace(settings, metrics_token="mt"))
+    with TestClient(a) as c:
+        from tests.conftest import Dev
+
+        d = Dev(c, c.post("/v1/signup", json={"email": "f@x.example", "name": "F"}).json())
+        ctl = a.state.controller
+        ctl.run_until_idle(50)
+        pid, _ = d.create_project(run=lambda: ctl.run_until_idle(100))
+
+        def failed():
+            metrics._cache.clear()
+            text = c.get("/metrics", headers={"Authorization": "Bearer mt"}).text
+            line = next(x for x in text.splitlines() if x.startswith('cp_operations_finished_total{state="failed"}'))
+            return float(line.rsplit(" ", 1)[1])
+
+        before = failed()
+        a.state.platform.registry.get("ec").fail_next[pid] = "no capacity"
+        op_id = c.post(f"/v1/projects/{pid}/services", json={"service": "ec"}, headers=d.h).json()["operation"]["id"]
+        for _ in range(30):
+            ctl.run_until_idle(100)
+            clock.advance(2)
+        assert c.get(f"/v1/operations/{op_id}", headers=d.h).json()["state"] == "failed"
+        assert failed() == before + 1
+        assert c.post(f"/v1/operations/{op_id}:retry", headers=d.h).status_code == 200
+        assert failed() == before + 1                     # running again: the failure still counts
+        for _ in range(30):
+            ctl.run_until_idle(100)
+            clock.advance(2)
+        assert c.get(f"/v1/operations/{op_id}", headers=d.h).json()["state"] == "succeeded"
+        assert failed() == before + 1                     # and after it succeeds

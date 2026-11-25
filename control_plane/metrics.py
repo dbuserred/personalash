@@ -167,6 +167,12 @@ def collect(platform) -> str:
 
         finished = dict(db.execute(select(Operation.state, func.count()).where(Operation.state.in_(TERMINAL_OPS))
                                    .group_by(Operation.state)).all())
+        # A counter must never go down, or rate()/increase() read the drop as a reset and count every
+        # failure again (CPOperationsFailing then fires). Retrying a failed operation moves it out of
+        # "failed", so each failure it had before a retry is still counted here.
+        finished["failed"] = finished.get("failed", 0) + sum(
+            int((r or {}).get("retries", 0)) for r in db.scalars(
+                select(Operation.result).where(Operation.result["retries"].isnot(None))))
         for state in TERMINAL_OPS:  # every outcome, zero included: an absent series can't alert
             out.metric("cp_operations_finished_total", "counter", "Operations finished, by outcome.",
                        finished.get(state, 0), state=state)
