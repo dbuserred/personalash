@@ -119,12 +119,19 @@ elif a[:3] == ["get", "cluster", "engine"]:
     sys.exit(0 if st.get("engine_exists", True) else 1)
 elif a[0] == "patch" and "cluster" in a:
     p = json.loads(a[a.index("-p") + 1])["spec"]["replica"]
+    token = p["promotionToken"] if "promotionToken" in p else st.get("promotion_token")
+    if token and p["primary"] != f"{slot}-engine":   # CloudNativePG's admission check
+        print('The Cluster "engine" is invalid: spec.replicaCluster.token: Invalid value: "...": '
+              "promotionToken is only allowed for primary clusters", file=sys.stderr)
+        sys.exit(1)
     st["engine_primary"] = p["primary"]
-    if "promotionToken" in p:
-        st["promotion_token"] = p["promotionToken"]
+    if token:
+        st["promotion_token"] = token
+    else:
+        st.pop("promotion_token", None)
     save()
 elif a[0] == "exec" and "psql" in a and "pg_is_in_recovery" in joined:
-    print("t" if st.get("promotion_token") else "f")
+    print("t" if st.get("engine_primary") == f"{slot}-engine" else "f")
 elif a[0] == "exec" and "healthz" in stdin:
     want = next(x.split("=", 1)[1] for x in a if x.startswith("WANT="))
     sys.exit(0 if st.get("role", "writer" if slot == "primary" else "standby") == want else 1)
@@ -238,6 +245,9 @@ def test_each_region_deploys_in_the_role_the_record_gives_it(fake):
 
 
 def test_a_planned_switchover_stops_hands_over_and_rebuilds_in_order(fake):
+    # The fail-back half covers a bug found in the staging exercise: the first switchover left a
+    # promotion token on us-east-2's engine, and CloudNativePG refused to demote it ("promotionToken
+    # is only allowed for primary clusters") until the demotion cleared it.
     for slot in ("primary", "recovery"):
         fake.cluster(slot, engine_primary="primary-engine")
     fake.run("switchover", "recovery", "--image", "v1")

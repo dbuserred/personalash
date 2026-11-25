@@ -944,7 +944,10 @@ PY
   "${fk[@]}" wait --for=delete pod -l app.kubernetes.io/component=api --timeout=3m >/dev/null 2>&1 || true
 
   log "2/8 engine: demote $from's"
-  "${fk[@]}" patch cluster engine --type merge -p "{\"spec\":{\"replica\":{\"primary\":\"$to-engine\"}}}" >/dev/null
+  # A promotion token left from this engine's own promotion (the previous switchover) must go: the
+  # operator only allows one on a primary.
+  "${fk[@]}" patch cluster engine --type merge \
+    -p "{\"spec\":{\"replica\":{\"primary\":\"$to-engine\",\"promotionToken\":null}}}" >/dev/null
   local token=""
   for _ in $(seq 120); do
     token="$("${fk[@]}" get cluster engine -o jsonpath='{.status.demotionToken}' 2>/dev/null || true)"
