@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 # Deploy the control plane to one staging region, or rehearse the same deployment on kind.
 #
-#   deploy/aws/deploy.sh primary   --image <repo:tag>   writer control plane, engine, test fixtures
-#   deploy/aws/deploy.sh recovery  --image <repo:tag>   standby control plane, engine replica
-#                                  [--as-writer]        after a failover: the engine and control plane here write
+#   deploy/aws/deploy.sh primary   --image <repo:tag>   us-east-1: control plane, engine (and test fixtures
+#   deploy/aws/deploy.sh recovery  --image <repo:tag>   us-east-2   in whichever region writes; see topology)
+#                                  [--as-writer]        emergency failover: the recovery region writes from now on
+#   deploy/aws/deploy.sh switchover <primary|recovery> --image <tag>   planned, nothing lost: that region writes
+#                                   (failover = switchover recovery, failback = switchover primary)
+#   deploy/aws/deploy.sh topology                       which region writes, which is the standby
+#   deploy/aws/deploy.sh switchover-unlock              after finishing a switchover that stopped part-way
+#   deploy/aws/deploy.sh reseed-standby --image <tag>   after an emergency failover: rebuild the standby's store
 #   deploy/aws/deploy.sh rehearsal                      the same on the current kubectl context (kind)
 #   deploy/aws/deploy.sh verify    <primary|rehearsal>  run the guided tour in the cluster; fails on any failed check
 #   deploy/aws/deploy.sh demo      [primary|rehearsal]  the same tour for a live audience: pauses before each
@@ -12,13 +17,15 @@
 #   deploy/aws/deploy.sh operator-token [primary|rehearsal]  the platform operator token (off-screen only)
 #   deploy/aws/deploy.sh console-service <install|remove|status>
 #                                   keep the console reachable on this machine's port 8080 (systemd)
-#   deploy/aws/deploy.sh proxy     <primary|recovery>   port-forward the API to localhost:8080
+#   deploy/aws/deploy.sh proxy     [primary|recovery]   port-forward the API to localhost:8080 (default: the writer)
 #   deploy/aws/deploy.sh report    [primary|rehearsal]  this month's measured availability and drill record (markdown)
 #   deploy/aws/deploy.sh alerts-check <primary|recovery|rehearsal> [--inject]
 #                                   monitoring works: targets up, rules loaded, nothing firing;
 #                                   --inject also stops the controller until its alert fires
 #   deploy/aws/deploy.sh sql       <primary|recovery|rehearsal> [-c "SQL"]   psql on the control plane's store
 #   deploy/aws/deploy.sh diagnose  <primary|recovery|rehearsal>  controller errors, heartbeats, pods, warning events
+#
+# The tour, tokens, operator-token, report and console-service always use the region that writes.
 #
 # Needs kubectl, helm, python3; for staging also the AWS CLI with credentials (the deploy role,
 # or an operator's), and the deploy config Terraform wrote to SSM (/cp-<env>/deploy-config).
@@ -56,6 +63,98 @@ use_cluster() {  # use_cluster <primary|recovery>
   cluster="$(cfg "c['regions']['$1']['cluster']")"
   aws eks update-kubeconfig --region "$region" --name "$cluster" --alias "cp-$ENV_NAME-$1" >/dev/null
   kubectl config use-context "cp-$ENV_NAME-$1" >/dev/null
+}
+
+other_slot() { [ "$1" = primary ] && echo recovery || echo primary; }
+region_of() { cfg "c['regions']['$1']['region']"; }
+
+# ---- which region writes ------------------------------------------------------------------------
+# Either region can write; the other is its standby. The cp-topology ConfigMap in each cluster
+# records which, with an epoch every switchover or failover raises. The higher epoch wins, so a
+# cluster that missed a change (it was down) is corrected the next time it is deployed. With no
+# record yet, the primary region writes.
+
+topology_of() {  # topology_of <primary|recovery>: "<epoch> <writer>", "0 -" with no record, "?" if unreachable
+  local out
+  aws eks update-kubeconfig --region "$(region_of "$1")" --name "$(cfg "c['regions']['$1']['cluster']")" \
+    --alias "cp-$ENV_NAME-$1" >/dev/null 2>&1 || { echo "?"; return; }
+  out="$(kubectl --context "cp-$ENV_NAME-$1" --request-timeout=20s get configmap -n "$NS" cp-topology \
+    --ignore-not-found -o jsonpath='{.data.epoch} {.data.writer}' 2>/dev/null)" || { echo "?"; return; }
+  [ -n "${out// /}" ] && echo "$out" || echo "0 -"
+}
+
+load_topology() {  # load_topology <strict|lenient>: sets WRITER, STANDBY, TOPO_EPOCH
+  [ -n "${WRITER:-}" ] && return 0
+  local a b ea wa eb wb
+  a="$(topology_of primary)"; b="$(topology_of recovery)"
+  if [ "$a" = "?" ] || [ "$b" = "?" ]; then
+    [ "$a" = "?" ] && [ "$b" = "?" ] && die "can reach neither region's cluster"
+    local down=primary; [ "$b" = "?" ] && down=recovery
+    [ "$1" = strict ] && die "can't reach the $down region's cluster to check which region writes (an emergency failover uses: deploy.sh recovery --as-writer)"
+    printf 'warning: the %s region is unreachable; going by the other region'"'"'s record\n' "$down" >&2
+    [ "$a" = "?" ] && a="0 -"; [ "$b" = "?" ] && b="0 -"
+  fi
+  read -r ea wa <<<"$a"; read -r eb wb <<<"$b"
+  if [ "$ea" -gt "$eb" ]; then WRITER=$wa; TOPO_EPOCH=$ea
+  elif [ "$eb" -gt "$ea" ]; then WRITER=$wb; TOPO_EPOCH=$eb
+  elif [ "$ea" = 0 ]; then WRITER=primary; TOPO_EPOCH=0
+  elif [ "$wa" = "$wb" ]; then WRITER=$wa; TOPO_EPOCH=$ea
+  else die "the regions disagree on which writes at epoch $ea ($wa, $wb): fix cp-topology by hand (docs/runbooks/region-failover.md)"
+  fi
+  case "$WRITER" in primary|recovery) ;; *) die "cp-topology names an unknown writer: $WRITER" ;; esac
+  STANDBY="$(other_slot "$WRITER")"
+}
+
+set_topology() {  # set_topology <cluster slot>: record WRITER at TOPO_EPOCH there
+  kubectl --context "cp-$ENV_NAME-$1" create configmap cp-topology -n "$NS" \
+    --from-env-file=<(printf 'writer=%s\nepoch=%s\n' "$WRITER" "$TOPO_EPOCH") --dry-run=client -o yaml \
+    | kubectl --context "cp-$ENV_NAME-$1" apply -f - >/dev/null
+}
+
+# While a switchover runs, a cp-switchover ConfigMap in each cluster stops any other deploy (the
+# nightly staging workflow, say) from deploying a region mid-change. A failed switchover leaves it,
+# on purpose: the runbook says how to finish, then remove it (deploy.sh switchover-unlock).
+switch_locked() {  # switch_locked <slot>: succeeds if a switchover is in progress there
+  [ -n "$(kubectl --context "cp-$ENV_NAME-$1" --request-timeout=20s get configmap -n "$NS" cp-switchover \
+    --ignore-not-found -o name 2>/dev/null)" ]
+}
+
+switch_lock() {  # switch_lock <on|off>
+  local slot
+  for slot in primary recovery; do
+    if [ "$1" = on ]; then
+      kubectl --context "cp-$ENV_NAME-$slot" create configmap cp-switchover -n "$NS" \
+        --from-env-file=<(printf 'started=%s\nto=%s\n' "$(date -u +%FT%TZ)" "${2:-}") --dry-run=client -o yaml \
+        | kubectl --context "cp-$ENV_NAME-$slot" apply -f - >/dev/null
+    else
+      kubectl --context "cp-$ENV_NAME-$slot" delete configmap cp-switchover -n "$NS" --ignore-not-found >/dev/null || true
+    fi
+  done
+}
+
+use_writer() {  # the cluster of the region that writes (staging), for the tour and the console
+  load_config
+  load_topology lenient
+  use_cluster "$WRITER"
+}
+
+topology() {
+  load_config
+  load_topology lenient
+  log "the $WRITER region ($(region_of "$WRITER")) writes; the $STANDBY region ($(region_of "$STANDBY")) is its standby (epoch $TOPO_EPOCH)"
+  local slot img
+  for slot in primary recovery; do
+    img="$(kubectl --context "cp-$ENV_NAME-$slot" --request-timeout=20s get deploy -n "$NS" cp-control-plane-api \
+      -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)"
+    printf '    %-8s %s  image tag: %s\n' "$slot" "$(region_of "$slot")" "${img##*:}"
+  done
+}
+
+resolve_image() {  # resolve_image <slot> <tag or repo:tag>: the image in that region's ECR
+  case "$2" in
+    */*) echo "$2" ;;
+    *) echo "$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$(region_of "$1").amazonaws.com/$(cfg "c['image_repo']"):$2" ;;
+  esac
 }
 
 secret_json() {  # the credentials Terraform generated (Secrets Manager, replicated to both regions)
@@ -100,12 +199,14 @@ EOF
 }
 
 # The engine customers' databases live in: three instances, one per zone, a synchronous standby,
-# and (staging) WAL and base backups in S3. In the recovery region it is a replica cluster that
-# follows the primary's archive.
+# and (staging) WAL and base backups in S3. Both regions' engines form one CloudNativePG distributed
+# topology: the writer's engine is the primary, the standby's is a replica cluster that follows the
+# writer's archive. A switchover moves the primary with a demotion and a promotion token, so the
+# new primary has replayed every WAL record the old one wrote (switchover below).
 engine() {
   local mode=$1 storage_class="" size=2Gi cpu=100m mem=256Mi sa="" backup="" bootstrap="" replica="" external=""
   if [ "$mode" != rehearsal ]; then
-    local bucket role_arn primary_bucket
+    local bucket role_arn primary_bucket recovery_bucket
     bucket="$(cfg "c['regions']['$mode']['engine_bucket']")"
     role_arn="$(cfg "c['regions']['$mode']['engine_role']")"
     storage_class=", storageClass: cp-gp3"
@@ -118,20 +219,30 @@ engine() {
       s3Credentials: {inheritFromIAMRole: true}
       wal: {compression: gzip}
       data: {compression: gzip}"
-    if [ "$mode" = recovery ]; then
-      primary_bucket="$(cfg "c['regions']['primary']['engine_bucket']")"
-      bootstrap="bootstrap: {recovery: {source: primary-engine}}"
-      replica="replica: {enabled: true, source: primary-engine}"
-      # After a failover the engine here is the primary: it stops following the old region's archive.
-      [ -n "${AS_WRITER:-}" ] && replica="replica: {enabled: false, source: primary-engine}"
-      external="externalClusters:
+    primary_bucket="$(cfg "c['regions']['primary']['engine_bucket']")"
+    recovery_bucket="$(cfg "c['regions']['recovery']['engine_bucket']")"
+    # Bootstrap can't change once a cluster exists: the recovery region's was created from the
+    # primary's archive. A new standby engine (e.g. one rebuilt after an emergency failover) starts
+    # from the writer's archive.
+    if kubectl get cluster -n "$NS" engine >/dev/null 2>&1; then
+      if [ "$mode" = recovery ]; then bootstrap="bootstrap: {recovery: {source: primary-engine}}"; fi
+    elif [ "$mode" != "$WRITER" ]; then
+      bootstrap="bootstrap: {recovery: {source: $WRITER-engine}}"
+    fi
+    replica="replica: {primary: $WRITER-engine, source: $(other_slot "$mode")-engine, self: $mode-engine}"
+    external="externalClusters:
     - name: primary-engine
       barmanObjectStore:
         destinationPath: s3://$primary_bucket/engine
         serverName: engine
         s3Credentials: {inheritFromIAMRole: true}
+        wal: {compression: gzip}
+    - name: recovery-engine
+      barmanObjectStore:
+        destinationPath: s3://$recovery_bucket/engine
+        serverName: engine
+        s3Credentials: {inheritFromIAMRole: true}
         wal: {compression: gzip}"
-    fi
   fi
   log "engine cluster ($mode)"
   kubectl apply -n "$NS" -f - <<EOF
@@ -157,17 +268,19 @@ spec:
   $replica
   $external
 EOF
-  if [ "$mode" = primary ]; then
+  if [ "$mode" != rehearsal ] && [ "$mode" = "$WRITER" ]; then
     kubectl apply -n "$NS" -f - <<EOF
 apiVersion: postgresql.cnpg.io/v1
 kind: ScheduledBackup
 metadata: {name: engine-daily}
 spec:
   schedule: "0 0 3 * * *"
-  immediate: true                  # the recovery region's replica bootstraps from this first one
+  immediate: true                  # the standby's replica bootstraps from this first one
   backupOwnerReference: self
   cluster: {name: engine}
 EOF
+  elif [ "$mode" != rehearsal ]; then
+    kubectl delete scheduledbackup -n "$NS" engine-daily --ignore-not-found >/dev/null  # backups follow the writer
   fi
 }
 
@@ -236,12 +349,14 @@ control_plane_secret() {
     master="$(field CP_MASTER_KEY)"
     metrics="$(field CP_METRICS_TOKEN)"
     directory="$(field DIRECTORY_URL)"
-    if [ "$mode" = primary ]; then
-      db="$(field PRIMARY_STORE_URL)"
-      replica="$(field RECOVERY_STORE_URL)"
-    else
-      db="$(field RECOVERY_STORE_URL)"
-    fi
+    # Each region's control plane uses its own store; the writer also writes Tier 0 synchronously
+    # to the standby's store, and ships it the rest.
+    local own=PRIMARY_STORE_URL other=RECOVERY_STORE_URL
+    [ "$mode" = recovery ] && { own=RECOVERY_STORE_URL; other=PRIMARY_STORE_URL; }
+    db="$(field "$own")"
+    # After an emergency failover (--as-writer) the old region's store may be gone: no replication
+    # until it is rebuilt (reseed-standby).
+    if [ "$mode" = "$WRITER" ] && [ -z "${AS_WRITER:-}" ]; then replica="$(field "$other")"; fi
   fi
   local engine_url dataplane
   engine_url="$(pg_url postgresql "$eng_user" "$eng_pw" engine-rw.$NS.svc:5432 postgres)"
@@ -272,17 +387,19 @@ ensure_directory_db() {
       || psql "$URL?sslmode=require" -c "CREATE DATABASE cp_directory"'
 }
 
-# A new recovery region (moved, or its store replaced) starts empty. Before the primary writes to
-# it, copy the primary's confirmed writes and re-register the directory's names and tombstones.
-# Does nothing once the recovery store has data: the primary keeps it current from then on.
-seed_recovery() {
-  local image=$1
-  log "recovery region: seeded from the primary if its store is empty"
+# The standby's store holds a copy of the writer's. A new one (the region moved, or its store was
+# replaced) starts empty: before the writer writes to it, copy the writer's confirmed writes and
+# re-register the directory's names and tombstones (--if-empty; nothing to do once it has data).
+# After a switchover the old writer's store is a stale copy: --replace empties it and copies the new
+# writer's over it (it refuses if that store holds the newer writer lease). Runs in the current cluster.
+seed_standby() {  # seed_standby <image> <--if-empty|--replace>
+  local image=$1 how=$2
+  log "the standby's store ($STANDBY): seeded from the writer's ($WRITER) ${how#--}"
   kubectl delete pod -n "$NS" cp-seed --ignore-not-found >/dev/null
   secret_json "$PRIMARY_REGION" \
-    | python3 -c "import json,sys; c=json.load(sys.stdin); print(c['PRIMARY_STORE_URL']); print(c['RECOVERY_STORE_URL']); print(c['DIRECTORY_URL'])" \
+    | python3 -c "import json,sys; c=json.load(sys.stdin); u={'primary': c['PRIMARY_STORE_URL'], 'recovery': c['RECOVERY_STORE_URL']}; print(u[sys.argv[1]]); print(u[sys.argv[2]]); print(c['DIRECTORY_URL'])" "$WRITER" "$STANDBY" \
     | kubectl run cp-seed -n "$NS" --rm -i --restart=Never --image="$image" --env=CP_REQUIRE_DB_TLS=1 \
-        --command -- python -m control_plane seed-recovery --if-empty
+        --command -- python -m control_plane seed-recovery "$how"
 }
 
 control_plane() {
@@ -294,20 +411,14 @@ control_plane() {
     rehearsal)
       values+=(-f "$HERE/values-rehearsal.yaml")
       sets=() ;;
-    primary)
-      sets+=(--set-string "region=$PRIMARY_REGION" --set-string "config.CP_RECOVERY_REGION=$RECOVERY_REGION") ;;
-    recovery)
-      if [ -n "${AS_WRITER:-}" ]; then
-        # After a failover: this region writes for the primary's home region (no standby overlay).
-        sets+=(--set-string "region=$PRIMARY_REGION" --set-string "config.CP_WRITER_REGION=$RECOVERY_REGION")
-      else
-        values+=(-f "$HERE/values-staging-standby.yaml")
-        # The standby serves the primary's region, from the recovery region.
-        sets+=(--set-string "region=$PRIMARY_REGION" --set-string "config.CP_RECOVERY_REGION=$RECOVERY_REGION"
-               --set-string "config.CP_WRITER_REGION=$PRIMARY_REGION")
-      fi ;;
+    primary|recovery)
+      # Both serve the primary's home region (us-east-1's tenants), whichever region writes for it.
+      [ "$mode" = "$WRITER" ] || values+=(-f "$HERE/values-staging-standby.yaml")
+      sets+=(--set-string "region=$PRIMARY_REGION" --set-string "config.CP_WRITER_REGION=$(region_of "$WRITER")"
+             --set-string "config.CP_RECOVERY_REGION=$(region_of "$STANDBY")") ;;
   esac
-  log "control plane ($mode) $image"
+  local role=writer; [ "$mode" != rehearsal ] && [ "$mode" != "$WRITER" ] && role=standby
+  log "control plane ($mode, the $role) $image"
   helm upgrade --install cp "$CHART" -n "$NS" "${values[@]}" "${sets[@]}" --wait --timeout 15m
   kubectl get pods -n "$NS" -o wide
 }
@@ -366,7 +477,7 @@ monitoring() {
   rules_sum="$(cat "$ROOT"/deploy/monitoring/rules/*.yaml | python3 -c "import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:16])")"
   am_sum="$(printf '%s' "$am" | python3 -c "import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:16])")"
   local engine_role=primary
-  [ "$mode" = recovery ] && [ -z "${AS_WRITER:-}" ] && engine_role=replica
+  [ "$mode" != rehearsal ] && [ "$mode" != "$WRITER" ] && engine_role=replica
   sed "s#__REGION__#$region#; s#__ENVIRONMENT__#$env_name#; s#__CP_NAMESPACE__#$NS#; s#__ENGINE_ROLE__#$engine_role#; s#__RULES_CHECKSUM__#\"$rules_sum\"#; s#__ALERTMANAGER_CHECKSUM__#\"$am_sum\"#" \
     "$ROOT/deploy/monitoring/k8s/monitoring.yaml" | kubectl apply -f -
   for d in prometheus alertmanager kube-state-metrics; do
@@ -456,13 +567,30 @@ deploy() {
   local mode=$1 image=$2
   if [ "$mode" != rehearsal ]; then
     load_config
+    if [ -n "${AS_WRITER:-}" ]; then
+      # An emergency failover (docs/runbooks/region-failover.md): the primary region may be gone.
+      [ "$mode" = recovery ] || die "--as-writer is for the recovery region"
+      load_topology lenient
+      [ "$WRITER" = recovery ] || { WRITER=recovery; STANDBY=primary; TOPO_EPOCH=$((TOPO_EPOCH + 1)); }
+    else
+      load_topology strict
+      if [ -z "${SWITCHING:-}" ]; then
+        local slot
+        for slot in primary recovery; do
+          ! switch_locked "$slot" || die "a switchover is in progress (or stopped part-way): see docs/runbooks/region-failover.md, \"If a step fails\""
+        done
+      fi
+    fi
     use_cluster "$mode"
     [ -n "$image" ] || die "--image <repo:tag> is required"
-    case "$image" in */*) ;; *) image="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$(cfg "c['regions']['$mode']['region']").amazonaws.com/$(cfg "c['image_repo']"):$image" ;; esac
+    image="$(resolve_image "$mode" "$image")"
+    log "$mode region ($(region_of "$mode")): the $([ "$mode" = "$WRITER" ] && echo writer || echo standby)"
   else
     image="control-plane:ci"
+    WRITER=rehearsal
   fi
   kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
+  [ "$mode" != rehearsal ] && set_topology "$mode"
   operator
   if [ "$mode" = rehearsal ]; then
     store_standin
@@ -473,12 +601,15 @@ deploy() {
   [ "$mode" = rehearsal ] && wait_cluster store
   wait_cluster engine
   control_plane_secret "$mode"
-  [ "$mode" = primary ] && ensure_directory_db "$image"
-  [ "$mode" = primary ] && seed_recovery "$image"
+  if [ "$mode" != rehearsal ] && [ "$mode" = "$WRITER" ]; then
+    ensure_directory_db "$image"
+    [ -n "${AS_WRITER:-}" ] || seed_standby "$image" --if-empty
+  fi
   control_plane "$mode" "$image"
   monitoring "$mode"
-  if [ "$mode" = primary ]; then
-    # The recovery region's engine is bootstrapped from this archive: it needs one finished backup.
+  if [ "$mode" != rehearsal ] && [ "$mode" = "$WRITER" ]; then
+    # The standby's engine follows this archive (and a new one bootstraps from it): it needs one
+    # finished backup.
     log "waiting for the engine's first base backup"
     for _ in $(seq 180); do
       kubectl get backup -n "$NS" -o jsonpath='{.items[*].status.phase}' 2>/dev/null | grep -q completed && break
@@ -487,10 +618,12 @@ deploy() {
     kubectl get backup -n "$NS" -o jsonpath='{.items[*].status.phase}' | grep -q completed \
       || die "the engine's first backup didn't complete; see kubectl describe backup -n $NS"
   fi
-  if [ "$mode" != recovery ]; then
+  if [ "$mode" = "$WRITER" ]; then
     local pull=IfNotPresent
     [ "$mode" = rehearsal ] && pull=Never
     fixtures "$image" "$pull"
+  else
+    kubectl delete cronjob -n "$NS" canary --ignore-not-found >/dev/null  # the canary probes the writer
   fi
   log "deployed ($mode)"
 }
@@ -513,10 +646,7 @@ demo() {
     run_tour "$mode" operator follow
     return
   fi
-  if [ "$mode" != rehearsal ]; then
-    load_config
-    use_cluster primary
-  fi
+  [ "$mode" != rehearsal ] && use_writer
   image="$(kubectl get deploy -n "$NS" cp-control-plane-api -o jsonpath='{.spec.template.spec.containers[0].image}')"
   [ "$mode" = rehearsal ] && pull=Never
   log "guided tour against $(kubectl config current-context)"
@@ -559,10 +689,7 @@ demo() {
 # as many demos as they like without running the tour again. Valid until the next tour runs.
 tokens() {
   local mode=${1:-primary} pod out
-  if [ "$mode" != rehearsal ]; then
-    load_config
-    use_cluster primary
-  fi
+  [ "$mode" != rehearsal ] && use_writer
   pod="$(kubectl get pods -n "$NS" -l cp-tour --sort-by=.metadata.creationTimestamp -o name 2>/dev/null | tail -n 1)"
   [ -n "$pod" ] || die "no tour has run yet: run  deploy/aws/deploy.sh demo"
   local logs
@@ -584,10 +711,7 @@ tokens() {
 operator_token() {
   local mode=${1:-primary}
   [ -z "${GITHUB_ACTIONS:-}" ] || die "not in GitHub Actions: its log would keep the platform operator token"
-  if [ "$mode" != rehearsal ]; then
-    load_config
-    use_cluster primary
-  fi
+  [ "$mode" != rehearsal ] && use_writer
   {
     printf '\033[1m==> the platform operator token\033[0m: full control of every tenant.\n'
     printf '    Keep this tab off the shared screen, sign in at %s/console (the box shows dots),\n' "$(console_url)"
@@ -620,8 +744,7 @@ console_service() {  # console_service <install|remove|status>
   command -v systemctl >/dev/null || die "this needs systemd: run it on the Linux machine you present from (e.g. the EC2 instance)"
   case "$action" in
     install)
-      load_config
-      use_cluster primary
+      use_writer
       kubectl_bin="$(command -v kubectl)"
       log "installing $unit"
       sudo tee "$unit" >/dev/null <<UNIT
@@ -634,7 +757,7 @@ Wants=network-online.target
 User=$(id -un)
 Environment=HOME=$HOME
 Environment=PATH=$PATH
-ExecStart=$kubectl_bin --context cp-$ENV_NAME-primary port-forward --address 0.0.0.0 -n $NS svc/cp-control-plane 8080:8080
+ExecStart=$kubectl_bin --context cp-$ENV_NAME-$WRITER port-forward --address 0.0.0.0 -n $NS svc/cp-control-plane 8080:8080
 Restart=always
 RestartSec=3
 
@@ -646,7 +769,8 @@ UNIT
       sudo systemctl restart cp-console
       sleep 4
       systemctl is-active --quiet cp-console || { systemctl --no-pager status cp-console | tail -n 15; die "the console service didn't start"; }
-      log "console running: $(console_url)/console (kept running, also after a reboot)"
+      log "console running: $(console_url)/console, from the $WRITER region (kept running, also after a reboot;
+    after a switchover, run  deploy.sh console-service install  again)"
       ;;
     remove)
       sudo systemctl disable --now cp-console >/dev/null 2>&1 || true
@@ -663,10 +787,7 @@ UNIT
 
 run_tour() {  # run_tour <primary|rehearsal> <hide: 0|1|operator> <follow: ""|follow>
   local mode=$1 hide=$2 follow=$3 image pull=IfNotPresent
-  if [ "$mode" != rehearsal ]; then
-    load_config
-    use_cluster primary
-  fi
+  [ "$mode" != rehearsal ] && use_writer
   image="$(kubectl get deploy -n "$NS" cp-control-plane-api -o jsonpath='{.spec.template.spec.containers[0].image}')"
   [ "$mode" = rehearsal ] && pull=Never
   log "verification tour against $(kubectl config current-context)"
@@ -694,10 +815,7 @@ run_tour() {  # run_tour <primary|rehearsal> <hide: 0|1|operator> <follow: ""|fo
 
 report() {
   local mode=${1:-primary}
-  if [ "$mode" != rehearsal ]; then
-    load_config
-    use_cluster primary
-  fi
+  [ "$mode" != rehearsal ] && use_writer
   # Asked from inside an API pod, with the operator token it already holds.
   kubectl exec -i -n "$NS" deploy/cp-control-plane-api -c api -- python - <<'PY'
 import json, os, urllib.request
@@ -761,9 +879,144 @@ diagnose() {
   kubectl get events -n "$NS" --field-selector type=Warning --sort-by=.lastTimestamp 2>/dev/null | tail -n 20 || true
 }
 
-proxy() {
+# A planned switchover (docs/runbooks/region-failover.md, "Planned round trip"): the other region
+# becomes the writer and nothing confirmed is lost. Both regions must already run --image.
+#   1. the old writer stops: canary off, controller stopped, the last Tier 1 and 2 changes shipped,
+#      API stopped (management is unavailable from here to step 7, typically 15 to 30 minutes);
+#   2. its engine is demoted, and hands over a token that names the last WAL it wrote;
+#   3. the other engine is promoted once it has replayed up to that WAL;
+#   4. the other control plane is promoted: it takes the writer lease, so the old one is fenced;
+#   5. both clusters record the new writer (cp-topology);
+#   6. the old writer's store, now a stale copy, is rebuilt from the new writer's;
+#   7. the new writer is deployed as the writer (replication to the old region's store, the
+#      canary, the test fixtures, the engine's daily backup);
+#   8. the old writer is deployed as the standby; then the tour and both regions' monitoring checks.
+switchover() {  # switchover <primary|recovery>: the region that will write
+  local to=$1 from tag
+  case "$to" in primary|recovery) ;; *) die "usage: deploy/aws/deploy.sh switchover <primary|recovery> --image <tag>" ;; esac
+  [ -n "$image" ] || die "--image <tag> is required: the image both regions run now"
+  tag="${image##*:}"
   load_config
-  use_cluster "${1:-primary}"
+  load_topology strict
+  from=$WRITER
+  [ "$from" != "$to" ] || die "the $to region ($(region_of "$to")) already writes"
+  local fk=(kubectl --context "cp-$ENV_NAME-$from" -n "$NS") tk=(kubectl --context "cp-$ENV_NAME-$to" -n "$NS")
+
+  log "pre-checks: $from ($(region_of "$from")) writes now; $to ($(region_of "$to")) will"
+  local slot img prim want
+  local -a k
+  for slot in "$from" "$to"; do
+    if [ "$slot" = "$from" ]; then k=("${fk[@]}"); want=writer; else k=("${tk[@]}"); want=standby; fi
+    img="$("${k[@]}" get deploy cp-control-plane-api -o jsonpath='{.spec.template.spec.containers[0].image}')"
+    [ "${img##*:}" = "$tag" ] || die "the $slot region runs ${img##*:}, not $tag: deploy both regions with it first (deploy.sh $slot --image $tag)"
+    prim="$("${k[@]}" get cluster engine -o jsonpath='{.spec.replica.primary}')"
+    [ "$prim" = "$from-engine" ] || die "the $slot region's engine isn't in the two-region topology yet (replica.primary is '${prim:-unset}'): deploy it with this deploy.sh first"
+    "${k[@]}" wait --for=condition=Ready cluster/engine --timeout=2m >/dev/null || die "the $slot region's engine isn't ready"
+    "${k[@]}" exec -i deploy/cp-control-plane-api -c api -- env WANT="$want" python - <<'PY' \
+      || die "the $slot region's control plane isn't a healthy $want"
+import json, os, sys, urllib.request
+h = json.load(urllib.request.urlopen("http://127.0.0.1:8080/healthz", timeout=10))
+print(f"  {h['region']} tenants, served here as the {h['role']}")
+sys.exit(0 if h["role"] == os.environ["WANT"] else 1)
+PY
+  done
+  if [ -t 0 ] && [ -z "${CP_YES:-}" ]; then
+    printf '\n  Management is unavailable for about 15 to 30 minutes. Type %s to switch over: ' "$(region_of "$to")"
+    local ans; read -r ans
+    [ "$ans" = "$(region_of "$to")" ] || die "not confirmed; nothing changed"
+  fi
+  local t0=$SECONDS
+  for slot in "$from" "$to"; do
+    ! switch_locked "$slot" || die "a switchover is already in progress (or stopped part-way): see the runbook"
+  done
+  switch_lock on "$to"
+  SWITCHING=1
+
+  log "1/8 $from stops writing: canary off, controller stopped, last changes shipped, API stopped"
+  "${fk[@]}" delete cronjob canary --ignore-not-found >/dev/null
+  "${fk[@]}" scale deploy/cp-control-plane-controller --replicas=0 >/dev/null
+  "${fk[@]}" wait --for=delete pod -l app.kubernetes.io/component=controller --timeout=3m >/dev/null 2>&1 || true
+  "${fk[@]}" exec deploy/cp-control-plane-api -c api -- python -m control_plane ship
+  "${fk[@]}" scale deploy/cp-control-plane-api --replicas=0 >/dev/null
+  "${fk[@]}" wait --for=delete pod -l app.kubernetes.io/component=api --timeout=3m >/dev/null 2>&1 || true
+
+  log "2/8 engine: demote $from's"
+  "${fk[@]}" patch cluster engine --type merge -p "{\"spec\":{\"replica\":{\"primary\":\"$to-engine\"}}}" >/dev/null
+  local token=""
+  for _ in $(seq 120); do
+    token="$("${fk[@]}" get cluster engine -o jsonpath='{.status.demotionToken}' 2>/dev/null || true)"
+    [ -n "$token" ] && break
+    sleep 5
+  done
+  [ -n "$token" ] || die "$from's engine reported no demotion token in 10 minutes (kubectl describe cluster engine): see the runbook, \"If a step fails\""
+
+  log "3/8 engine: promote $to's once it has replayed everything $from's wrote"
+  "${tk[@]}" patch cluster engine --type merge \
+    -p "{\"spec\":{\"replica\":{\"primary\":\"$to-engine\",\"promotionToken\":\"$token\"}}}" >/dev/null
+  local promoted="" pod
+  for _ in $(seq 240); do
+    pod="$("${tk[@]}" get cluster engine -o jsonpath='{.status.currentPrimary}' 2>/dev/null || true)"
+    if [ -n "$pod" ]; then
+      promoted="$("${tk[@]}" exec "$pod" -c postgres -- psql -tAc 'select not pg_is_in_recovery()' 2>/dev/null || true)"
+      [ "$promoted" = t ] && break
+    fi
+    sleep 5
+  done
+  [ "$promoted" = t ] || die "$to's engine wasn't promoted in 20 minutes (kubectl describe cluster engine): see the runbook, \"If a step fails\""
+
+  log "4/8 control plane: promote $to's (it takes the writer lease; $from's is fenced)"
+  "${tk[@]}" exec -i deploy/cp-control-plane-api -c api -- env SERVED_BY="$(region_of "$to")" python - <<'PY' \
+    || die "promoting $to's control plane failed after the engines switched: see the runbook, \"If a step fails\""
+import json, os, urllib.request
+req = urllib.request.Request("http://127.0.0.1:8080/v1/platform/failover:promote", method="POST",
+                             data=json.dumps({"served_by": os.environ["SERVED_BY"]}).encode(),
+                             headers={"Authorization": "Bearer " + os.environ["CP_ADMIN_TOKEN"],
+                                      "Content-Type": "application/json"})
+r = json.load(urllib.request.urlopen(req, timeout=120))
+print(f"  {r['home_region']} is written by {r['writer_region']} at epoch {r['epoch']} "
+      f"(was {r['previous_writer']}); {len(r['in_flight_operations'])} operations resume there")
+PY
+
+  log "5/8 both clusters record that $to writes"
+  WRITER=$to; STANDBY=$from; TOPO_EPOCH=$((TOPO_EPOCH + 1))
+  set_topology "$to"
+  set_topology "$from"
+
+  log "6/8 $from's store: rebuilt from $to's (both control planes quiet meanwhile)"
+  "${tk[@]}" scale deploy/cp-control-plane-controller deploy/cp-control-plane-api --replicas=0 >/dev/null
+  "${tk[@]}" wait --for=delete pod -l 'app.kubernetes.io/component in (api,controller)' --timeout=3m >/dev/null 2>&1 || true
+  use_cluster "$to"
+  seed_standby "$(resolve_image "$to" "$tag")" --replace
+
+  log "7/8 $to: deployed as the writer"
+  deploy "$to" "$tag"
+  log "8/8 $from: deployed as the standby"
+  deploy "$from" "$tag"
+  switch_lock off
+  log "switched over in $(( (SECONDS - t0) / 60 )) min; checking"
+  run_tour primary 0 ""
+  alerts_check "$to"
+  alerts_check "$from"
+  log "the $to region ($(region_of "$to")) writes. Next: deploy/aws/deploy.sh console-service install (the console follows the writer)"
+}
+
+# After an emergency failover, once the old writer's region is back: rebuild its store from the
+# writer's (it is stale, and may hold writes the failover gave up). Then deploy both regions.
+reseed_standby() {
+  [ -n "$image" ] || die "--image <tag> is required"
+  load_config
+  load_topology strict
+  use_cluster "$WRITER"
+  seed_standby "$(resolve_image "$WRITER" "$image")" --replace
+}
+
+proxy() {
+  if [ -n "${1:-}" ]; then
+    load_config
+    use_cluster "$1"
+  else
+    use_writer
+  fi
   log "API at http://localhost:8080 (console: /console) — Ctrl-C to stop"
   kubectl port-forward -n "$NS" svc/cp-control-plane 8080:8080
 }
@@ -787,9 +1040,15 @@ case "$cmd" in
   operator-token) operator_token "${arg:-primary}" ;;
   console-service) console_service "${arg:-install}" ;;
   diagnose) diagnose "${arg:-primary}" ;;
-  proxy) proxy "${arg:-primary}" ;;
+  proxy) proxy "${arg:-}" ;;
+  topology) topology ;;
+  reseed-standby) reseed_standby ;;
+  switchover-unlock) load_config; topology_of primary >/dev/null; topology_of recovery >/dev/null; switch_lock off; log "switchover lock removed" ;;
+  switchover) switchover "${arg:-}" ;;
+  failover) switchover recovery ;;
+  failback) switchover primary ;;
   report) report "${arg:-primary}" ;;
   alerts-check) alerts_check "${arg:-primary}" "${inject:-}" ;;
   sql) store_sql "${arg:-primary}" "${query:-}" ;;
-  *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

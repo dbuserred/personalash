@@ -127,7 +127,7 @@ replication.
 
 | | |
 |---|---|
-| Console and API | `deploy/aws/deploy.sh proxy primary`, then http://localhost:8080/console. The operator token is `CP_ADMIN_TOKEN` in the `cp-staging/control-plane` secret. |
+| Console and API | `deploy/aws/deploy.sh proxy` (the region that writes), then http://localhost:8080/console. The operator token is `CP_ADMIN_TOKEN` in the `cp-staging/control-plane` secret. |
 | Live demo | [`docs/demo-script.md`](../../docs/demo-script.md): what to show and say, step by step. `deploy.sh demo` runs the guided tour, pausing before each chapter for the presenter to narrate; it never prints the operator token. `deploy.sh tokens` shows the last tour's console tokens again. `deploy.sh console-service install` keeps the console reachable on the machine's port 8080 (a systemd service). |
 | Availability and drills | `deploy/aws/deploy.sh report`. The workflow also writes it to the run summary daily. |
 | Canary | A CronJob runs `k8s/canary.py` every 5 minutes. It signs up, creates a project, connects, deletes it and offboards the tenant. `kubectl get jobs -n cp` shows failures. |
@@ -136,16 +136,20 @@ replication.
 | Recovery drills | Console → Platform → Run, or `POST /v1/platform/drills`. Each runs in its own process. |
 | Kubeconfig | `terraform output kubeconfig_commands` |
 
-### Fail over to the recovery region
+### Move the writer between regions
 
-Follow [docs/runbooks/region-failover.md](../../docs/runbooks/region-failover.md). In short:
-1. Promote the standby with `POST /v1/platform/failover:promote`.
-2. Make it durable, and promote the engine, with
-   `deploy/aws/deploy.sh recovery --image <tag> --as-writer`.
-3. Verify, then point clients at the recovery region.
+Either region can write. `deploy/aws/deploy.sh topology` shows which one does now. Follow
+[docs/runbooks/region-failover.md](../../docs/runbooks/region-failover.md); it ends with a
+round-trip exercise checklist. In short:
+- **Planned, nothing lost:** `deploy/aws/deploy.sh failover --image <tag>` (us-east-2 writes), and
+  later `deploy/aws/deploy.sh failback --image <tag>`. Each takes about 15 to 30 minutes of
+  management downtime. It needs the Terraform change that lets us-east-1's engine read us-east-2's
+  archive (`terraform apply` once).
+- **Emergency (the writer's region is down):** promote the standby
+  (`POST /v1/platform/failover:promote`), then
+  `deploy/aws/deploy.sh recovery --image <tag> --as-writer`.
 
-It hasn't been run against AWS yet; a staged failover is the next thing to do after the burn-in
-starts.
+Record each measured switchover time here.
 
 ### If an apply is interrupted
 

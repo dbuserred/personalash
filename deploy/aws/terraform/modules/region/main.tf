@@ -229,8 +229,9 @@ resource "aws_s3_bucket_lifecycle_configuration" "engine_backups" {
 }
 
 # The engine's pods (service account `engine` in the control plane's namespace) write their own
-# region's archive and may read the archives named in `engine_read_buckets` (the recovery region
-# reads the primary's, to run as its replica).
+# region's archive and may read the archives named in `engine_read_buckets`: each region reads the
+# other's, so either can follow the other as a replica (the recovery region normally; the primary
+# after a failover, until it is promoted again).
 data "aws_iam_policy_document" "engine_backups" {
   statement {
     sid       = "OwnArchive"
