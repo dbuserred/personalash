@@ -54,7 +54,7 @@ What it does, in order (management is unavailable from step 1 to step 7):
 While it runs, a `cp-switchover` ConfigMap in each cluster stops any other deploy, such as the
 staging workflow.
 
-**Expect:** about 15 to 30 minutes of management downtime per switchover. Customer databases keep
+**Expect:** about 5 minutes of management downtime per switchover (4 minutes measured in staging, both ways), then about 10 minutes of checks. Customer databases keep
 serving throughout, except for the engine promotion in steps 2 and 3, which takes about a minute.
 
 ## The round-trip exercise (checklist)

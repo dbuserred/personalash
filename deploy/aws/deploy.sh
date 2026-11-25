@@ -902,7 +902,7 @@ diagnose() {
 # A planned switchover (docs/runbooks/region-failover.md, "Planned round trip"): the other region
 # becomes the writer and nothing confirmed is lost. Both regions must already run --image.
 #   1. the old writer stops: canary off, controller stopped, the last Tier 1 and 2 changes shipped,
-#      API stopped (management is unavailable from here to step 7, typically 15 to 30 minutes);
+#      API stopped (management is unavailable from here to step 7, about 5 minutes in staging);
 #   2. its engine is demoted, and hands over a token that names the last WAL it wrote;
 #   3. the other engine is promoted once it has replayed up to that WAL;
 #   4. the other control plane is promoted: it takes the writer lease, so the old one is fenced;
@@ -941,7 +941,7 @@ sys.exit(0 if h["role"] == os.environ["WANT"] else 1)
 PY
   done
   if [ -t 0 ] && [ -z "${CP_YES:-}" ]; then
-    printf '\n  Management is unavailable for about 15 to 30 minutes. Type %s to switch over: ' "$(region_of "$to")"
+    printf '\n  Management is unavailable for about 5 minutes (then about 10 minutes of checks). Type %s to switch over: ' "$(region_of "$to")"
     local ans; read -r ans
     [ "$ans" = "$(region_of "$to")" ] || die "not confirmed; nothing changed"
   fi
