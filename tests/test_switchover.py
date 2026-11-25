@@ -259,6 +259,8 @@ def test_a_planned_switchover_stops_hands_over_and_rebuilds_in_order(fake):
         "api stopped": _index(calls, lambda c: _kube(c, "primary", "scale", "deploy/cp-control-plane-api", "--replicas=0"), "api"),
         "demoted": _index(calls, lambda c: _kube(c, "primary", "patch", "cluster", "recovery-engine"), "demote"),
         "promoted engine": _index(calls, lambda c: _kube(c, "recovery", "patch", "promotionToken", "demotion-token"), "promote"),
+        "own password": _index(calls, lambda c: _kube(c, "recovery", "exec", "psql", stdin="ALTER ROLE postgres"),
+                               "the new writer's engine gets its own superuser password"),
         "promoted cp": _index(calls, lambda c: _kube(c, "recovery", "exec", stdin="failover:promote"), "cp promote"),
         "recorded": _index(calls, lambda c: _kube(c, "primary", "apply", stdin="TOPOLOGY"), "topology"),
         "reseeded": _index(calls, lambda c: _kube(c, "recovery", "run", "cp-seed", "--replace"), "seed"),
@@ -358,3 +360,22 @@ def test_prometheus_restarts_when_a_switchover_changes_the_regions_role():
     deploy = text[text.index("metadata: {name: prometheus, namespace: cp-monitoring}"):]
     template = deploy[deploy.index("template:"):deploy.index("spec:", deploy.index("template:"))]
     assert re.search(r"annotations:.*__ENGINE_ROLE__", template), template
+
+
+def test_the_writers_engine_always_has_its_own_superuser_password(fake):
+    """Found in the staging round trip: after the fail-back, us-east-1's control plane couldn't log in
+    to its engine ("password authentication failed for user postgres"). us-east-2's promotion had
+    set the password to us-east-2's secret, and that replicated back. The switchover and every
+    writer deploy now set the engine's password to the cluster's own secret, through stdin only."""
+    fake.run("primary", "--image", "v1")
+    calls = fake.calls()
+    sets = [c for c in calls if _kube(c, "primary", "exec", "psql", stdin="ALTER ROLE postgres")]
+    assert sets, "the writer's deploy sets its engine's superuser password"
+    assert all("x" not in c["argv"] for c in sets)            # the password (fake: "x") is on stdin only
+    assert "log_statement = 'none'" in sets[0]["stdin"]
+    fake.reset_log()
+    fake.cluster("primary", topology={"writer": "primary", "epoch": "1"})
+    fake.cluster("recovery", topology={"writer": "primary", "epoch": "1"})
+    fake.run("recovery", "--image", "v1")                     # the standby's engine is left alone
+    assert not any(_kube(c, "recovery", "stdin", stdin="ALTER ROLE") or
+                   ("ALTER ROLE" in c.get("stdin", "")) for c in fake.calls())
