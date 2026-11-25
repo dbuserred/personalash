@@ -607,6 +607,9 @@ def _project_finalize(w: W):
                                clock.now() + timedelta(seconds=plan.backup_retention_s))
     w.db.execute(update(RoleBinding).where(RoleBinding.scope_type == "project", RoleBinding.scope_id == proj.id)
                  .values(role="viewer"))
+    from .strata.dataplane import purge
+
+    purge(w.db, w.p, proj)  # Strata: the project's API-key secret and stored files
     proj.state, proj.state_changed_at = TERMINAL, clock.now()
     proj.deleted_at, proj.uniq_key = clock.now(), None
     w.emit("project.deleted")

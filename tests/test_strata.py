@@ -192,6 +192,9 @@ def test_rest_api_from_a_table_made_in_the_sql_editor(sc, project):
     # Functions are callable.
     sql(sc, p, "create function add(a int, b int) returns int language sql as $$ select a + b $$")
     assert sc.post(f"{b}/rest/v1/rpc/add", json={"a": 2, "b": 3}, headers=svc).json() == 5
+    sql(sc, p, "create function answer() returns int language sql as $$ select 42 $$")
+    r = sc.post(f"{b}/rest/v1/rpc/answer", json={}, headers=svc)
+    assert r.status_code == 200 and r.json() == 42, r.text      # no arguments: was a 500
     schema = sc.get(f"{b}/rest/v1/", headers=svc).json()
     assert [t["name"] for t in schema["tables"]] == ["todos"] and schema["functions"][0]["name"] == "add"
 
@@ -329,3 +332,41 @@ def test_an_idle_project_scales_to_zero_and_wakes_on_the_next_request(sc, projec
     run(sapp, 5)
     r = sc.get(f"{p['base']}/rest/v1/hits", headers=p["service"])
     assert r.json() == [], r.text
+
+
+@needs_pg
+def test_deleting_a_project_leaves_no_database_roles_files_or_keys(sc, project, sapp):
+    """A deleted project's database, its login, owner, anon and authenticated roles, its stored
+    files and its API-key secret are all gone."""
+    from pathlib import Path
+
+    import psycopg
+    from sqlalchemy import select
+
+    from control_plane.models import Resource, Secret, StrataProjectKey
+
+    p = project
+    sql(sc, p, "create table x (a int)")
+    sc.post(f"{p['base']}/storage/v1/bucket", json={"name": "b"}, headers=p["service"])
+    sc.post(f"{p['base']}/storage/v1/object/b/f.txt", content=b"hi", headers=p["service"])
+    files = Path(sapp.state.platform.settings.data_dir) / "strata" / p["pid"]
+    assert files.exists()
+    with sapp.state.platform.sessions() as db:
+        ep = db.scalars(select(Resource).where(Resource.project_id == p["pid"], Resource.name == "main-rw")).one()
+        dbname, login = ep.outputs["database"], ep.outputs["user"]
+        key_ref = db.get(StrataProjectKey, p["pid"]).secret_ref
+    with psycopg.connect(MERCURY_URL, autocommit=True) as conn:
+        owner = conn.execute("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = %s",
+                             (dbname,)).fetchone()[0]
+    assert sc.delete(f"/v1/projects/{p['pid']}", headers=p["h"]).status_code == 202
+    run(sapp)
+    with psycopg.connect(MERCURY_URL, autocommit=True) as conn:
+        assert not conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (dbname,)).fetchone()
+        left = [r[0] for r in conn.execute("SELECT rolname FROM pg_roles WHERE rolname = ANY(%s) OR rolname LIKE %s",
+                                           ([login, owner], owner + "\\_%")).fetchall()]
+        assert left == []
+    assert not files.exists()
+    with sapp.state.platform.sessions() as db:
+        assert db.get(StrataProjectKey, p["pid"]) is None
+        assert db.get(Secret, key_ref.split("/")[-1].split("#")[0]).deleted_at is not None
+    assert sc.get(f"{p['base']}/rest/v1/", headers=p["service"]).status_code == 404
