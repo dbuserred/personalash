@@ -79,7 +79,9 @@ spec:
   template:
     metadata:
       labels: {app: prometheus}
-      annotations: {checksum/rules: __RULES_CHECKSUM__}
+      # Prometheus reads its configuration only at start (no lifecycle API: SR-47), so a change
+      # of this region's role (a switchover) or of the rules restarts it.
+      annotations: {checksum/rules: __RULES_CHECKSUM__, cp/engine-role: __ENGINE_ROLE__}
     spec:
       serviceAccountName: prometheus
       securityContext: {runAsNonRoot: true, runAsUser: 65534, fsGroup: 65534, seccompProfile: {type: RuntimeDefault}}
