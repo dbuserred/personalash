@@ -1428,6 +1428,9 @@ def purge(db, platform, proj: Project) -> None:
     from .dashboards import purge as purge_dashboards
 
     purge_dashboards(db, proj)
+    from .assistant import purge_project as purge_assistant
+
+    purge_assistant(db, proj.id)  # the assistant's conversations on the project
 
     from .teradata import remove as remove_teradata
 

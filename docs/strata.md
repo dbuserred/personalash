@@ -401,7 +401,7 @@ A wrong password shows Teradata's error 8017; correct it with **Change connectio
 ## AI: the assistant, agents and the MCP server
 
 **Assistant.** Every project page has an **Ask AI** drawer.
-- **Model:** Claude Opus 5.5 (`CP_STRATA_ASSISTANT_MODEL` overrides it).
+- **Model:** the one `CP_STRATA_ASSISTANT_MODEL` names (the server's default otherwise).
 - **How it answers:** it looks before it answers, using read-only tools: tables, SQL in a
   read-only transaction, advisors and logs.
 - **Changes:** it never changes anything itself. A change comes back as a SQL proposal, which
@@ -411,7 +411,13 @@ A wrong password shows Teradata's error 8017; correct it with **Change connectio
   - server-side refusal fallbacks are on;
   - effort is `medium`;
   - the fixed system prompt and tools are cached.
-- **Conversation:** it round-trips through the browser, exactly as the API returned it.
+- **Conversations:** kept in the control plane, per person and project, so they resume on any
+  device and after a deploy (the clock icon in the drawer lists them; each can be deleted).
+  Every message is stored exactly as the API returned it, and the history is append-only.
+  Long conversations don't end: server-side compaction summarizes them near the context
+  window, and context editing clears old tool results first. API:
+  `GET|POST /strata/v1/projects/{id}/assistant/conversations`,
+  `GET|DELETE .../conversations/{conversation_id}`; a question names its `conversation_id`.
 - **Rate limit:** 60 questions per project per hour, per API process.
 - **Set-up:** it needs an Anthropic API key. On staging: `deploy/aws/deploy.sh assistant-key`,
   which asks for it with input hidden. Without a key, the drawer says the assistant isn't set up.

@@ -328,6 +328,16 @@
   .ai-run-result:empty { display: none; }
   .ai-grid { max-height: 240px; }
   .ai-usage { font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
+  .ai-head .icon-btn.active { background: var(--accent-soft); color: var(--accent-text); }
+  .ai-history { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+  .ai-history-item { display: flex; align-items: center; gap: 4px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); padding-right: 6px; min-width: 0; }
+  .ai-history-item:hover { border-color: var(--border-strong); }
+  .ai-history-open { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; text-align: left; font: inherit; color: var(--text); background: none; border: 0; padding: 10px 12px; cursor: pointer; border-radius: var(--radius); }
+  .ai-history-open[aria-current="true"] .ai-history-title { color: var(--accent-text); }
+  .ai-history-title { font-size: 14px; font-weight: 600; display: block; }
+  .ai-history-meta { font-size: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .ai-title strong.ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (max-width: 420px) { .ai-new-label { display: none; } }
   .ai-thinking { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; color: var(--muted); }
   .ai-thinking .spinner { width: 15px; height: 15px; }
   .ai-composer { border-top: 1px solid var(--border); padding: 10px 12px 12px; background: var(--surface); }

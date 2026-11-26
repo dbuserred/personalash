@@ -182,11 +182,14 @@ def test_the_assistant_reads_the_schema_and_proposes_sql_without_running_it(sc, 
     # Tool results went back in one user message, matched to their tool_use ids.
     second = fake.requests[2]["messages"]
     assert [b["tool_use_id"] for b in second[-1]["content"]] == ["t2", "t3"] and second[-1]["content"][0]["is_error"]
-    # The conversation round-trips: send it back with the next question.
+    # The conversation is kept on the server: the next question names it, and the history goes
+    # to the model as it was, with the new question appended.
     fake.responses.append(Resp([{"type": "text", "text": "You're welcome."}], "end_turn"))
     r2 = sc.post(f"/strata/v1/projects/{p['pid']}/assistant",
-                 json={"prompt": "thanks", "messages": out["messages"]}, headers=p["h"])
-    assert r2.json()["reply"] == "You're welcome." and len(fake.requests[-1]["messages"]) == len(out["messages"]) + 1
+                 json={"prompt": "thanks", "conversation_id": out["conversation_id"]}, headers=p["h"])
+    answer = {"role": "assistant", "content": [{"type": "text", "text": "Run the proposed SQL to turn on row-level security."}]}
+    assert r2.json()["reply"] == "You're welcome."
+    assert fake.requests[-1]["messages"] == fake.requests[2]["messages"] + [answer, {"role": "user", "content": "thanks"}]
 
 
 @needs_pg
@@ -264,7 +267,10 @@ def test_a_fallback_block_goes_back_with_its_wire_names(sc, project, sapp):
     sapp.state.platform.assistant_client = fake
     out = sc.post(f"/strata/v1/projects/{project['pid']}/assistant", json={"prompt": "x"},
                   headers=project["h"]).json()
-    block = out["messages"][-1]["content"][0]
+    fake.responses.append(Real([BetaTextBlock(type="text", text="Again.")], "end_turn"))
+    sc.post(f"/strata/v1/projects/{project['pid']}/assistant", json={"prompt": "y",
+            "conversation_id": out["conversation_id"]}, headers=project["h"])
+    block = fake.requests[-1]["messages"][1]["content"][0]  # the stored answer, as sent back
     assert block["type"] == "fallback" and "from" in block and "from_" not in block, block
 
 

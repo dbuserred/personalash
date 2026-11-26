@@ -532,7 +532,7 @@ def test_the_assistant_gets_read_only_teradata_tools_once_attached(sc, sapp, pro
     assert r.status_code == 200, r.text
     names = {t["name"] for t in fake_claude.requests[0]["tools"]}
     assert {"teradata_execute_query", "teradata_get_syntax_help"} <= names and "teradata_execute_statement" not in names
-    assert "Teradata Vantage" in fake_claude.requests[0]["system"]
+    assert "Teradata Vantage" in fake_claude.requests[0]["system"][0]["text"]
     steps = r.json()["steps"]
     assert [s["ok"] for s in steps] == [True, False, True]
     assert not any(q[0] == "DROP TABLE sales" for q in fake.requests)

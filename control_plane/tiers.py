@@ -70,6 +70,12 @@ STORES: dict[str, StoreTier] = {
     # The attached Teradata system (its password is in the secret store, by reference).
     "strata_teradata_connections": StoreTier(1, "strata", "asynchronous shipping",
                                              "test_tier1_shipping_within_rpo", "updated_at", 60),
+    # The assistant's conversations (strata/assistant.py): the conversation rows change (title,
+    # state); their turns are append-only, so shipping orders them by when they were written.
+    "strata_ai_conversations": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                         "updated_at", 60),
+    "strata_ai_turns": StoreTier(1, "strata", "asynchronous shipping (append-only)",
+                                 "test_tier1_shipping_within_rpo", "created_at", 60),
     "notification_channels": StoreTier(1, "observability", "asynchronous shipping",
                                        "test_tier1_shipping_within_rpo", "updated_at", 60),
     "alert_rules": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo",
