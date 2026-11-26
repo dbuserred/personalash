@@ -16,7 +16,7 @@ from typing import Any
 from sqlalchemy import select
 
 from .. import errors
-from .dataplane import MAX_ROWS, ProjectDB, _cell, _pg_error, _tables
+from .dataplane import MAX_ROWS, ProjectDB, _cell, _pg_error, _tables, column_types
 
 ROW_LIMIT = 200          # rows a tool returns to a model (it can always ask for fewer)
 TEXT_LIMIT = 20_000      # characters of a tool result
@@ -57,6 +57,7 @@ def run_sql(pdb: ProjectDB, query: str, *, read_only: bool) -> dict:
         if cur.description:
             rows = cur.fetchmany(ROW_LIMIT + 1)
             out["columns"] = [c.name for c in cur.description]
+            out["types"] = column_types(conn, cur)
             out["rows"] = [[_cell(v) for v in r] for r in rows[:ROW_LIMIT]]
             out["truncated"] = len(rows) > ROW_LIMIT
         return out

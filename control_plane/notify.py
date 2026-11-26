@@ -40,7 +40,14 @@ METRICS = {
     "connections": "open connections across the project's endpoints",
     "storage_bytes": "storage across the project's branches, bytes",
     "current_cu": "compute in use now, CU",
+    # Strata data-plane traffic (strata/obs.py), over the rule's window (window_minutes, default 5).
+    "error_rate_pct": "share of data-plane requests answered with a 5xx over the window, percent",
+    "p95_latency_ms": "95th percentile data-plane request latency over the window, ms",
+    "data_requests": "data-plane requests over the window",
+    "database_size_mb": "database size across the project's branches, MB",
 }
+WINDOWED = {"error_rate_pct", "p95_latency_ms", "data_requests"}
+DEFAULT_WINDOW_MIN = 5
 
 
 # ---- channels -----------------------------------------------------------------------------------------
@@ -214,6 +221,19 @@ def metric_value(db: Session, rule: AlertRule) -> float:
         stmt = stmt.where(LogEntry.level == "error") if m == "errors_5m" else \
             stmt.where(LogEntry.service == "management-api")
         return float(db.scalar(stmt) or 0)
+    if m in WINDOWED:
+        from .series import query
+
+        minutes = rule.window_minutes or DEFAULT_WINDOW_MIN
+        # One step longer than the window: the window's minutes merge into a single point.
+        pts = query(db, rule.project_id, "strata.requests", now - timedelta(minutes=minutes), now,
+                    step_s=60 * (minutes + 1))
+        count, errs = sum(p["count"] for p in pts), sum(p["errors"] for p in pts)
+        if m == "data_requests":
+            return float(count)
+        if m == "error_rate_pct":
+            return round(100.0 * errs / count, 3) if count else 0.0
+        return float(pts[-1]["p95_ms"] or 0.0) if pts else 0.0
     stmt = select(Resource).where(Resource.project_id == rule.project_id, Resource.deleted_at.is_(None))
     if rule.environment_id:
         stmt = stmt.where(Resource.environment_id == rule.environment_id)
@@ -222,6 +242,9 @@ def metric_value(db: Session, rule: AlertRule) -> float:
         return float(sum(r.observed.get("connections") or 0 for r in rows if r.kind in ("endpoint", "session")))
     if m == "storage_bytes":
         return float(sum(r.observed.get("size_bytes") or 0 for r in rows if r.kind == "branch"))
+    if m == "database_size_mb":
+        return round(sum(r.observed.get("size_bytes") or 0 for r in rows
+                         if r.kind == "branch" and r.service == "mercury") / 1024 ** 2, 3)
     return float(sum(r.current_cu for r in rows))
 
 
@@ -243,7 +266,9 @@ def evaluate_rules(db: Session, mine=lambda tenant_id: True) -> int:
             rule.state, rule.breaches = "firing", rule.breaches + 1
             if raise_alert(db, tenant_id=rule.tenant_id, project_id=rule.project_id, kind="metric",
                            severity=rule.severity,
-                           reason=f"{rule.name}: {rule.metric} is {value:g} ({rule.comparator} {rule.threshold:g})",
+                           reason=f"{rule.name}: {rule.metric} is {value:g} ({rule.comparator} {rule.threshold:g})"
+                                  + (f" over {rule.window_minutes or DEFAULT_WINDOW_MIN} min" if rule.metric in WINDOWED
+                                     else ""),
                            action_required="Investigate the project; the alert clears when the metric recovers.",
                            dedupe_key=f"rule:{rule.id}:{rule.breaches}"):
                 fired += 1
@@ -261,5 +286,6 @@ def evaluate_rules(db: Session, mine=lambda tenant_id: True) -> int:
 def rule_view(r: AlertRule) -> dict:
     return {"id": r.id, "project_id": r.project_id, "environment_id": r.environment_id, "name": r.name,
             "metric": r.metric, "comparator": r.comparator, "threshold": r.threshold, "severity": r.severity,
+            "window_minutes": (r.window_minutes or DEFAULT_WINDOW_MIN) if r.metric in WINDOWED else None,
             "state": r.state, "last_value": r.last_value,
             "last_evaluated_at": r.last_evaluated_at.isoformat() if r.last_evaluated_at else None}

@@ -29,6 +29,7 @@ import json
 import re
 import secrets
 import time
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -39,7 +40,7 @@ from sqlalchemy import select
 from .. import clock, errors
 from ..api.deps import CTX, DB
 from ..models import Project, Resource, StrataProjectKey
-from . import tokens
+from . import obs, tokens
 
 router = APIRouter(prefix="/p/{ref}", tags=["strata data plane"])
 manage = APIRouter(prefix="/strata/v1", tags=["strata"])
@@ -306,6 +307,12 @@ class Caller:
 def caller(pdb: ProjectDB, apikey: str | None, authorization: str | None, *, allow_keyless: bool = False) -> Caller:
     """The API key decides the project and the base role; a user's access token (Bearer) makes
     the caller `authenticated`."""
+    who = _caller(pdb, apikey, authorization, allow_keyless)
+    obs.note(role=who.role)  # for the request's log entry (strata/obs.py)
+    return who
+
+
+def _caller(pdb: ProjectDB, apikey: str | None, authorization: str | None, allow_keyless: bool) -> Caller:
     bearer = authorization[7:].strip() if (authorization or "").lower().startswith("bearer ") else None
     key = apikey or bearer
     if not key:
@@ -933,6 +940,7 @@ async def list_objects(ref: str, bucket: str, request: Request, db: DB, apikey: 
 @router.get("/storage/v1/object/public/{bucket}/{path:path}")
 def public_object(ref: str, bucket: str, path: str, request: Request, db: DB):
     """Files in a public bucket, without a key (links in a web page)."""
+    obs.note(role="anon")
     pdb = project_db(request, db, ref)
 
     def go(conn):
@@ -1045,6 +1053,7 @@ async def pg_query(ref: str, request: Request, db: DB, branch: str | None = None
         if cur.description:
             rows = cur.fetchmany(MAX_ROWS + 1)
             out["columns"] = [c.name for c in cur.description]
+            out["types"] = column_types(conn, cur)
             out["rows"] = [[_cell(v) for v in r] for r in rows[:MAX_ROWS]]
             out["truncated"] = len(rows) > MAX_ROWS
         return out
@@ -1054,7 +1063,25 @@ async def pg_query(ref: str, request: Request, db: DB, branch: str | None = None
     return out
 
 
+JS_SAFE_INT = 2 ** 53 - 1
+
+
+def column_types(conn, cur) -> list[str | None]:
+    """Each result column's Postgres type name (numeric, int8, text...), from the connection's type
+    registry: no extra query. None for a type it doesn't know (an extension's, a user's enum)."""
+    reg = conn.adapters.types
+    return [getattr(reg.get(c.type_code), "name", None) for c in cur.description]
+
+
 def _cell(v):
+    """A value for a result grid (SQL editor, MCP execute_sql). numeric keeps its exact text
+    ("806663.00", not 806663.0), and so does an integer a browser can't hold exactly (beyond
+    2^53); other numbers stay JSON numbers. The REST API is unaffected: it answers what Postgres's
+    json does, numbers as numbers, like PostgREST."""
+    if isinstance(v, Decimal):
+        return str(v)
+    if isinstance(v, int) and not isinstance(v, bool) and abs(v) > JS_SAFE_INT:
+        return str(v)
     if v is None or isinstance(v, (bool, int, float, str, list, dict)):
         return v
     if isinstance(v, (bytes, memoryview)):
@@ -1130,3 +1157,39 @@ def rotate_api_keys(project_id: str, request: Request, db: DB, ctx: CTX):
     keys = api_keys(proj, value, row.generation)
     return {"url": _url(request, proj), "anon_key": keys["anon"], "service_role_key": keys["service_role"],
             "generation": row.generation}
+
+
+@manage.get("/projects/{project_id}/database")
+def database_stats(project_id: str, request: Request, db: DB, ctx: CTX):
+    """Each branch's database size and open connections now, for the Reports page and alerts.
+    One catalog query on the engine; on a simulated engine, what the controller last observed."""
+    from ..adapters.mercury import db_name
+    from ..api.projects import _project_for
+    from ..authz import VIEWER
+
+    proj = _project_for(db, ctx, project_id, VIEWER, "metrics.read")
+    branches = list(db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.service == "mercury",
+                                                      Resource.kind == "branch", Resource.deleted_at.is_(None))
+                               .order_by(Resource.created_at)))
+    live: dict = {}
+    mercury = request.app.state.platform.registry.get("mercury")
+    if getattr(mercury, "real", False) and branches:
+        try:
+            live = {r[0]: (int(r[1]), int(r[2])) for r in mercury.backend._run(
+                "SELECT d.datname, pg_database_size(d.datname), (SELECT count(*) FROM pg_stat_activity a "
+                "WHERE a.datname = d.datname) FROM pg_database d WHERE d.datname = ANY(%s)",
+                ([db_name(b.id) for b in branches],), fetch=True)}
+        except Exception:  # noqa: BLE001 - the engine names its hosts in errors; fall back to observed values
+            import logging
+
+            logging.getLogger("control_plane.strata").warning("database stats query failed", exc_info=True)
+    eps = list(db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.service == "mercury",
+                                                 Resource.kind == "endpoint", Resource.deleted_at.is_(None))))
+    out = []
+    for b in branches:
+        size, conns = live.get(db_name(b.id), (None, None))
+        if size is None:
+            size = (b.observed or {}).get("size_bytes")
+            conns = sum((e.observed or {}).get("connections") or 0 for e in eps if e.parent_id == b.id)
+        out.append({"id": b.id, "name": b.name, "state": b.state, "size_bytes": size, "connections": conns})
+    return {"branches": out, "at": clock.now().isoformat(), "live": bool(live)}

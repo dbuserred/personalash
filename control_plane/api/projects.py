@@ -919,10 +919,10 @@ def logs(project_id: str, db: DB, ctx: CTX, request_id: str | None = None, servi
             select(Resource.id).where(Resource.environment_id == ctx.environment_id)))
     if request_id:
         stmt = stmt.where(LogEntry.request_id == request_id)
-    if service:
-        stmt = stmt.where(LogEntry.service == service)
+    if service:  # one service, or several comma-separated (the dashboard's "all data-plane sources")
+        stmt = stmt.where(LogEntry.service.in_(service.split(",")[:20]))
     if level:
-        stmt = stmt.where(LogEntry.level == level)
+        stmt = stmt.where(LogEntry.level.in_(level.split(",")[:4]))
     if q:
         stmt = stmt.where(LogEntry.message.contains(q))
     if since:
@@ -1004,9 +1004,16 @@ def get_operation(op_id: str, db: DB, ctx: CTX):
 
 
 @router.get("/projects/{project_id}/operations", tags=["operations"])
-def list_operations(project_id: str, db: DB, ctx: CTX, limit: int = 50):
+def list_operations(project_id: str, db: DB, ctx: CTX, limit: int = 50, state: str | None = None,
+                    type: str | None = None):
+    """Newest first. `state` (e.g. failed) and `type` (e.g. backup.create) narrow it; several
+    values are comma-separated."""
     proj = _project_for(db, ctx, project_id, VIEWER, "operation.list")
     stmt = select(Operation).where(Operation.project_id == proj.id)
+    if state:
+        stmt = stmt.where(Operation.state.in_(state.split(",")[:20]))
+    if type:
+        stmt = stmt.where(Operation.type.in_(type.split(",")[:20]))
     if ctx.environment_id:
         stmt = stmt.where(Operation.resource_id.in_(
             select(Resource.id).where(Resource.environment_id == ctx.environment_id)))

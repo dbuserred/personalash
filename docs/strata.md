@@ -8,11 +8,11 @@ projects, the Mercury engine and the secret store), so it doubles as an end-to-e
 | | Where |
 |---|---|
 | Website | `/` |
-| Dashboard | `/dashboard` (sign up, organizations, projects, table editor, SQL editor, auth, storage, API docs) |
+| Dashboard | `/dashboard` (sign up, organizations, projects, engines, analytics, AI agents, table editor, SQL editor, auth, storage, API docs, logs, reports, alerts, operations) |
 | Account API | `/strata/v1` |
 | Each project's API | `/p/<project id>/rest/v1`, `/auth/v1`, `/storage/v1` |
 | Code | [`control_plane/strata/`](../control_plane/strata) |
-| Tests | [`tests/test_strata.py`](../tests/test_strata.py) |
+| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability) |
 
 ## The journey
 
@@ -33,6 +33,7 @@ projects, the Mercury engine and the secret store), so it doubles as an end-to-e
    - **Authentication:** list, add and delete the app's end users.
    - **Storage:** buckets and files.
    - **API docs:** generated from the project's own tables.
+   - **Logs, reports, alerts and operations:** see Observability below.
    - **Settings:** rotate keys, pause or delete the project.
 
 ## How a project's API works
@@ -161,7 +162,8 @@ Vector.
 
 The SQL editor's **Vector search** snippet, also reached from **Try it in the SQL editor** on the
 engine card, makes a small table, an HNSW index and a `match_documents` function you can call over
-REST. Real embeddings come from an embedding model; use its dimension count in `vector(n)`.
+REST. It is safe to run again: it creates only what is missing and adds the sample rows once.
+Real embeddings come from an embedding model; use its dimension count in `vector(n)`.
 
 Without a real Postgres behind Mercury (the in-memory development mode), Vector search stays
 simulated.
@@ -203,6 +205,52 @@ with an agent token made on the project's **AI agents** page.
 claude mcp add --transport http strata-myapp https://<host>/p/<project>/mcp \
   --header "Authorization: Bearer sat_..."
 ```
+
+## Observability: logs, reports, alerts, operations
+
+The dashboard's **Observability** pages read the control plane's own project logs (OBS-02),
+metric series (OBS-03), alert rules and alerts (OBS-04) and operations, through `/v1` with the
+organization's token. Anyone who can see the project reads them; editors and owners change alert
+rules; organization owners manage delivery channels and act on alerts.
+
+- **What is recorded:** every request to `/p/<project>/rest/v1`, `/auth/v1`, `/storage/v1`,
+  `/pg/v1` and `/mcp`, and the dashboard's assistant and analytics calls. Each becomes a log entry
+  (service `strata-<source>`) with the time, source (`rest`, `auth`, `storage`, `sql`, `mcp`,
+  `assistant`, `analytics`), method, path, status, latency, role (`anon`, `authenticated`,
+  `service_role`, `agent`, `dashboard`), the MCP tool, and on failure the error's message.
+- **Never recorded:** query strings, headers (so no API keys, JWTs or `Authorization`), request
+  and response bodies (so no passwords or rows). Messages are redacted again like every other log.
+- **Series:** `strata.requests` and `strata.<source>`, per project and minute: count, 5xx errors
+  and a latency histogram (p50, p95, p99 within the published tolerance). 4xx answers are in the
+  logs (level `warn`); 5xx are level `error`.
+- **Cost to a request:** none it waits for. The request appends to a bounded in-memory buffer
+  (10,000 entries; the oldest are dropped, and counted, when it is full). The buffer is written in
+  one transaction by the controller's pass, the API process's flush loop, or after a response once
+  it holds 200 entries or is 2 seconds old. A failed write is logged and dropped.
+- **Retention:** the plan's log retention, for logs and series alike: 1 day on Free, 7 days on
+  Pro.
+- **Pages:**
+  - **Logs:** the latest 200 entries, filtered by source, status class, text and time range (15
+    minutes to 7 days), with auto-refresh. A row opens its details.
+  - **Reports:** requests per minute or hour, error rate, p50 and p95 latency, per source, over
+    1 hour to 7 days; and each branch's database size and open connections, measured now
+    (`GET /strata/v1/projects/{id}/database`).
+  - **Alerts:** rules on the error rate (%) or p95 latency (ms) over a window of 1 to 1,440
+    minutes, request volume, database size (MB), and the control plane's other project metrics. A
+    rule is evaluated on each controller pass, raises an alert when it starts breaching and
+    resolves it when it recovers. Alerts are delivered to the organization's email and webhook
+    channels (webhooks signed with HMAC-SHA256), retried with backoff; the history shows each
+    alert's events and deliveries, with Acknowledge and Resolve.
+  - **Operations:** every operation in the project, newest first, filtered by state and type
+    (`GET /v1/projects/{id}/operations?state=failed&type=backup.create`). Each opens to its steps
+    and timeline, with Retry for a failed one and Cancel while one runs.
+
+**Exact numbers in results.** The SQL editor (`/pg/v1/query`), MCP `execute_sql` and analytics
+queries return `numeric`/`DECIMAL` values as their exact text (`"806663.00"`), and integers beyond
+2^53 as text, because a browser's numbers would drop trailing zeros or digits. Each result also
+names its columns' types, and the grids right-align numeric columns. Importing a table into
+analytics keeps `numeric(p,s)` columns as `DECIMAL(p,s)`. The REST API is unchanged: JSON numbers,
+as PostgREST returns them.
 
 ## Security notes
 

@@ -167,6 +167,9 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     app.state.sli = sli
 
     from .versions import CURRENT as versions_current
+    from .strata import obs as strata_obs
+
+    app.state.strata_obs = strata_obs.Recorder()
 
     @app.middleware("http")
     async def request_context(request: Request, call_next):
@@ -196,7 +199,17 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
                 retry_after=30)
             err.status_code, err.code = 503, "standby"
             return JSONResponse(err.body(rid), status_code=503, headers={"Retry-After": "30"})
-        response = await call_next(request)
+        dp = strata_obs.match(request.url.path)
+        if dp is None:
+            response = await call_next(request)
+        else:
+            info = strata_obs.begin()
+            try:
+                response = await call_next(request)
+            except Exception:
+                _observe_strata(app, dp, request.method, request.url.path, 500, (_t.perf_counter() - started) * 1000,
+                                {**info, "error": "internal error"})
+                raise
         if version != versions_current and response.headers.get("content-type", "").startswith("application/json"):
             # API-01: a client pinned to an earlier revision gets that revision's shape.
             raw = b"".join([chunk async for chunk in response.body_iterator])
@@ -217,6 +230,22 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
             # A standby serves nothing until promoted: its probes aren't the region's availability,
             # and its store is the recovery copy the writer ships SLI counters into.
             sli.observe(request.url.path, request.method, response.status_code, elapsed_ms)
+        if dp is not None:
+            # Buffered, not written: the data plane's requests never wait for their own logs.
+            info.setdefault("error", getattr(request.state, "error", None))
+            if _observe_strata(app, dp, request.method, request.url.path, response.status_code, elapsed_ms, info):
+                from starlette.background import BackgroundTask
+
+                flush = BackgroundTask(_flush_strata, app, platform)
+                if response.background is None:
+                    response.background = flush
+                else:
+                    earlier_dp = response.background
+
+                    async def both_dp():
+                        await earlier_dp()
+                        await flush()
+                    response.background = BackgroundTask(both_dp)
         m = PROJECT_PATH.match(request.url.path)
         if m:
             # Written after the response is sent: the caller doesn't wait for its own request log.
@@ -325,6 +354,23 @@ def _flush_sli(app, platform: Platform) -> None:
     with platform.sessions() as db:
         app.state.sli.flush(db)
         db.commit()
+    _flush_strata(app, platform)
+
+
+def _observe_strata(app, dp: tuple[str, str], method: str, path: str, status: int, elapsed_ms: float,
+                    info: dict) -> bool:
+    """Buffer one data-plane request (strata/obs.py); True when a flush is due. Never raises."""
+    try:
+        return app.state.strata_obs.observe(dp[0], dp[1], method, path, status, elapsed_ms, info)
+    except Exception:  # noqa: BLE001 - logging must never break a request
+        log.exception("recording a data-plane request failed")
+        return False
+
+
+def _flush_strata(app, platform: Platform) -> None:
+    """Strata's buffered data-plane request logs and series (strata/obs.py). Never raises."""
+    if not platform.standby:
+        app.state.strata_obs.flush(platform)
 
 
 def _log_request(platform: Platform, project_id: str, method: str, path: str, query: str, err: str | None,

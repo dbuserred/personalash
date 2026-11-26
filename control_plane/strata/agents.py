@@ -28,7 +28,7 @@ from .. import clock, errors
 from ..api.deps import CTX, DB
 from ..crypto import sha256
 from ..models import Delegation, Principal, Project, StrataAgentToken
-from . import tools as T
+from . import obs, tools as T
 
 manage = APIRouter(prefix="/strata/v1", tags=["strata"])
 mcp_router = APIRouter(tags=["strata mcp"])
@@ -210,8 +210,10 @@ async def mcp(ref: str, request: Request, authorization: Annotated[str | None, H
         try:
             t, proj = await run_in_threadpool(_agent, db, ref, authorization)
         except errors.ControlPlaneError as exc:
+            obs.note(error=exc.message)
             return JSONResponse({"error": "invalid_token", "error_description": exc.message}, status_code=401,
                                 headers={"WWW-Authenticate": "Bearer"})
+        obs.note(role="agent")
         if isinstance(msg, list):
             return JSONResponse([await _handle(request, db, t, proj, m) for m in msg])
         if not isinstance(msg, dict) or "id" not in msg:
@@ -238,6 +240,7 @@ async def _handle(request: Request, db, t: StrataAgentToken, proj: Project, msg:
     name, args = params.get("name"), dict(params.get("arguments") or {})
     if name not in {s["name"] for s in tool_specs(t.mode)}:
         return _rpc(id_, error={"code": -32602, "message": f"unknown tool {name}"})
+    obs.note(tool=str(name)[:64])
 
     def run():
         from ..authz import Ctx, audit
@@ -256,6 +259,7 @@ async def _handle(request: Request, db, t: StrataAgentToken, proj: Project, msg:
             return {"content": [{"type": "text", "text": T.clip(result)}], "structuredContent": result,
                     "isError": False}
         except errors.ControlPlaneError as exc:
+            obs.note(error=exc.message)  # answered 200 with isError: the log entry still says why
             db.rollback()
             audit(db, actor, f"mcp.{name}", tenant_id=proj.tenant_id, project_id=proj.id, result="error",
                   delegation_id=t.delegation_id, reason=exc.message[:300])

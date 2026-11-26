@@ -700,6 +700,8 @@ class AlertRule(TimestampMixin, Base):
     metric: Mapped[str] = mapped_column(String(64))
     comparator: Mapped[str] = mapped_column(String(4))  # > >= < <=
     threshold: Mapped[float] = mapped_column(Float)
+    # For metrics over a window (notify.WINDOWED): how many minutes; none means the default, 5.
+    window_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
     severity: Mapped[str] = mapped_column(String(16), default="warning")
     state: Mapped[str] = mapped_column(String(16), default="ok")  # ok | firing
     last_value: Mapped[float | None] = mapped_column(Float, nullable=True)

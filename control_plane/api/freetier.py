@@ -765,6 +765,8 @@ class RuleIn(BaseModel):
     threshold: float
     severity: Literal["info", "warning", "critical"] = "warning"
     environment: str | None = None
+    window_minutes: int | None = Field(default=None, ge=1, le=1440,
+                                       description="for windowed metrics (error_rate_pct, p95_latency_ms, ...)")
 
 
 @router.post("/projects/{project_id}/alert-rules", status_code=201, tags=["observability"])
@@ -776,7 +778,8 @@ def create_rule(project_id: str, body: RuleIn, db: DB, ctx: CTX):
         raise errors.InvalidRequest(f"unknown metric {body.metric}", next_step=f"One of {sorted(METRICS)}.")
     env_id = _env_for(db, ctx, proj, body.environment).id if body.environment else None
     r = AlertRule(tenant_id=proj.tenant_id, project_id=proj.id, environment_id=env_id, name=body.name[:100],
-                  metric=body.metric, comparator=body.comparator, threshold=body.threshold, severity=body.severity)
+                  metric=body.metric, comparator=body.comparator, threshold=body.threshold, severity=body.severity,
+                  window_minutes=body.window_minutes)
     db.add(r)
     db.flush()
     audit(db, ctx, "alert_rule.create", tenant_id=proj.tenant_id, project_id=proj.id, resource_id=r.id, result="ok")

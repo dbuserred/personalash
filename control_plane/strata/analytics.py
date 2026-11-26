@@ -48,11 +48,20 @@ con = duckdb.connect(sys.argv[1], config={"threads": int(sys.argv[3]), "memory_l
                                           "autoload_known_extensions": False})
 def out(obj):
     sys.stdout.write(json.dumps(obj, default=str)); sys.stdout.flush()
+from decimal import Decimal
+def cell(v):
+    # DECIMAL keeps its exact text, and so does an integer beyond what a browser holds exactly (2^53).
+    if isinstance(v, Decimal) or (type(v) is int and abs(v) > 2 ** 53 - 1):
+        return str(v)
+    return v
 try:
     if mode == "import":
         spec = json.loads(sys.stdin.read())
+        # numeric(p,s) columns stay DECIMAL(p,s) instead of being guessed as DOUBLE (which drops
+        # trailing zeros and, past 15 digits, precision).
+        types = ", ".join("'" + k.replace("'", "''") + "': '" + v + "'" for k, v in spec.get("types", {}).items())
         con.execute(f'CREATE OR REPLACE TABLE "{spec["table"]}" AS SELECT * FROM read_csv(?, header=true, '
-                    f'auto_detect=true, sample_size=-1)', [spec["csv"]])
+                    f'auto_detect=true, sample_size=-1' + (f', types={{{types}}}' if types else '') + ')', [spec["csv"]])
         n = con.execute(f'SELECT count(*) FROM "{spec["table"]}"').fetchone()[0]
         con.execute("CHECKPOINT")
         out({"table": spec["table"], "rows": n})
@@ -63,8 +72,9 @@ try:
         cur = con.execute(sql)
         if cur.description:
             rows = cur.fetchmany(int(sys.argv[5]) + 1)
-            out({"columns": [d[0] for d in cur.description],
-                 "rows": [list(r) for r in rows[:int(sys.argv[5])]], "truncated": len(rows) > int(sys.argv[5])})
+            out({"columns": [d[0] for d in cur.description], "types": [str(d[1]) for d in cur.description],
+                 "rows": [[cell(v) for v in r] for r in rows[:int(sys.argv[5])]],
+                 "truncated": len(rows) > int(sys.argv[5])})
         else:
             out({"columns": [], "rows": [], "truncated": False})
         con.execute("CHECKPOINT")
@@ -159,6 +169,19 @@ class ImportIn(BaseModel):
     branch: str | None = None
 
 
+def duckdb_decimals(cols: dict[str, str]) -> dict[str, str]:
+    """Postgres numeric(p,s) columns as DuckDB DECIMAL(p,s) (DuckDB holds up to 38 digits).
+    Unconstrained numeric has no fixed scale, so DuckDB's guess stands for it."""
+    import re
+
+    out = {}
+    for name, t in cols.items():
+        m = re.fullmatch(r"numeric\((\d+),(\d+)\)", t.replace(" ", ""))
+        if m and int(m.group(1)) <= 38:
+            out[name] = f"DECIMAL({m.group(1)},{m.group(2)})"
+    return out
+
+
 @router.post("/projects/{project_id}/analytics/{session_id}/import")
 def import_table(project_id: str, session_id: str, body: ImportIn, request: Request, db: DB, ctx: CTX):
     """Copy a table from the project's Postgres (main, or a branch) into the session."""
@@ -170,10 +193,12 @@ def import_table(project_id: str, session_id: str, body: ImportIn, request: Requ
     from .tools import _run_owner
 
     fd, csv_path = tempfile.mkstemp(prefix="import-", suffix=".csv", dir=str(path.parent))
+    types: dict[str, str] = {}
     try:
         with os.fdopen(fd, "wb") as f:
             def go(conn):
-                _columns(conn, body.table)  # 404 for a table that isn't there
+                cols = _columns(conn, body.table)  # 404 for a table that isn't there
+                types.update(duckdb_decimals(cols))
                 with conn.cursor().copy(f"COPY (SELECT * FROM public.{_q(body.table)} LIMIT {IMPORT_ROWS}) "
                                         f"TO STDOUT WITH (FORMAT csv, HEADER true)") as cp:
                     for chunk in cp:
@@ -181,7 +206,7 @@ def import_table(project_id: str, session_id: str, body: ImportIn, request: Requ
 
             _run_owner(pdb, go)
         name = body.as_name or body.table
-        out = _run(path, "import", json.dumps({"table": name, "csv": csv_path}))
+        out = _run(path, "import", json.dumps({"table": name, "csv": csv_path, "types": types}))
     finally:
         Path(csv_path).unlink(missing_ok=True)
     audit(db, ctx, "analytics.import", tenant_id=proj.tenant_id, project_id=proj.id, resource_id=res.id,
