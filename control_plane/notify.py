@@ -30,6 +30,10 @@ SEVERITY = {"info": 0, "warning": 1, "critical": 2}
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 MAX_ATTEMPTS = 6
 BACKOFF_S = 15
+# At most this many messages a minute to one channel; the rest wait (not counted as attempts), so a
+# burst of alerts can't flood a Slack channel or open a hundred tickets in a minute.
+RATE_PER_MIN = 30
+RATE_DEFER_S = 30
 COMPARATORS = {">": lambda a, b: a > b, ">=": lambda a, b: a >= b, "<": lambda a, b: a < b,
                "<=": lambda a, b: a <= b}
 METRICS = {
@@ -78,27 +82,47 @@ def sign(secret: str, timestamp: str, body: bytes) -> str:
 
 
 def channel_view(c: NotificationChannel) -> dict:
-    return {"id": c.id, "kind": c.kind, "target": c.target, "alert_kinds": c.alert_kinds,
-            "min_severity": c.min_severity, "project_id": c.project_id, "enabled": c.enabled,
-            "signed": c.secret_ref is not None, "created_at": c.created_at.isoformat()}
+    """What anyone allowed to list channels sees. Integration credentials are never in it: only
+    their non-secret settings (`config`) and whether credentials are stored."""
+    from .integrations import PROVIDERS
+
+    p = PROVIDERS.get(c.kind)
+    out = {"id": c.id, "kind": c.kind, "target": c.target, "alert_kinds": c.alert_kinds,
+           "min_severity": c.min_severity, "project_id": c.project_id, "enabled": c.enabled,
+           "signed": c.secret_ref is not None, "created_at": c.created_at.isoformat()}
+    if p is not None:
+        out.update(label=p.label, ticketing=p.ticketing, config=dict(c.config or {}),
+                   credentials_stored=c.credentials_ref is not None)
+    return out
 
 
 def notification_view(n: Notification) -> dict:
     return {"id": n.id, "alert_id": n.alert_id, "channel_id": n.channel_id, "event": n.event, "state": n.state,
-            "attempts": n.attempts, "last_error": n.last_error,
+            "attempts": n.attempts, "last_error": n.last_error, "last_status": n.last_status,
             "delivered_at": n.delivered_at.isoformat() if n.delivered_at else None, "latency_s": n.latency_s,
             "created_at": n.created_at.isoformat()}
 
 
 # ---- enqueue --------------------------------------------------------------------------------------------
 
-def enqueue(db: Session, alert: Alert, event: str = "raised") -> int:
-    """One pending delivery per matching channel. Safe to repeat."""
+def enqueue(db: Session, alert: Alert, event: str = "raised", *, channel_id: str | None = None,
+            kinds=None) -> int:
+    """One pending delivery per matching channel. Safe to repeat. `channel_id` narrows it to one
+    channel (a test), `kinds` to channels of those kinds."""
+    from .integrations import PROVIDERS
+
     n = 0
-    for c in db.scalars(select(NotificationChannel).where(NotificationChannel.tenant_id == alert.tenant_id,
-                                                          NotificationChannel.enabled.is_(True),
-                                                          NotificationChannel.deleted_at.is_(None))):
-        if c.alert_kinds and alert.kind not in c.alert_kinds:
+    stmt = select(NotificationChannel).where(NotificationChannel.tenant_id == alert.tenant_id,
+                                             NotificationChannel.enabled.is_(True),
+                                             NotificationChannel.deleted_at.is_(None))
+    if channel_id:
+        stmt = stmt.where(NotificationChannel.id == channel_id)
+    for c in db.scalars(stmt):
+        if kinds is not None and c.kind not in kinds:
+            continue
+        if c.kind in PROVIDERS and event not in PROVIDERS[c.kind].events:
+            continue
+        if not channel_id and c.alert_kinds and alert.kind not in c.alert_kinds:
             continue
         if SEVERITY.get(alert.severity, 0) < SEVERITY.get(c.min_severity, 0):
             continue
@@ -134,11 +158,14 @@ class Notifier:
         self.settings = settings
 
     def deliver_due(self, db: Session, vault, tenant_filter=None, limit: int = 100) -> int:
+        from .integrations import TICKETING, Defer
+
         now = clock.now()
         due = db.scalars(select(Notification).where(Notification.state == "pending",
                                                     Notification.next_attempt_at <= now)
                          .order_by(Notification.created_at).limit(limit)).all()
         sent = 0
+        recent: dict[str, int] = {}  # channel -> messages sent to it in the last minute
         for n in due:
             if tenant_filter is not None and not tenant_filter(n.tenant_id):
                 continue
@@ -146,24 +173,55 @@ class Notifier:
             if alert is None or channel is None or channel.deleted_at is not None or not channel.enabled:
                 n.state, n.last_error = "failed", "channel removed or disabled"
                 continue
+            if channel.id not in recent:
+                recent[channel.id] = db.scalar(select(func.count()).select_from(Notification).where(
+                    Notification.channel_id == channel.id, Notification.delivered_at >= now - timedelta(minutes=1)))
+            if recent[channel.id] >= RATE_PER_MIN:
+                n.next_attempt_at = now + timedelta(seconds=RATE_DEFER_S)
+                n.last_error = f"rate limited: over {RATE_PER_MIN} messages a minute to this channel; deferred"
+                continue
             n.attempts += 1
+            skipped = None
             try:
-                self._send(db, vault, channel, alert, n)
+                with db.begin_nested():  # a failed send leaves nothing half-written
+                    skipped = self._send(db, vault, channel, alert, n)
+            except Defer as exc:
+                n.attempts -= 1
+                n.next_attempt_at, n.last_error = now + timedelta(seconds=exc.seconds), str(exc)
+                continue
             except Exception as exc:  # noqa: BLE001 - every failure is recorded, then retried
                 n.last_error = f"{type(exc).__name__}: {exc}"[:500]
+                n.last_status = getattr(exc, "status", None) or n.last_status
                 if n.attempts >= MAX_ATTEMPTS:
                     n.state = "failed"
                 else:
                     n.next_attempt_at = now + timedelta(seconds=BACKOFF_S * 2 ** (n.attempts - 1))
                 continue
+            if skipped:
+                n.state, n.last_error = "skipped", skipped[:500]
+                continue
+            recent[channel.id] += 1
             n.state, n.delivered_at, n.last_error = "delivered", clock.now(), None
             n.latency_s = round((n.delivered_at - alert.created_at).total_seconds(), 3)
             alert.history = [*alert.history, {"at": n.delivered_at.isoformat(), "event": "notified",
                                               "by": "system", "channel_id": channel.id, "kind": channel.kind}]
             sent += 1
+            if alert.kind == "test" and channel.kind in TICKETING and n.event == "raised":
+                # A test ticket is opened and then resolved, so it doesn't linger in the queue.
+                alert.state = "resolved"
+                alert.history = [*alert.history, {"at": clock.now().isoformat(), "event": "cleared", "by": "system",
+                                                  "note": "test complete"}]
+                enqueue(db, alert, "resolved", channel_id=channel.id)
+                due.extend(db.scalars(select(Notification).where(  # in this same pass
+                    Notification.alert_id == alert.id, Notification.channel_id == channel.id,
+                    Notification.event == "resolved", Notification.state == "pending")))
         return sent
 
-    def _send(self, db: Session, vault, channel: NotificationChannel, alert: Alert, n: Notification) -> None:
+    def _send(self, db: Session, vault, channel: NotificationChannel, alert: Alert, n: Notification) -> str | None:
+        from .integrations import PROVIDERS, deliver
+
+        if channel.kind in PROVIDERS:
+            return deliver(db, self.settings, vault, channel, alert, n)
         body = payload(alert, n.event, n.id)
         if channel.kind == "webhook":
             import httpx
@@ -181,9 +239,10 @@ class Notifier:
 
             r = request("POST", channel.target, content=raw, headers=headers, timeout=5.0,
                         allow_private=self.settings.allow_private_webhooks, max_bytes=64_000)
+            n.last_status = r.status_code
             if r.status_code >= 300:
                 raise RuntimeError(f"webhook answered {r.status_code}")
-            return
+            return None
         if not self.settings.smtp_host:
             raise RuntimeError("email delivery is not configured (CP_SMTP_HOST)")
         a = body["alert"]
@@ -197,6 +256,7 @@ class Notifier:
         from .mail import send as mail
 
         mail(self.settings, msg)
+        return None
 
 
 # ---- metric alert rules ---------------------------------------------------------------------------------

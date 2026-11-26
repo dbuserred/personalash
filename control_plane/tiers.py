@@ -68,6 +68,8 @@ STORES: dict[str, StoreTier] = {
                              "updated_at", 60),
     "notifications": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo",
                                "updated_at", 60),
+    "alert_links": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                             "updated_at", 60),
     "telemetry_exports": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo",
                                    "updated_at", 60),
     "compliance_reports": StoreTier(1, "grc", "asynchronous shipping (artifacts are in regional object storage)",

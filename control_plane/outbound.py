@@ -14,10 +14,16 @@ Every one goes through `request`, which:
 from __future__ import annotations
 
 import ipaddress
+import logging
 import socket
 import time
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit, urlunsplit
+
+# httpx logs every request's URL at INFO. Some URLs called from here are credentials (a Slack or
+# Teams webhook URL is the whole secret), so its request lines never reach the logs.
+for _name in ("httpx", "httpcore"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
 
 BLOCKED = tuple(ipaddress.ip_network(n) for n in (
     "100.64.0.0/10",   # shared address space (CGNAT; often internal)
