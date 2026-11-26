@@ -615,7 +615,8 @@ async def rest_rpc(ref: str, fn: str, request: Request, db: DB, apikey: Key = No
         rows = conn.execute("""SELECT p.proargnames, array(SELECT format_type(t, NULL) FROM unnest(p.proargtypes) t),
                    p.proretset, t.typtype
             FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace JOIN pg_type t ON t.oid = p.prorettype
-            WHERE n.nspname = 'public' AND p.proname = %s""", (fn,)).fetchall()
+            WHERE n.nspname = 'public' AND p.proname = %s
+              AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')""", (fn,)).fetchall()
         match = [r for r in rows if set(body) <= set((r[0] or [])[:len(r[1])])]
         if not match:
             raise errors.NotFound(f"function public.{fn} with arguments {sorted(body)} not found")
@@ -677,7 +678,9 @@ def _tables(conn) -> list[dict]:
 def _functions(conn) -> list[dict]:
     rows = conn.execute("""SELECT p.proname, pg_get_function_arguments(p.oid), pg_get_function_result(p.oid)
         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-        WHERE n.nspname = 'public' AND p.prokind = 'f' ORDER BY 1""").fetchall()
+        WHERE n.nspname = 'public' AND p.prokind = 'f'
+          AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')  -- an extension's own functions (pgvector's) aren't the project's API
+        ORDER BY 1""").fetchall()
     return [{"name": n, "arguments": a, "returns": r} for n, a, r in rows]
 
 

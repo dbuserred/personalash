@@ -378,6 +378,13 @@ class SimulatedPostgres:
             d.setdefault("journal", []).append({"seq": self._seq, "at": clock.now().isoformat(), "key": key,
                                                 "value": value})
 
+    def install_vector(self, name: str, max_dimensions: int) -> None:
+        self.vector = getattr(self, "vector", {})
+        self.vector[name] = max_dimensions
+
+    def remove_vector(self, name: str) -> None:
+        getattr(self, "vector", {}).pop(name, None)
+
     def drop_database(self, name: str) -> None:
         self.databases.pop(name, None)
 
@@ -552,6 +559,31 @@ class RealPostgres:
             self._run(f'CREATE DATABASE "{name}" OWNER "{owner}"')
             self._run(f'ALTER SCHEMA public OWNER TO "{owner}"', dbname=name)
         self._run(f'REVOKE ALL ON DATABASE "{name}" FROM PUBLIC')
+
+    def install_vector(self, name: str, max_dimensions: int) -> None:
+        """pgvector in a branch database, with the plan's dimension limit enforced on DDL. The
+        extension lives in public, so branches (CREATE DATABASE ... TEMPLATE), dumps and restores
+        carry it with no other setup. It isn't a trusted extension: only the platform installs it."""
+        try:
+            self._run("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public", dbname=name)
+        except Exception as exc:
+            if "vector" in str(exc) and ("not available" in str(exc) or "could not open" in str(exc)):
+                raise RuntimeError("pgvector isn't installed on this Postgres server") from None
+            raise
+        self._run(VECTOR_SQL, dbname=name)
+        self._run("DELETE FROM _cp_vector.settings", dbname=name)
+        self._run("INSERT INTO _cp_vector.settings (max_dimensions) VALUES (%s)", (max_dimensions,), dbname=name)
+        if not self._run("SELECT 1 FROM pg_event_trigger WHERE evtname = '_cp_vector_dims'", dbname=name, fetch=True):
+            self._run("CREATE EVENT TRIGGER _cp_vector_dims ON ddl_command_end WHEN TAG IN ('CREATE TABLE', "
+                      "'ALTER TABLE', 'CREATE TABLE AS', 'SELECT INTO', 'CREATE MATERIALIZED VIEW') "
+                      "EXECUTE FUNCTION _cp_vector.check_dimensions()", dbname=name)
+
+    def remove_vector(self, name: str) -> None:
+        """Disable: vector columns and their indexes go with the extension (the engine's
+        data_retention_on_disable says so before anyone confirms)."""
+        self._run("DROP EVENT TRIGGER IF EXISTS _cp_vector_dims", dbname=name)
+        self._run("DROP SCHEMA IF EXISTS _cp_vector CASCADE", dbname=name)
+        self._run("DROP EXTENSION IF EXISTS vector CASCADE", dbname=name)
 
     def drop_database(self, name: str) -> None:
         if self.database_exists(name):
@@ -909,3 +941,30 @@ def _pg_bin(major: int | None = None) -> Path:
         if (cand / "pg_dump").exists():
             return cand
     return Path("/usr/bin")
+
+
+# Vector search: the plan's dimension limit, checked after each table change.
+VECTOR_SQL = r"""
+CREATE SCHEMA IF NOT EXISTS _cp_vector;
+REVOKE ALL ON SCHEMA _cp_vector FROM PUBLIC;
+CREATE TABLE IF NOT EXISTS _cp_vector.settings (max_dimensions int NOT NULL);
+CREATE OR REPLACE FUNCTION _cp_vector.check_dimensions() RETURNS event_trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE lim int; bad record;
+BEGIN
+    SELECT max_dimensions INTO lim FROM _cp_vector.settings LIMIT 1;
+    IF lim IS NULL OR to_regtype('public.vector') IS NULL THEN
+        RETURN;
+    END IF;
+    SELECT c.relname, a.attname, a.atttypmod AS dims INTO bad
+      FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE a.atttypid = to_regtype('public.vector') AND a.atttypmod > lim AND NOT a.attisdropped
+       AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+     LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'vector(%) on %.% is more dimensions than this plan allows (%)',
+            bad.dims, bad.relname, bad.attname, lim
+            USING HINT = 'Use an embedding model with fewer dimensions, or a plan with a higher limit.';
+    END IF;
+END $$;
+"""

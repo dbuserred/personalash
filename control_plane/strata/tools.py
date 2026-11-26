@@ -190,7 +190,8 @@ def get_advisors(pdb: ProjectDB) -> dict:
                                             f"without an index that scans the table as it grows.",
                                   "fix": f"create index on public.{tbl} ({col});"})
         for fn, in conn.execute("""SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-              WHERE n.nspname = 'public' AND p.prosecdef""").fetchall():
+              WHERE n.nspname = 'public' AND p.prosecdef
+                AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')""").fetchall():
             found.append({"level": "warn", "category": "security", "function": fn,
                           "title": "SECURITY DEFINER function in public",
                           "detail": f"public.{fn} runs with its owner's rights and anon can call it over RPC.",
@@ -204,6 +205,22 @@ def get_advisors(pdb: ProjectDB) -> dict:
                           "title": "Foreign key without an index",
                           "detail": f"Joins and deletes on {tbl}.{col} scan the whole table.",
                           "fix": f"create index on {tbl} ({col});"})
+        # Vector search: a similarity query on a vector column with no HNSW or IVFFlat index reads
+        # every row.
+        for tbl, col, est in conn.execute("""SELECT c.relname, a.attname,
+                greatest(c.reltuples, coalesce((SELECT s.n_live_tup FROM pg_stat_user_tables s WHERE s.relid = c.oid), 0))
+              FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND NOT a.attisdropped
+                AND a.atttypid = to_regtype('public.vector')
+                AND NOT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
+                                JOIN pg_am am ON am.oid = ic.relam
+                                WHERE i.indrelid = c.oid AND a.attnum = ANY(i.indkey) AND am.amname IN ('hnsw', 'ivfflat'))
+              ORDER BY 1, 2""").fetchall():
+            found.append({"level": "info", "category": "performance", "table": tbl,
+                          "title": f"Vector column {col} has no similarity index",
+                          "detail": f"Nearest-neighbour queries on public.{tbl}.{col} read every row "
+                                    f"(about {int(est)} now). An HNSW index makes them fast as the table grows.",
+                          "fix": f"create index on public.{tbl} using hnsw ({col} vector_cosine_ops);"})
         return {"advisors": found}
 
     return _run_owner(pdb, go)

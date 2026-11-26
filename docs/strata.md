@@ -134,9 +134,37 @@ step, the timeline (`/v1/operations/{id}/events`), and Retry from a failed step.
 - **Engines:**
   - **Catalog:** every engine the plan includes, with its dependencies and limits.
   - **Enabling:** enabling an engine starts its dependencies first, as one durable workflow;
-    Vector, for example, starts EC first.
+    Vector, for example, starts EC first. Vector search is real: see below.
   - **Disabling:** it shows what would be lost, and is refused while another engine depends on
     the engine.
+
+## Vector search (pgvector)
+
+Enabling **Vector search** on the Engines page installs [pgvector](https://github.com/pgvector/pgvector)
+in the project's own Postgres, in every branch. It's one workflow: Elastic Compute first, then
+Vector.
+- **Store:** a `vector(n)` column holds an embedding. REST accepts it as a JSON array
+  (`"embedding": [0.1, 0.2, ...]`) and returns it as a string.
+- **Search:** `order by embedding <=> query limit k`. `<=>` is cosine distance, `<->` is L2 and
+  `<#>` is negative inner product. Over REST, wrap the query in a function and call it with
+  `POST /rest/v1/rpc/<fn>`.
+- **Index:** `create index on t using hnsw (embedding vector_cosine_ops)`. An advisor flags vector
+  columns without one.
+- **Plan limit:** a column can have at most 1,536 dimensions on Free and 4,096 on Pro. A table
+  change that declares more is refused.
+- **Branches, backups and restores** carry the extension and the data, because they are copies of
+  the database.
+- **Ownership:** pgvector's own functions aren't part of the project's REST API. The project's
+  roles can't install, drop or reconfigure the extension or the limit; only the platform can.
+- **Disabling** removes pgvector from every branch, and vector columns and their indexes with it.
+  The Engines page says so before it asks for confirmation.
+
+The SQL editor's **Vector search** snippet, also reached from **Try it in the SQL editor** on the
+engine card, makes a small table, an HNSW index and a `match_documents` function you can call over
+REST. Real embeddings come from an embedding model; use its dimension count in `vector(n)`.
+
+Without a real Postgres behind Mercury (the in-memory development mode), Vector search stays
+simulated.
 
 ## AI: the assistant, agents and the MCP server
 

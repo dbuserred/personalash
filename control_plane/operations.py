@@ -233,6 +233,14 @@ class W:
             raise errors.Unavailable(f"{res.service} engine API is impaired", retry_after=30)
         tenant = self.db.get(Tenant, res.tenant_id)
         cell_cfg = self.db.get(CellConfig, tenant.cell) if tenant and tenant.cell else None
+        if getattr(adapter, "wants_branch_databases", False) and res.project_id:
+            # An engine that lives inside the project's Postgres (Vector: pgvector) is told which
+            # branch databases the project has, read in this same transaction.
+            from .adapters.mercury import db_name
+
+            params.setdefault("branch_databases", [db_name(i) for i in self.db.scalars(select(Resource.id).where(
+                Resource.project_id == res.project_id, Resource.service == "mercury", Resource.kind == "branch",
+                Resource.deleted_at.is_(None)))])
         req = ActionRequest(self.op.id, action, self.snapshot(res), self.snapshot(parent), self.plan_name(res),
                             {"secret_seed": self.secret_seed(res), "cell_config": dict(cell_cfg.config) if cell_cfg else {},
                              **params})

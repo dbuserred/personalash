@@ -81,14 +81,44 @@ class VectorAdapter(_SimulatedEngine):
         limits={"free": {"vector_dimensions": 1536}, "payg": {"vector_dimensions": 4096},
                 "committed": {"vector_dimensions": 16000}},
         meters={"vector.queries": "Similarity queries served"},
-        dependencies=("ec",), backup_coverage=("vector indexes",), state_map=_STATES,
-        data_retention_on_disable="Vector indexes are deleted; the EC allocation stays.")
+        dependencies=("ec",), backup_coverage=("vector columns and indexes (in the database's backups)",),
+        state_map=_STATES,
+        data_retention_on_disable="pgvector is removed from the project's databases: vector columns and their "
+                                  "indexes are deleted. The EC allocation stays.")
+
+    # With a real Postgres behind Mercury, Vector is pgvector in each of the project's branch
+    # databases. bind() hands over the Mercury backend; the operation passes the project's branch
+    # databases with each request (params["branch_databases"]).
+    mercury = None
+
+    @property
+    def wants_branch_databases(self) -> bool:
+        return self.mercury is not None
+
+    def bind(self, mercury) -> None:
+        self.mercury = mercury
+
+    def max_dimensions(self, plan: str) -> int:
+        lim = self.manifest.limits
+        return int((lim.get(plan) or lim["free"])["vector_dimensions"])
 
     def apply(self, req: ActionRequest) -> ApplyResult:
         if req.action == "create" and not req.resource.spec.get("ec_allocation_id"):
             return ApplyResult("error", observed={"error": "vector search needs an EC allocation to run on"})
+        if self.mercury is not None and req.resource.project_id and req.action in ("create", "update", "delete"):
+            try:
+                for name in req.params.get("branch_databases", []):
+                    if not self.mercury.backend.database_exists(name):
+                        continue
+                    if req.action == "delete":
+                        self.mercury.backend.remove_vector(name)
+                    else:
+                        self.mercury.backend.install_vector(name, self.max_dimensions(req.plan))
+            except Exception as exc:  # the engine reports why; the operation fails and can be retried
+                return ApplyResult("error", observed={"error": str(exc).splitlines()[0][:300]})
         return super().apply(req)
 
     def _outputs(self, req: ActionRequest) -> dict:
         return {"ec_allocation_id": req.resource.spec.get("ec_allocation_id"),
-                "query_url": f"https://{req.resource.project_id}.vector.{req.resource.region}.cp.example"}
+                "max_dimensions": self.max_dimensions(req.plan),
+                "extension": "pgvector" if self.mercury is not None else "simulated"}
