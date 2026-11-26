@@ -164,6 +164,8 @@ def new_resource(db: Session, proj: Project, *, service: str, kind: str, name: s
                    adapter_version=registry.get(service).manifest.version, generation=1,
                    environment_id=parent.environment_id)
     ttl = spec.get("ttl_s") or (plan.branch_max_ttl_s if kind == "branch" and plan.branch_max_ttl_s else None)
+    if kind == "branch" and plan.branch_max_ttl_s and ttl:
+        ttl = min(int(ttl), plan.branch_max_ttl_s)  # a longer expiry can't outlive the plan's limit
     if k.expires and ttl:
         res.expires_at = clock.now() + timedelta(seconds=int(ttl))
     return res

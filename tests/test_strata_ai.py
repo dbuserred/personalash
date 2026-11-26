@@ -224,3 +224,21 @@ def test_a_connection_failure_is_logged_without_the_key(sc, project, sapp, caplo
     assert r.status_code == 503 and "can't be reached" in r.json()["error"]["message"]
     assert "Illegal header value" in caplog.text and "[redacted]" in caplog.text
     assert "sk-ant" not in caplog.text and "SECRETSECRET" not in caplog.text and "sk-ant" not in r.text
+
+
+@needs_pg
+def test_a_rejected_key_says_so(sc, project, sapp):
+    """Staging: a revoked key came back as a bare "answered 401"."""
+    import anthropic
+    import httpx
+
+    class Revoked(FakeClaude):
+        def create(self, **kw):
+            req = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+            raise anthropic.AuthenticationError("invalid x-api-key", response=httpx.Response(401, request=req),
+                                                body=None)
+
+    sapp.state.platform.assistant_client = Revoked()
+    r = sc.post(f"/strata/v1/projects/{project['pid']}/assistant", json={"prompt": "x"}, headers=project["h"])
+    assert r.status_code == 503 and "rejected this server's API key" in r.json()["error"]["message"]
+    assert "assistant-key" in r.text

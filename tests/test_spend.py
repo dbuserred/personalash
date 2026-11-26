@@ -94,7 +94,9 @@ def test_cap_usage_visible_before_reaching_it(client, dev, run):
     rows = client.get(f"/v1/tenants/{dev.tenant_id}/limits", headers=dev.h).json()["items"]
     cap = next(r for r in rows if r["name"] == "compute_cu_s")
     assert cap["hard_cap"] and cap["limit"] == 50 * 3600 and cap["used"] > 0
-    assert cap["headroom"] == round(cap["limit"] - cap["used"] - cap["reserved"], 3)
+    # used and reserved are each rounded to 3 places; headroom is rounded once from the exact values,
+    # so re-deriving it from the rounded parts can be 0.001 off.
+    assert abs(cap["headroom"] - (cap["limit"] - cap["used"] - cap["reserved"])) <= 0.002
     assert {r["name"] for r in rows} >= {"projects", "workspaces", "concurrent_operations", "concurrent_resumes",
                                         "read_requests", "change_requests"}
 

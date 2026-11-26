@@ -114,6 +114,30 @@ def list_tables(pdb: ProjectDB) -> dict:
                                     for c in t["columns"]]} for t in tables]}
 
 
+OWNER_NAMES = ("user_id", "owner_id", "owner", "created_by", "author_id")
+
+
+def _own_rows_fix(conn, table: str, cmd: str) -> str:
+    """A policy that lets each signed-in user reach their own rows, written for the table as it is:
+    on its owner column if it has one (a uuid defaulting to auth.uid(), or a usual name), otherwise
+    adding user_id first. INSERT policies take WITH CHECK; SELECT and DELETE take USING."""
+    cols = conn.execute("""SELECT a.attname, format_type(a.atttypid, a.atttypmod), pg_get_expr(d.adbin, d.adrelid)
+          FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+          WHERE a.attrelid = ('public.' || quote_ident(%s))::regclass AND a.attnum > 0 AND NOT a.attisdropped""",
+                        (table,)).fetchall()
+    uuid_cols = [(n, dflt) for n, typ, dflt in cols if typ == "uuid"]
+    col = next((n for n, dflt in uuid_cols if dflt and "auth.uid()" in dflt), None) \
+        or next((n for n in OWNER_NAMES for c, _ in uuid_cols if c == n), None)
+    pre = ""
+    if col is None:
+        col = "user_id" if "user_id" not in {c[0] for c in cols} else "owner_id"
+        pre = f"alter table public.{table} add column {col} uuid default auth.uid(); -- existing rows get NULL\n"
+    cond = f"({col} = auth.uid())"
+    clause = {"insert": f"with check {cond}", "select": f"using {cond}", "delete": f"using {cond}"}.get(
+        cmd, f"using {cond} with check {cond}")
+    return f"{pre}create policy \"own rows{'' if cmd == 'all' else ' ' + cmd}\" on public.{table} for {cmd} {clause};"
+
+
 def get_advisors(pdb: ProjectDB) -> dict:
     """Security and performance findings, like a linter for the schema."""
 
@@ -132,7 +156,7 @@ def get_advisors(pdb: ProjectDB) -> dict:
                 found.append({"level": "info", "category": "security", "table": name,
                               "title": "Row-level security is on, with no policies",
                               "detail": f"Only the service key can reach public.{name} until a policy allows more.",
-                              "fix": f"create policy \"own rows\" on public.{name} for all using (owner = auth.uid());"})
+                              "fix": _own_rows_fix(conn, name, "all")})
         # Policies: which commands they cover, and the columns they filter on.
         CMD = {"r": "SELECT", "a": "INSERT", "w": "UPDATE", "d": "DELETE"}
         pol: dict[str, dict] = {}
@@ -150,8 +174,7 @@ def get_advisors(pdb: ProjectDB) -> dict:
                               "title": f"No policy allows {', '.join(missing)}",
                               "detail": f"Signed-in users and anon can't {'/'.join(m.lower() for m in missing)} "
                                         f"rows in public.{tbl}; only the service key can. Fine if intended.",
-                              "fix": f"create policy \"own rows {missing[0].lower()}\" on public.{tbl} for "
-                                     f"{missing[0].lower()} using (owner = auth.uid());"})
+                              "fix": _own_rows_fix(conn, tbl, missing[0].lower())})
             cols = [r[0] for r in conn.execute("""SELECT a.attname FROM pg_attribute a
                   WHERE a.attrelid = ('public.' || quote_ident(%s))::regclass AND a.attnum > 0 AND NOT a.attisdropped""",
                                                (tbl,)).fetchall()]
@@ -167,7 +190,8 @@ def get_advisors(pdb: ProjectDB) -> dict:
                                             f"without an index that scans the table as it grows.",
                                   "fix": f"create index on public.{tbl} ({col});"})
         for fn, in conn.execute("""SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-              WHERE n.nspname = 'public' AND p.prosecdef""").fetchall():
+              WHERE n.nspname = 'public' AND p.prosecdef
+                AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')""").fetchall():
             found.append({"level": "warn", "category": "security", "function": fn,
                           "title": "SECURITY DEFINER function in public",
                           "detail": f"public.{fn} runs with its owner's rights and anon can call it over RPC.",
@@ -181,6 +205,22 @@ def get_advisors(pdb: ProjectDB) -> dict:
                           "title": "Foreign key without an index",
                           "detail": f"Joins and deletes on {tbl}.{col} scan the whole table.",
                           "fix": f"create index on {tbl} ({col});"})
+        # Vector search: a similarity query on a vector column with no HNSW or IVFFlat index reads
+        # every row.
+        for tbl, col, est in conn.execute("""SELECT c.relname, a.attname,
+                greatest(c.reltuples, coalesce((SELECT s.n_live_tup FROM pg_stat_user_tables s WHERE s.relid = c.oid), 0))
+              FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND NOT a.attisdropped
+                AND a.atttypid = to_regtype('public.vector')
+                AND NOT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
+                                JOIN pg_am am ON am.oid = ic.relam
+                                WHERE i.indrelid = c.oid AND a.attnum = ANY(i.indkey) AND am.amname IN ('hnsw', 'ivfflat'))
+              ORDER BY 1, 2""").fetchall():
+            found.append({"level": "info", "category": "performance", "table": tbl,
+                          "title": f"Vector column {col} has no similarity index",
+                          "detail": f"Nearest-neighbour queries on public.{tbl}.{col} read every row "
+                                    f"(about {int(est)} now). An HNSW index makes them fast as the table grows.",
+                          "fix": f"create index on public.{tbl} using hnsw ({col} vector_cosine_ops);"})
         return {"advisors": found}
 
     return _run_owner(pdb, go)

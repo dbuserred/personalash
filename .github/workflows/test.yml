@@ -50,7 +50,7 @@ jobs:
       matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
     services:
       postgres:
-        image: postgres:16
+        image: pgvector/pgvector:pg16  # Postgres 16 with pgvector (Strata vector search)
         env:
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: cp_test
@@ -174,7 +174,7 @@ jobs:
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:16
+        image: pgvector/pgvector:pg16  # Postgres 16 with pgvector (Strata vector search)
         env:
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: cp_load

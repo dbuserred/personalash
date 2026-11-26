@@ -30,7 +30,7 @@ x-cp-env: &cp-env
   CP_METER_EVERY_S: "15"
 
 x-postgres: &postgres
-  image: postgres:16
+  image: pgvector/pgvector:pg16  # Postgres 16 with pgvector (Strata vector search)
   environment:
     POSTGRES_PASSWORD: demo
   healthcheck:

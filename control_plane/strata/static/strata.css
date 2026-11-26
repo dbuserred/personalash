@@ -176,3 +176,12 @@ input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; m
 .spinner { display: inline-block; width: 18px; height: 18px; border: 2px solid var(--border-strong); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; vertical-align: middle; flex: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2.4s; } }
+
+/* Ask AI: tables, and code blocks with the copy button above the code rather than over it. */
+.ai-md .ai-table { overflow-x: auto; margin: 8px 0; }
+.ai-md .ai-table table { border-collapse: collapse; font-size: 12.5px; width: 100%; }
+.ai-md .ai-table th, .ai-md .ai-table td { border: 1px solid var(--border); padding: 4px 8px; text-align: left; vertical-align: top; }
+.ai-md .ai-table th { background: var(--surface-2); font-weight: 600; }
+.ai-md .code { padding-top: 34px; }
+.ai-md .code pre { padding-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ai-md .code .copy { top: 6px; }

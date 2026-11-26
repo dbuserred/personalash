@@ -38,6 +38,17 @@ def default_adapters(settings: Settings, vault: Vault) -> list[Adapter]:
             WorkspaceAdapter(), ElasticComputeAdapter(), VectorAdapter()]
 
 
+def _bind_vector(registry) -> None:
+    """Vector search is pgvector in the project's Mercury databases when Mercury runs on a real
+    Postgres; otherwise it stays simulated."""
+    try:
+        vec, mercury = registry.get("vector"), registry.get("mercury")
+    except Exception:
+        return
+    if isinstance(vec, VectorAdapter) and isinstance(mercury, MercuryAdapter) and mercury.real:
+        vec.bind(mercury)
+
+
 def create_app(settings: Settings | None = None, adapters: list[Adapter] | None = None,
                gateway=None, billing=None) -> FastAPI:
     settings = settings or Settings.from_env()
@@ -64,6 +75,7 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     registry = AdapterRegistry()
     for a in adapters if adapters is not None else default_adapters(settings, vault):
         registry.register(a)
+    _bind_vector(registry)
     platform = Platform(settings=settings, sessions=sessions, registry=registry, capacity=Capacity(settings),
                         admission=Admission(settings), ledger=Ledger(settings), vault=vault,
                         signer=Signer(vault, overlap_s=settings.token_ttl_s), replicator=replicator,
