@@ -3,6 +3,7 @@ exercise each project a different way, then destroy everything it made.
 
     python -m loadtest.strata_100 http://localhost:8080 [--tenants 3] [--projects 100] [--workers 8] [--keep]
     python -m loadtest.strata_100 http://localhost:8080 --tenants 1000 --projects 100
+    python -m loadtest.strata_100 http://localhost:8080 --per-tenant --projects 100
 
 Needs a server whose sign-up shows the confirmation link (CP_STRATA_SHOW_LINKS=1, as on staging
 and in local development). It signs up throwaway accounts (up to 100 organizations each) and
@@ -20,6 +21,10 @@ Every project runs one of eight scenarios, by its number:
   5 rotate    key rotation: the old key is refused, the new one works
   6 auth      sign-up, password and refresh grants, a refresh token works once, logout
   7 isolate   a key from one project is refused by another
+
+With --per-tenant, every project goes into one Pro organization instead (a Free one is still
+made, for the isolation and Free-limit checks). When that fills the Pro plan's project limit (100),
+one more must be refused.
 
 One project is paused and must wake on its next request. At the end every project is deleted
 and every organization offboarded (unless --keep): each deleted project's API must answer 404,
@@ -237,6 +242,8 @@ def main(argv=None) -> int:
     ap.add_argument("--tenants", type=int, default=3,
                     help="organizations (tenants) to create; projects go one per organization while "
                          "there are enough")
+    ap.add_argument("--per-tenant", action="store_true",
+                    help="put every project in one Pro organization, and check its project limit")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--keep", action="store_true", help="don't delete what was made")
     a = ap.parse_args(argv)
@@ -293,8 +300,11 @@ def main(argv=None) -> int:
 
     # ---- databases: one project per organization while there are enough, Pro ones take the rest --
     pros = [o for o in orgs if o["plan"] == "pro"] or orgs
-    plan = [(orgs[i], f"s100-{i:03d}") for i in range(min(a.projects, len(orgs)))]
-    plan += [(pros[i % len(pros)], f"s100-x{i:03d}") for i in range(a.projects - len(plan))]
+    if a.per_tenant:
+        plan = [(pros[0], f"s100-{i:03d}") for i in range(a.projects)]
+    else:
+        plan = [(orgs[i], f"s100-{i:03d}") for i in range(min(a.projects, len(orgs)))]
+        plan += [(pros[i % len(pros)], f"s100-x{i:03d}") for i in range(a.projects - len(plan))]
     print(f"creating {len(plan)} projects with {a.workers} workers ...")
     projects: list[dict] = []
     with cf.ThreadPoolExecutor(a.workers) as ex:
@@ -309,6 +319,28 @@ def main(argv=None) -> int:
     if ready:
         print(f"  {len(projects)} ready: median {statistics.median(ready):.1f}s, p95 {pct(ready, .95):.1f}s, "
               f"max {max(ready):.1f}s")
+
+    # One organization holding them all: its plan's project limit holds too.
+    if a.per_tenant and pros:
+        big = pros[0]
+        have = sum(1 for p in projects if p["org"] is big)
+        rows = c.call("GET", f"/v1/tenants/{big['id']}/limits", headers=big["h"]).json().get("items", [])
+        limit = next((r.get("limit") for r in rows if r.get("name") in ("projects", "max_projects")), None)
+        print(f"  one {big['plan']} organization holds {have} projects (plan limit {limit})")
+        if have != a.projects:
+            failures.append(f"only {have} of {a.projects} projects were created in one organization")
+        if limit is not None and have >= limit:
+            r = c.call("POST", "/v1/projects", json={"workspace_id": big["ws"], "name": "s100-over-limit"},
+                       headers=big["h"], tries=3)
+            if r.status_code in (403, 409, 422, 429):
+                print(f"  project {have + 1} refused ({r.status_code}): ok")
+            else:
+                failures.append(f"project {have + 1} past the plan limit was allowed: {r.status_code}")
+                if r.status_code == 202:  # clean it up with the rest
+                    body = r.json()
+                    pid = (body.get("project") or {}).get("id") or body["operation"]["project_id"]
+                    projects.append({"id": pid, "name": "s100-over-limit", "org": big, "base": "", "svc": {},
+                                     "anon": {}, "ready_s": 0})
 
     # The Free plan's limit holds: a Free organization takes 2 projects, not 3.
     free = next((o for o in orgs if o["plan"] == "free"), None)
