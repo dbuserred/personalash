@@ -954,7 +954,7 @@
   // [key, label, icon]; an entry without an icon is a section heading.
   const TABS = [
     ['overview', 'Overview', 'home'], ['engines', 'Engines', 'engine'], ['analytics', 'Analytics', 'chart'], ['agents', 'AI agents', 'agent'],
-    ['tables', 'Table editor', 'table'], ['sql', 'SQL editor', 'sql'], ['branches', 'Branches', 'branch'], ['backups', 'Backups', 'backup'],
+    ['tables', 'Table editor', 'table'], ['sql', 'SQL editor', 'sql'], ['teradata', 'Teradata SQL', 'sql'], ['branches', 'Branches', 'branch'], ['backups', 'Backups', 'backup'],
     ['auth', 'Authentication', 'users'], ['storage', 'Storage', 'storage'], ['docs', 'API docs', 'docs'],
     ['-obs', 'Observability'], ['logs', 'Logs', 'list'], ['reports', 'Reports', 'gauge'], ['alerts', 'Alerts', 'bell'], ['operations', 'Operations', 'ops'],
     ['-end', ''], ['settings', 'Settings', 'settings']
@@ -1989,6 +1989,78 @@
       card,
       resultsHead,
       results);
+    ta.focus();
+  };
+
+  // ---------------------------------------------------------------- tab: teradata sql
+  // Teradata SQL on the project's Elastic Compute, when a Teradata Vantage system is attached.
+  // Read-only unless "Allow changes" is ticked; results are capped like the SQL editor's.
+  TAB_FN.teradata = async function (ctx, el) {
+    const base = '/strata/v1/projects/' + enc(ctx.pid) + '/ec/teradata';
+    mount(el, loading('Checking Elastic Compute…'));
+    let st;
+    try { st = await cp(ctx.orgId, base); }
+    catch (e) { if (e instanceof Halt) throw e; if (el.isConnected) mount(el, errorBox(e, "We couldn't load Elastic Compute")); return; }
+    if (!el.isConnected) return;
+    const head = h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Teradata SQL' }),
+      h('p', { class: 'muted', text: "Run Teradata SQL on your project's Elastic Compute: the Teradata Vantage system attached to it. Queries are read-only unless you allow changes." })));
+    if (st.tools !== 'on') {
+      mount(el, head, h('div', { class: 'card' }, h('h2', { text: 'No Teradata system yet' }),
+        h('p', { class: 'muted', text: st.teradata ? 'Enable Elastic Compute to use the Teradata system you connected.' : 'Connect a Teradata Vantage system to Elastic Compute first. A free ClearScape Analytics Experience environment works.' }),
+        h('div', { class: 'row' }, h('a', { class: 'btn btn-primary', href: ctx.base + '/engines' }, icon('engine'), h('span', { text: 'Go to Engines' })))));
+      return;
+    }
+    const key = 'strata.td.' + ctx.pid;
+    const ta = h('textarea', { class: 'sql-input mono', spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off', 'aria-label': 'Teradata SQL', rows: '10' });
+    ta.value = local.get(key) || st.starter_query || 'SELECT * FROM DBC.DBCInfoV';
+    const write = h('input', { type: 'checkbox', id: 'td-write' });
+    const run = h('button', { class: 'btn btn-primary', type: 'button', 'data-busy': 'Running…' }, icon('play'), h('span', { text: 'Run' }));
+    const status = h('span', { class: 'small muted' });
+    const results = h('div', { class: 'sql-results' }, h('p', { class: 'muted small pad', text: 'Run a query to see results here.' }));
+    const t = st.teradata;
+    ta.addEventListener('input', function () { local.set(key, ta.value); });
+    ta.addEventListener('keydown', function (e) {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); run.click(); }
+    });
+    run.addEventListener('click', function () {
+      let sql = ta.value;
+      if (ta.selectionStart !== ta.selectionEnd) sql = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+      if (!sql.trim()) { toast('Write a query first', 'error'); return; }
+      status.textContent = '';
+      busy(run, async function () {
+        try {
+          const r = await cp(ctx.orgId, base + '/query', { method: 'POST', body: { query: sql, mode: write.checked ? 'statement' : 'query' } });
+          if (!el.isConnected) return;
+          const time = (r.elapsed_ms || 0).toFixed(1) + ' ms';
+          if (r.columns && r.columns.length) {
+            const rows = r.rows || [];
+            status.textContent = rows.length + ' row' + (rows.length === 1 ? '' : 's') + (r.truncated ? ' (truncated)' : '') + ' · ' + time;
+            mount(results, r.truncated ? h('div', { class: 'notice warn small' }, h('span', { text: 'Only the first ' + rows.length + ' rows are shown. Add TOP n or SAMPLE to see a specific set.' })) : null, resultGrid(r));
+          } else {
+            status.textContent = 'OK · ' + time;
+            mount(results, h('div', { class: 'notice ok' }, h('strong', { text: 'Success' }),
+              h('span', { class: 'small', text: (typeof r.rowcount === 'number' && r.rowcount >= 0 ? r.rowcount + ' row' + (r.rowcount === 1 ? '' : 's') + ' affected. ' : '') + 'No rows returned.' })));
+          }
+        } catch (e) {
+          if (e instanceof Halt) throw e;
+          mount(results, h('div', { class: 'notice danger', role: 'alert' }, h('strong', { text: 'Error' }), h('pre', { class: 'err-pre', text: e.message }),
+            e.details && e.details.td_code ? h('div', { class: 'small muted', text: 'Teradata error ' + e.details.td_code }) : null,
+            e.next_step ? h('div', { class: 'small', text: e.next_step }) : null));
+        }
+      });
+    });
+    const starters = [['Version', 'SELECT * FROM DBC.DBCInfoV'], ['Databases', 'SELECT DatabaseName, CommentString FROM DBC.DatabasesV ORDER BY 1'],
+      ['Tables', "SELECT TableName, TableKind FROM DBC.TablesV WHERE DatabaseName = DATABASE ORDER BY 1"], ['Current user', 'SELECT USER, DATABASE, SESSION']];
+    const snippetBar = h('div', { class: 'snippets' }, h('span', { class: 'small muted', text: 'Snippets:' }), starters.map(function (x) {
+      return h('button', { class: 'btn btn-xs', type: 'button', text: x[0], onclick: function () { ta.value = x[1]; local.set(key, ta.value); ta.focus(); } });
+    }));
+    const card = h('div', { class: 'card flush sql-card' },
+      h('div', { class: 'branch-bar' }, h('span', { class: 'branch-label' }, icon('engine'), h('span', { text: 'Teradata' })),
+        h('span', { class: 'mono small', style: { overflowWrap: 'anywhere' }, text: t.user + '@' + t.host + (t.database ? ' · ' + t.database : '') }),
+        h('span', { class: 'grow' }), h('a', { class: 'small hide-sm', href: ctx.base + '/engines', text: 'Connection' })),
+      snippetBar, ta,
+      h('div', { class: 'sql-bar' }, run, h('label', { class: 'row small', for: 'td-write' }, write, h('span', { text: 'Allow changes (INSERT, CREATE, CALL…)' })), h('span', { class: 'grow' }), status));
+    mount(el, head, card, h('h2', { class: 'mt-l', text: 'Results' }), results);
     ta.focus();
   };
 
@@ -3390,13 +3462,17 @@
     const grid = h('div', { class: 'engine-grid' }, loading('Loading engines…'));
     const live = h('div', { class: 'op-host' });
     const history = h('div', { class: 'op-history' }, loading());
-    let data = null, liveId = null;
+    const tdHost = h('div');
+    const tdPath = '/strata/v1/projects/' + enc(ctx.pid) + '/ec/teradata';
+    let data = null, liveId = null, td = null;
     const nameOf = function (s) { const c = data && (data.catalog || []).find(function (x) { return x.service === s; }); return c ? c.display_name : s; };
     const depName = function (s) { return s.length <= 3 ? s.toUpperCase() : nameOf(s); };
 
     async function load() {
       try { data = await cp(ctx.orgId, projPath(ctx, '/services')); }
       catch (e) { if (e instanceof Halt) throw e; if (el.isConnected) mount(grid, errorBox(e, "We couldn't load the engines")); return; }
+      try { td = await cp(ctx.orgId, tdPath); }
+      catch (e) { if (e instanceof Halt) throw e; td = null; }
       if (!el.isConnected) return;
       draw();
       loadHistory();
@@ -3428,6 +3504,7 @@
             (c.dependencies || []).map(function (d) { return h('span', { class: 'badge plain' + (enabled[d] ? '' : ' info'), text: 'Needs ' + depName(d) }); }),
             usedBy.length ? h('span', { class: 'badge plain', text: 'Used by ' + usedBy.join(', ') }) : null),
           limits.length ? h('div', { class: 'small muted engine-limits', text: limits.join(' · ') }) : null,
+          c.service === 'ec' ? tdSummary(c, res) : null,
           h('div', { class: 'engine-actions' }, action,
             c.service === 'vector' && res && res.state === 'ready' ? h('button', { class: 'btn btn-sm', type: 'button', onclick: function () {
               local.set('strata.sql.' + ctx.pid, (SNIPPETS.find(function (x) { return x[0] === 'Vector search'; }) || [])[1] || '');
@@ -3436,21 +3513,105 @@
             } }, icon('sql'), h('span', { text: 'Try it in the SQL editor' })) : null));
       }));
     }
+    // Elastic Compute's Teradata Vantage system: its status on the card, and a form to connect it.
+    function tdSummary(c, res) {
+      const t = td && td.teradata;
+      const connect = h('button', { class: 'btn btn-sm' + (t ? '' : ' btn-primary'), type: 'button', disabled: !c.entitled }, icon(t ? 'settings' : 'plus'), h('span', { text: t ? 'Change connection' : 'Connect Teradata' }));
+      connect.addEventListener('click', function () { tdForm(c, res); });
+      if (!t) {
+        return h('div', { class: 'stack' }, h('p', { class: 'small muted', text: (res ? 'Running as a compute allocation. ' : '') + 'Connect a Teradata Vantage system to run Teradata SQL here and from AI agents' + (res ? '.' : ', when you enable it or later.') }),
+          h('div', { class: 'row' }, connect));
+      }
+      const kind = t.status === 'ok' ? 'ok' : t.status === 'error' ? 'danger' : 'warn';
+      const check = h('button', { class: 'btn btn-sm', type: 'button', 'data-busy': 'Checking…' }, icon('refresh'), h('span', { text: 'Check now' }));
+      check.addEventListener('click', function () {
+        busy(check, async function () {
+          const r = await cp(ctx.orgId, tdPath + ':check', { method: 'POST' });
+          td = r;
+          if (r.ok) toast('Teradata answered SELECT 1'); else toast(r.error || 'The check failed', 'error');
+          if (el.isConnected) draw();
+        });
+      });
+      return h('div', { class: 'stack' },
+        h('div', { class: 'row' }, h('span', { class: 'badge ' + kind, text: t.status === 'ok' ? 'Teradata connected' : t.status === 'error' ? 'Teradata check failed' : 'Teradata not checked yet' }),
+          h('span', { class: 'mono small', style: { overflowWrap: 'anywhere' }, text: t.host + ':' + t.port })),
+        h('div', { class: 'small muted', text: 'User ' + t.user + (t.database ? ' · database ' + t.database : '') + (t.checked_at ? ' · checked ' + fmtAgo(t.checked_at) : '') }),
+        t.status === 'error' && t.status_detail ? h('div', { class: 'notice danger small', text: t.status_detail }) : null,
+        h('div', { class: 'row' }, check, connect,
+          res && res.state === 'ready' ? h('a', { class: 'btn btn-sm', href: ctx.base + '/teradata' }, icon('sql'), h('span', { text: 'Teradata SQL' })) : null));
+    }
+    function tdForm(c, res) {
+      const t = (td && td.teradata) || null;
+      const inp = function (id, type, value, extra) { return h('input', Object.assign({ id: id, type: type, value: value == null ? '' : String(value), autocomplete: 'off', spellcheck: 'false' }, extra || {})); };
+      const host = inp('td-host', 'text', t ? t.host : '', { placeholder: 'myenv-abc123.env.clearscape.teradata.com', maxlength: '253' });
+      const port = inp('td-port', 'number', t ? t.port : 1025, { min: '1', max: '65535' });
+      const user = inp('td-user', 'text', t ? t.user : '', { placeholder: 'demo_user', maxlength: '128' });
+      const pw = inp('td-pw', 'password', '', { autocomplete: 'new-password', maxlength: '1024', placeholder: t ? 'Leave empty to keep the saved password' : '' });
+      const dbn = inp('td-db', 'text', t ? (t.database || '') : '', { placeholder: 'Optional, e.g. demo_user', maxlength: '128' });
+      const sel = function (id, opts, cur) { return h('select', { id: id }, opts.map(function (o) { return h('option', { value: o, selected: o === cur, text: o }); })); };
+      const logmech = sel('td-logmech', ['TD2', 'LDAP'], t ? t.logmech : 'TD2');
+      const sslmode = sel('td-ssl', ['PREFER', 'REQUIRE', 'VERIFY-CA', 'VERIFY-FULL', 'ALLOW', 'DISABLE'], t ? t.sslmode : 'PREFER');
+      const encrypt = h('input', { type: 'checkbox', id: 'td-enc', checked: t ? t.encryptdata : true });
+      const err = h('div', { class: 'form-error' });
+      const save = h('button', { class: 'btn btn-primary', type: 'submit', 'data-busy': 'Connecting…' }, icon('bolt'), h('span', { text: res ? 'Check and save' : 'Check, save and enable Elastic Compute' }));
+      const cancel = h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: function () { tdHost.replaceChildren(); } });
+      const remove = t ? h('button', { class: 'btn btn-danger', type: 'button', 'data-busy': 'Removing…', text: 'Remove connection' }) : null;
+      const field = function (label, id, input, hint) { return h('div', { class: 'field' }, h('label', { for: id, text: label }), input, hint ? h('div', { class: 'hint', text: hint }) : null); };
+      const form = h('form', { class: 'card mt', novalidate: true },
+        h('h2', { text: t ? 'Teradata connection' : 'Connect Teradata to Elastic Compute' }),
+        h('p', { class: 'small muted', text: 'Strata signs in and runs SELECT 1 before it saves anything. The password is kept in the secret store and is never shown again. No Teradata system? A free ClearScape Analytics Experience environment works: use its host, user demo_user and the password you chose for it.' }),
+        h('div', { class: 'form-grid' }, field('Host', 'td-host', host, 'A public host name or address; private addresses are refused.'), field('Port', 'td-port', port, '1025 unless your system says otherwise.'), field('User', 'td-user', user)),
+        h('div', { class: 'form-grid' }, field('Password', 'td-pw', pw), field('Default database', 'td-db', dbn), field('Logon mechanism', 'td-logmech', logmech)),
+        h('div', { class: 'form-grid two' }, field('TLS', 'td-ssl', sslmode, 'PREFER uses TLS when the system offers it. VERIFY-FULL also checks the certificate against the host name.'),
+          h('div', { class: 'field' }, h('label', { class: 'row', for: 'td-enc' }, encrypt, h('span', { text: 'Encrypt data in transit (encryptdata)' })))),
+        err,
+        h('div', { class: 'row' }, save, cancel, h('span', { class: 'grow' }), remove));
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        if (!host.value.trim() || !user.value.trim() || (!t && !pw.value)) { mount(err, errorBox({ message: 'Enter the host, user and password', next_step: 'They come from your Teradata system (on ClearScape: the environment page).' })); return; }
+        busy(save, async function () {
+          const body = { host: host.value.trim(), port: Number(port.value) || 1025, user: user.value.trim(), database: dbn.value.trim() || null,
+            logmech: logmech.value, sslmode: sslmode.value, encryptdata: encrypt.checked };
+          if (pw.value) body.password = pw.value;
+          td = await cp(ctx.orgId, tdPath, { method: 'PUT', body: body });
+          pw.value = '';
+          if (!el.isConnected) return;
+          tdHost.replaceChildren();
+          toast('Teradata answered SELECT 1. The connection is saved.');
+          if (!res) await doEnable(c); else load();
+        }, err);
+      });
+      if (remove) remove.addEventListener('click', function () {
+        busy(remove, async function () {
+          const ok = await confirmBox({ title: 'Remove the Teradata connection?', danger: true, confirmText: 'Remove',
+            message: 'Elastic Compute goes back to a plain compute allocation, and the teradata_* tools leave your agents and the assistant. Nothing in the Teradata system changes.' });
+          if (!ok) return;
+          td = await cp(ctx.orgId, tdPath, { method: 'DELETE' });
+          tdHost.replaceChildren();
+          toast('Teradata connection removed');
+          load();
+        }, err);
+      });
+      mount(tdHost, form);
+      form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      host.focus();
+    }
     async function follow(opId, title) {
       liveId = opId;
       const op = await trackOp(ctx, opId, live, title, function () { load(); });
       load();
       return op;
     }
+    async function doEnable(c) {
+      const r = await cp(ctx.orgId, projPath(ctx, '/services'), { method: 'POST', body: { service: c.service } });
+      session.set('strata.svcop.' + r.operation.id, c.service);
+      const deps = (c.dependencies || []).filter(function (d) { return !(data.items || []).some(function (x) { return x.kind === 'service' && x.service === d; }); });
+      load();
+      const op = await follow(r.operation.id, 'Enabling ' + c.display_name + (deps.length ? ' (and ' + deps.map(depName).join(', ') + ')' : ''));
+      if (op.state === 'succeeded') toast(c.display_name + ' is enabled');
+    }
     function enable(c, btn) {
-      busy(btn, async function () {
-        const r = await cp(ctx.orgId, projPath(ctx, '/services'), { method: 'POST', body: { service: c.service } });
-        session.set('strata.svcop.' + r.operation.id, c.service);
-        const deps = (c.dependencies || []).filter(function (d) { return !(data.items || []).some(function (x) { return x.kind === 'service' && x.service === d; }); });
-        load();
-        const op = await follow(r.operation.id, 'Enabling ' + c.display_name + (deps.length ? ' (and ' + deps.map(depName).join(', ') + ')' : ''));
-        if (op.state === 'succeeded') toast(c.display_name + ' is enabled');
-      });
+      busy(btn, function () { return doEnable(c); });
     }
     function disable(c, btn) {
       busy(btn, async function () {
@@ -3522,6 +3683,7 @@
         h('p', { class: 'muted', text: 'Engines are the services your project runs on. Turning one on starts it, and anything it depends on, as one durable workflow you can follow step by step.' }))),
       live,
       grid,
+      tdHost,
       h('div', { class: 'card mt' }, h('div', { class: 'row between' }, h('h2', { text: 'Recent engine changes' }),
         h('button', { class: 'btn btn-ghost btn-xs', type: 'button', title: 'Refresh', 'aria-label': 'Refresh engine changes', onclick: function () { load(); } }, icon('refresh'))), history));
     await load();
@@ -3529,7 +3691,7 @@
 
   // ---------------------------------------------------------------- observability: shared
   // Data-plane sources as the control plane files them (service strata-<source>, strata/obs.py).
-  const OBS_SOURCES = [['rest', 'REST'], ['auth', 'Auth'], ['storage', 'Storage'], ['sql', 'SQL'], ['mcp', 'MCP'], ['assistant', 'Assistant'], ['analytics', 'Analytics']];
+  const OBS_SOURCES = [['rest', 'REST'], ['auth', 'Auth'], ['storage', 'Storage'], ['sql', 'SQL'], ['mcp', 'MCP'], ['assistant', 'Assistant'], ['analytics', 'Analytics'], ['ec', 'Elastic Compute']];
   const OBS_SOURCE_NAME = {};
   OBS_SOURCES.forEach(function (s) { OBS_SOURCE_NAME['strata-' + s[0]] = s[1]; });
   OBS_SOURCE_NAME['management-api'] = 'Management';

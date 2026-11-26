@@ -396,6 +396,13 @@ def _start_engine(w: W, svc: str):
                                         next_step="Retry the operation; completed engines are kept.")
     if not obs.ready:
         return Wait(1, f"{svc}: {obs.detail or 'readiness check pending'}")
+    extra_check = (getattr(w.p, "engine_checks", None) or {}).get(svc)
+    if extra_check is not None:
+        # A product's own check on top of the engine's (Strata: EC's attached Teradata system
+        # must answer SELECT 1). It fails the step with the check's reason.
+        err = extra_check(w.db, w.p, res)
+        if err:
+            raise errors.PermanentStepError(err, "engine", next_step="Fix the connection, then retry the operation.")
     w.transition(res, "ready")
     res.observed_generation = res.generation
     w.emit("resource.created", res, kind=res.kind)

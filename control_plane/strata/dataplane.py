@@ -1406,6 +1406,9 @@ def purge(db, platform, proj: Project) -> None:
         if sec is not None and sec.deleted_at is None:
             sec.deleted_at = clock.now()
         db.delete(row)
+    from .teradata import remove as remove_teradata
+
+    remove_teradata(db, proj.id)  # an attached Teradata system's connection, and its password's secret
     shutil.rmtree(Path(platform.settings.data_dir) / "strata" / proj.id, ignore_errors=True)
 
 

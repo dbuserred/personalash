@@ -10,7 +10,7 @@ plane itself.
 - **Fixes:** every confirmed finding got a regression test before its fix. Each such test was run
   against the unfixed code and failed there.
 - **Test files:** `tests/test_threat_model_engine.py`, `_analytics.py`, `_accounts.py` and
-  `_dataplane.py`.
+  `_dataplane.py`; Elastic Compute's Teradata rows (TM-EC-*) in `tests/test_strata_ec_teradata.py`.
 - **Severity:** as in the security review.
   - High: crosses a tenant or project boundary, escapes a sandbox, or leaks a secret.
   - Medium: crosses a boundary inside a tenant, or needs an unusual precondition.
@@ -20,10 +20,10 @@ plane itself.
 
 | | |
 |---|---|
-| **Assets** | Each project's data and API keys; end users' credentials; the shared Postgres engine (its superuser can reach every project); the control plane's environment (tokens, store URLs); other tenants' analytics files; plan limits; logs. |
+| **Assets** | Each project's data and API keys; end users' credentials; the password of each project's attached Teradata system, and that system's data; the shared Postgres engine (its superuser can reach every project); the control plane's environment (tokens, store URLs); other tenants' analytics files; plan limits; logs. |
 | **Attackers** | Anyone on the internet; an end user with the anon key or their own token; a project owner or editor (full SQL on their own database); a delegated AI agent; a member of another organization; a dev or CI identity bound to a non-production environment. |
-| **Trust boundaries** | Browser → `/strata/v1`; `/strata/v1` → `/v1` (organization token); project API → the project's Postgres (role switch, row-level security); project roles → the platform's own functions in each database; the API process → the DuckDB runner; tenant-chosen URLs → the outside network. |
-| **Entry points** | Sign-up, sign-in and verify; `/p/<project>/rest`, `/auth`, `/storage`, `/pg` and `/mcp`; the assistant; analytics; alert channels; the dashboard. |
+| **Trust boundaries** | Browser → `/strata/v1`; `/strata/v1` → `/v1` (organization token); project API → the project's Postgres (role switch, row-level security); project roles → the platform's own functions in each database; the API process → the DuckDB runner; tenant-chosen URLs → the outside network; the API process and controller → a tenant-chosen Teradata host (the teradatasql driver, in-process). |
+| **Entry points** | Sign-up, sign-in and verify; `/p/<project>/rest`, `/auth`, `/storage`, `/pg` and `/mcp`; the assistant; analytics; alert channels; the dashboard; `/strata/v1/projects/{id}/ec/teradata` (attach, check, query) and the `teradata_*` MCP tools. |
 
 ## Findings and fixes
 
@@ -64,6 +64,21 @@ plane itself.
 | TM-SANDBOX-6 | Anyone could write chosen text into a project's logs, and flood the shared buffer. | Control characters are stripped. Unauthenticated requests are tagged as such, with per-project and unauthenticated caps on the buffer. |
 | Hardening | DuckDB errors exposed host paths. Verify links switched accounts silently (login CSRF). | Paths are removed from errors. Opening a link while signed in asks before switching accounts. |
 
+### Elastic Compute on Teradata (designed in)
+
+A threat-model pass over attaching a tenant's Teradata Vantage system to EC, done before it
+shipped. Each row is a threat the design closes, with a test in `tests/test_strata_ec_teradata.py`
+(against a fake driver: no live Teradata is available to CI).
+
+| ID | Severity | Threat | Mitigation |
+|---|---|---|---|
+| TM-EC-1 | High | **SSRF through the Teradata host.** The host is tenant-chosen: a name or address inside the platform's network (loopback, private, link-local, the cloud metadata service) would make the API process or the controller connect there, and the driver adds lookups and requests of its own (COP discovery tries `<host>cop1`, `cop2`...; revocation checks fetch URLs the server's certificate names; other logon mechanisms open browsers or read local files). | The host is resolved and refused unless every address is public, with the same rules as every other tenant-chosen target (`outbound.resolve`: shared, NAT64, 6to4 and site-local ranges too). `CP_ALLOW_PRIVATE_WEBHOOKS`, the existing switch for private targets in local development, allows private addresses, never a metadata address. The driver is given the address that was checked, re-checked on every connection, with `cop=false`, `sslcrc=DISABLE` and `runstartup=false`; only `TD2` and `LDAP` logons, and no other driver parameter (no file paths, proxies or logging), are accepted. |
+| TM-EC-2 | Medium | **Writes through the read-only tools.** Teradata has no read-only transaction, so a read-only agent or the assistant could send `DELETE`, `SELECT 1; DROP ...`, a `WITH ... DELETE`, a `CALL`, a table operator with `OUT TABLE`, or `WRITE_NOS`. | One statement only; it must start with `SELECT`, `SEL`, `WITH`, `HELP`, `SHOW` or `EXPLAIN` (after `LOCKING ... FOR ACCESS/READ` only), with comments and literals removed before checking for writing keywords, `OUT TABLE` and `WRITE_NOS`. Reads also run with auto-commit off and are rolled back. `teradata_execute_statement` exists only for read-write agent tokens and, in the dashboard, editors who ask for it. *Residual: see below.* |
+| TM-EC-3 | High | **The Teradata password leaks.** Through an API response, a log, an audit entry, an error the driver words with the connection's parameters, a validation error that echoes the request, or a process's arguments. | The password goes only to the regional secret store (by reference) and to the in-process driver: never into a URI, argv, a response, a log or an audit entry. Driver errors are cut to their first line, with the password replaced by `[redacted]` and network addresses by `[address]`; validation errors never echo input. Tests look for the password in every log entry, audit event and stored row. |
+| TM-EC-4 | Medium | **A non-production identity reaches production's Teradata.** EC's system holds production data. | Every EC route but the status read calls `require_production_scope`, like the keys, the assistant and analytics (TM-AI-2); agent tokens and the assistant were already production-only. |
+| TM-EC-5 | Medium | **One tenant ties up the API process.** A huge result, a query that never ends, a host that never answers, or many queries at once. | Results capped like Postgres's (rows, 4 MB in all, 64 KB a value, `truncated`), read in batches and abandoned at the cap. A 15 s logon timeout, a 10 s TCP timeout, a 30 s request timeout Teradata enforces, and a 40 s deadline that cancels the request from here. At most 2 queries at once per project and 16 per API process; beyond that, 429. |
+| TM-EC-6 | Low | **Data in the logs.** SQL literals and Teradata's error messages (a syntax error quotes the text around it) would put row data in the project's logs. | Each query's log entry keeps its SQL redacted (literals and numbers replaced, comments dropped, 200 characters) and its SHA-256; a database error is logged as its code only. |
+
 ## Open, accepted or documented
 
 - **Pending sign-up race.** If an attacker signs up with someone's address first, and that person
@@ -86,10 +101,30 @@ plane itself.
   until vector search is re-enabled.
 - **Read-only tools.** A `SECURITY DEFINER` function that the owner wrote can still take locks as
   the owner. `pg_sleep` is allowed, within the 20 s deadline.
+- **Teradata and DNS rebinding.** Strata connects to the address it checked, except with
+  `sslmode=VERIFY-FULL`: the certificate is checked against the host name, so the driver is given
+  the name and resolves it again. A name with a very short TTL could answer a public address to the
+  check and a private one to the driver.
+  - Mitigation: the check runs immediately before each connection; every other TLS mode pins the
+    address.
+  - Fix planned: an egress firewall for the API and controller processes, or a driver option to
+    connect to an address while verifying the certificate against the name.
+- **Teradata read-only is lexical.** An external UDF or a table operator that writes without
+  saying so in the SQL (or `WRITE_NOS` hidden in a view) can't be rolled back by Strata.
+  - Mitigation: attach a Teradata user with only `SELECT` rights for agents that must not write;
+    the docs say so.
+- **Teradata caps are per process.** The per-project query cap is per API process, like the
+  analytics runner cap.
+- **Teradata readiness in the controller.** Enabling EC with a system attached signs in from the
+  controller's pass, which can wait up to the logon timeout.
+- **Teradata revocation checks are off.** `sslcrc=DISABLE` (TM-EC-1) means a revoked certificate
+  isn't noticed with `VERIFY-CA` or `VERIFY-FULL`.
 
 ## Dependencies and images
 
 - **Python packages:** pip-audit finds no known vulnerabilities in the packages the image ships.
+  That includes `teradatasql` (pinned, 20.0.0.75) and its dependency `pycryptodome`. The driver's
+  wheel carries every platform's library, about 127 MB, which the image now includes.
 - **CI checks on every PR:**
   - pip-audit;
   - Trivy on our image, failing on a fixable critical;

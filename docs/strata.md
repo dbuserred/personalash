@@ -8,11 +8,11 @@ projects, the Mercury engine and the secret store), so it doubles as an end-to-e
 | | Where |
 |---|---|
 | Website | `/` |
-| Dashboard | `/dashboard` (sign up, organizations, projects, engines, analytics, AI agents, table editor, SQL editor, auth, storage, API docs, logs, reports, alerts, operations) |
+| Dashboard | `/dashboard` (sign up, organizations, projects, engines, analytics, AI agents, table editor, SQL editor, Teradata SQL, auth, storage, API docs, logs, reports, alerts, operations) |
 | Account API | `/strata/v1` |
 | Each project's API | `/p/<project id>/rest/v1`, `/auth/v1`, `/storage/v1` |
 | Code | [`control_plane/strata/`](../control_plane/strata) |
-| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability) |
+| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver) |
 
 ## The journey
 
@@ -135,7 +135,8 @@ step, the timeline (`/v1/operations/{id}/events`), and Retry from a failed step.
 - **Engines:**
   - **Catalog:** every engine the plan includes, with its dependencies and limits.
   - **Enabling:** enabling an engine starts its dependencies first, as one durable workflow;
-    Vector, for example, starts EC first. Vector search is real: see below.
+    Vector, for example, starts EC first. Vector search and Elastic Compute (on Teradata) are real:
+    see below.
   - **Disabling:** it shows what would be lost, and is refused while another engine depends on
     the engine.
 
@@ -167,6 +168,102 @@ Real embeddings come from an embedding model; use its dimension count in `vector
 
 Without a real Postgres behind Mercury (the in-memory development mode), Vector search stays
 simulated.
+
+## Elastic Compute (Teradata)
+
+Elastic Compute (EC) is the project's Teradata Vantage compute. A project owner attaches a
+Teradata system to it, and the project can then run Teradata SQL from the dashboard, from AI
+agents over the project's MCP server, and from the assistant. The tools and the syntax library
+come from [tdsql-mcp](https://github.com/ksturgeon-td/tdsql-mcp) (MIT, by Kevin Sturgeon); the
+library is vendored in [`control_plane/strata/teradata/syntax/`](../control_plane/strata/teradata/syntax)
+with its [NOTICE](../control_plane/strata/teradata/syntax/NOTICE).
+
+**Without a Teradata system,** EC is the compute allocation it always was: enabling it allocates,
+charges once and is ready. Vector search runs on pgvector either way and never needs Teradata.
+
+**Attaching a system** (Engines page, the Elastic Compute card, **Connect Teradata**; or
+`PUT /strata/v1/projects/{id}/ec/teradata`, owners only):
+- **Fields:** host, port (default 1025), user, password, default database, logon mechanism (`TD2`
+  or `LDAP`), TLS mode (`sslmode`, default `PREFER`) and `encryptdata` (default on).
+- **Checked first:** Strata signs in and runs `SELECT 1` before it saves anything, and says why
+  when it can't (wrong password, unreachable host, refused address).
+- **The password is write-only:** it is kept in the regional secret store by reference and never
+  returned, logged or audited. A change without a password keeps the stored one.
+- **Enabling EC** with a system attached runs the same check as its readiness check: the operation
+  fails with the reason if the system doesn't answer, and Retry runs it again. Enabling EC first and
+  attaching later works too; the form offers **Check, save and enable** when EC is off.
+- **Status:** `GET .../ec/teradata` (the connection, never its password), **Check now**
+  (`POST .../ec/teradata:check`, editors), and **Remove connection** (`DELETE`, owners). Disabling EC
+  keeps the connection; removing the connection doesn't touch the Teradata system.
+
+**Running SQL:**
+- **Dashboard:** the **Teradata SQL** page (starter query `SELECT * FROM DBC.DBCInfoV`), for editors.
+  Queries are read-only unless **Allow changes** is ticked (`POST .../ec/teradata/query` with
+  `"mode": "statement"`).
+- **MCP and the assistant:** once EC is enabled, the project's MCP server lists
+  `teradata_get_syntax_help` and the resources `teradata://syntax/{topic}`; once a system is
+  attached, the other tools too. The assistant gets the read-only ones.
+
+| Tool | Read-only token, assistant | Read-write token |
+|---|---|---|
+| `teradata_get_syntax_help` (no connection needed), `teradata_list_databases`, `teradata_list_tables`, `teradata_describe_table`, `teradata_explain_query` | yes | yes |
+| `teradata_execute_query`: one read-only statement, up to 200 rows | yes | yes |
+| `teradata_execute_statement`: one DDL/DML statement or `CALL`, committed, with any result sets | no | yes |
+
+**Read-only** means: one statement; a `SELECT`, `SEL`, `WITH`, `HELP`, `SHOW` or `EXPLAIN` (with
+`LOCKING ... FOR ACCESS` allowed in front); none of the writing keywords (`INSERT`, `DELETE`,
+`MERGE`, `CREATE`, `CALL`, `EXEC`...), a table operator's `OUT TABLE`, or `WRITE_NOS`; and run with
+auto-commit off and rolled back afterwards. Teradata has no read-only transaction, so for a strong
+guarantee attach a user that has only `SELECT` rights.
+
+**Limits:** results are capped like Postgres's (1,000 rows in the dashboard and 200 for a tool, 4 MB
+in all, 64 KB a value, with `truncated` and `cells_truncated`), a 15 s logon timeout, a 30 s request
+timeout that Teradata enforces and a 40 s deadline that cancels the request from Strata, and at most
+2 queries at once per project (16 per API process), beyond which a query is refused with 429.
+
+**Logs:** every query is a log entry with service `strata-ec` (source **Elastic Compute** on the
+Logs page): the tool, the caller (`dashboard`, `agent`, `assistant`), the status, the latency, the
+row count, the SQL's SHA-256 and the SQL redacted (literals and numbers replaced by `?`, comments
+dropped, at most 200 characters). Teradata's error text can quote the SQL, so errors are logged as
+their code (`Teradata error 3706`). Statements are also audited (the SQL's hash and an excerpt).
+
+**Security:** the host must resolve only to public addresses (private, loopback, link-local,
+shared and metadata addresses are refused; `CP_ALLOW_PRIVATE_WEBHOOKS`, for local development,
+allows private ones but never a cloud metadata address). Strata connects to the address it checked,
+checks again on every connection, turns COP discovery off (no lookups of other names) and
+certificate revocation fetches off (no requests to URLs a certificate names). See TM-EC-1 to TM-EC-6
+in the [threat model](threat-model.md); the DNS-rebinding residual with `VERIFY-FULL` is listed
+there.
+
+**The driver** is `teradatasql`, pinned in `pyproject.toml`. It is imported only when a query runs,
+so the control plane runs without it; the Engines page and the API then say the driver isn't
+installed.
+
+### Try it with a free Teradata system (ClearScape Analytics Experience)
+
+Teradata's ClearScape Analytics Experience gives anyone a free, small Teradata Vantage environment.
+
+1. **Get an environment.** Sign up at [clearscape.teradata.com](https://clearscape.teradata.com),
+   then create an environment: give it a name, choose a password (it becomes the password of the
+   environment's `demo_user`) and a region. Wait until it shows as running.
+2. **Note its connection details.** The environment's page shows its **host** (a name ending in
+   `clearscape.teradata.com`). The user is `demo_user`, and so is the default database.
+3. **Connect it.** In Strata, open your project, then **Engines**. On the **Elastic Compute** card,
+   choose **Connect Teradata**, and enter the host, port `1025`, user `demo_user`, the password from
+   step 1 and database `demo_user`. Keep the TLS mode at `PREFER`. Choose **Check, save and enable
+   Elastic Compute**. Strata signs in, runs `SELECT 1`, saves the connection and enables EC; follow
+   the operation until it says ready.
+4. **Run a query.** Open **Teradata SQL** and run the starter query, `SELECT * FROM DBC.DBCInfoV`. You
+   see the system's version. Try the **Databases** and **Tables** snippets next.
+5. **Use it from an agent.** On **AI agents**, create a token and connect your MCP client (the page
+   shows the command). Ask it, for example: "List the tables in demo_user, then summarize one with
+   Teradata's native functions." It calls `teradata_get_syntax_help` for the syntax and
+   `teradata_execute_query` to run it.
+6. **Check the logs.** **Logs**, source **Elastic Compute**, shows each query, redacted.
+
+If a query later says it can't connect, the ClearScape environment has probably stopped (they stop
+when idle): start it again on the ClearScape site, then choose **Check now** on the Engines page.
+A wrong password shows Teradata's error 8017; correct it with **Change connection**.
 
 ## AI: the assistant, agents and the MCP server
 
@@ -217,7 +314,8 @@ rules; organization owners manage delivery channels and act on alerts.
   `/pg/v1` and `/mcp`, and the dashboard's assistant and analytics calls. Each becomes a log entry
   (service `strata-<source>`) with the time, source (`rest`, `auth`, `storage`, `sql`, `mcp`,
   `assistant`, `analytics`), method, path, status, latency, role (`anon`, `authenticated`,
-  `service_role`, `agent`, `dashboard`), the MCP tool, and on failure the error's message.
+  `service_role`, `agent`, `dashboard`), the MCP tool, and on failure the error's message. Each
+  Teradata query is an entry too (source `ec`), with its SQL redacted: see Elastic Compute above.
 - **Never recorded:** query strings, headers (so no API keys, JWTs or `Authorization`), request
   and response bodies (so no passwords or rows). Messages are redacted again like every other log.
 - **Series:** `strata.requests` and `strata.<source>`, per project and minute: count, 5xx errors
@@ -288,7 +386,10 @@ The full threat model, with every finding and its fix, is in
     functions.
   - Agents' read-only SQL runs as a read-only role, which can't lock tables or read password hashes.
   - Identities bound to a non-production environment can't use the keys, the assistant, agent
-    tokens or analytics, which all reach production.
+    tokens, analytics or Elastic Compute's Teradata system, which all reach production.
+- **Elastic Compute (Teradata):** the host must be public and is connected to by the address
+  checked; the password is write-only; queries are read-only unless sent as a statement, bounded,
+  capped per project and logged redacted. See the Elastic Compute section above.
 - **Analytics:** each query runs in a separate process with file and network access off. Imports
   load into an empty database before the session is attached. Sessions have per-plan size caps.
 - **Files:** downloads are served with `nosniff`, a restrictive CSP, and `attachment` for anything

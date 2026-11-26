@@ -13,6 +13,8 @@ dependencies = [
     "httpx>=0.27",
     "duckdb>=1.0",
     "anthropic>=2.14",
+    # Elastic Compute's Teradata Vantage driver (strata/teradata). Imported only when a query runs.
+    "teradatasql==20.0.0.75",
 ]
 
 [project.optional-dependencies]
@@ -29,6 +31,7 @@ include = ["control_plane*"]
 "control_plane.migrations" = ["script.py.mako"]
 "control_plane" = ["static/*.html"]
 "control_plane.strata" = ["static/*.html", "static/*.js", "static/*.css", "static/*.svg"]
+"control_plane.strata.teradata" = ["syntax/*.md", "syntax/NOTICE"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -9,6 +9,8 @@ characters). Never recorded: query strings, headers (so no API keys, JWTs or Aut
 request or response bodies (so no passwords or row data), and Postgres errors that echo a value
 (invalid input, out of range, constraint violations), which are logged as their SQLSTATE and a
 generic message. Control characters in paths are replaced, so a path can't forge log lines.
+Teradata queries on a project's Elastic Compute (source `ec`, strata/teradata) are entries of their
+own, with the SQL redacted (literals replaced) and hashed, and Teradata's errors as their code.
 
 Cheap and never in the way: the request path only appends a small dict to a bounded in-memory
 buffer. When it is full, new entries are dropped and counted (existing ones are never evicted),
@@ -45,7 +47,9 @@ PATHS = [
     (re.compile(rf"^/strata/v1/projects/{REF}/assistant(?:/|$)"), "assistant"),
     (re.compile(rf"^/strata/v1/projects/{REF}/analytics/[^/]+/(?:query|import)$"), "analytics"),
 ]
-SOURCES = [s for _, s in PATHS]
+# "ec": each query on the project's Teradata system (strata/teradata), recorded by the code that runs
+# it rather than per request, with its SQL redacted.
+SOURCES = [s for _, s in PATHS] + ["ec"]
 DASHBOARD, DASHBOARD_ROLE = ("assistant", "analytics"), "dashboard"  # called with a control-plane token
 MAX_BUFFER = 10_000
 MAX_PER_PROJECT = 2_000       # entries of one project in the buffer
@@ -132,8 +136,9 @@ class Recorder:
         self._last = time.monotonic()
 
     def observe(self, project_id: str, source: str, method: str, path: str, status: int, latency_ms: float,
-                info: dict | None = None) -> bool:
-        """Buffer one request. True when a flush is due."""
+                info: dict | None = None, extra: dict | None = None) -> bool:
+        """Buffer one request. True when a flush is due. `extra`: more attributes for the entry
+        (already free of secrets; they are redacted again on writing)."""
         info = info or {}
         role = info.get("role")
         if not role:
@@ -142,7 +147,8 @@ class Recorder:
         error = info.get("error")
         entry = {"at": clock.now(), "project_id": project_id, "source": source, "method": method,
                  "path": clean_path(path), "status": status, "latency_ms": round(latency_ms, 3),
-                 "role": role, "tool": info.get("tool"), "error": log_error(error) if error else None}
+                 "role": role, "tool": info.get("tool"), "error": log_error(error) if error else None,
+                 "extra": dict(extra or {})}
         unauth = role == UNAUTHENTICATED
         with self._buf_lock:
             if len(self.buf) >= self.maxlen or self._counts.get(project_id, 0) >= self.per_project \
@@ -200,7 +206,8 @@ def write(platform, batch: list[dict], dropped: int = 0) -> None:
             status = e["status"]
             err = redact(e["error"] or "")[:300]
             attrs = {"source": e["source"], "method": e["method"], "path": e["path"], "status": status,
-                     "latency_ms": e["latency_ms"], "role": e["role"], "tool": e["tool"], "error": err or None}
+                     "latency_ms": e["latency_ms"], "role": e["role"], "tool": e["tool"], "error": err or None,
+                     **{k: v for k, v in (e.get("extra") or {}).items() if k not in ("source", "status")}}
             db.add(LogEntry(tenant_id=proj.tenant_id, project_id=proj.id, region=proj.region,
                             service=f"strata-{e['source']}", created_at=e["at"],
                             level="error" if status >= 500 else ("warn" if status >= 400 else "info"),
