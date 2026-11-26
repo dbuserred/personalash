@@ -551,7 +551,10 @@
   .input-unit { flex: none; }
   .channel-list { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 6px; }
   .channel-list li { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); min-width: 0; }
-  .channel-form .check { margin-top: 8px; }
+  .channel-form .check { margin-top: 0; }
+  .channel-form > .small.muted { margin: 0 0 12px; }
+  .delivery-list { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
+  .op-item-title a.badge { text-decoration: none; }
   .tab-alerts > .card + .card { margin-top: 16px; }
   @media (max-width: 900px) {
     .filter-bar, .tab-operations .filter-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }

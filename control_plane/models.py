@@ -675,13 +675,20 @@ class Invoice(TimestampMixin, Base):
 
 
 class NotificationChannel(TimestampMixin, Base):
-    """Where a tenant's alerts are sent (OBS-04): an email address or a signed webhook."""
+    """Where a tenant's alerts are sent (OBS-04): an email address, a signed webhook, or a chat or
+    ticketing integration (control_plane/integrations.py)."""
     __tablename__ = "notification_channels"
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("nch"))
     tenant_id: Mapped[str] = mapped_column(String(32), index=True)
-    kind: Mapped[str] = mapped_column(String(16))  # email | webhook
+    # email | webhook | slack | slack_bot | teams | servicenow | freshservice | jira
+    kind: Mapped[str] = mapped_column(String(16))
+    # email/webhook: the address. Integrations: what is safe to show (a host, a masked URL).
     target: Mapped[str] = mapped_column(String(500))
     secret_ref: Mapped[str | None] = mapped_column(String(200), nullable=True)  # webhook signing key
+    # Integrations: non-secret settings (instance host, channel ID, project key, ...) ...
+    config: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # ... and a vault reference to the write-only part (webhook URL, token, password, API key).
+    credentials_ref: Mapped[str | None] = mapped_column(String(200), nullable=True)
     alert_kinds: Mapped[list] = mapped_column(JSON, default=list)  # empty = every kind
     min_severity: Mapped[str] = mapped_column(String(16), default="info")
     project_id: Mapped[str | None] = mapped_column(String(32), nullable=True)  # None = every project
@@ -723,8 +730,27 @@ class Notification(TimestampMixin, Base):
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     next_attempt_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
     last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    last_status: Mapped[int | None] = mapped_column(Integer, nullable=True)  # HTTP status of the last attempt
     delivered_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     latency_s: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class AlertLink(TimestampMixin, Base):
+    """What an alert became elsewhere: a ticket in ServiceNow, Freshservice or Jira, or the Slack
+    message later updates reply to. One per alert and channel, so a ticket is opened once."""
+    __tablename__ = "alert_links"
+    __table_args__ = (UniqueConstraint("alert_id", "channel_id", name="uq_alert_link"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("alk"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    alert_id: Mapped[str] = mapped_column(String(32), index=True)
+    channel_id: Mapped[str] = mapped_column(String(32))
+    provider: Mapped[str] = mapped_column(String(16))
+    correlation_id: Mapped[str] = mapped_column(String(100))
+    external_id: Mapped[str] = mapped_column(String(200))  # sys_id, ticket number, issue key, message ts
+    external_key: Mapped[str | None] = mapped_column(String(100), nullable=True)  # INC0010001, OPS-12, #123
+    url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    state: Mapped[str] = mapped_column(String(16), default="open")  # open | resolved
+    data: Mapped[dict] = mapped_column(JSON, default=dict)
 
 
 class TelemetryExport(TimestampMixin, Base):
