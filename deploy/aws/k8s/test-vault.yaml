@@ -22,7 +22,7 @@ spec:
     spec:
       containers:
         - name: vault
-          image: hashicorp/vault:1.21
+          image: hashicorp/vault:2.2.2
           args: ["server", "-dev"]
           env:
             - {name: VAULT_DEV_ROOT_TOKEN_ID, value: staging-root}

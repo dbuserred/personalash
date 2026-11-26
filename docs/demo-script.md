@@ -321,7 +321,7 @@ with no credit card and no ticket.
 | `operation op_…: … → …` | "Every change is an **operation** with named steps. If any step fails, it says which one and why, and it can be retried safely." |
 | `created: mercury:branch, mercury:database, mercury:endpoint, storage:bucket` | "One template gave her a Postgres database with its main branch and a compute endpoint to connect to, plus a file storage bucket for uploads. The template also switched on user authentication and a data API: a whole backend from one request." |
 | `▸ POST …/credentials:reveal  (an audited editor action)` and the `psql "postgresql://…"` line | "She asks for the connection string. Revealing a password is **audited**: there's a record of who saw it, and when." |
-| `✓ first SQL result … s after sign-up (Postgres 17.5 …, 3 rows)` | **Point at the time.** "From sign-up to her first query result on a real Postgres 17 database: that number. She created a table, inserted three to-dos, and read them back." |
+| `✓ first SQL result … s after sign-up (Postgres 17.12 …, 3 rows)` | **Point at the time.** "From sign-up to her first query result on a real Postgres 17 database: that number. She created a table, inserted three to-dos, and read them back." |
 | `console token for Dana  cpk_…` | "That's Dana's sign-in token. We'll use it in the console later." |
 
 **The takeaway:**
