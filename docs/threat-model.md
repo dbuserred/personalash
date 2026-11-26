@@ -47,6 +47,7 @@ plane itself.
 | TM-AI-1 | One SQL result could make the API process hold hundreds of MB. | Results stream in single-row mode, capped at 4 MB in total and 64 KB per cell, with `truncated` set when cut. MCP output is clipped. |
 | TM-AI-2 | An identity bound to a development environment could read production through the assistant, get the production `service_role` key, and import production into analytics. | All of these are refused for identities bound to a non-production environment. `get_logs` is filtered to the caller's environment. |
 | TM-AI-3 | A read-only agent could lock tables or run `DO` blocks. | Read-only tools run as a per-project `<owner>_readonly` role: `SELECT` only, no password hashes, and a 2 s lock timeout. |
+| Dashboards (new) | Widgets run tenant SQL on a schedule from the controller, which could write, lock, hold large results in the control plane, wake sleeping databases, or run twice across replicas. | Widgets use the TM-AI-3 path (`<owner>_readonly`, `READ ONLY`, one statement, lock and statement timeouts, the wall-clock deadline) or a read-only DuckDB connection. Results are capped at 2,000 rows and 1 MB. Each refresh is leased with a conditional `UPDATE`, and passes are bounded. Sleeping databases are skipped. Environment-bound identities are refused (TM-AI-2). |
 | TM-SANDBOX-3 | Analytics sessions had no disk quota. | Per-plan size caps (Free 1 GiB, Pro 10 GiB), and compaction after a stopped query. Concurrent runners are capped. |
 
 ### Low

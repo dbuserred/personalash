@@ -370,6 +370,79 @@ the alert's label, so a create whose response was lost isn't repeated. (Freshser
 search: there the record is written in the same step as the create.) **Send a test** on a
 ticketing channel opens a test ticket and then resolves it.
 
+## Dashboards
+
+The **Dashboards** page (right after Analytics in the sidebar) holds a project's dashboards: cards
+of widgets, each one SQL statement shown as a number (KPI), a line (time series, optionally grouped
+into up to four series plus "Other"), a bar chart (top values, or a histogram) or a table.
+
+- **Create from table.** Pick a table: Strata profiles it as the read-only role (column types,
+  row count, and from the first 100,000 rows each column's null rate, distinct values and, for
+  numbers and times, min and max) and proposes a row count KPI; counts per day (per week when the
+  data spans more than a year) for each timestamp or date column; the top 10 values of each
+  low-cardinality text or boolean column (2 to 50 distinct values); a total, an average and a
+  20-bucket histogram for each numeric column (identifiers such as `id`, `*_id` and uuids are
+  left out); and the latest 20 rows. The wizard previews them; untick any before saving. When the
+  AI assistant is set up, "Also ask the AI assistant" adds up to three suggestions of its own
+  (it sees the profile without any text values); it is optional, and a failure there only adds a
+  note.
+- **From a query** makes a one-widget dashboard; **Add widget** adds one. Leave the chart on
+  "Pick from the result" and it is chosen from the first result (one numeric row: a number; a
+  time column and a number: a line; a label and a number: a bar; otherwise a table).
+- **Edit mode:** reorder, edit (SQL, chart, x/value/group-by columns, full width) and remove
+  widgets, rename or delete the dashboard.
+- **Refresh:** "Refresh now" for the whole dashboard or one widget, and a schedule: off, every 5
+  or 15 minutes, hourly or daily. The page shows "Refreshed 3 min ago · next in 12 min" and
+  reloads itself shortly after each scheduled refresh.
+
+**How widgets run.** Exactly like the AI tools' read-only SQL: as the project's
+`<owner>_readonly` role, in a `READ ONLY` transaction with a 2 s lock timeout, one statement
+(no `; DELETE ...` tail), under the 15 s statement timeout and the 20 s wall-clock deadline. A
+widget can't write, take a lock that blocks writers, or read password hashes. A widget on an
+analytics session runs in the session's sandboxed DuckDB runner on a read-only connection. Each
+widget keeps at most 2,000 rows and 1 MB of JSON (64 KB per value); a cut result says so. A failed
+widget shows its error; the others still refresh. A dashboard refresh has a 90 s budget: widgets
+not started by then are marked skipped.
+
+**Where they live.** Definitions, schedules and the latest results are control-plane rows
+(`strata_dashboards`, `strata_widgets`), not tables in the project's database. Resetting or
+restoring `main` doesn't take dashboards back in time, and branches don't copy them. Widgets
+always read `main` (or the chosen analytics session). Deleting the project deletes its dashboards.
+
+**Scheduled refreshes** run in the controller's pass:
+- Each pass claims at most 10 due dashboards, one at a time, with a lease (a conditional `UPDATE`
+  that only one controller replica can win, held for 10 minutes; a replica that dies mid-refresh
+  loses it then). It runs 4 widgets at a time and claims nothing more after 60 s. A manual refresh
+  takes the same lease, so the two never run together (a second one gets 409).
+- **A sleeping database is not woken.** If the project's database has scaled to zero, the
+  dashboard shows "Paused while the database sleeps" and is looked at again every 5 minutes (or
+  its schedule, if shorter); it refreshes once the database is awake. Scheduled queries don't
+  count as activity either, so a 5-minute schedule doesn't keep a Free database awake.
+  "Refresh now" wakes it, like any request. An analytics session that is parked is skipped the
+  same way.
+- Failures are recorded per widget and never fail the controller's pass.
+- Every refresh is a project log entry (source **Dashboards**, service `strata-dashboard`) with
+  the trigger (`manual` or `schedule`), widget and failure counts, duration and the first error.
+  They are not counted as API requests in Reports.
+
+**Who can do what.** Viewers see dashboards and their results; editors and owners create, edit,
+refresh and delete them. An identity bound to a non-production environment is refused, as for the
+keys, the assistant and analytics (widgets read production's data). Another organization gets
+404.
+
+API (organization token):
+
+| Method and path | |
+|---|---|
+| `GET /strata/v1/projects/{id}/dashboards` | List (without results) |
+| `POST /strata/v1/projects/{id}/dashboards` | Create: `{title, source: postgres\|analytics, session_id, refresh, widgets: [...]}` |
+| `GET/PATCH/DELETE /strata/v1/projects/{id}/dashboards/{dsh}` | Get with results; change `title`, `refresh`, `source`, `order` (widget IDs) |
+| `POST .../dashboards/{dsh}:refresh` | Refresh every widget now |
+| `POST .../dashboards/{dsh}/widgets` | Add: `{title, query, chart: auto\|number\|line\|bar\|table, x, y, group_by, options: {wide, histogram}}` |
+| `PATCH/DELETE .../dashboards/{dsh}/widgets/{wdg}`, `POST ...:refresh` | Edit (a changed query runs again), remove, refresh one |
+| `POST .../dashboards:from-table` | `{table, preview: true}` returns the profile and proposals; `{table, title, refresh, widgets?}` creates and refreshes (`ai: true` adds suggestions) |
+| `POST .../dashboards:from-query` | `{title, query, chart?, refresh}` |
+
 **Exact numbers in results.** The SQL editor (`/pg/v1/query`), MCP `execute_sql` and analytics
 queries return `numeric`/`DECIMAL` values as their exact text (`"806663.00"`), and integers beyond
 2^53 as text, because a browser's numbers would drop trailing zeros or digits. Each result also

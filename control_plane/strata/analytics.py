@@ -58,6 +58,7 @@ _FREES_SPACE = re.compile(r"^\s*(drop\s+(table|view|macro|schema|index|sequence)
 #             nothing the tenant defined can run while files are reachable), then ATTACH the session,
 #             turn external access off, lock the configuration, and only then copy the table in.
 #   compact - give back space a stopped or failed statement left at the end of the file.
+#   read    - like query, on a read-only connection and without the checkpoint (dashboards).
 # Every file the process writes (session, WAL, spill) is capped by RLIMIT_FSIZE; SIGXFSZ is ignored so
 # a write past the cap fails (EFBIG) and DuckDB rolls the statement back instead of the process dying.
 RUNNER = r"""
@@ -82,7 +83,8 @@ def cell(v):
     if isinstance(v, Decimal) or (type(v) is int and abs(v) > 2 ** 53 - 1):
         return str(v)
     return v
-con = duckdb.connect(":memory:" if mode == "import" else db, config=config)
+# read: a dashboard widget's query, on a read-only connection (nothing it runs can change the session).
+con = duckdb.connect(":memory:" if mode == "import" else db, read_only=mode == "read", config=config)
 try:
     if mode == "import":
         spec = json.loads(sys.stdin.read())
@@ -115,7 +117,8 @@ try:
                  "truncated": len(rows) > row_limit})
         else:
             out({"columns": [], "rows": [], "truncated": False})
-        con.execute("CHECKPOINT")
+        if mode != "read":
+            con.execute("CHECKPOINT")
 except duckdb.Error as e:
     out({"error": str(e).splitlines()[0][:500]})
 finally:
@@ -230,7 +233,7 @@ def _run(path: Path, mode: str, stdin: str, cap: int = DEFAULT_SESSION_BYTES, li
     with open(lock, "w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)  # one process at a time opens a DuckDB file
         size = _size(path)
-        fsize = _room(size, cap, mode == "query" and (listing or bool(_FREES_SPACE.match(stdin))))
+        fsize = _room(size, cap, mode == "read" or (mode == "query" and (listing or bool(_FREES_SPACE.match(stdin)))))
         runners = _RUNNERS
         if not runners.acquire(timeout=RUNNER_WAIT_S):
             raise errors.CapacityExhausted("analytics is at capacity right now", retry_after=5,

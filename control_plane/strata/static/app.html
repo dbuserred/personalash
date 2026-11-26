@@ -556,6 +556,77 @@
   .delivery-list { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
   .op-item-title a.badge { text-decoration: none; }
   .tab-alerts > .card + .card { margin-top: 16px; }
+  /* dashboards */
+  .s-c1 { stroke: #D9622B; fill: #D9622B; } .s-c2 { stroke: #2B6CB0; fill: #2B6CB0; }
+  .s-c3 { stroke: #16936F; fill: #16936F; } .s-c4 { stroke: #9B4DCA; fill: #9B4DCA; }
+  .s-other { stroke: var(--muted); fill: var(--muted); }
+  @media (prefers-color-scheme: dark) {
+    .s-c1 { stroke: #E4733A; fill: #E4733A; } .s-c2 { stroke: #4C8FD6; fill: #4C8FD6; }
+    .s-c3 { stroke: #1FA97F; fill: #1FA97F; } .s-c4 { stroke: #A86BDB; fill: #A86BDB; }
+  }
+  .chart-line.s-c1, .chart-line.s-c2, .chart-line.s-c3, .chart-line.s-c4, .chart-line.s-other { fill: none; }
+  .chart-swatch.s-c1, .chart-swatch.s-c2, .chart-swatch.s-c3, .chart-swatch.s-c4, .chart-swatch.s-other { background: currentColor; }
+  .chart-swatch.s-c1 { color: #D9622B; } .chart-swatch.s-c2 { color: #2B6CB0; } .chart-swatch.s-c3 { color: #16936F; } .chart-swatch.s-c4 { color: #9B4DCA; } .chart-swatch.s-other { color: var(--muted); }
+  @media (prefers-color-scheme: dark) {
+    .chart-swatch.s-c1 { color: #E4733A; } .chart-swatch.s-c2 { color: #4C8FD6; } .chart-swatch.s-c3 { color: #1FA97F; } .chart-swatch.s-c4 { color: #A86BDB; }
+  }
+  .chart-legend { flex-wrap: wrap; }
+  .dash-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 16px; }
+  .dash-item { display: flex; flex-direction: column; gap: 6px; color: var(--text); margin: 0; min-width: 0; }
+  .dash-item:hover { text-decoration: none; border-color: var(--border-strong); }
+  .dash-item-head { flex-wrap: nowrap; }
+  .dash-item h2 { font-size: 17px; margin: 0; min-width: 0; }
+  .back-link { display: inline-block; margin-bottom: 10px; color: var(--muted); }
+  .dash-head { margin-bottom: 16px; }
+  .dash-head-main { min-width: 0; }
+  .dash-title-row { gap: 10px; flex-wrap: wrap; }
+  .dash-title { margin: 0; overflow-wrap: anywhere; }
+  .dash-meta { margin-top: 4px; }
+  .dash-actions { flex-wrap: wrap; }
+  .dash-actions select { width: auto; }
+  .dash-editbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px; margin-bottom: 16px; border: 1px dashed var(--border-strong); border-radius: var(--radius); background: var(--surface); }
+  .dash-editbar[hidden] { display: none; }
+  .tab-dashboards > .notice, .tab-dashboards > p.small { margin-bottom: 16px; }
+  .dash-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); grid-auto-flow: row dense; gap: 16px; align-items: start; }
+  .dash-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+  .dash-card.wide { grid-column: span 2; }
+  .dash-card.has-error { border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
+  .dash-card-head { display: flex; align-items: center; gap: 8px; justify-content: space-between; min-width: 0; }
+  .dash-card-head h2 { font-size: 14px; font-weight: 600; margin: 0; color: var(--text-2); min-width: 0; }
+  .dash-tools { display: flex; gap: 2px; flex: none; }
+  .dash-body { min-width: 0; }
+  .dash-number { display: flex; flex-direction: column; gap: 2px; padding: 6px 0 4px; }
+  .dash-big { font-size: 34px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.1; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dash-foot { display: flex; justify-content: space-between; gap: 8px; border-top: 1px solid var(--border); padding-top: 8px; margin-top: auto; }
+  .dash-err { padding: 8px 10px; }
+  .dash-err p { overflow-wrap: anywhere; margin: 0; }
+  .dash-empty { padding: 24px 0; text-align: center; }
+  .dash-table { max-height: 320px; overflow: auto; }
+  .dash-add { align-items: center; justify-content: center; flex-direction: row; min-height: 120px; border-style: dashed; color: var(--muted); font: inherit; font-weight: 600; cursor: pointer; }
+  .dash-add:hover { color: var(--accent-text); border-color: var(--accent); }
+  .hbars { display: flex; flex-direction: column; gap: 8px; }
+  .hbar { display: grid; grid-template-columns: minmax(0, 38%) minmax(0, 1fr) auto; gap: 10px; align-items: center; font-size: 13px; }
+  .hbar .share > span { background: var(--accent); }
+  .hbar-val { text-align: right; font-variant-numeric: tabular-nums; min-width: 3ch; }
+  .dw-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; }
+  .dw-profile { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px 12px; background: var(--surface-2); margin-top: 8px; }
+  .dw-cols { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .dw-col { display: inline-flex; gap: 6px; align-items: baseline; padding: 2px 8px; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); font-size: 12.5px; max-width: 100%; }
+  .dw-col .mono { overflow: hidden; text-overflow: ellipsis; }
+  .dw-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+  .dw-list li { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 10px; min-width: 0; }
+  .dw-row { display: flex; gap: 8px; align-items: center; min-width: 0; }
+  .dw-sql summary { cursor: pointer; margin-top: 4px; }
+  .dw-sql pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0 0; background: var(--surface-2); padding: 8px; border-radius: var(--radius-sm); }
+  @media (max-width: 700px) {
+    .dash-grid { grid-template-columns: minmax(0, 1fr); }
+    .dash-card.wide { grid-column: auto; }
+    .dash-actions { width: 100%; }
+    .dash-actions select { flex: 1 1 100%; width: 100%; }
+    .dash-actions .btn { flex: 1 1 0; justify-content: center; }
+    .dw-grid { grid-template-columns: minmax(0, 1fr); }
+    .dash-big { font-size: 30px; }
+  }
   @media (max-width: 900px) {
     .filter-bar, .tab-operations .filter-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .filter-bar .grow-field { grid-column: 1 / -1; }
