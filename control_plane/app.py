@@ -92,6 +92,11 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     from .keys import Keyring
 
     platform.keyring = Keyring(sessions, vault, settings=settings)
+    if isinstance(registry._adapters.get("ec"), ElasticComputeAdapter):
+        from .strata.teradata import readiness_check
+
+        # Strata: with a Teradata system attached, EC is ready only once it answers SELECT 1.
+        platform.engine_checks["ec"] = readiness_check
     vault.keyring = platform.keyring  # tenant data at rest under the tenant's own key, if it has one
     if directory is not None and not settings.standby:
         from .offboarding import enforce_tombstones
@@ -354,6 +359,10 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     from .strata import datasets as strata_datasets
 
     app.include_router(strata_datasets.router)
+
+    from .strata import ec as strata_ec
+
+    app.include_router(strata_ec.router)
     app.include_router(strata_dataplane.router)
     app.include_router(strata_site.router)
     return app

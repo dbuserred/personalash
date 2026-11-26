@@ -67,6 +67,9 @@ STORES: dict[str, StoreTier] = {
                                    "updated_at", 60),
     "strata_widgets": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
                                 "updated_at", 60),
+    # The attached Teradata system (its password is in the secret store, by reference).
+    "strata_teradata_connections": StoreTier(1, "strata", "asynchronous shipping",
+                                             "test_tier1_shipping_within_rpo", "updated_at", 60),
     "notification_channels": StoreTier(1, "observability", "asynchronous shipping",
                                        "test_tier1_shipping_within_rpo", "updated_at", 60),
     "alert_rules": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo",
