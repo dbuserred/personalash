@@ -432,6 +432,52 @@ A wrong password shows Teradata's error 8017; correct it with **Change connectio
 - **Set-up:** it needs an Anthropic API key. On staging: `deploy/aws/deploy.sh assistant-key`,
   which asks for it with input hidden. Without a key, the drawer says the assistant isn't set up.
 
+### What the assistant remembers, and how to see or delete it
+
+If you're new to this: the assistant doesn't learn from your data in the background, and nothing
+it remembers is shared outside your project. It remembers three kinds of things.
+
+1. **Your conversations.** Each conversation you have in the **Ask AI** drawer is saved to your
+   account, for this project only. Open the drawer and press the **clock** icon to see them; click
+   one to carry on, or the bin icon to delete it. Nobody else on the project sees your
+   conversations, and deleting one removes it everywhere. Conversations untouched for a year are
+   deleted automatically.
+2. **Notes it keeps (its "memory").** When you tell it something worth keeping ("our tables
+   always use row-level security", "I prefer snake_case names"), it writes a short note. Notes
+   live in two places:
+   - **Shared with this project** (`/memories/project/`): everyone who edits the project gets the
+     benefit, for example what each table is for, or a decision you made.
+   - **Only you** (`/memories/me/`): your own preferences. Other people never see them, and they
+     don't follow you to other projects or organizations.
+
+   If the assistant wants to save a note right after reading your data (rows, logs, query
+   results), or after you approved a change, it asks first: the note appears in the drawer with
+   **Save it** and **Don't save**. That stops text hidden in your data from planting instructions
+   in its memory.
+3. **Changes it proposed.** A change waits in the conversation until you approve or reject it
+   (see "Changes wait for approval" above).
+
+**See, edit or delete notes:** project **Settings → Assistant memory**. Each note shows where
+it came from (saved by the assistant in a conversation, or edited by hand) and when. **Edit**
+changes the text, **Delete** removes one, **Forget all of mine** removes your private ones,
+**Clear all** removes the project's shared ones, and **Export** downloads everything the
+assistant keeps for you on the project (notes and conversations) as JSON.
+
+**What it never keeps:** passwords, API keys, tokens or connection strings. A note that looks
+like one is refused, whether the assistant or you wrote it; ask it to note *where* a secret is
+kept instead.
+
+**When things go away on their own:** a note nobody has read or changed for 180 days is
+deleted. Deleting the project deletes all of its notes and conversations; offboarding the
+organization deletes everything the assistant kept in it.
+
+**Under the hood** (for operators): notes are the memory tool (`memory_20250818`) backed by the
+control plane's database (`strata_ai_memories`), not the project's. A path is parsed into a scope
+and a file name, so it can't reach anything else; each scope holds at most 50 notes of 4,000
+characters (60,000 in all). Identities bound to a non-production environment can't read them.
+API: `GET .../assistant/memory`, `PUT|DELETE .../assistant/memory/{id}`,
+`DELETE .../assistant/memory?scope=me|project`, `GET .../assistant/export`.
+
 **AI agents and the MCP server.** Claude Code, Claude Desktop, Cursor or any MCP client
 connects to a project's MCP server at `POST /p/<project>/mcp` (streamable HTTP, JSON responses)
 with an agent token made on the project's **AI agents** page.

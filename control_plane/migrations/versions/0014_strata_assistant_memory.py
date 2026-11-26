@@ -1,4 +1,4 @@
-"""strata assistant memory: server-side conversations with append-only turns, and tool calls with approvals
+"""strata assistant memory: server-side conversations with append-only turns, tool calls with approvals, and memories
 
 Revision ID: 0014
 Revises: 0013
@@ -83,8 +83,41 @@ def upgrade() -> None:
         batch_op.create_index(batch_op.f('ix_strata_ai_tool_calls_conversation_id'), ['conversation_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_strata_ai_tool_calls_tenant_id'), ['tenant_id'], unique=False)
 
+    op.create_table('strata_ai_memories',
+    sa.Column('id', sa.String(length=32), nullable=False),
+    sa.Column('tenant_id', sa.String(length=32), nullable=False),
+    sa.Column('project_id', sa.String(length=32), nullable=False),
+    sa.Column('scope', sa.String(length=16), nullable=False),
+    sa.Column('owner_id', sa.String(length=40), nullable=False),
+    sa.Column('name', sa.String(length=100), nullable=False),
+    sa.Column('content', sa.Text(), nullable=False),
+    sa.Column('source', sa.String(length=16), nullable=False),
+    sa.Column('created_by', sa.String(length=40), nullable=True),
+    sa.Column('created_conversation', sa.String(length=32), nullable=True),
+    sa.Column('created_turn', sa.Integer(), nullable=True),
+    sa.Column('created_call', sa.String(length=64), nullable=True),
+    sa.Column('updated_by', sa.String(length=40), nullable=True),
+    sa.Column('updated_source', sa.String(length=16), nullable=True),
+    sa.Column('updated_conversation', sa.String(length=32), nullable=True),
+    sa.Column('updated_turn', sa.Integer(), nullable=True),
+    sa.Column('last_used_at', sa.DateTime(timezone=True), nullable=True),
+    sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
+    sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False),
+    sa.PrimaryKeyConstraint('id'),
+    sa.UniqueConstraint('project_id', 'scope', 'owner_id', 'name', name='uq_strata_ai_memory')
+    )
+    with op.batch_alter_table('strata_ai_memories', schema=None) as batch_op:
+        batch_op.create_index(batch_op.f('ix_strata_ai_memories_last_used_at'), ['last_used_at'], unique=False)
+        batch_op.create_index(batch_op.f('ix_strata_ai_memories_project_id'), ['project_id'], unique=False)
+        batch_op.create_index(batch_op.f('ix_strata_ai_memories_tenant_id'), ['tenant_id'], unique=False)
+
 
 def downgrade() -> None:
+    with op.batch_alter_table('strata_ai_memories', schema=None) as batch_op:
+        batch_op.drop_index(batch_op.f('ix_strata_ai_memories_tenant_id'))
+        batch_op.drop_index(batch_op.f('ix_strata_ai_memories_project_id'))
+        batch_op.drop_index(batch_op.f('ix_strata_ai_memories_last_used_at'))
+    op.drop_table('strata_ai_memories')
     with op.batch_alter_table('strata_ai_tool_calls', schema=None) as batch_op:
         batch_op.drop_index(batch_op.f('ix_strata_ai_tool_calls_tenant_id'))
         batch_op.drop_index(batch_op.f('ix_strata_ai_tool_calls_conversation_id'))

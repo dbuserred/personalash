@@ -98,6 +98,7 @@ class Controller:
             n += self.sweep()
             n += self.engine.run_once()
             n += self.refresh_dashboards()
+            n += self.assistant_pass()
             self._deliver()
             self._ship()
             from .gateway import sync as sync_gateway
@@ -167,6 +168,17 @@ class Controller:
             return scheduled_pass(self.p, self._dash_owner, mine, self._dash_cache, self._dash_ready)
         except Exception:  # noqa: BLE001
             log.exception("dashboard refresh pass failed")
+            return 0
+
+    def assistant_pass(self) -> int:
+        """Strata's assistant (strata/assistant.py): retention of memories and old conversations.
+        Never fails the pass."""
+        try:
+            from .strata.assistant import controller_pass
+
+            return controller_pass(self.p)
+        except Exception:  # noqa: BLE001
+            log.exception("assistant pass failed")
             return 0
 
     def _ship(self) -> None:

@@ -5100,6 +5100,89 @@
     await load(true);
   };
 
+  // ---------------------------------------------------------------- settings: the assistant's memory
+  function memoryCard(ctx) {
+    const api = '/strata/v1/projects/' + enc(ctx.pid) + '/assistant';
+    const host = h('div', null, loading('Loading memories…'));
+    const exportBtn = h('button', { class: 'btn btn-sm', type: 'button', 'data-busy': 'Exporting…' }, icon('download'), h('span', { text: 'Export' }));
+    exportBtn.addEventListener('click', function () {
+      busy(exportBtn, async function () {
+        const data = await cp(ctx.orgId, api + '/export');
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+        const a = h('a', { href: URL.createObjectURL(blob), download: 'assistant-memory-' + ctx.pid + '.json' });
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+      });
+    });
+    function provenance(m) {
+      const p = m.provenance || {};
+      const how = p.updated_source === 'person' ? 'Edited by hand' : (p.source === 'person' ? 'Written by hand' : 'Saved by the assistant');
+      return how + ' · ' + fmtAgo(m.updated_at) + (p.conversation_id ? ' · from a conversation' : '');
+    }
+    function row(m, reload) {
+      const edit = h('button', { class: 'btn btn-ghost btn-xs', type: 'button', 'aria-label': 'Edit ' + m.path }, icon('edit'), h('span', { text: 'Edit' }));
+      const del = h('button', { class: 'btn btn-ghost btn-xs', type: 'button', 'aria-label': 'Delete ' + m.path }, icon('trash'), h('span', { text: 'Delete' }));
+      edit.addEventListener('click', function () {
+        const ta = h('textarea', { rows: '8', class: 'mono small', 'aria-label': 'Memory text', maxlength: '4000' });
+        ta.value = m.content;
+        const err = h('div');
+        const save = h('button', { class: 'btn btn-primary', type: 'button', text: 'Save', 'data-busy': 'Saving…' });
+        const cancel = h('button', { class: 'btn', type: 'button', text: 'Cancel' });
+        const md_ = modal({ title: 'Edit ' + m.path, wide: true, body: h('div', { class: 'stack' },
+          h('p', { class: 'small muted', text: 'The assistant reads this in later conversations. Never put keys, passwords or connection strings here: they are refused.' }), ta, err), foot: [cancel, save] });
+        cancel.addEventListener('click', function () { md_.close(); });
+        save.addEventListener('click', function () {
+          busy(save, async function () {
+            await cp(ctx.orgId, api + '/memory/' + enc(m.id), { method: 'PUT', body: { content: ta.value } });
+            md_.close(); toast('Memory saved'); reload();
+          }, err);
+        });
+      });
+      del.addEventListener('click', async function () {
+        const ok = await confirmBox({ title: 'Delete this memory?', danger: true, confirmText: 'Delete', message: 'The assistant forgets ' + m.path + '. This cannot be undone.' });
+        if (!ok) return;
+        busy(del, async function () { await cp(ctx.orgId, api + '/memory/' + enc(m.id), { method: 'DELETE' }); toast('Memory deleted'); reload(); });
+      });
+      return h('li', { class: 'mem-item' },
+        h('div', { class: 'mem-head' }, h('code', { class: 'mem-path', text: m.path }), h('span', { class: 'grow' }), edit, del),
+        h('pre', { class: 'mem-text', text: m.content.length > 600 ? m.content.slice(0, 600) + '…' : m.content }),
+        h('div', { class: 'tiny-hint muted', text: provenance(m) }));
+    }
+    function section(title, hint, items, scope, reload) {
+      const clear = items.length ? h('button', { class: 'btn btn-ghost btn-xs', type: 'button' }, icon('trash'), h('span', { text: scope === 'me' ? 'Forget all of mine' : 'Clear all' })) : null;
+      if (clear) clear.addEventListener('click', async function () {
+        const ok = await confirmBox({ title: scope === 'me' ? 'Forget everything about you?' : "Clear the project's memory?", danger: true, confirmText: 'Delete all',
+          message: scope === 'me' ? 'Every private memory the assistant keeps for you on this project is deleted.' : 'Every shared memory on this project is deleted, for everyone.' });
+        if (!ok) return;
+        busy(clear, async function () { await cp(ctx.orgId, api + '/memory?scope=' + scope, { method: 'DELETE' }); toast('Deleted'); reload(); });
+      });
+      return h('div', { class: 'mem-section' },
+        h('div', { class: 'row' }, h('h3', { class: 'grow', text: title }), clear),
+        h('p', { class: 'small muted', text: hint }),
+        items.length ? h('ul', { class: 'mem-list' }, items.map(function (m) { return row(m, reload); }))
+          : h('p', { class: 'small muted empty-note', text: 'Nothing yet.' }));
+    }
+    async function load() {
+      let r;
+      try { r = await cp(ctx.orgId, api + '/memory'); }
+      catch (e) {
+        if (e instanceof Halt) throw e;
+        mount(host, e.status === 403 ? h('p', { class: 'small muted', text: 'Only project editors with access to production can see the assistant\'s memory.' }) : errorBox(e, "We couldn't load the assistant's memory"));
+        exportBtn.hidden = true;
+        return;
+      }
+      if (!host.isConnected && host.parentNode) return;
+      mount(host,
+        section('Shared with this project', 'Notes every editor\'s assistant reads: what tables are for, decisions, conventions.', r.project || [], 'project', load),
+        section('Only you', 'Your preferences. Other people on the project never see these.', r.me || [], 'me', load));
+    }
+    load();
+    return h('div', { class: 'card' },
+      h('div', { class: 'row' }, h('h2', { class: 'grow', text: 'Assistant memory' }), exportBtn),
+      h('p', { class: 'small muted', text: 'What the AI assistant remembers between conversations. It saves notes when you tell it something worth keeping; a note it wants to save after reading your data waits for you to confirm it. Memories never hold passwords or keys, and ones unused for 180 days are deleted.' }),
+      host);
+  }
+
   // ---------------------------------------------------------------- tab: settings
   TAB_FN.settings = async function (ctx, el, my) {
     mount(el, loading());
@@ -5152,7 +5235,7 @@
     });
     const info = [['Name', p.name], ['Project ID', p.id], ['Organization', ctx.org.name], ['Region', p.region || ctx.org.region], ['Plan', (p.plan || ctx.org.plan) === 'pro' ? 'Pro (pay as you go)' : 'Free'], ['Created', fmtDate(p.created_at, true)], ['Status', null]];
     mount(el,
-      h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Settings' }), h('p', { class: 'muted', text: 'Project details, API keys and lifecycle.' }))),
+      h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Settings' }), h('p', { class: 'muted', text: 'Project details, API keys, the assistant\'s memory and lifecycle.' }))),
       h('div', { class: 'card' }, h('h2', { text: 'General' }), h('div', { class: 'kv-list' }, info.map(function (r) {
         return h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: r[0] }), h('div', { class: 'kv-v' }, r[1] === null ? stateBadge(p.state) : h('span', { class: r[0] === 'Project ID' ? 'mono' : '', text: r[1] }),
           r[0] === 'Project ID' ? copyBtn(p.id, 'Project ID', 'btn-xs') : null));
@@ -5160,6 +5243,7 @@
       h('div', { class: 'card' }, h('h2', { text: 'API keys' }),
         h('p', { class: 'small muted' }, 'Key generation ', h('strong', { text: String(api.generation || 1) }), '. Rotate the keys if the service_role key may have leaked.'),
         keysHost, h('div', { class: 'row' }, rotateBtn)),
+      memoryCard(ctx),
       h('div', { class: 'card' }, h('h2', { text: 'Pause project' }),
         h('p', { class: 'small', text: p.state === 'suspended'
           ? 'This project is paused. It wakes automatically on the next request to its API, or open the Table editor to wake it now.'

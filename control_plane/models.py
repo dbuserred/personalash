@@ -1091,3 +1091,30 @@ class StrataAiToolCall(TimestampMixin, Base):
     decided_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StrataAiMemory(TimestampMixin, Base):
+    """One file of the assistant's long-term memory (strata/memory.py), in the control plane, not
+    the tenant's database. `scope` "project" is shared by the project's editors (`owner_id` "");
+    "me" belongs to one person on the project (`owner_id`: their account). Provenance: who wrote
+    it and where (conversation, turn, tool call), and who last changed it and how (`*_source`:
+    assistant | person). `last_used_at` drives retention."""
+    __tablename__ = "strata_ai_memories"
+    __table_args__ = (UniqueConstraint("project_id", "scope", "owner_id", "name", name="uq_strata_ai_memory"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("aim"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    scope: Mapped[str] = mapped_column(String(16))
+    owner_id: Mapped[str] = mapped_column(String(40), default="")
+    name: Mapped[str] = mapped_column(String(100))
+    content: Mapped[str] = mapped_column(Text, default="")
+    source: Mapped[str] = mapped_column(String(16), default="assistant")
+    created_by: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    created_conversation: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_turn: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_call: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    updated_by: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    updated_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    updated_conversation: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    updated_turn: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True, index=True)
