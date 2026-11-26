@@ -133,6 +133,39 @@ def get_advisors(pdb: ProjectDB) -> dict:
                               "title": "Row-level security is on, with no policies",
                               "detail": f"Only the service key can reach public.{name} until a policy allows more.",
                               "fix": f"create policy \"own rows\" on public.{name} for all using (owner = auth.uid());"})
+        # Policies: which commands they cover, and the columns they filter on.
+        CMD = {"r": "SELECT", "a": "INSERT", "w": "UPDATE", "d": "DELETE"}
+        pol: dict[str, dict] = {}
+        for tbl, cmd, qual, check in conn.execute("""SELECT c.relname, p.polcmd::text,
+                pg_get_expr(p.polqual, p.polrelid), pg_get_expr(p.polwithcheck, p.polrelid)
+              FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'public' AND c.relrowsecurity""").fetchall():
+            t = pol.setdefault(tbl, {"cmds": set(), "exprs": []})
+            t["cmds"] |= set(CMD.values()) if cmd == "*" else {CMD.get(cmd, cmd)}
+            t["exprs"] += [e for e in (qual, check) if e]
+        for tbl, t in sorted(pol.items()):
+            missing = [c for c in CMD.values() if c not in t["cmds"]]
+            if missing:
+                found.append({"level": "info", "category": "security", "table": tbl,
+                              "title": f"No policy allows {', '.join(missing)}",
+                              "detail": f"Signed-in users and anon can't {'/'.join(m.lower() for m in missing)} "
+                                        f"rows in public.{tbl}; only the service key can. Fine if intended.",
+                              "fix": f"create policy \"own rows {missing[0].lower()}\" on public.{tbl} for "
+                                     f"{missing[0].lower()} using (owner = auth.uid());"})
+            cols = [r[0] for r in conn.execute("""SELECT a.attname FROM pg_attribute a
+                  WHERE a.attrelid = ('public.' || quote_ident(%s))::regclass AND a.attnum > 0 AND NOT a.attisdropped""",
+                                               (tbl,)).fetchall()]
+            lead = {r[0] for r in conn.execute("""SELECT a.attname FROM pg_index i
+                  JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+                  WHERE i.indrelid = ('public.' || quote_ident(%s))::regclass""", (tbl,)).fetchall()}
+            text = " ".join(t["exprs"])
+            for col in cols:
+                if col not in lead and re.search(rf"\b{re.escape(col)}\b", text):
+                    found.append({"level": "info", "category": "performance", "table": tbl,
+                                  "title": f"Policy column {col} has no index",
+                                  "detail": f"Every query on public.{tbl} filters on {col} through its policy; "
+                                            f"without an index that scans the table as it grows.",
+                                  "fix": f"create index on public.{tbl} ({col});"})
         for fn, in conn.execute("""SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
               WHERE n.nspname = 'public' AND p.prosecdef""").fetchall():
             found.append({"level": "warn", "category": "security", "function": fn,

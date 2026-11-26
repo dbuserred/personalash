@@ -301,6 +301,9 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     app.include_router(strata_agents.manage)
     app.include_router(strata_agents.mcp_router)
     app.include_router(strata_assistant.router)
+    from .strata import analytics as strata_analytics
+
+    app.include_router(strata_analytics.router)
     app.include_router(strata_dataplane.router)
     app.include_router(strata_site.router)
     return app

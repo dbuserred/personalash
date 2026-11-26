@@ -153,7 +153,7 @@ class Settings:
             smtp_tls=e("CP_SMTP_TLS", cls.smtp_tls),
             allow_private_webhooks=_bool(e("CP_ALLOW_PRIVATE_WEBHOOKS", "0")),
             strata_show_links=_bool(e("CP_STRATA_SHOW_LINKS", "0")),
-            anthropic_api_key=e("ANTHROPIC_API_KEY", ""),
+            anthropic_api_key=e("ANTHROPIC_API_KEY", "").strip(),  # a stray newline breaks the header
             strata_assistant_model=e("CP_STRATA_ASSISTANT_MODEL", cls.strata_assistant_model),
             github_client_id=e("CP_GITHUB_CLIENT_ID", ""),
             github_client_secret=e("CP_GITHUB_CLIENT_SECRET", ""),

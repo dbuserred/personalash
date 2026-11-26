@@ -199,3 +199,28 @@ def test_without_a_key_the_assistant_says_it_isnt_set_up(sc):
     o, t, h = org(sc, s)
     r = sc.post("/strata/v1/projects/prj_00000000000000000000/assistant", json={"prompt": "hi"}, headers=h)
     assert r.status_code in (404, 503)
+
+
+@needs_pg
+def test_a_connection_failure_is_logged_without_the_key(sc, project, sapp, caplog):
+    """On staging a bad header made httpx quote the Authorization header, key included, in its
+    error. The assistant logs the cause for the operator, with any key redacted."""
+    import anthropic
+
+    class Down(anthropic.APIConnectionError):
+        def __init__(self):
+            Exception.__init__(self, "Connection error.")
+
+    class Broken(FakeClaude):
+        def create(self, **kw):
+            try:
+                raise ValueError("Illegal header value b'Bearer sk-ant-api03-SECRETSECRET\\n'")
+            except ValueError as cause:
+                raise Down() from cause
+
+    sapp.state.platform.assistant_client = Broken()
+    with caplog.at_level("WARNING", logger="control_plane.strata.assistant"):
+        r = sc.post(f"/strata/v1/projects/{project['pid']}/assistant", json={"prompt": "x"}, headers=project["h"])
+    assert r.status_code == 503 and "can't be reached" in r.json()["error"]["message"]
+    assert "Illegal header value" in caplog.text and "[redacted]" in caplog.text
+    assert "sk-ant" not in caplog.text and "SECRETSECRET" not in caplog.text and "sk-ant" not in r.text
