@@ -174,6 +174,9 @@ def test_the_assistant_reads_the_schema_and_proposes_sql_without_running_it(sc, 
     req = fake.requests[0]
     assert req["model"] == "claude-opus-5-5" and req["fallbacks"] == "default"
     assert "server-side-fallback-2026-07-01" in req["betas"] and req["output_config"] == {"effort": "medium"}
+    # A conversation from before a deploy (different system prompt) drops its old thinking, not the question.
+    assert "thinking-binding-controls-2026-08-01" in req["betas"]
+    assert req["thinking"] == {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
     names = {t["name"] for t in req["tools"]}
     assert "propose_sql" in names and "apply_migration" not in names
     # Tool results went back in one user message, matched to their tool_use ids.
