@@ -1071,6 +1071,9 @@
     }
   }
 
+  // The session's own tables, without the platform's _control_plane bookkeeping table.
+  const SHOW_TABLES = "select table_name, estimated_size as rows, column_count from duckdb_tables() where table_name <> '_control_plane' order by table_name;";
+
   // ---------------------------------------------------------------- AI assistant drawer
   // Model text is rendered by md() below as DOM nodes (textContent only), never as HTML.
   function mdInline(text) {
@@ -3150,7 +3153,7 @@
     const tablesHost = h('div', null);
     const importHost = h('div', { class: 'import-host' });
     const ta = h('textarea', { class: 'sql-input mono', spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off', 'aria-label': 'DuckDB query', rows: '8' });
-    ta.value = local.get(qkey) || 'show tables;';
+    ta.value = local.get(qkey) || SHOW_TABLES;
     ta.addEventListener('input', function () { local.set(qkey, ta.value); });
     const run = h('button', { class: 'btn btn-primary', type: 'button', 'data-busy': 'Running…' }, icon('play'), h('span', { text: 'Run' }));
     const status = h('span', { class: 'small muted' });
@@ -3190,7 +3193,7 @@
 
     function drawSnippets() {
       const t = tables[0] && tables[0].table_name;
-      const items = [['Show tables', function () { setQuery('show tables;'); }]];
+      const items = [['Show tables', function () { setQuery(SHOW_TABLES); }]];
       if (t) {
         items.push(['Summarize ' + t, function () { setQuery('summarize ' + qi(t) + ';'); }]);
         items.push(['Group by', async function (ev) {
