@@ -61,6 +61,10 @@ STORES: dict[str, StoreTier] = {
     # The assistant's tool calls carry approvals and whether an approved change already ran: a
     # failover must never forget either, or a change could run without approval, or twice.
     "strata_ai_tool_calls": _t0("strata"),
+    # A project's AWS connection decides which role in a customer's account Strata may assume, and
+    # holds the ExternalId the customer's trust policy names: losing or rolling it back would break
+    # access, or point a project at a role it was re-pointed away from. Access, so Tier 0.
+    "strata_aws_connections": _t0("strata"),
     # Tier 1: shipped asynchronously, at most 1 minute behind
     "audit_events": StoreTier(1, "audit", "asynchronous shipping", "test_tier1_shipping_within_rpo", "id", 60),
     "alerts": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo", "updated_at", 60),
@@ -104,6 +108,14 @@ STORES: dict[str, StoreTier] = {
     # Episodic records extracted from idle conversations (append-only).
     "strata_ai_events": StoreTier(1, "strata", "asynchronous shipping (append-only)",
                                   "test_tier1_shipping_within_rpo", "created_at", 60),
+    # AWS resources linked by ARN (no secrets: credentials are assumed per use, in memory only).
+    "strata_aws_resources": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                      "updated_at", 60),
+    # Terminal scripts and their (non-secret) variables: configuration.
+    "strata_terminal_scripts": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                         "updated_at", 60),
+    "strata_terminal_variables": StoreTier(1, "strata", "asynchronous shipping",
+                                           "test_tier1_shipping_within_rpo", "updated_at", 60),
     "notification_channels": StoreTier(1, "observability", "asynchronous shipping",
                                        "test_tier1_shipping_within_rpo", "updated_at", 60),
     "alert_rules": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo",
@@ -120,6 +132,9 @@ STORES: dict[str, StoreTier] = {
     # Tier 2: shipped every few minutes, or rebuilt from the authoritative source
     "log_entries": StoreTier(2, "observability", "asynchronous shipping every 5 minutes",
                              "test_tier2_rebuilt_or_shipped", "id", 900),
+    # Terminal command history (redacted input lines, capped per person): a convenience.
+    "strata_terminal_history": StoreTier(2, "strata", "asynchronous shipping every 5 minutes",
+                                         "test_tier2_rebuilt_or_shipped", "id", 900),
     "metric_points": StoreTier(2, "observability", "asynchronous shipping every 5 minutes",
                                "test_tier2_rebuilt_or_shipped", "id", 900),
     "sli_counters": StoreTier(2, "sre", "asynchronous shipping every 5 minutes",

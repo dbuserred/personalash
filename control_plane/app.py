@@ -371,6 +371,11 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     from .strata.github import routes as strata_github  # also registers the strata.github.sync workflow
 
     app.include_router(strata_github.router)
+    from .strata.aws import routes as strata_aws
+    from .strata.terminal import routes as strata_terminal
+
+    app.include_router(strata_aws.router)
+    app.include_router(strata_terminal.router)
     app.include_router(strata_dataplane.router)
     app.include_router(strata_site.router)
     return app

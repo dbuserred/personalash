@@ -12,7 +12,7 @@ from .. import clock, errors
 from ..authz import Ctx, authenticate
 from ..models import Tenant
 
-CLIENTS = {"api", "console", "cli", "sdk", "iac", "mcp", "ai-studio"}
+CLIENTS = {"api", "console", "cli", "sdk", "iac", "mcp", "ai-studio", "terminal"}
 
 
 def _key(token: str) -> str:

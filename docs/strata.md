@@ -8,11 +8,11 @@ projects, the Mercury engine and the secret store), so it doubles as an end-to-e
 | | Where |
 |---|---|
 | Website | `/` |
-| Dashboard | `/dashboard` (sign up, organizations, projects, engines, analytics, AI agents, table editor, SQL editor, Teradata SQL, auth, storage, API docs, logs, reports, alerts, operations) |
+| Dashboard | `/dashboard` (sign up, organizations, projects, engines, analytics, AI agents, table editor, SQL editor, terminal, Teradata SQL, auth, storage, API docs, logs, reports, alerts, operations) |
 | Account API | `/strata/v1` |
 | Each project's API | `/p/<project id>/rest/v1`, `/auth/v1`, `/storage/v1` |
 | Code | [`control_plane/strata/`](../control_plane/strata) |
-| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_mfa.py`](../tests/test_strata_mfa.py) and [`test_strata_email_verify.py`](../tests/test_strata_email_verify.py) (two-factor sign-in and email confirmation), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver), [`test_strata_github.py`](../tests/test_strata_github.py) (GitHub integration, with a fake GitHub) |
+| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_mfa.py`](../tests/test_strata_mfa.py) and [`test_strata_email_verify.py`](../tests/test_strata_email_verify.py) (two-factor sign-in and email confirmation), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver), [`test_strata_github.py`](../tests/test_strata_github.py) (GitHub integration, with a fake GitHub), [`test_strata_terminal.py`](../tests/test_strata_terminal.py) (the terminal), [`test_strata_aws.py`](../tests/test_strata_aws.py) (AWS integration, with botocore's Stubber) |
 
 ## The journey
 
@@ -855,6 +855,222 @@ adds a comment, and resolving comments and closes it. Calls go only to `CP_GITHU
 {"kind": "github_issues", "config": {"repository": "acme/ops"}, "secrets": {"token": "github_pat_…"}}
 ```
 
+## Terminal
+
+Every project has a **Terminal** page (in the sidebar, after the SQL editor), and the same terminal
+as a panel at the bottom of any project page: press **Ctrl + `** (or the **Terminal** button at the
+top). Type `help` to see the commands.
+
+It is **not a shell**. There is no Linux machine behind it, no files, no programs, no pipes. Each
+command runs on the server through the project's own API, **as you**, with your permissions: a
+viewer can look but not change, `sql` needs an editor (like the SQL editor), the organization's
+two-factor rule applies, and so on. If you couldn't do something with the API, you can't do it in
+the terminal either. Code: [`control_plane/strata/terminal/`](../control_plane/strata/terminal);
+tests: [`tests/test_strata_terminal.py`](../tests/test_strata_terminal.py).
+
+### Try it
+
+```
+todo-app$ sql create table todos (id bigint generated always as identity primary key, title text);
+CREATE TABLE
+todo-app$ sql insert into todos (title) values ('Try the terminal')
+todo-app$ sql select * from todos
+ id | title
+----+------------------
+  1 | Try the terminal
+(1 row, 9.3 ms)
+todo-app$ rest get /todos?select=title
+todo-app$ branch create dev
+todo-app$ branch use dev
+todo-app@dev$ tables
+```
+
+### Commands
+
+| Command | What it does | Needs |
+|---|---|---|
+| `help [command]`, `whoami`, `project`, `env` | About the terminal, you and the project | viewer |
+| `branch list` / `create <name> [--from b] [--ttl-hours n]` / `use <name>` / `delete <name> --yes` | Database branches; `use` picks where `sql`, `tables` and `describe` run | viewer to list, editor to change |
+| `sql <statement>` | Runs SQL as the project's owner, like the SQL editor. `--json` or `--csv` for other formats; `\x` turns expanded display on and off. `sql` alone starts multi-line mode: a statement ends with `;`, `\q` leaves | editor |
+| `sql import s3://bucket/key.csv into <table>` | Loads a CSV or Parquet file from a linked S3 bucket (see AWS below) | editor |
+| `tables`, `describe <table>` | The tables in `public`, or one table's columns | editor |
+| `rest get\|post\|patch\|delete /path [json] [--anon]` | The project's REST API, e.g. `rest post /todos {"title": "x"}`; `--anon` uses the anon key | editor |
+| `auth users` | Your app's end users | editor |
+| `storage ls [bucket[/prefix]]`, `storage put <bucket/path>`, `storage get <bucket/path>` | Files: `put` opens a file picker, `get` downloads; up to 5 MB. `s3://bucket/...` for a linked S3 bucket | editor |
+| `logs [--tail] [--status 5xx] [--source rest] [--limit n]` | Recent logs; `--tail` follows new ones until Ctrl+C | viewer |
+| `ops [--failed]` | Operations | viewer |
+| `analytics sql <duckdb sql>` | DuckDB on the newest analytics session (`--session id` for another) | editor |
+| `teradata sql <sql> [--write]` | Elastic Compute's Teradata system | editor |
+| `dashboards`, `dashboards refresh <id>` | Dashboards | viewer / editor |
+| `ai <question>` | The assistant. It only reads; a change comes back as SQL for you to review and run with `sql`. `ai --new` starts over | editor |
+| `keys [--reveal]` | The anon key. `--reveal` also prints the service_role key, and is audited | editor |
+| `aws ...` | Your AWS account: see [AWS integration](#aws-integration) | editor |
+| `script ls\|new\|edit\|show\|rm <name>`, `run <name> [NAME=value]`, `run --file` | Saved scripts | viewer to list and run (each line needs its own permission), editor to change |
+| `var ls\|set NAME value\|rm NAME` | Script variables | viewer / editor |
+| `echo`, `sleep`, `history [n]`, `clear` | | |
+
+**Keys.** ↑ and ↓ go through your history (kept per person and project, the last 500 commands);
+Tab completes commands, table names, branches and scripts; Ctrl+C stops the running command (with
+text selected, it copies instead); Ctrl+L clears. Pasting several lines runs them one after
+another. **Theme** switches between the dashboard's colours, light and dark. A command that starts
+with a space isn't saved in your history.
+
+### Scripts
+
+A script is terminal commands, one per line, saved with the project (up to 64 KB). `script new
+seed` opens an editor:
+
+```
+# Add a row, then count. Lines starting with # are comments.
+sql insert into todos (title) values ('${TITLE}')
+sql select count(*) from todos
+echo seeded ${PROJECT_ID} on ${BRANCH}
+```
+
+- `run seed` runs it; `run seed TITLE=hello` sets a variable for that run.
+- **Stops at the first failing line** (like `set -e`). A line `set +e` makes the rest carry on.
+- `${NAME}` comes from `var set NAME value` (the project's script variables), the run's `NAME=value`
+  arguments, `PROJECT_ID` and `BRANCH`. An unset variable is an error. Variables are stored in plain
+  text, so values that look like keys, tokens or passwords are refused.
+- A line ending with `\` continues on the next. Scripts can `run` other scripts, three deep; one run
+  executes at most 1,000 lines and lasts at most 10 minutes.
+- `run --file` runs a file from your computer without saving it.
+- Scripts run when you run them. Scheduled scripts aren't in this release.
+
+### Limits and safety
+
+- Each command: 1 MB or 10,000 lines of output (the rest is cut, and it says so), and a deadline
+  (60 s; `ai` 150 s; `run` and `logs --tail` 10 minutes). SQL keeps the SQL editor's own limits
+  (1,000 rows, 15 s per statement, a 20 s wall clock).
+- 120 commands a minute per person (script lines count); 3 open terminals per person; a terminal
+  closes after 15 idle minutes.
+- Keys, tokens, passwords and AWS secrets are redacted from what's shown (`keys --reveal` and
+  `aws ... --reveal` excepted) and from your history. History keeps what you typed, never output.
+- Every command that changes something is in the audit log (`terminal.command`, with the line's
+  SHA-256 and a redacted excerpt), besides what its API route records.
+
+### How it works
+
+The browser opens a WebSocket to `/strata/v1/projects/{id}/terminal`. The server checks the page's
+**Origin** (it must be `CP_PUBLIC_URL`), and the first message carries the dashboard's organization
+token (never the URL). Each command is then a call to Strata's own API inside the server, as you,
+from your address. Where a proxy doesn't pass WebSockets, the dashboard falls back to
+`POST /strata/v1/projects/{id}/terminal/exec`, one command per request (then Ctrl+C only stops
+waiting). Scripts, variables and history have routes of their own under `.../terminal/`.
+
+**Out of scope here:** a real Linux shell or container with arbitrary programs (that comes with the
+sandboxed notebook pods), and scheduled scripts.
+
+## AWS integration
+
+Connect **your own AWS account** to a project. Strata never stores AWS keys: you create a role in
+your account that trusts Strata, and Strata assumes it for 15 minutes at a time, only with an
+**external ID** that it generated for this project. Then, in the terminal, run `aws` commands with
+that role, link S3 buckets and other resources, and import files from S3 into tables. Code:
+[`control_plane/strata/aws/`](../control_plane/strata/aws); tests:
+[`tests/test_strata_aws.py`](../tests/test_strata_aws.py) (with botocore's Stubber: no real AWS).
+
+### 1. Create the role (project owner, in AWS)
+
+1. In Strata, open the project, **Settings**, card **Integrations · AWS**.
+2. **Choose what Strata may do:** *Read-only* (AWS's `ReadOnlyAccess`), *Power user*
+   (`PowerUserAccess`) or a *Custom policy* (paste a JSON policy). Pick a default region. Choose
+   **Start connecting**. Strata shows the project's **External ID**.
+3. Choose **Download the CloudFormation template**, then **Open CloudFormation** (signed in to your
+   AWS account). Choose **Create stack**, **With new resources**, **Upload a template file**, and pick
+   the downloaded file. Keep the stack's name or change it, tick **I acknowledge that AWS
+   CloudFormation might create IAM resources with custom names**, and create the stack.
+4. When the stack is done, open its **Outputs** tab and copy **RoleArn**, e.g.
+   `arn:aws:iam::123456789012:role/StrataAccess-todo-app`.
+
+The role is named `StrataAccess-<project>` (Strata may only assume roles named `StrataAccess-*`).
+Its trust policy lets Strata's role assume it only with this project's external ID, and only for a
+session tagged with this project's ID. To make the role yourself instead, use the trust policy under
+**Or create the role yourself**.
+
+> A CloudFormation quick-create link needs its template in S3; Strata serves the template itself,
+> which is why you download and upload it.
+
+### 2. Connect
+
+5. Paste the ARN in **Role ARN** and choose **Connect**. Strata assumes the role and asks AWS who it
+   is (`sts:GetCallerIdentity`); the card says **Verified** with your account ID.
+6. In the terminal:
+
+```
+todo-app$ aws sts get-caller-identity
+{
+  "UserId": "AROA…:strata-acc_…",
+  "Account": "123456789012",
+  "Arn": "arn:aws:sts::123456789012:assumed-role/StrataAccess-todo-app/strata-acc_…"
+}
+todo-app$ aws s3 ls
+todo-app$ aws ec2 describe-instances --region eu-west-1 --output table
+```
+
+`aws <service> <operation> [--parameter value ...] [--region r] [--output table] [--max-items n]`
+works like the AWS CLI's names (`--bucket`, `--max-results`; JSON for structures). By default only a
+read-mostly list is allowed:
+
+| Service | Operations |
+|---|---|
+| sts | `get-caller-identity` |
+| s3 | `ls`, `list-buckets`, `list-objects-v2`, `head-object`, `get-bucket-location`, `get-object` (downloads, up to 5 MB), `put-object` (pick a file, up to 5 MB) |
+| ec2, rds | `describe-*` |
+| lambda | `list-functions`, `get-function-configuration`, `invoke` (payload up to 256 KB) |
+| cloudwatch | `get-metric-data`, `list-metrics`, `describe-alarms` |
+| logs | `filter-log-events`, `describe-log-groups`, `describe-log-streams` |
+| secretsmanager | `list-secrets`, `describe-secret`, `get-secret-value` (the value is hidden unless an owner adds `--reveal`, audited) |
+| dynamodb | `scan`, `query`, `list-tables`, `describe-table` |
+| iam | `list-*`, `get-*` |
+
+An owner can tick **Allow any operation the role permits**: then editors can call anything the role
+allows (audited). Results are paginated up to 1,000 items and 1 MB. Secret-looking fields
+(`SecretString`, `SecretAccessKey`, passwords…) are hidden unless an owner adds `--reveal`.
+
+### 3. Link a bucket, import a CSV
+
+```
+todo-app$ aws link arn:aws:s3:::acme-exports
+Linked s3 acme-exports (eu-west-1).
+todo-app$ storage ls s3://acme-exports/
+todo-app$ sql import s3://acme-exports/people.csv into people
+Imported 120 row(s) from s3://acme-exports/people.csv into new table public.people (4096 bytes, csv).
+todo-app$ sql select * from people limit 5
+```
+
+- **Linked resources:** S3 buckets (`arn:aws:s3:::name`), Secrets Manager secrets, Lambda functions
+  and RDS instances, by ARN (`aws link`, `aws unlink`, `aws resources`, or the card). Strata checks
+  each through your role, and only accepts resources of the connected account.
+- **Storage:** `storage ls|get|put s3://bucket/...` works on linked buckets only.
+- **Import:** CSV (with a header row) or Parquet, up to 25 MB, into an existing table (matching
+  column names) or a new one (types inferred, row-level security on, as the table editor makes
+  tables), as the SQL editor's role, on the current branch.
+
+### 4. Open the AWS console
+
+Owners can choose **Open in AWS console** (or `aws console [s3|ec2|…]` in the terminal): Strata signs
+you in to the console as the role, for 15 minutes, through AWS's federation endpoint. The link opens
+in a new tab; it's a credential, so it isn't logged or kept.
+
+### Details
+
+- **Credentials:** each use assumes the role for 900 seconds, as `strata-<your Strata account>`,
+  with session tags `strata-project` and `strata-user`, plus the optional **session policy** from the
+  card (it can only narrow what the role may do). They're kept in the API process's memory for that
+  project, person and role until shortly before they expire, and never sent to the browser.
+- **Endpoints:** only AWS's standard endpoints, in real regions. There's no `--endpoint-url`.
+- **API** (organization token): `GET /strata/v1/projects/{id}/aws`, `POST .../aws:setup`,
+  `GET .../aws/template`, `PUT .../aws` (`role_arn`, `session_policy`, `regions`, `widened`),
+  `POST .../aws:verify`, `DELETE .../aws`, `POST .../aws/resources`, `POST .../aws/call`,
+  `POST .../aws/storage`, `POST .../aws/import`, `POST .../aws/console`.
+- **Disconnecting** removes the connection and linked resources from Strata; delete the
+  CloudFormation stack to remove the role. Connecting again makes a new external ID.
+- **Operators:** Strata's own AWS identity (an IAM role for the API pods only) and
+  `CP_AWS_TRUST_PRINCIPAL_ARN`: see [`deploy/aws/README.md`](../deploy/aws/README.md). Other partitions
+  (`aws-us-gov`, `aws-cn`): `CP_AWS_PARTITIONS`, operators only.
+- **Security:** TM-AWS-1 to TM-AWS-9 in the [threat model](threat-model.md).
+
 ## Dashboards
 
 The **Dashboards** page (right after Analytics in the sidebar) holds a project's dashboards: cards
@@ -1170,6 +1386,8 @@ The full threat model, with every finding and its fix, is in
 - **GitHub:** signed, deduplicated webhooks; installations checked against the owner's own GitHub
   user; migrations as the owner role; forks off by default; nothing secret posted to GitHub. See
   the GitHub integration section above.
+- **Terminal:** no shell (commands are calls to the API, as you); Origin-checked WebSocket with the token in the first message; output and history redacted; caps on size, time and rate. See the Terminal section above.
+- **AWS:** no stored AWS keys; a per-project ExternalId generated by Strata and a project session tag in the role's trust policy; standard endpoints and real regions only; the console sign-in link is never logged. See the AWS integration section above.
 - **Pages:** the website and dashboard are served with a strict CSP (no third-party scripts) and
   `frame-ancestors 'none'`.
 - **Logs:** keys, JWTs, passwords and bodies are never recorded. Postgres errors that would echo
