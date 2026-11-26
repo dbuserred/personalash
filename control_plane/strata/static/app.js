@@ -65,7 +65,12 @@
     globe: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.5 2.6 3.5 5.4 3.5 8.5s-1 5.9-3.5 8.5c-2.5-2.6-3.5-5.4-3.5-8.5s1-5.9 3.5-8.5z"/>',
     sparkle: '<path d="M11 3.5 12.8 9 18.5 11l-5.7 2-1.8 5.5L9.2 13 3.5 11l5.7-2z"/><path d="M18.5 3.5v4M16.5 5.5h4M18 16.5v3M16.5 18h3"/>',
     agent: '<rect x="4.5" y="7.5" width="15" height="12" rx="3"/><path d="M12 7.5v-3M9.5 12.5v1.5M14.5 12.5v1.5M2.5 12.5v3M21.5 12.5v3"/><circle cx="12" cy="3.8" r=".6"/>',
-    send: '<path d="M4 12h15M13 6l6 6-6 6"/>'
+    send: '<path d="M4 12h15M13 6l6 6-6 6"/>',
+    branch: '<circle cx="6.5" cy="5.5" r="2"/><circle cx="6.5" cy="18.5" r="2"/><circle cx="17.5" cy="7.5" r="2"/><path d="M6.5 7.5v9M17.5 9.5c0 4.5-5.5 3.5-9.6 7.3"/>',
+    backup: '<path d="M3.8 12.5A8.3 8.3 0 1 0 6.3 6.3L3.8 8.8"/><path d="M3.8 4.3v4.5h4.5M12 7.8V12l3 2"/>',
+    chart: '<path d="M4 20h16M7 16.5V12M12 16.5V7M17 16.5v-6.5"/>',
+    engine: '<rect x="6.5" y="6.5" width="11" height="11" rx="2"/><path d="M9.5 3.5v3M14.5 3.5v3M9.5 17.5v3M14.5 17.5v3M3.5 9.5h3M3.5 14.5h3M17.5 9.5h3M17.5 14.5h3"/><rect x="10" y="10" width="4" height="4" rx=".5"/>',
+    clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>'
   };
   function icon(name, cls) {
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -263,6 +268,7 @@
     this.code = err.code || null;
     this.next_step = err.next_step || (status === 0 ? 'Check your connection and try again.' : null);
     this.details = err.details || {};
+    this.body = body;
     const ra = headers && headers.get && headers.get('Retry-After');
     this.retryAfter = ra ? Number(ra) : (err.retry_after || null);
   }
@@ -389,7 +395,9 @@
       }
     } finally { if (woke) waking(false); }
   }
-  async function query(ctx, sql) { return dp(ctx, '/pg/v1/query', { method: 'POST', body: { query: sql } }); }
+  // branch: a database branch name; omitted or 'main' runs on the main branch.
+  function branchQs(branch) { return branch && branch !== 'main' ? '?branch=' + enc(branch) : ''; }
+  async function query(ctx, sql, branch) { return dp(ctx, '/pg/v1/query' + branchQs(branch), { method: 'POST', body: { query: sql } }); }
 
   // Projects (short-lived memory cache).
   const projCache = new Map();
@@ -926,7 +934,9 @@
   // ---------------------------------------------------------------- project shell
   const TABS = [
     ['overview', 'Overview', 'home'], ['tables', 'Table editor', 'table'], ['sql', 'SQL editor', 'sql'],
-    ['auth', 'Authentication', 'users'], ['storage', 'Storage', 'storage'], ['docs', 'API docs', 'docs'], ['agents', 'AI agents', 'agent'], ['settings', 'Settings', 'settings']
+    ['branches', 'Branches', 'branch'], ['backups', 'Backups', 'backup'], ['analytics', 'Analytics', 'chart'],
+    ['auth', 'Authentication', 'users'], ['storage', 'Storage', 'storage'], ['docs', 'API docs', 'docs'], ['agents', 'AI agents', 'agent'],
+    ['engines', 'Engines', 'engine'], ['settings', 'Settings', 'settings']
   ];
   const TAB_FN = {};
   const USABLE = ['ready', 'suspended', 'suspending', 'resuming', 'updating', 'scaling', 'degraded', 'unavailable'];
@@ -1832,6 +1842,35 @@
     const run = h('button', { class: 'btn btn-primary', type: 'button', 'data-busy': 'Running…' }, icon('play'), h('span', { text: 'Run' }));
     const status = h('span', { class: 'small muted' });
     const results = h('div', { class: 'sql-results' }, h('p', { class: 'muted small pad', text: 'Run a query to see results here.' }));
+    // Branch selector: remembered per project for this browser tab; main unless chosen.
+    const bkey = 'strata.branch.' + ctx.pid;
+    let branch = session.get(bkey) || 'main';
+    let tree = null;
+    const bsel = h('select', { id: 'sql-branch', class: 'branch-select' }, h('option', { value: branch, text: branch }));
+    const bnote = h('span', { class: 'branch-note' });
+    const resultsHead = h('h2', { class: 'mt-l', text: 'Results' });
+    const card = h('div', { class: 'card flush sql-card' });
+    function setBranch(b) {
+      branch = b || 'main';
+      if (branch === 'main') session.del(bkey); else session.set(bkey, branch);
+      bsel.value = branch;
+      card.classList.toggle('on-branch', branch !== 'main');
+      mount(bnote, branch === 'main'
+        ? h('span', { class: 'small muted', text: 'Your main database' })
+        : [h('span', { class: 'badge warn', text: 'Branch: ' + branch }), h('span', { class: 'small muted hide-sm', text: 'Changes here do not touch main' })]);
+      resultsHead.textContent = branch === 'main' ? 'Results' : 'Results on branch ' + branch;
+    }
+    bsel.addEventListener('change', function () { setBranch(bsel.value); results.replaceChildren(h('p', { class: 'muted small pad', text: 'Run a query to see results from ' + (branch === 'main' ? 'main' : 'branch ' + branch) + '.' })); status.textContent = ''; });
+    setBranch(branch);
+    listResources(ctx).then(function (items) {
+      if (!el.isConnected) return;
+      tree = mercury(items);
+      const names = tree.branches.map(function (b) { return b.name; });
+      if (names.indexOf('main') < 0) names.unshift('main');
+      mount(bsel, names.map(function (n) { return h('option', { value: n, text: n === 'main' ? 'main (primary)' : n }); }));
+      if (names.indexOf(branch) < 0) { toast('Branch ' + branch + " doesn't exist any more. Showing main.", 'error'); setBranch('main'); }
+      else setBranch(branch);
+    }, function (e) { if (!(e instanceof Halt)) mount(bsel, h('option', { value: branch, text: branch })); });
     ta.addEventListener('input', function () { local.set(key, ta.value); });
     ta.addEventListener('keydown', function (e) {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); run.click(); return; }
@@ -1846,19 +1885,38 @@
       if (ta.selectionStart !== ta.selectionEnd) sql = ta.value.slice(ta.selectionStart, ta.selectionEnd);
       if (!sql.trim()) { toast('Write a query first', 'error'); return; }
       status.textContent = '';
+      const on = branch;
       busy(run, async function () {
         const t0 = performance.now();
         try {
-          const r = await query(ctx, sql);
+          const r = await query(ctx, sql, on);
           if (!el.isConnected) return;
           showResult(r, performance.now() - t0);
-          if (/\b(create|alter|drop)\b/i.test(sql)) ctx.tablesCache = null;
+          if (on === 'main' && /\b(create|alter|drop)\b/i.test(sql)) ctx.tablesCache = null;
         } catch (e) {
           if (e instanceof Halt) throw e;
           status.textContent = '';
-          mount(results, h('div', { class: 'notice danger', role: 'alert' }, h('strong', { text: 'Error' }), h('pre', { class: 'err-pre', text: e.message }),
+          const noEndpoint = e.status === 409 && on !== 'main' && /endpoint/i.test(e.message);
+          const fix = noEndpoint ? h('div', { class: 'row mt-s' }) : null;
+          if (fix) {
+            const br = tree && tree.branches.find(function (b) { return b.name === on; });
+            const prog = h('div', { class: 'op-host' });
+            if (br) {
+              const addBtn = h('button', { class: 'btn btn-sm btn-primary', type: 'button', 'data-busy': 'Adding…' }, icon('plus'), h('span', { text: 'Add a read-write endpoint' }));
+              addBtn.addEventListener('click', function () {
+                busy(addBtn, async function () {
+                  const op = await addEndpoint(ctx, br, prog);
+                  if (op.state === 'succeeded') { toast('Endpoint ready. Running your query on ' + on + '.'); run.click(); }
+                });
+              });
+              add(fix, addBtn);
+            }
+            add(fix, [h('a', { class: 'btn btn-sm', href: ctx.base + '/branches', text: 'Manage branches' }), prog]);
+          }
+          mount(results, h('div', { class: 'notice danger', role: 'alert' }, h('strong', { text: noEndpoint ? 'Branch ' + on + ' has no read-write endpoint' : 'Error' }), h('pre', { class: 'err-pre', text: e.message }),
             e.details && e.details.pg_code ? h('div', { class: 'small muted', text: 'SQLSTATE ' + e.details.pg_code }) : null,
-            e.next_step ? h('div', { class: 'small', text: e.next_step }) : null));
+            !noEndpoint && e.next_step ? h('div', { class: 'small', text: e.next_step }) : null,
+            noEndpoint ? h('div', { class: 'small', text: 'A branch needs a compute endpoint before it can run SQL.' }) : null, fix));
         }
       });
     });
@@ -1866,7 +1924,7 @@
       const time = (typeof r.elapsed_ms === 'number' ? r.elapsed_ms : ms).toFixed(1) + ' ms';
       if (r.columns && r.columns.length) {
         const rows = r.rows || [];
-        status.textContent = rows.length + ' row' + (rows.length === 1 ? '' : 's') + (r.truncated ? ' (truncated)' : '') + ' · ' + time;
+        status.textContent = rows.length + ' row' + (rows.length === 1 ? '' : 's') + (r.truncated ? ' (truncated)' : '') + ' · ' + time + (branch === 'main' ? '' : ' · ' + branch);
         const table = h('table', { class: 'grid' },
           h('thead', null, h('tr', null, r.columns.map(function (c) { return h('th', { scope: 'col' }, h('span', { class: 'th-name', text: c })); }))),
           h('tbody', null, rows.length ? rows.map(function (row) {
@@ -1874,7 +1932,7 @@
           }) : h('tr', null, h('td', { colspan: String(r.columns.length), class: 'empty-cell muted', text: 'No rows returned.' }))));
         mount(results, r.truncated ? h('div', { class: 'notice warn small' }, h('span', { text: 'Only the first ' + rows.length + ' rows are shown. Add a limit to see a specific range.' })) : null, h('div', { class: 'grid-wrap' }, table));
       } else {
-        status.textContent = (r.command || 'OK') + ' · ' + time;
+        status.textContent = (r.command || 'OK') + ' · ' + time + (branch === 'main' ? '' : ' · ' + branch);
         mount(results, h('div', { class: 'notice ok' }, h('strong', { text: 'Success' }),
           h('span', { class: 'small', text: (r.command || 'Statement') + (typeof r.rowcount === 'number' && r.rowcount >= 0 ? ' · ' + r.rowcount + ' row' + (r.rowcount === 1 ? '' : 's') + ' affected' : '') + '. No rows returned.' })));
       }
@@ -1882,12 +1940,14 @@
     const snippetBar = h('div', { class: 'snippets' }, h('span', { class: 'small muted', text: 'Snippets:' }), SNIPPETS.map(function (s) {
       return h('button', { class: 'btn btn-xs', type: 'button', text: s[0], onclick: function () { ta.value = s[1]; local.set(key, ta.value); ta.focus(); } });
     }));
+    add(card, [h('div', { class: 'branch-bar' }, h('label', { for: 'sql-branch', class: 'branch-label' }, icon('branch'), h('span', { text: 'Branch' })), bsel, bnote,
+          h('span', { class: 'grow' }), h('a', { class: 'small hide-sm', href: ctx.base + '/branches', text: 'Manage branches' })),
+        snippetBar, ta,
+        h('div', { class: 'sql-bar' }, run, h('span', { class: 'small muted hide-sm' }, h('kbd', { text: navigator.platform.indexOf('Mac') >= 0 ? '⌘' : 'Ctrl' }), ' + ', h('kbd', { text: 'Enter' }), ' to run · select text to run part of it'), h('span', { class: 'grow' }), status)]);
     mount(el,
       h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'SQL editor' }), h('p', { class: 'muted', text: 'Run SQL directly on your database as the owner. Several statements can run at once; the last result is shown.' }))),
-      h('div', { class: 'card flush' },
-        snippetBar, ta,
-        h('div', { class: 'sql-bar' }, run, h('span', { class: 'small muted hide-sm' }, h('kbd', { text: navigator.platform.indexOf('Mac') >= 0 ? '⌘' : 'Ctrl' }), ' + ', h('kbd', { text: 'Enter' }), ' to run · select text to run part of it'), h('span', { class: 'grow' }), status)),
-      h('h2', { class: 'mt-l', text: 'Results' }),
+      card,
+      resultsHead,
       results);
     ta.focus();
   };
@@ -2414,6 +2474,992 @@
           return h('li', null, h('div', { class: 'row' }, h('code', { text: t[0] }), t[2] ? h('span', { class: 'badge plain warn', text: 'Read-write only' }) : null), h('div', { class: 'small muted', text: t[1] }));
         }))));
     await loadList();
+  };
+
+  // ---------------------------------------------------------------- database: resources and operations
+  function projPath(ctx, rest) { return '/v1/projects/' + enc(ctx.pid) + (rest || ''); }
+  async function listResources(ctx) {
+    const d = await cp(ctx.orgId, projPath(ctx, '/resources'));
+    return ((d && d.items) || []).filter(function (r) { return !r.deleted_at && r.state !== 'deleted'; });
+  }
+  async function getResource(ctx, rid) { return cp(ctx.orgId, projPath(ctx, '/resources/' + enc(rid))); }
+  // The Postgres (mercury) tree: database "main" -> branches -> endpoints.
+  function mercury(items) {
+    const ms = items.filter(function (r) { return r.service === 'mercury'; });
+    const db = ms.find(function (r) { return r.kind === 'database' && r.name === 'main'; }) || ms.find(function (r) { return r.kind === 'database'; }) || null;
+    const byId = {};
+    ms.forEach(function (r) { byId[r.id] = r; });
+    const branches = ms.filter(function (r) { return r.kind === 'branch' && (!db || r.parent_id === db.id); });
+    branches.sort(function (a, b) { return a.name === 'main' ? -1 : b.name === 'main' ? 1 : String(a.created_at).localeCompare(String(b.created_at)); });
+    const endpoints = {};
+    ms.forEach(function (r) { if (r.kind === 'endpoint') (endpoints[r.parent_id] = endpoints[r.parent_id] || []).push(r); });
+    return { db: db, branches: branches, endpoints: endpoints, byId: byId, main: branches.find(function (b) { return b.name === 'main'; }) || branches[0] || null };
+  }
+  function rwEndpoint(tree, br) {
+    return (tree.endpoints[br.id] || []).find(function (e) { return ((e.requested || {}).mode || (e.outputs || {}).mode || 'read_write') === 'read_write'; }) || null;
+  }
+  function branchSlug(s) { return slugify(s).slice(0, 60).replace(/-+$/, ''); }
+  function fmtDur(s) {
+    s = Number(s) || 0;
+    if (s >= 86400 && s % 86400 === 0) return (s / 86400) + (s === 86400 ? ' day' : ' days');
+    if (s >= 3600) { const n = Math.round(s / 360) / 10; return n + (n === 1 ? ' hour' : ' hours'); }
+    if (s >= 60) return Math.round(s / 60) + ' min';
+    return s + ' s';
+  }
+  function fmtIn(s) {
+    const d = parseDate(s); if (!d) return '—';
+    const sec = Math.round((d.getTime() - Date.now()) / 1000);
+    if (sec <= 0) return 'expired';
+    if (sec < 3540) return 'in ' + Math.max(1, Math.round(sec / 60)) + ' min';
+    if (sec < 86400 * 2) return 'in ' + Math.round(sec / 3600) + ' h';
+    return 'in ' + Math.round(sec / 86400) + ' d';
+  }
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function localInput(d) { return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + 'T' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds()); }
+  function stamp(d) { d = d || new Date(); return d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + '-' + pad2(d.getHours()) + pad2(d.getMinutes()); }
+
+  // Operations: poll until done and show the durable workflow's steps as they progress.
+  const OP_DONE = ['succeeded', 'failed', 'cancelled'];
+  async function waitOperation(ctx, opId, onProgress) {
+    const deadline = Date.now() + 180000;
+    let delay = 400;
+    for (;;) {
+      let op = null;
+      try { op = await cp(ctx.orgId, '/v1/operations/' + enc(opId)); }
+      catch (e) { if (e instanceof Halt || (e.status && e.status < 500 && e.status !== 429)) throw e; }
+      if (op) {
+        if (onProgress) onProgress(op);
+        if (OP_DONE.indexOf(op.state) >= 0) return op;
+      }
+      if (Date.now() > deadline) throw new ApiError(504, { error: { message: 'This is taking longer than expected', next_step: 'It keeps running in the background. Refresh this page in a minute.' } });
+      await sleep(delay);
+      delay = Math.min(1500, delay + 200);
+    }
+  }
+  const OP_STATE = { accepted: ['info', 'Queued'], awaiting_approval: ['warn', 'Awaiting approval'], running: ['info', 'Running'], waiting: ['warn', 'Waiting'],
+    succeeded: ['ok', 'Done'], failed: ['danger', 'Failed'], cancelled: ['', 'Cancelled'] };
+  const STEP_STATE = { pending: ['', 'Pending'], running: ['info', 'Running'], waiting: ['warn', 'Waiting'], retrying: ['warn', 'Retrying'], error: ['danger', 'Error'],
+    done: ['ok', 'Done'], succeeded: ['ok', 'Done'], skipped: ['', 'Skipped'], failed: ['danger', 'Failed'] };
+  const OP_STEP_LABEL = { create: 'Create', finish: 'Final checks', snapshot: 'Take a snapshot', restore: 'Restore the data', delete: 'Remove' };
+  function opBadge(state) { const s = OP_STATE[state] || ['', cap(state)]; return h('span', { class: 'badge ' + s[0], text: s[1] }); }
+  function stepBadge(state) { const s = STEP_STATE[state] || ['', cap(state)]; return h('span', { class: 'badge plain tiny ' + s[0], text: s[1] }); }
+  function opStepsList(op) {
+    const done = OP_DONE.indexOf(op.state) >= 0;
+    return h('ol', { class: 'op-steps' }, (op.steps || []).map(function (s) {
+      const st = s.state;
+      const current = s.name === op.pending_step;
+      const bad = st === 'failed' || st === 'error' || (op.state === 'failed' && current);
+      const mark = bad ? icon('x', 'op-bad')
+        : (st === 'done' || st === 'succeeded' || st === 'skipped') ? icon('check', 'op-ok')
+        : st === 'waiting' ? icon('pause', 'op-wait')
+        : (st === 'running' || st === 'retrying' || (current && !done)) ? h('span', { class: 'spinner' })
+        : h('span', { class: 'dot' });
+      return h('li', { class: 'op-step' + (current && !done ? ' current' : '') + (bad ? ' bad' : '') }, mark,
+        h('div', { class: 'op-step-body' },
+          h('div', { class: 'op-step-line' }, h('span', { class: 'op-step-name', text: OP_STEP_LABEL[s.name] || s.name }), stepBadge(bad && st !== 'error' ? 'failed' : st),
+            s.attempts > 1 ? h('span', { class: 'small muted', text: s.attempts + ' attempts' }) : null,
+            current && !done ? h('span', { class: 'small muted', text: 'current step' }) : null),
+          s.waiting_for ? h('div', { class: 'small muted', text: 'Waiting for ' + cellText(s.waiting_for) }) : null,
+          s.last_error ? h('pre', { class: 'err-pre op-err', text: cellText(s.last_error) }) : null));
+    }));
+  }
+  function opTimeline(ctx, opId) {
+    const list = h('div', { class: 'op-events' });
+    const d = h('details', { class: 'op-timeline' }, h('summary', { text: 'Timeline' }), list);
+    d.addEventListener('toggle', async function () {
+      if (!d.open) return;
+      mount(list, loading('Loading timeline…'));
+      try {
+        const r = await cp(ctx.orgId, '/v1/operations/' + enc(opId) + '/events');
+        const evs = (r && r.events) || [];
+        if (!evs.length) { mount(list, h('p', { class: 'small muted', text: 'No events yet.' })); return; }
+        mount(list, h('ol', { class: 'op-event-list' }, evs.map(function (e) {
+          const extra = Object.keys(e).filter(function (k) { return k !== 'step' && k !== 'at' && k !== 'event' && e[k] != null && e[k] !== ''; })
+            .map(function (k) { return k.replace(/_/g, ' ') + ': ' + cellText(e[k]); }).join(' · ');
+          const d2 = parseDate(e.at);
+          return h('li', null, h('span', { class: 'mono small muted op-ev-time', text: d2 ? d2.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '' }),
+            h('span', { class: 'op-ev-text' }, h('code', { text: e.step || 'operation' }), ' ', h('span', { text: String(e.event || '').replace(/_/g, ' ') }),
+              extra ? h('span', { class: 'small muted', text: ' · ' + extra }) : null));
+        })));
+      } catch (e) { if (e instanceof Halt) return; mount(list, errorBox(e)); }
+    });
+    return d;
+  }
+  function opPanel(ctx, title) {
+    const el = h('div', { class: 'op-panel', role: 'status', 'aria-live': 'polite' });
+    let shownId = null, tl = null;
+    function render(op, extra) {
+      if (op.id !== shownId) { shownId = op.id; tl = opTimeline(ctx, op.id); }
+      mount(el, h('div', { class: 'op-head' }, h('strong', { class: 'grow', text: title }), opBadge(op.state)),
+        opStepsList(op),
+        op.failure ? h('div', { class: 'notice danger small' }, h('strong', { text: cap(op.failure.reason || 'The operation failed') }), op.failure.next_step ? h('span', { text: op.failure.next_step }) : null) : null,
+        extra || null,
+        h('div', { class: 'op-foot' }, h('span', { class: 'mono small muted ellipsis', text: op.id }), tl));
+    }
+    return { el: el, render: render };
+  }
+  // Show an operation in host until it ends. A failed one gets a Retry button (POST :retry); when a
+  // retry succeeds, onRetried(op) runs so the caller can carry on.
+  async function trackOp(ctx, opId, host, title, onRetried) {
+    const panel = opPanel(ctx, title);
+    mount(host, panel.el);
+    const op = await waitOperation(ctx, opId, function (o) { if (!host.isConnected) throw new Halt(); panel.render(o); });
+    if (op.state === 'failed') {
+      const retry = h('button', { class: 'btn btn-sm', type: 'button', 'data-busy': 'Retrying…' }, icon('refresh'), h('span', { text: 'Retry from the failed step' }));
+      retry.addEventListener('click', function () {
+        busy(retry, async function () {
+          await cp(ctx.orgId, '/v1/operations/' + enc(op.id) + ':retry', { method: 'POST' });
+          const again = await trackOp(ctx, op.id, host, title, onRetried);
+          if (again.state === 'succeeded' && onRetried) await onRetried(again);
+        });
+      });
+      panel.render(op, h('div', { class: 'row' }, retry));
+    }
+    return op;
+  }
+  async function addEndpoint(ctx, br, host) {
+    const r = await cp(ctx.orgId, projPath(ctx, '/resources'), { method: 'POST', body: { service: 'mercury', kind: 'endpoint', name: br.name.slice(0, 60).replace(/-+$/, '') + '-rw', parent_id: br.id,
+      spec: { mode: 'read_write', min_cu: 0, max_cu: 1, suspend_when_idle: true } } });
+    return trackOp(ctx, r.operation.id, host, 'Starting a read-write endpoint for ' + br.name, null);
+  }
+  function openBranchInSql(ctx, name) {
+    if (name && name !== 'main') session.set('strata.branch.' + ctx.pid, name); else session.del('strata.branch.' + ctx.pid);
+    go(ctx.base + '/sql');
+  }
+  function branchLinks(ctx, name) {
+    return h('div', { class: 'row' },
+      h('a', { class: 'btn btn-sm', href: ctx.base + '/branches#br-' + name }, icon('branch'), h('span', { text: 'View branch ' + name })),
+      h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: function () { openBranchInSql(ctx, name); } }, icon('sql'), h('span', { text: 'Open in SQL editor' })));
+  }
+  // A restore produced a new branch: give it a read-write endpoint so it can be queried.
+  async function finishRestoredBranch(ctx, op, host) {
+    const rid = (op.result && op.result.restored_into) || op.resource_id;
+    const br = await getResource(ctx, rid);
+    const epHost = h('div');
+    const doneHost = h('div');
+    add(host, [epHost, doneHost]);
+    const op2 = await addEndpoint(ctx, br, epHost);
+    if (op2.state !== 'succeeded') return;
+    toast('Branch ' + br.name + ' is ready');
+    mount(doneHost, h('div', { class: 'notice ok' }, h('strong', { text: 'Restored into branch ' + br.name }),
+      h('span', { class: 'small', text: 'main is unchanged. Check the data on the new branch, then copy what you need back.' }), branchLinks(ctx, br.name)));
+  }
+  function promptBox(o) {
+    return new Promise(function (resolve) {
+      let value = null;
+      const input = h('input', { type: 'text', id: 'prompt-input', autocomplete: 'off', spellcheck: 'false', value: o.value || '', maxlength: '60' });
+      const hint = h('div', { class: 'hint' });
+      const err = h('div', { class: 'form-error' });
+      const go_ = h('button', { class: 'btn btn-primary', type: 'button', text: o.confirmText || 'OK' });
+      const cancel = h('button', { class: 'btn', type: 'button', text: 'Cancel' });
+      function upd() { const s = branchSlug(input.value); hint.textContent = (o.hint || 'Lowercase letters, digits and hyphens.') + (s && s !== input.value ? ' It will be named ' + s + '.' : ''); }
+      input.addEventListener('input', upd); upd();
+      const m = modal({ title: o.title, body: h('div', null, o.message ? h('p', { class: 'small', text: o.message }) : null,
+        h('div', { class: 'field' }, h('label', { for: 'prompt-input', text: o.label || 'Name' }), input, hint), err), foot: [cancel, go_], onClose: function () { resolve(value); } });
+      function submit() {
+        const s = branchSlug(input.value);
+        if (!s) { mount(err, errorBox({ message: 'Enter a name', next_step: 'Use lowercase letters, digits or hyphens.' })); input.focus(); return; }
+        value = s; m.close();
+      }
+      input.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+      cancel.addEventListener('click', function () { m.close(); });
+      go_.addEventListener('click', submit);
+      setTimeout(function () { input.focus(); input.select(); }, 0);
+    });
+  }
+  function branchOptions(tree, sel, opts) {
+    opts = opts || {};
+    mount(sel, tree.branches.filter(function (b) { return !opts.ready || b.state === 'ready'; }).map(function (b) {
+      return h('option', { value: b.id, text: b.name === 'main' ? 'main (primary)' : b.name, selected: b.id === opts.value });
+    }));
+  }
+
+  // ---------------------------------------------------------------- tab: branches
+  TAB_FN.branches = async function (ctx, el) {
+    const listHost = h('div', { class: 'br-list' }, loading('Loading branches…'));
+    const progress = h('div', { class: 'op-host' });
+    const name = h('input', { type: 'text', id: 'br-name', maxlength: '60', autocomplete: 'off', spellcheck: 'false', placeholder: 'dev' });
+    const slug = h('code', { text: '…' });
+    name.addEventListener('input', function () { slug.textContent = branchSlug(name.value) || '…'; });
+    const from = h('select', { id: 'br-from' }, h('option', { value: '', text: 'main (primary)' }));
+    const ttl = h('input', { type: 'number', id: 'br-ttl', min: '1', max: '720', step: '1', placeholder: 'Never', inputmode: 'numeric' });
+    const err = h('div', { class: 'form-error' });
+    const btn = h('button', { class: 'btn btn-primary', type: 'submit', 'data-busy': 'Creating…' }, icon('plus'), h('span', { text: 'Create branch' }));
+    const form = h('form', { class: 'card', novalidate: true },
+      h('h2', { text: 'Create a branch' }),
+      h('div', { class: 'form-grid' },
+        h('div', { class: 'field' }, h('label', { for: 'br-name', text: 'Name' }), name, h('div', { class: 'hint' }, 'Named ', slug, '.')),
+        h('div', { class: 'field' }, h('label', { for: 'br-from', text: 'Copy from' }), from, h('div', { class: 'hint', text: 'Schema and data at this moment.' })),
+        h('div', { class: 'field' }, h('label', { for: 'br-ttl', text: 'Expires after (hours)' }), ttl, h('div', { class: 'hint', text: 'Optional. Deleted automatically.' }))),
+      err, h('div', { class: 'row' }, btn));
+    let tree = null, timer = null;
+
+    async function load() {
+      clearTimeout(timer);
+      let items;
+      try { items = await listResources(ctx); }
+      catch (e) { if (e instanceof Halt) throw e; if (el.isConnected) mount(listHost, errorBox(e, "We couldn't load your branches")); return; }
+      if (!el.isConnected) return;
+      tree = mercury(items);
+      const keep = from.value;
+      branchOptions(tree, from, { ready: true, value: keep || (tree.main && tree.main.id) });
+      draw();
+      const busyStates = ['creating', 'deleting', 'resuming', 'suspending', 'updating'];
+      if (items.some(function (r) { return r.service === 'mercury' && busyStates.indexOf(r.state) >= 0; })) timer = setTimeout(function () { if (el.isConnected) load(); }, 2000);
+    }
+    function draw() {
+      if (!tree.branches.length) { mount(listHost, h('p', { class: 'muted small pad', text: 'No branches found.' })); return; }
+      mount(listHost, tree.branches.map(function (br) {
+        const ep = rwEndpoint(tree, br);
+        const isMain = br.name === 'main';
+        const obs = br.observed || {}, req = br.requested || {};
+        const parent = obs.parent_branch && tree.byId[obs.parent_branch];
+        const fromText = isMain ? 'Primary branch' : (req.restore_from_backup || obs.restored_from) ? 'Restored from a backup'
+          : obs.restored_to ? 'Main as of ' + fmtDate(obs.restored_to, true) : parent ? 'From ' + parent.name
+          : (obs.parent_branch || req.from_branch) ? 'From a deleted branch' : 'Empty branch';
+        const actions = [];
+        if (ep) actions.push(h('button', { class: 'btn btn-sm', type: 'button', disabled: br.state !== 'ready', onclick: function () { openBranchInSql(ctx, br.name); } }, icon('sql'), h('span', { text: 'Open in SQL editor' })));
+        else if (br.state === 'ready') {
+          const addBtn = h('button', { class: 'btn btn-sm btn-primary', type: 'button', 'data-busy': 'Adding…' }, icon('plus'), h('span', { text: 'Add endpoint' }));
+          addBtn.addEventListener('click', function () {
+            busy(addBtn, async function () {
+              const op = await addEndpoint(ctx, br, progress);
+              if (op.state === 'succeeded') toast('Endpoint for ' + br.name + ' is ready');
+              load();
+            });
+          });
+          actions.push(addBtn);
+        }
+        if (!isMain) {
+          const del = h('button', { class: 'btn btn-sm btn-ghost danger-text', type: 'button', 'data-busy': 'Deleting…', disabled: br.state === 'deleting' }, icon('trash'), h('span', { text: 'Delete' }));
+          del.addEventListener('click', async function () {
+            const ok = await confirmBox({ title: 'Delete branch ' + br.name + '?', danger: true, confirmText: 'Delete branch', requireText: br.name,
+              message: h('div', { class: 'notice danger' }, h('strong', { text: 'This cannot be undone.' }), h('span', { class: 'small', text: 'The branch, its data and its endpoints are deleted. main and other branches are not affected.' })) });
+            if (!ok) return;
+            busy(del, async function () {
+              const r = await cp(ctx.orgId, projPath(ctx, '/resources/' + enc(br.id)), { method: 'DELETE' });
+              if (session.get('strata.branch.' + ctx.pid) === br.name) session.del('strata.branch.' + ctx.pid);
+              load();
+              const op = await trackOp(ctx, r.operation.id, progress, 'Deleting branch ' + br.name, function () { load(); });
+              if (op.state === 'succeeded') { toast('Branch ' + br.name + ' deleted'); progress.replaceChildren(); }
+              load();
+            });
+          });
+          actions.push(del);
+        }
+        const meta = [fromText, 'Created ' + fmtAgo(br.created_at)];
+        if (typeof obs.size_bytes === 'number') meta.push(fmtBytes(obs.size_bytes));
+        if (br.expires_at) meta.push('Expires ' + fmtIn(br.expires_at));
+        return h('div', { class: 'br-item' + (isMain ? ' main' : ''), id: 'br-' + br.name },
+          h('div', { class: 'br-info' },
+            h('div', { class: 'br-title' }, icon('branch'), h('strong', { class: 'ellipsis', text: br.name }), isMain ? h('span', { class: 'badge plain accent', text: 'Primary' }) : null, stateBadge(br.state)),
+            h('div', { class: 'br-meta small muted', text: meta.join(' · ') }),
+            h('div', { class: 'br-ep small' }, ep
+              ? [h('span', { class: 'muted', text: 'Endpoint ' }), h('code', { text: ep.name }), ' ', stateBadge(ep.state)]
+              : h('span', { class: 'badge warn plain', text: br.state === 'ready' ? 'No endpoint: add one to run SQL' : 'No endpoint yet' }))),
+          h('div', { class: 'br-actions' }, actions));
+      }));
+      const target = location.hash && location.hash.indexOf('#br-') === 0 ? document.getElementById(decodeURIComponent(location.hash.slice(1))) : null;
+      if (target && listHost.contains(target) && !target.dataset.seen) {
+        target.dataset.seen = '1';
+        target.classList.add('flash');
+        target.scrollIntoView({ block: 'center' });
+      }
+    }
+
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      err.replaceChildren();
+      const n = branchSlug(name.value);
+      if (!n) { mount(err, errorBox({ message: 'Enter a branch name', next_step: 'Use lowercase letters, digits or hyphens, for example dev.' })); name.focus(); return; }
+      if (!tree || !tree.db) { mount(err, errorBox({ message: "Your database isn't ready yet", next_step: 'Wait a moment and try again.' })); return; }
+      if (tree.branches.some(function (b) { return b.name === n; })) { mount(err, errorBox({ message: 'A branch named ' + n + ' already exists', next_step: 'Choose another name.' })); name.focus(); return; }
+      const hours = ttl.value.trim() ? Number(ttl.value) : 0;
+      if (ttl.value.trim() && (!(hours > 0) || hours > 720)) { mount(err, errorBox({ message: 'Expiry must be between 1 and 720 hours', next_step: 'Or leave it empty to keep the branch.' })); ttl.focus(); return; }
+      const src = tree.byId[from.value] || tree.main;
+      busy(btn, async function () {
+        const spec = { from_branch: src.id };
+        if (hours) spec.ttl_s = Math.round(hours * 3600);
+        const r = await cp(ctx.orgId, projPath(ctx, '/resources'), { method: 'POST', body: { service: 'mercury', kind: 'branch', name: n, parent_id: tree.db.id, spec: spec } });
+        name.value = ''; ttl.value = ''; slug.textContent = '…';
+        const h1 = h('div'), h2 = h('div'), h3 = h('div');
+        mount(progress, h1, h2, h3);
+        load();
+        async function withEndpoint() {
+          const br = await getResource(ctx, r.operation.resource_id || (r.resource && r.resource.id));
+          const op2 = await addEndpoint(ctx, br, h2);
+          load();
+          if (op2.state !== 'succeeded') return;
+          toast('Branch ' + n + ' is ready');
+          mount(h3, h('div', { class: 'notice ok' }, h('strong', { text: 'Branch ' + n + ' is ready' }),
+            h('span', { class: 'small', text: 'It is a copy of ' + src.name + '. Changes you make on it stay on it.' }),
+            h('div', { class: 'row' }, h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: function () { openBranchInSql(ctx, n); } }, icon('sql'), h('span', { text: 'Open in SQL editor' })),
+              h('button', { class: 'btn btn-sm btn-ghost', type: 'button', text: 'Dismiss', onclick: function () { progress.replaceChildren(); } }))));
+        }
+        const op = await trackOp(ctx, r.operation.id, h1, 'Creating branch ' + n + ' from ' + src.name, withEndpoint);
+        if (op.state !== 'succeeded') { load(); return; }
+        await withEndpoint();
+      }, err);
+    });
+
+    mount(el,
+      h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Branches' }),
+        h('p', { class: 'muted', text: 'A branch is an isolated copy of your database for trying changes: migrations, test data, experiments. main is untouched, and you can delete a branch when you are done.' }))),
+      form,
+      progress,
+      h('div', { class: 'card' }, h('div', { class: 'row between' }, h('h2', { text: 'Your branches' }),
+        h('button', { class: 'btn btn-ghost btn-xs', type: 'button', title: 'Refresh', 'aria-label': 'Refresh branches', onclick: function () { load(); } }, icon('refresh'))),
+        listHost));
+    await load();
+  };
+
+  // ---------------------------------------------------------------- tab: backups
+  TAB_FN.backups = async function (ctx, el) {
+    const coverageHost = h('div', null, loading());
+    const listHost = h('div', null, loading('Loading backups…'));
+    const opHost = h('div', { class: 'op-host' });
+    const pitrHost = h('div', null, loading());
+    const pitrOp = h('div', { class: 'op-host' });
+    const branchSel = h('select', { id: 'bk-branch', 'aria-label': 'Branch to back up' });
+    const nowBtn = h('button', { class: 'btn btn-primary btn-sm', type: 'button', 'data-busy': 'Backing up…' }, icon('backup'), h('span', { text: 'Back up now' }));
+    let tree = null;
+
+    nowBtn.addEventListener('click', function () {
+      const br = tree && (tree.byId[branchSel.value] || tree.main);
+      if (!br) return;
+      busy(nowBtn, async function () {
+        const r = await cp(ctx.orgId, projPath(ctx, '/backups'), { method: 'POST', body: { resource_id: br.id } });
+        const op = await trackOp(ctx, r.operation.id, opHost, 'Backing up ' + br.name, function () { loadList(); });
+        if (op.state === 'succeeded') { toast('Backup of ' + br.name + ' is ready'); loadList(); loadPitr(); }
+      });
+    });
+
+    async function loadCoverage() {
+      try {
+        const c = await cp(ctx.orgId, projPath(ctx, '/backup-coverage'));
+        if (!el.isConnected) return;
+        const items = (c && c.items) || [];
+        const m = items.find(function (i) { return i.service === 'mercury'; }) || items[0];
+        if (!m) { mount(coverageHost, h('p', { class: 'small muted', text: 'No automatic backups are configured for this project.' })); return; }
+        mount(coverageHost, h('div', { class: 'stats' },
+          stat('Automatic backups', m.interval_s ? 'Every ' + fmtDur(m.interval_s) : 'Off'),
+          stat('Kept for', m.retention_s ? fmtDur(m.retention_s) : '—'),
+          stat('Point-in-time restore', m.point_in_time_window_s ? 'Last ' + fmtDur(m.point_in_time_window_s) : 'Not on your plan'),
+          stat('Covers', (m.covers || []).join(', ') || '—')));
+      } catch (e) { if (e instanceof Halt) throw e; if (el.isConnected) mount(coverageHost, errorBox(e, "We couldn't load backup coverage")); }
+    }
+
+    async function loadList() {
+      let data;
+      try {
+        const both = await Promise.all([cp(ctx.orgId, projPath(ctx, '/backups')), listResources(ctx)]);
+        data = both[0]; tree = mercury(both[1]);
+      } catch (e) { if (e instanceof Halt) throw e; if (el.isConnected) mount(listHost, errorBox(e, "We couldn't load your backups")); return; }
+      if (!el.isConnected) return;
+      branchOptions(tree, branchSel, { ready: true, value: branchSel.value || (tree.main && tree.main.id) });
+      const items = ((data && data.items) || []).filter(function (b) { return !b.deleted_at; });
+      items.sort(function (a, b) { return String(b.created_at).localeCompare(String(a.created_at)); });
+      if (!items.length) { mount(listHost, h('div', { class: 'empty small-empty' }, h('p', { class: 'muted', text: 'No backups yet. Automatic backups run on a schedule, or back up now.' }))); return; }
+      mount(listHost, h('div', { class: 'grid-wrap bk-wrap' }, h('table', { class: 'grid compact bk-table' },
+        h('thead', null, h('tr', null, ['Created', 'Branch', 'Type', 'Size', 'State', 'Kept until', ''].map(function (c) { return h('th', { scope: 'col' }, h('span', { class: 'th-name', text: c })); }))),
+        h('tbody', null, items.map(function (b) {
+          const br = tree.byId[b.resource_id];
+          const ready = b.state === 'ready';
+          const restore = h('button', { class: 'btn btn-xs', type: 'button', disabled: !ready || !br || br.kind !== 'branch', 'data-busy': 'Restoring…', title: 'Restore this backup into a new branch' }, icon('branch'), h('span', { text: 'Restore to new branch' }));
+          restore.addEventListener('click', async function () {
+            const n = await promptBox({ title: 'Restore into a new branch', label: 'New branch name', value: 'restore-' + stamp(parseDate(b.created_at) || new Date()), confirmText: 'Restore',
+              message: 'The backup from ' + fmtDate(b.created_at, true) + ' is restored into a new branch. ' + (br ? br.name : 'The source') + ' is not changed.' });
+            if (!n) return;
+            if (tree.branches.some(function (x) { return x.name === n; })) { toast('A branch named ' + n + ' already exists', 'error'); return; }
+            busy(restore, async function () {
+              const r = await cp(ctx.orgId, projPath(ctx, '/backups/' + enc(b.id) + ':restore'), { method: 'POST', body: { target: 'new_branch', name: n } });
+              const host1 = h('div');
+              mount(opHost, host1);
+              const op = await trackOp(ctx, r.operation.id, host1, 'Restoring into new branch ' + n, function (o) { return finishRestoredBranch(ctx, o, opHost); });
+              if (op.state === 'succeeded') await finishRestoredBranch(ctx, op, opHost);
+              loadList();
+            });
+          });
+          const dl = h('button', { class: 'btn btn-xs btn-ghost icon-btn', type: 'button', disabled: !ready, 'data-busy': '', title: 'Download as a pg_dump archive', 'aria-label': 'Download' }, icon('download'));
+          dl.addEventListener('click', function () {
+            busy(dl, async function () {
+              const res = await cp(ctx.orgId, projPath(ctx, '/backups/' + enc(b.id) + '/download'), { raw: true });
+              const blob = await res.blob();
+              const cd = res.headers.get('Content-Disposition') || '';
+              const m = cd.match(/filename="?([A-Za-z0-9._-]+)"?/);
+              const url = URL.createObjectURL(blob);
+              const a = h('a', { href: url, download: m ? m[1] : b.id + '.dump', hidden: true });
+              document.body.appendChild(a); a.click(); a.remove();
+              setTimeout(function () { URL.revokeObjectURL(url); }, 10000);
+              toast('Backup downloaded (' + fmtBytes(blob.size) + ')');
+            });
+          });
+          const over = h('button', { class: 'btn btn-xs btn-ghost danger-text', type: 'button', disabled: !ready || !br, 'data-busy': 'Restoring…', title: 'Replace the branch with this backup' }, icon('refresh'), h('span', { text: 'Overwrite' }));
+          over.addEventListener('click', async function () {
+            const ok = await confirmBox({ title: 'Overwrite ' + br.name + ' with this backup?', danger: true, confirmText: 'Overwrite ' + br.name, requireText: br.name,
+              message: h('div', { class: 'stack' },
+                h('div', { class: 'notice danger' }, h('strong', { text: 'Everything in ' + br.name + ' is replaced.' }),
+                  h('span', { class: 'small', text: 'Its data goes back to ' + fmtDate(b.created_at, true) + '. Every change made since then is lost, and apps using ' + br.name + ' see the old data straight away. This cannot be undone.' })),
+                h('p', { class: 'small', text: 'Not sure? Restore into a new branch instead and compare first.' })) });
+            if (!ok) return;
+            busy(over, async function () {
+              const r = await cp(ctx.orgId, projPath(ctx, '/backups/' + enc(b.id) + ':restore'), { method: 'POST', body: { target: 'overwrite', confirm: true } });
+              const op = await trackOp(ctx, r.operation.id, opHost, 'Overwriting ' + br.name + ' from backup', null);
+              if (op.state === 'succeeded') toast(br.name + ' restored from the backup of ' + fmtDate(b.created_at, true));
+              loadList();
+            });
+          });
+          return h('tr', null,
+            h('td', { 'data-label': 'Created' }, h('span', { class: 'cell nowrap strong', text: fmtDate(b.created_at, true) })),
+            h('td', { 'data-label': 'Branch' }, h('span', { class: 'cell', text: br ? br.name : 'deleted branch' })),
+            h('td', { 'data-label': 'Type' }, h('span', { class: 'badge plain', text: b.kind === 'automatic' ? 'Automatic' : cap(b.kind || 'manual') })),
+            h('td', { 'data-label': 'Size' }, h('span', { class: 'cell nowrap', text: fmtBytes(b.size_bytes) })),
+            h('td', { 'data-label': 'State' }, stateBadge(b.state)),
+            h('td', { 'data-label': 'Kept until' }, h('span', { class: 'cell nowrap', text: fmtDate(b.expires_at) })),
+            h('td', { class: 'actions-col' }, h('div', { class: 'row-actions' }, restore, dl, over)));
+        })))));
+    }
+
+    async function loadPitr() {
+      if (!tree || !tree.main) { try { tree = mercury(await listResources(ctx)); } catch (e) { if (e instanceof Halt) throw e; } }
+      const main = tree && tree.main;
+      if (!main) { mount(pitrHost, h('p', { class: 'small muted', text: 'No database branch found.' })); return; }
+      let w;
+      try { w = await cp(ctx.orgId, projPath(ctx, '/resources/' + enc(main.id) + '/recovery-window')); }
+      catch (e) { if (e instanceof Halt) throw e; if (el.isConnected) mount(pitrHost, errorBox(e, "We couldn't load the recovery window")); return; }
+      if (!el.isConnected) return;
+      if (!w.window_s) {
+        mount(pitrHost, h('div', { class: 'notice info' }, h('strong', { text: 'Point-in-time restore is not included in the ' + (w.plan === 'free' ? 'Free' : cap(w.plan)) + ' plan' }),
+          h('span', { class: 'small', text: 'Pro organizations can restore main to any second in the last 7 days. You can still restore from the backups above.' }),
+          h('div', { class: 'row' }, h('a', { class: 'btn btn-sm', href: '/dashboard/new-org', text: 'Create a Pro organization' }))));
+        return;
+      }
+      const earliest = parseDate(w.earliest);
+      if (!earliest) {
+        mount(pitrHost, h('div', { class: 'notice info' }, h('strong', { text: 'No restore point yet' }),
+          h('span', { class: 'small', text: 'Journaling has started. The window opens with the first backup of main: back up now, or wait for the next automatic backup.' })));
+        return;
+      }
+      const at = h('input', { type: 'datetime-local', id: 'pitr-at', step: '1' });
+      const nm = h('input', { type: 'text', id: 'pitr-name', maxlength: '60', autocomplete: 'off', spellcheck: 'false', value: 'pitr-' + stamp() });
+      const err = h('div', { class: 'form-error' });
+      const range = h('span');
+      function bounds() {
+        const lo = new Date(Math.ceil(earliest.getTime() / 1000) * 1000);
+        const hi = new Date(Math.floor(Date.now() / 1000) * 1000);
+        at.min = localInput(lo); at.max = localInput(hi);
+        range.textContent = fmtDate(lo.toISOString(), true) + ' and now';
+        return { lo: lo, hi: hi };
+      }
+      const b0 = bounds();
+      at.value = localInput(new Date(Math.max(b0.lo.getTime(), b0.hi.getTime() - 60000)));
+      const go_ = h('button', { class: 'btn btn-primary', type: 'submit', 'data-busy': 'Restoring…' }, icon('clock'), h('span', { text: 'Restore to a new branch' }));
+      const form = h('form', { novalidate: true },
+        h('p', { class: 'small' }, 'Restore main as it was at any second between ', h('strong', null, range), '. ', h('span', { class: 'muted', text: 'Times are in your local time zone (' + (Intl.DateTimeFormat().resolvedOptions().timeZone || 'local') + ').' })),
+        h('div', { class: 'form-grid two' },
+          h('div', { class: 'field' }, h('label', { for: 'pitr-at', text: 'Restore point' }), at),
+          h('div', { class: 'field' }, h('label', { for: 'pitr-name', text: 'New branch name' }), nm)),
+        err, h('div', { class: 'row' }, go_));
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        err.replaceChildren();
+        const bb = bounds();
+        const d = at.value ? new Date(at.value) : null;
+        if (!d || isNaN(d)) { mount(err, errorBox({ message: 'Choose a date and time' })); at.focus(); return; }
+        if (d < bb.lo || d.getTime() > Date.now()) { mount(err, errorBox({ message: 'Choose a time inside the recovery window', next_step: 'Between ' + fmtDate(bb.lo.toISOString(), true) + ' and now.' })); at.focus(); return; }
+        const n = branchSlug(nm.value);
+        if (!n) { mount(err, errorBox({ message: 'Enter a name for the new branch' })); nm.focus(); return; }
+        if (tree.branches.some(function (x) { return x.name === n; })) { mount(err, errorBox({ message: 'A branch named ' + n + ' already exists', next_step: 'Choose another name.' })); nm.focus(); return; }
+        busy(go_, async function () {
+          const r = await cp(ctx.orgId, projPath(ctx, '/resources/' + enc(main.id) + ':restore-to-point'), { method: 'POST', body: { at: d.toISOString(), name: n } });
+          const host1 = h('div');
+          mount(pitrOp, host1);
+          const op = await trackOp(ctx, r.operation.id, host1, 'Restoring main as of ' + fmtDate(d.toISOString(), true) + ' into ' + n, function (o) { return finishRestoredBranch(ctx, o, pitrOp); });
+          if (op.state === 'succeeded') await finishRestoredBranch(ctx, op, pitrOp);
+          nm.value = 'pitr-' + stamp();
+          tree = mercury(await listResources(ctx));
+        }, err);
+      });
+      mount(pitrHost, form);
+    }
+
+    mount(el,
+      h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Backups' }),
+        h('p', { class: 'muted', text: 'Snapshots of your database you can restore into a new branch, download, or use to roll a branch back.' }))),
+      coverageHost,
+      h('div', { class: 'card' },
+        h('div', { class: 'row between bk-head' }, h('h2', { text: 'Backups' }),
+          h('div', { class: 'row' }, branchSel, nowBtn, h('button', { class: 'btn btn-ghost btn-xs', type: 'button', title: 'Refresh', 'aria-label': 'Refresh backups', onclick: function () { loadList(); } }, icon('refresh')))),
+        opHost, listHost),
+      h('div', { class: 'card' }, h('h2', null, icon('clock', 'h-ic'), ' Point-in-time restore'), pitrHost, pitrOp));
+    await Promise.all([loadCoverage(), loadList()]);
+    await loadPitr();
+  };
+
+  // ---------------------------------------------------------------- tab: analytics (DuckDB)
+  async function an(ctx, sid, path, o) {
+    const url = '/strata/v1/projects/' + enc(ctx.pid) + '/analytics/' + enc(sid) + path;
+    const deadline = Date.now() + 30000;
+    let woke = false;
+    try {
+      for (;;) {
+        try { return await cp(ctx.orgId, url, o); }
+        catch (e) {
+          if (e.status === 503 && Date.now() < deadline) {
+            if (!woke) { woke = true; waking(true); }
+            await sleep(Math.min(Math.max(e.retryAfter || 2, 1), 5) * 1000);
+            continue;
+          }
+          if (e.status === 503) { e.message = 'The analytics session is taking longer than usual to wake up'; e.next_step = 'Wait a few seconds and try again.'; }
+          throw e;
+        }
+      }
+    } finally { if (woke) waking(false); }
+  }
+  function resultGrid(r, limit) {
+    const rows = r.rows || [];
+    return h('div', { class: 'grid-wrap' }, h('table', { class: 'grid' },
+      h('thead', null, h('tr', null, (r.columns || []).map(function (c) { return h('th', { scope: 'col' }, h('span', { class: 'th-name', text: c })); }))),
+      h('tbody', null, rows.length ? rows.slice(0, limit || 1000).map(function (row) {
+        return h('tr', null, row.map(function (v) { const s = cellText(v); return h('td', null, s === null ? h('span', { class: 'null', text: 'NULL' }) : h('span', { class: 'cell', text: s.length > 500 ? s.slice(0, 500) + '…' : s })); }));
+      }) : h('tr', null, h('td', { colspan: String((r.columns || []).length || 1), class: 'empty-cell muted', text: 'No rows returned.' })))));
+  }
+  const SESSION_LIVE = ['ready', 'suspended', 'suspending', 'resuming', 'creating', 'updating'];
+
+  TAB_FN.analytics = async function (ctx, el) {
+    mount(el, loading('Loading analytics…'));
+    const svc = await cp(ctx.orgId, projPath(ctx, '/services'));
+    if (!el.isConnected) return;
+    const cat = ((svc && svc.catalog) || []).find(function (c) { return c.service === 'analytics'; });
+    const res = ((svc && svc.items) || []).find(function (r) { return r.service === 'analytics' && r.kind === 'service'; });
+    const head = h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Analytics' }),
+      h('p', { class: 'muted', text: 'Copy tables from Postgres into a short-lived DuckDB session and run fast analytical SQL on them, without putting load on your database.' })));
+    if (!res || res.state === 'deleting') {
+      const opHost = h('div', { class: 'op-host' });
+      const enableBtn = h('button', { class: 'btn btn-primary', type: 'button', 'data-busy': 'Enabling…', disabled: !cat || !cat.entitled }, icon('bolt'), h('span', { text: 'Enable analytics' }));
+      enableBtn.addEventListener('click', function () {
+        busy(enableBtn, async function () {
+          const r = await cp(ctx.orgId, projPath(ctx, '/services'), { method: 'POST', body: { service: 'analytics' } });
+          session.set('strata.svcop.' + r.operation.id, 'analytics');
+          const op = await trackOp(ctx, r.operation.id, opHost, 'Enabling analytics', function () { return TAB_FN.analytics(ctx, el); });
+          if (op.state === 'succeeded') { toast('Analytics is enabled'); await TAB_FN.analytics(ctx, el); }
+        });
+      });
+      mount(el, head, h('div', { class: 'empty' },
+        h('div', { class: 'big-icon' }, icon('chart')),
+        h('h2', { text: res ? 'Analytics is being turned off' : 'Analytics is off for this project' }),
+        h('p', { class: 'muted', text: 'Enable it to start DuckDB sessions. Each session is an isolated, temporary database that expires on its own; you pay only while it runs.' }),
+        cat && !cat.entitled ? h('p', { class: 'small danger-text', text: "Analytics isn't included in your organization's plan." }) : null,
+        enableBtn), opHost);
+      return;
+    }
+    if (res.state !== 'ready') {
+      mount(el, head, h('div', { class: 'card' }, loading('Analytics is ' + (STATE_LABEL[res.state] || res.state).toLowerCase() + '…')));
+      await sleep(2000);
+      if (el.isConnected) return TAB_FN.analytics(ctx, el);
+      return;
+    }
+
+    const skey = 'strata.duck.session.' + ctx.pid;
+    const qkey = 'strata.duck.' + ctx.pid;
+    const listHost = h('div', { class: 'table-list' }, loading());
+    const main = h('div', { class: 'table-main' });
+    const newBtn = h('button', { class: 'btn btn-primary btn-sm btn-block', type: 'button' }, icon('plus'), h('span', { text: 'New session' }));
+    newBtn.addEventListener('click', newSessionDialog);
+    let sessions = [], current = null, timer = null;
+
+    async function loadSessions(select) {
+      clearTimeout(timer);
+      let items;
+      try { items = await listResources(ctx); }
+      catch (e) { if (e instanceof Halt) throw e; if (el.isConnected) mount(listHost, errorBox(e)); return; }
+      if (!el.isConnected) return;
+      sessions = items.filter(function (r) { return r.service === 'analytics' && r.kind === 'session' && SESSION_LIVE.indexOf(r.state) >= 0; });
+      sessions.sort(function (a, b) { return String(b.created_at).localeCompare(String(a.created_at)); });
+      const want = select || (current && current.id) || session.get(skey);
+      const pick = sessions.find(function (s) { return s.id === want; }) || sessions[0] || null;
+      drawSessions(pick);
+      if (pick && (!current || current.id !== pick.id || select)) openSession(pick);
+      else if (pick) { current = pick; drawSessionHead(); }
+      else { current = null; emptyMain(); }
+      if (sessions.some(function (s) { return s.state !== 'ready' && s.state !== 'suspended'; })) timer = setTimeout(function () { if (el.isConnected) loadSessions(); }, 2000);
+    }
+    function drawSessions(active) {
+      if (!sessions.length) { mount(listHost, h('p', { class: 'muted small pad', text: 'No sessions yet.' })); return; }
+      mount(listHost, sessions.map(function (s) {
+        return h('button', { type: 'button', class: 'table-item session-item' + (active && active.id === s.id ? ' active' : ''), title: s.name, onclick: function () { openSession(s); drawSessions(s); } },
+          icon('chart'), h('span', { class: 'grow' }, h('span', { class: 'ellipsis session-name', text: s.name }), h('span', { class: 'session-sub', text: s.expires_at ? 'Expires ' + fmtIn(s.expires_at) : '' })),
+          stateBadge(s.state));
+      }));
+    }
+    function emptyMain() {
+      mount(main, h('div', { class: 'empty' },
+        h('div', { class: 'big-icon' }, icon('chart')),
+        h('h2', { text: 'Start an analytics session' }),
+        h('p', { class: 'muted', text: 'A session is a private DuckDB database that lasts an hour or a few. Import tables from Postgres, then query them.' }),
+        h('button', { class: 'btn btn-primary', type: 'button', onclick: newSessionDialog }, icon('plus'), h('span', { text: 'New session' }))));
+    }
+
+    function newSessionDialog() {
+      const nm = h('input', { type: 'text', id: 'as-name', maxlength: '60', autocomplete: 'off', spellcheck: 'false', value: 'session-' + stamp() });
+      const dur = h('select', { id: 'as-dur' }, h('option', { value: '3600', text: '1 hour', selected: true }), h('option', { value: '14400', text: '4 hours' }));
+      const err = h('div', { class: 'form-error' });
+      const prog = h('div', { class: 'op-host' });
+      const go_ = h('button', { class: 'btn btn-primary', type: 'button', 'data-busy': 'Starting…' }, icon('play'), h('span', { text: 'Start session' }));
+      const cancel = h('button', { class: 'btn', type: 'button', text: 'Cancel' });
+      const m = modal({ title: 'New analytics session', body: h('div', null,
+        h('div', { class: 'field' }, h('label', { for: 'as-name', text: 'Name' }), nm, h('div', { class: 'hint', text: 'Lowercase letters, digits and hyphens.' })),
+        h('div', { class: 'field' }, h('label', { for: 'as-dur', text: 'Duration' }), dur, h('div', { class: 'hint', text: 'The session and everything in it is deleted when it expires.' })),
+        err, prog), foot: [cancel, go_] });
+      cancel.addEventListener('click', function () { m.close(); });
+      nm.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); go_.click(); } });
+      go_.addEventListener('click', function () {
+        const n = branchSlug(nm.value);
+        if (!n) { mount(err, errorBox({ message: 'Enter a session name' })); nm.focus(); return; }
+        busy(go_, async function () {
+          const r = await cp(ctx.orgId, projPath(ctx, '/resources'), { method: 'POST', body: { service: 'analytics', kind: 'session', name: n, parent_id: res.id, spec: { ttl_s: Number(dur.value) } } });
+          const sid = r.operation.resource_id || (r.resource && r.resource.id);
+          const op = await trackOp(ctx, r.operation.id, prog, 'Starting session ' + n, function () { m.close(); return loadSessions(sid); });
+          if (op.state !== 'succeeded') return;
+          m.close();
+          toast('Session ' + n + ' is ready');
+          await loadSessions(sid);
+        }, err);
+      });
+    }
+
+    // Selected session
+    let tables = [];
+    const sHead = h('div', { class: 'table-head' });
+    const tablesHost = h('div', null);
+    const importHost = h('div', { class: 'import-host' });
+    const ta = h('textarea', { class: 'sql-input mono', spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off', 'aria-label': 'DuckDB query', rows: '8' });
+    ta.value = local.get(qkey) || 'show tables;';
+    ta.addEventListener('input', function () { local.set(qkey, ta.value); });
+    const run = h('button', { class: 'btn btn-primary', type: 'button', 'data-busy': 'Running…' }, icon('play'), h('span', { text: 'Run' }));
+    const status = h('span', { class: 'small muted' });
+    const results = h('div', { class: 'sql-results' }, h('p', { class: 'muted small pad', text: 'Run a query to see results here.' }));
+    const snippetBar = h('div', { class: 'snippets' });
+    ta.addEventListener('keydown', function (e) {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); run.click(); return; }
+      if (e.key === 'Tab' && !e.shiftKey) { e.preventDefault(); ta.setRangeText('  ', ta.selectionStart, ta.selectionEnd, 'end'); local.set(qkey, ta.value); }
+    });
+    function setQuery(q) { ta.value = q; local.set(qkey, q); ta.focus(); }
+    run.addEventListener('click', function () {
+      if (!current) return;
+      let q = ta.value;
+      if (ta.selectionStart !== ta.selectionEnd) q = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+      if (!q.trim()) { toast('Write a query first', 'error'); return; }
+      status.textContent = '';
+      const sid = current.id;
+      busy(run, async function () {
+        try {
+          const r = await an(ctx, sid, '/query', { method: 'POST', body: { query: q } });
+          if (!el.isConnected) return;
+          const rows = r.rows || [];
+          status.textContent = rows.length + ' row' + (rows.length === 1 ? '' : 's') + (r.truncated ? ' (truncated)' : '') + ' · ' + (Number(r.elapsed_ms) || 0).toFixed(1) + ' ms';
+          if (r.columns && r.columns.length) mount(results, r.truncated ? h('div', { class: 'notice warn small' }, h('span', { text: 'Only the first ' + rows.length + ' rows are shown.' })) : null, resultGrid(r));
+          else mount(results, h('div', { class: 'notice ok' }, h('strong', { text: 'Success' }), h('span', { class: 'small', text: 'The statement ran. No rows returned.' })));
+          if (/\b(create|drop|alter|insert|attach)\b/i.test(q)) loadTables();
+        } catch (e) {
+          if (e instanceof Halt) throw e;
+          status.textContent = '';
+          const sandbox = /disabled by configuration|permission error|not allowed|network/i.test(e.message);
+          mount(results, h('div', { class: 'notice danger', role: 'alert' }, h('strong', { text: e.status === 422 ? (sandbox ? 'Blocked by the sandbox' : 'DuckDB error') : 'Error' }),
+            h('pre', { class: 'err-pre', text: e.message }),
+            sandbox ? h('div', { class: 'small', text: 'Analytics sessions cannot read files or reach the network. Import tables from Postgres instead.' }) : (e.next_step ? h('div', { class: 'small', text: e.next_step }) : null)));
+        }
+      });
+    });
+
+    function drawSnippets() {
+      const t = tables[0] && tables[0].table_name;
+      const items = [['Show tables', function () { setQuery('show tables;'); }]];
+      if (t) {
+        items.push(['Summarize ' + t, function () { setQuery('summarize ' + qi(t) + ';'); }]);
+        items.push(['Group by', async function (ev) {
+          const b = ev.currentTarget;
+          busy(b, async function () {
+            const d = await an(ctx, current.id, '/query', { method: 'POST', body: { query: 'describe ' + qi(t) } });
+            const cols = (d.rows || []).map(function (r) { return { name: String(r[0]), type: String(r[1] || '').toUpperCase() }; });
+            const dim = cols.find(function (c) { return /CHAR|TEXT|BOOL|DATE|UUID|ENUM/.test(c.type); }) || cols[0];
+            const num = cols.find(function (c) { return c !== dim && /INT|DECIMAL|NUMERIC|DOUBLE|FLOAT|REAL|HUGEINT/.test(c.type) && !/^id$|_id$/.test(c.name); });
+            setQuery('-- Rows per ' + dim.name + (num ? ', with the total ' + num.name : '') + '\nselect ' + qi(dim.name) + ', count(*) as rows' + (num ? ', sum(' + qi(num.name) + ') as total' : '') +
+              '\nfrom ' + qi(t) + '\ngroup by all\norder by rows desc;');
+          });
+        }]);
+        items.push(['Top rows', function () { setQuery('select *\nfrom ' + qi(t) + '\nlimit 100;'); }]);
+      }
+      mount(snippetBar, h('span', { class: 'small muted', text: 'Snippets:' }), items.map(function (s) { return h('button', { class: 'btn btn-xs', type: 'button', text: s[0], onclick: s[1] }); }),
+        t ? null : h('span', { class: 'small muted', text: 'Import a table to get more.' }));
+    }
+
+    async function loadTables() {
+      if (!current) return;
+      const sid = current.id;
+      mount(tablesHost, loading('Loading tables…'));
+      let r;
+      try { r = await an(ctx, sid, '/tables'); }
+      catch (e) { if (e instanceof Halt) throw e; if (el.isConnected && current && current.id === sid) mount(tablesHost, errorBox(e, "We couldn't list this session's tables")); return; }
+      if (!el.isConnected || !current || current.id !== sid) return;
+      tables = (r && r.tables) || [];
+      drawSnippets();
+      if (!tables.length) { mount(tablesHost, h('p', { class: 'muted small', text: 'No tables in this session yet. Import one from Postgres to start.' })); return; }
+      mount(tablesHost, h('div', { class: 'grid-wrap' }, h('table', { class: 'grid compact' },
+        h('thead', null, h('tr', null, ['Table', 'Rows', 'Columns', ''].map(function (c) { return h('th', { scope: 'col' }, h('span', { class: 'th-name', text: c })); }))),
+        h('tbody', null, tables.map(function (t) {
+          return h('tr', null, h('td', null, h('span', { class: 'cell strong', text: t.table_name })), h('td', null, h('span', { class: 'cell', text: String(t.rows) })),
+            h('td', null, h('span', { class: 'cell', text: String(t.column_count) })),
+            h('td', { class: 'actions-col' }, h('button', { class: 'btn btn-xs', type: 'button', onclick: function () { setQuery('select *\nfrom ' + qi(t.table_name) + '\nlimit 100;'); run.click(); } }, icon('play'), h('span', { text: 'Query' }))));
+        })))));
+    }
+
+    function importDialog() {
+      const sid = current.id;
+      const brSel = h('select', { id: 'imp-branch' }, h('option', { value: 'main', text: 'main (primary)' }));
+      const tblSel = h('select', { id: 'imp-table', disabled: true }, h('option', { value: '', text: 'Loading tables…' }));
+      const asName = h('input', { type: 'text', id: 'imp-as', maxlength: '63', autocomplete: 'off', spellcheck: 'false', placeholder: 'Same as the table' });
+      const err = h('div', { class: 'form-error' });
+      const go_ = h('button', { class: 'btn btn-primary', type: 'button', 'data-busy': 'Importing…', disabled: true }, icon('download'), h('span', { text: 'Import' }));
+      const cancel = h('button', { class: 'btn', type: 'button', text: 'Cancel' });
+      const m = modal({ title: 'Import from Postgres', body: h('div', null,
+        h('p', { class: 'small muted', text: 'Copies a public table into this session. Later changes in Postgres are not synced; import again to refresh.' }),
+        h('div', { class: 'field' }, h('label', { for: 'imp-branch', text: 'Branch' }), brSel),
+        h('div', { class: 'field' }, h('label', { for: 'imp-table', text: 'Table' }), tblSel),
+        h('div', { class: 'field' }, h('label', { for: 'imp-as', text: 'Name in DuckDB (optional)' }), asName),
+        err), foot: [cancel, go_] });
+      cancel.addEventListener('click', function () { m.close(); });
+      async function loadPg() {
+        tblSel.disabled = true; go_.disabled = true;
+        mount(tblSel, h('option', { value: '', text: 'Loading tables…' }));
+        err.replaceChildren();
+        try {
+          const d = await dp(ctx, '/pg/v1/tables' + branchQs(brSel.value));
+          const ts = ((d && d.tables) || []).map(function (t) { return t.name; }).sort();
+          if (!ts.length) { mount(tblSel, h('option', { value: '', text: 'No tables on this branch' })); return; }
+          mount(tblSel, ts.map(function (n) { return h('option', { value: n, text: n }); }));
+          tblSel.disabled = false; go_.disabled = false;
+        } catch (e) { if (e instanceof Halt) throw e; mount(tblSel, h('option', { value: '', text: 'Unavailable' })); mount(err, errorBox(e)); }
+      }
+      brSel.addEventListener('change', loadPg);
+      listResources(ctx).then(function (items) {
+        const tr = mercury(items);
+        mount(brSel, tr.branches.filter(function (b) { return b.state === 'ready' && rwEndpoint(tr, b); }).map(function (b) { return h('option', { value: b.name, text: b.name === 'main' ? 'main (primary)' : b.name }); }));
+        if (!brSel.options.length) add(brSel, h('option', { value: 'main', text: 'main (primary)' }));
+      }, function () { /* keep main only */ });
+      loadPg();
+      go_.addEventListener('click', function () {
+        const t = tblSel.value;
+        const as = asName.value.trim();
+        if (!t) return;
+        if (as && !IDENT.test(as)) { mount(err, errorBox({ message: 'Use letters, digits and underscores for the name', next_step: 'Start with a letter or underscore, up to 63 characters.' })); asName.focus(); return; }
+        busy(go_, async function () {
+          const body = { table: t };
+          if (as) body.as_name = as;
+          if (brSel.value && brSel.value !== 'main') body.branch = brSel.value;
+          const r = await an(ctx, sid, '/import', { method: 'POST', body: body });
+          m.close();
+          const n = Number(r.rows) || 0;
+          toast('Imported ' + n + ' row' + (n === 1 ? '' : 's') + ' into ' + r.table);
+          if (el.isConnected && current && current.id === sid) {
+            mount(importHost, h('div', { class: 'notice ok small' }, h('strong', { text: 'Imported ' + n + ' row' + (n === 1 ? '' : 's') + ' into ' + r.table }),
+              h('span', { text: 'From ' + t + (body.branch ? ' on branch ' + body.branch : ' on main') + '.' })));
+            await loadTables();
+            setQuery('summarize ' + qi(r.table) + ';');
+          }
+        }, err);
+      });
+    }
+
+    function drawSessionHead() {
+      const s = current;
+      const del = h('button', { class: 'btn btn-sm btn-ghost danger-text', type: 'button', 'data-busy': 'Ending…' }, icon('trash'), h('span', { text: 'End session' }));
+      del.addEventListener('click', async function () {
+        const ok = await confirmBox({ title: 'End session ' + s.name + '?', danger: true, confirmText: 'End session', message: 'The session and every table in it are deleted. Your Postgres data is not affected.' });
+        if (!ok) return;
+        busy(del, async function () {
+          const r = await cp(ctx.orgId, projPath(ctx, '/resources/' + enc(s.id)), { method: 'DELETE' });
+          await waitOperation(ctx, r.operation.id, function () { if (!el.isConnected) throw new Halt(); });
+          toast('Session ' + s.name + ' ended');
+          if (session.get(skey) === s.id) session.del(skey);
+          current = null;
+          loadSessions();
+        });
+      });
+      mount(sHead, h('div', { class: 'grow' }, h('h2', { class: 'ellipsis', text: s.name }),
+        h('div', { class: 'row small muted' }, stateBadge(s.state), h('span', { text: s.expires_at ? 'Expires ' + fmtIn(s.expires_at) + ' (' + fmtDate(s.expires_at, true) + ')' : 'No expiry' }),
+          (s.outputs && s.outputs.duckdb_version) ? h('span', { text: 'DuckDB ' + s.outputs.duckdb_version }) : null)), del);
+    }
+    function openSession(s) {
+      current = s;
+      session.set(skey, s.id);
+      tables = [];
+      importHost.replaceChildren();
+      drawSessionHead();
+      drawSnippets();
+      results.replaceChildren(h('p', { class: 'muted small pad', text: 'Run a query to see results here.' }));
+      status.textContent = '';
+      const impBtn = h('button', { class: 'btn btn-sm', type: 'button', onclick: importDialog, disabled: s.state !== 'ready' && s.state !== 'suspended' }, icon('download'), h('span', { text: 'Import from Postgres' }));
+      mount(main, sHead,
+        h('div', { class: 'card' }, h('div', { class: 'row between' }, h('h2', { text: 'Tables' }), impBtn), importHost, tablesHost),
+        h('div', { class: 'card flush mt' }, snippetBar, ta,
+          h('div', { class: 'sql-bar' }, run, h('span', { class: 'small muted hide-sm' }, h('kbd', { text: navigator.platform.indexOf('Mac') >= 0 ? '⌘' : 'Ctrl' }), ' + ', h('kbd', { text: 'Enter' }), ' to run'), h('span', { class: 'grow' }), status)),
+        h('p', { class: 'small muted mt-s' }, icon('lock', 'inline-ic'), ' Queries run in an isolated DuckDB sandbox with no file or network access, and stop after 30 seconds.'),
+        h('h2', { class: 'mt', text: 'Results' }),
+        results);
+      if (s.state === 'ready' || s.state === 'suspended') loadTables();
+      else mount(tablesHost, loading('Session is ' + (STATE_LABEL[s.state] || s.state).toLowerCase() + '…'));
+    }
+
+    mount(el, head, h('div', { class: 'split-pane' },
+      h('div', { class: 'pane-left' }, h('div', { class: 'pane-title' }, h('span', { text: 'Sessions' }),
+        h('button', { class: 'btn btn-ghost btn-xs', type: 'button', title: 'Refresh sessions', 'aria-label': 'Refresh sessions', onclick: function () { loadSessions(); } }, icon('refresh'))), newBtn, listHost),
+      main));
+    await loadSessions();
+  };
+
+  // ---------------------------------------------------------------- tab: engines
+  const CORE_ENGINES = ['mercury'];
+  function fmtLimit(k, v) {
+    const label = k.replace(/_s$/, '').replace(/_bytes$/, '').replace(/_/g, ' ');
+    if (/_bytes$/.test(k)) return v ? label + ': ' + fmtBytes(v) : null;
+    if (/_s$/.test(k)) return label + ': ' + fmtDur(v);
+    return label + ': ' + (typeof v === 'number' ? v.toLocaleString() : cellText(v));
+  }
+  TAB_FN.engines = async function (ctx, el) {
+    const grid = h('div', { class: 'engine-grid' }, loading('Loading engines…'));
+    const live = h('div', { class: 'op-host' });
+    const history = h('div', { class: 'op-history' }, loading());
+    let data = null, liveId = null;
+    const nameOf = function (s) { const c = data && (data.catalog || []).find(function (x) { return x.service === s; }); return c ? c.display_name : s; };
+    const depName = function (s) { return s.length <= 3 ? s.toUpperCase() : nameOf(s); };
+
+    async function load() {
+      try { data = await cp(ctx.orgId, projPath(ctx, '/services')); }
+      catch (e) { if (e instanceof Halt) throw e; if (el.isConnected) mount(grid, errorBox(e, "We couldn't load the engines")); return; }
+      if (!el.isConnected) return;
+      draw();
+      loadHistory();
+    }
+    function draw() {
+      const enabled = {};
+      (data.items || []).forEach(function (r) { if (r.kind === 'service') enabled[r.service] = r; });
+      const catalog = data.catalog || [];
+      mount(grid, catalog.map(function (c) {
+        const res = enabled[c.service];
+        const usedBy = catalog.filter(function (o) { return (o.dependencies || []).indexOf(c.service) >= 0 && enabled[o.service]; }).map(function (o) { return o.display_name; });
+        const transitional = res && res.state !== 'ready' && res.state !== 'failed' && res.state !== 'degraded';
+        let action;
+        if (CORE_ENGINES.indexOf(c.service) >= 0) action = h('span', { class: 'small muted', text: 'Always on: your project database runs here.' });
+        else if (res) {
+          action = h('button', { class: 'btn btn-sm', type: 'button', 'data-busy': 'Disabling…', disabled: transitional || usedBy.length > 0, title: usedBy.length ? 'Disable ' + usedBy.join(', ') + ' first' : null }, icon('pause'), h('span', { text: 'Disable' }));
+          action.addEventListener('click', function () { disable(c, action); });
+        } else {
+          action = h('button', { class: 'btn btn-sm btn-primary', type: 'button', 'data-busy': 'Enabling…', disabled: !c.entitled }, icon('bolt'), h('span', { text: 'Enable' }));
+          action.addEventListener('click', function () { enable(c, action); });
+        }
+        const limits = Object.keys(c.limits || {}).map(function (k) { return fmtLimit(k, c.limits[k]); }).filter(Boolean);
+        return h('div', { class: 'engine-card' + (res ? ' on' : '') + (!c.entitled ? ' locked' : '') },
+          h('div', { class: 'engine-top' }, h('div', { class: 'link-icon' }, icon(c.service === 'analytics' ? 'chart' : c.service === 'mercury' ? 'table' : c.service === 'storage' ? 'storage' : c.service === 'auth' ? 'users' : c.service === 'vector' ? 'sparkle' : 'engine')),
+            h('div', { class: 'grow', style: { minWidth: '0' } }, h('h3', { text: c.display_name }), h('div', { class: 'mono small muted', text: c.service })),
+            res ? stateBadge(res.state) : h('span', { class: 'badge plain', text: 'Off' })),
+          h('div', { class: 'engine-tags' },
+            c.entitled ? h('span', { class: 'badge plain ok', text: 'On your plan' }) : h('span', { class: 'badge plain warn', text: 'Not on your plan' }),
+            (c.dependencies || []).map(function (d) { return h('span', { class: 'badge plain' + (enabled[d] ? '' : ' info'), text: 'Needs ' + depName(d) }); }),
+            usedBy.length ? h('span', { class: 'badge plain', text: 'Used by ' + usedBy.join(', ') }) : null),
+          limits.length ? h('div', { class: 'small muted engine-limits', text: limits.join(' · ') }) : null,
+          h('div', { class: 'engine-actions' }, action));
+      }));
+    }
+    async function follow(opId, title) {
+      liveId = opId;
+      const op = await trackOp(ctx, opId, live, title, function () { load(); });
+      load();
+      return op;
+    }
+    function enable(c, btn) {
+      busy(btn, async function () {
+        const r = await cp(ctx.orgId, projPath(ctx, '/services'), { method: 'POST', body: { service: c.service } });
+        session.set('strata.svcop.' + r.operation.id, c.service);
+        const deps = (c.dependencies || []).filter(function (d) { return !(data.items || []).some(function (x) { return x.kind === 'service' && x.service === d; }); });
+        load();
+        const op = await follow(r.operation.id, 'Enabling ' + c.display_name + (deps.length ? ' (and ' + deps.map(depName).join(', ') + ')' : ''));
+        if (op.state === 'succeeded') toast(c.display_name + ' is enabled');
+      });
+    }
+    function disable(c, btn) {
+      busy(btn, async function () {
+        const path = projPath(ctx, '/services/' + enc(c.service));
+        let impact = null;
+        try {
+          const r0 = await cp(ctx.orgId, path, { method: 'DELETE' });
+          session.set('strata.svcop.' + r0.operation.id, c.service);
+          await follow(r0.operation.id, 'Disabling ' + c.display_name);
+          return;
+        } catch (e) {
+          if (!(e.status === 409 && e.body && e.body.confirm_required)) throw e;
+          impact = e.body.impact || {};
+        }
+        const ents = impact.entities || [];
+        const ok = await confirmBox({ title: 'Disable ' + c.display_name + '?', danger: true, confirmText: 'Disable',
+          message: h('div', { class: 'stack' },
+            h('div', { class: 'notice warn' }, h('strong', { text: 'What happens to the data' }), h('span', { class: 'small', text: impact.data_retention || 'Data held by this engine may be deleted.' })),
+            ents.length ? h('p', { class: 'small' }, 'These are removed too: ', ents.map(function (x, i) { return [i ? ', ' : '', h('code', { text: x.name }), ' (' + x.kind + ')']; })) : null) });
+        if (!ok) return;
+        const r = await cp(ctx.orgId, path + '?confirm=true', { method: 'DELETE' });
+        session.set('strata.svcop.' + r.operation.id, c.service);
+        const op = await follow(r.operation.id, 'Disabling ' + c.display_name);
+        if (op.state === 'succeeded') toast(c.display_name + ' is disabled');
+      });
+    }
+    async function loadHistory() {
+      let ops;
+      try { ops = ((await cp(ctx.orgId, projPath(ctx, '/operations?limit=100'))) || {}).items || []; }
+      catch (e) { if (e instanceof Halt) throw e; if (el.isConnected) mount(history, errorBox(e, "We couldn't load recent changes")); return; }
+      if (!el.isConnected) return;
+      ops = ops.filter(function (o) { return /^service\./.test(o.type); }).slice(0, 15);
+      const byRes = {};
+      (data.items || []).forEach(function (r) { byRes[r.id] = r.service; });
+      const svcOf = function (o) { return session.get('strata.svcop.' + o.id) || byRes[o.resource_id] || ((o.result && o.result.ready) || []).slice(-1)[0] || null; };
+      const running = ops.find(function (o) { return OP_DONE.indexOf(o.state) < 0; });
+      if (running && running.id !== liveId) { const s = svcOf(running); follow(running.id, (running.type === 'service.disable' ? 'Disabling ' : 'Enabling ') + (s ? nameOf(s) : 'an engine')).catch(function (e) { if (!(e instanceof Halt) && el.isConnected) mount(live, errorBox(e)); }); }
+      if (!ops.length) { mount(history, h('p', { class: 'muted small', text: 'No engine changes yet.' })); return; }
+      mount(history, ops.map(function (o) {
+        const s = svcOf(o);
+        const body = h('div', { class: 'op-item-body' });
+        const d = h('details', { class: 'op-item' },
+          h('summary', null, h('span', { class: 'op-item-title' }, h('strong', { text: (o.type === 'service.disable' ? 'Disable ' : 'Enable ') + (s ? nameOf(s) : 'engine') }),
+            h('span', { class: 'small muted', text: ' · ' + fmtAgo(o.created_at) })), opBadge(o.state)),
+          body);
+        d.addEventListener('toggle', function () {
+          if (!d.open || body.childNodes.length) return;
+          const p = opPanel(ctx, (o.steps || []).length + ' step' + ((o.steps || []).length === 1 ? '' : 's'));
+          let extra = null;
+          if (o.state === 'failed') {
+            const retry = h('button', { class: 'btn btn-sm', type: 'button', 'data-busy': 'Retrying…' }, icon('refresh'), h('span', { text: 'Retry from the failed step' }));
+            retry.addEventListener('click', function () {
+              busy(retry, async function () {
+                await cp(ctx.orgId, '/v1/operations/' + enc(o.id) + ':retry', { method: 'POST' });
+                await follow(o.id, 'Retrying: ' + (s ? nameOf(s) : 'engine change'));
+              });
+            });
+            extra = h('div', { class: 'row' }, retry);
+          }
+          p.render(o, extra);
+          mount(body, p.el);
+        });
+        return d;
+      }));
+    }
+
+    mount(el,
+      h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Engines' }),
+        h('p', { class: 'muted', text: 'Engines are the services your project runs on. Turning one on starts it, and anything it depends on, as one durable workflow you can follow step by step.' }))),
+      live,
+      grid,
+      h('div', { class: 'card mt' }, h('div', { class: 'row between' }, h('h2', { text: 'Recent engine changes' }),
+        h('button', { class: 'btn btn-ghost btn-xs', type: 'button', title: 'Refresh', 'aria-label': 'Refresh engine changes', onclick: function () { load(); } }, icon('refresh'))), history));
+    await load();
   };
 
   // ---------------------------------------------------------------- tab: settings

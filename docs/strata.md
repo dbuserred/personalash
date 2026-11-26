@@ -104,6 +104,40 @@ service key can upload). Bytes are kept on the platform's data volume. Each file
 - **Recovery:** organizations, accounts, sessions and key references are ordinary control-plane
   rows, so they replicate to the recovery region and move with a failover.
 
+## Database: branches, backups, point-in-time restore, analytics, engines
+
+These pages put the control plane's own features in the dashboard. Each one calls `/v1` with the
+organization's token, and each long action shows its operation live: the steps, the current
+step, the timeline (`/v1/operations/{id}/events`), and Retry from a failed step.
+
+- **Branches:**
+  - **What a branch is:** a copy of `main` or another branch (a Mercury branch, made with
+    `CREATE DATABASE ... TEMPLATE`), with its own read-write endpoint, and optionally an expiry.
+  - **In the SQL editor:** a branch picker sends `?branch=<name>` to `/p/<project>/pg/v1/query`
+    and `/tables`. On a branch other than main, the editor shows which branch it is on.
+  - **Limits:** REST, auth and storage serve `main` only.
+- **Backups:**
+  - **Taking one:** back up any branch now. Automatic backups follow the plan.
+  - **Restoring:** a backup restores into a new branch, or overwrites a branch after a typed
+    confirmation (DAT-03). Download gives a `pg_dump` file.
+- **Point-in-time restore (Pro):** pick a moment in the plan's recovery window. A new branch is
+  made as the source was then, from the newest backup before that time plus the change journal
+  (DAT-02).
+- **Analytics (DuckDB):**
+  - **Sessions:** enable the analytics engine and start a session, a control-plane resource that
+    is metered, parked when idle and expired.
+  - **Data:** import tables from Postgres (main or a branch), then run DuckDB SQL
+    (`/strata/v1/projects/{id}/analytics/{session}/import`, `/query`, `/tables`).
+  - **Isolation:** each query runs in its own process with external access off and locked (no
+    files, ATTACH, COPY TO, extensions or URLs). Limits: 512 MB of memory, 2 threads, 60 s of
+    CPU and 30 s of wall-clock time.
+- **Engines:**
+  - **Catalog:** every engine the plan includes, with its dependencies and limits.
+  - **Enabling:** enabling an engine starts its dependencies first, as one durable workflow;
+    Vector, for example, starts EC first.
+  - **Disabling:** it shows what would be lost, and is refused while another engine depends on
+    the engine.
+
 ## AI: the assistant, agents and the MCP server
 
 **Assistant.** Every project page has an **Ask AI** drawer.
