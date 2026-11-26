@@ -97,3 +97,65 @@ def test_advisors_check_policy_coverage_and_policy_columns_without_an_index(sc, 
                   create policy "write own" on posts for all using (user_id = auth.uid()) with check (user_id = auth.uid())""")
     adv = call(sc, p, a["token"], "get_advisors")["structuredContent"]["advisors"]
     assert not [x for x in adv if x.get("table") == "posts"]
+
+
+def analytics_session(sc, sapp, p, name="explore"):
+    """What the dashboard does: enable analytics, then start a session."""
+    r = sc.post(f"/v1/projects/{p['pid']}/services", json={"service": "analytics"}, headers=p["h"])
+    assert r.status_code in (202, 409), r.text
+    run(sapp, 10)
+    items = sc.get(f"/v1/projects/{p['pid']}/resources", headers=p["h"]).json()["items"]
+    svc = next(r for r in items if r["service"] == "analytics" and r["kind"] == "service")
+    r = sc.post(f"/v1/projects/{p['pid']}/resources", headers=p["h"],
+                json={"service": "analytics", "kind": "session", "name": name, "parent_id": svc["id"],
+                      "spec": {"ttl_s": 3600}})
+    assert r.status_code == 202, r.text
+    run(sapp, 10)
+    items = sc.get(f"/v1/projects/{p['pid']}/resources", headers=p["h"]).json()["items"]
+    s = next(r for r in items if r["kind"] == "session" and r["name"] == name)
+    assert s["state"] == "ready", s
+    return s["id"]
+
+
+@needs_pg
+def test_analytics_imports_a_table_and_runs_duckdb_sql_in_isolation(sc, project, sapp):
+    p = project
+    sql(sc, p, "create table orders (id int, region text, amount numeric); "
+               "insert into orders select g, (array['eu','us','apac'])[1 + g % 3], g * 1.5 from generate_series(1, 300) g")
+    sid = analytics_session(sc, sapp, p)
+    base = f"/strata/v1/projects/{p['pid']}/analytics/{sid}"
+    r = sc.post(f"{base}/import", json={"table": "orders"}, headers=p["h"])
+    assert r.status_code == 200 and r.json() == {"table": "orders", "rows": 300}, r.text
+    r = sc.post(f"{base}/query", json={"query": "select region, count(*) n, sum(amount) total from orders "
+                                                 "group by region order by region"}, headers=p["h"])
+    assert r.status_code == 200, r.text
+    assert r.json()["columns"] == ["region", "n", "total"] and [x[0] for x in r.json()["rows"]] == ["apac", "eu", "us"]
+    # Tables made in the session stay there.
+    sc.post(f"{base}/query", json={"query": "create table big as select region from orders where amount > 300"},
+            headers=p["h"])
+    names = [t["table_name"] for t in sc.get(f"{base}/tables", headers=p["h"]).json()["tables"]]
+    assert names == ["big", "orders"]
+    # Nothing outside the session's file can be reached, and the setting can't be turned back on.
+    for q in ("select * from read_csv('/etc/passwd')", "attach '/tmp/other.duckdb' as x",
+              "copy orders to '/tmp/leak.csv'", "install httpfs", "set enable_external_access = true",
+              "select * from read_parquet('https://example.com/x.parquet')"):
+        r = sc.post(f"{base}/query", json={"query": q}, headers=p["h"])
+        assert r.status_code == 422, (q, r.text)
+    import os
+
+    assert not os.path.exists("/tmp/leak.csv")
+    # Another organization can't use the session.
+    s2 = account(sc, "mallory2@example.com")
+    _, _, h2 = org(sc, s2, "Mallory Two")
+    assert sc.post(f"{base}/query", json={"query": "select 1"}, headers=h2).status_code in (403, 404)
+
+
+@needs_pg
+def test_a_runaway_analytics_query_is_stopped(sc, project, sapp, monkeypatch):
+    from control_plane.strata import analytics
+
+    monkeypatch.setattr(analytics, "QUERY_TIMEOUT_S", 3)
+    sid = analytics_session(sc, sapp, project)
+    r = sc.post(f"/strata/v1/projects/{project['pid']}/analytics/{sid}/query", headers=project["h"],
+                json={"query": "select count(*) from range(10000000000) a, range(1000) b"})
+    assert r.status_code == 422 and "longer than" in r.json()["error"]["message"]
