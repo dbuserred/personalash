@@ -1448,6 +1448,92 @@
     return wrap;
   }
 
+  // ---------------------------------------------------------------- sample datasets and the getting-started gallery
+  // The shared, read-only catalog (NYC taxi, TPC-H, TPC-DS) and the curated queries, from the API
+  // (control_plane/strata/datasets.py; tests run every query in the gallery).
+  const samplesCache = new Map();
+  async function samples(ctx) {
+    if (samplesCache.has(ctx.pid)) return samplesCache.get(ctx.pid);
+    const r = await cp(ctx.orgId, '/strata/v1/projects/' + enc(ctx.pid) + '/datasets');
+    samplesCache.set(ctx.pid, r);
+    return r;
+  }
+  async function samplesQuiet(ctx) {
+    try { return await samples(ctx); } catch (e) { if (e instanceof Halt) throw e; return null; }
+  }
+  const DATASET_LABEL = { nyc_taxi: 'NYC taxi', tpch: 'TPC-H', tpcds: 'TPC-DS' };
+  const INTRO_KEY = 'strata.samples.intro.dismissed';
+  function fmtCount(n) { return typeof n === 'number' ? n.toLocaleString() : '?'; }
+  function duckGallery(cat) { return ((cat && cat.gallery) || []).filter(function (g) { return g.engine === 'duckdb'; }); }
+  function pgGallery(cat) { return ((cat && cat.gallery) || []).filter(function (g) { return g.engine === 'postgres'; }); }
+  // First-visit panel: what the sample data is. Dismissed once, remembered in this browser.
+  function samplesIntro(cat) {
+    if (!cat || !cat.available || local.get(INTRO_KEY) === '1') return null;
+    const box = h('div', { class: 'notice info samples-intro', role: 'note' });
+    const close = h('button', { class: 'btn btn-ghost btn-xs icon-btn', type: 'button', 'aria-label': 'Dismiss', title: 'Got it, hide this' }, icon('x'));
+    close.addEventListener('click', function () { local.set(INTRO_KEY, '1'); box.remove(); });
+    add(box, [
+      h('div', { class: 'row between' }, h('strong', { text: 'New here? Start with the sample data' }), close),
+      h('p', { class: 'small' }, 'Every project can query a shared catalog of public datasets, with nothing to import or set up. They are read-only and the same for everyone:'),
+      h('ul', { class: 'small samples-list' }, cat.datasets.map(function (d) {
+        return h('li', null, h('strong', { text: d.title }), ' (', h('code', { text: d.name }), '): ' + d.description + ' ' + fmtCount(d.rows) + ' rows, ' + fmtBytes(d.bytes) + '.' +
+          (d.generator === 'synthetic' ? ' On this deployment it is a small synthetic stand-in.' : ''));
+      })),
+      h('p', { class: 'small' }, 'Pick a query below: Open puts it in the editor, Run also shows the answer. Name tables like ', h('code', { text: 'tpch.lineitem' }), ' or ', h('code', { text: 'nyc_taxi.yellow_trips' }),
+        '. Nothing you run can change the samples. To make one your own, create a table from it in your session, or copy it into your Postgres.')]);
+    return box;
+  }
+  function galleryGrid(items, onOpen, onRun) {
+    return h('div', { class: 'gallery' }, items.map(function (g) {
+      const runBtn = onRun ? h('button', { class: 'btn btn-xs btn-primary', type: 'button', onclick: function () { onRun(g); } }, icon('play'), h('span', { text: 'Run' })) : null;
+      return h('div', { class: 'gallery-item' },
+        h('div', { class: 'gallery-tag', text: g.engine === 'postgres' ? 'Postgres · your data' : (DATASET_LABEL[g.dataset] || g.dataset) }),
+        h('h3', { text: g.title }),
+        h('p', { class: 'small muted', text: g.description }),
+        h('div', { class: 'row' }, h('button', { class: 'btn btn-xs', type: 'button', onclick: function () { onOpen(g); } }, icon('edit'), h('span', { text: 'Open' })), runBtn));
+    }));
+  }
+  // Postgres can't read the catalog: copy up to copy_max_rows rows into a new RLS-enabled table.
+  function copySampleDialog(ctx, cat) {
+    const tables = [];
+    cat.datasets.forEach(function (d) { d.tables.forEach(function (t) { tables.push({ id: d.name + '.' + t.name, label: (DATASET_LABEL[d.name] || d.name) + ' · ' + t.name + ' (' + fmtCount(t.rows) + ' rows)' }); }); });
+    const max = cat.copy_max_rows || 100000;
+    const sel = h('select', { id: 'cs-table' }, tables.map(function (t) { return h('option', { value: t.id, text: t.label, selected: t.id === 'tpch.customer' }); }));
+    const rows = h('input', { type: 'number', id: 'cs-rows', min: '1', max: String(max), step: '1', value: '10000' });
+    const name = h('input', { type: 'text', id: 'cs-name', maxlength: '63', autocomplete: 'off', spellcheck: 'false' });
+    function defName() { name.placeholder = sel.value.replace('.', '_'); }
+    sel.addEventListener('change', defName); defName();
+    const err = h('div', { class: 'form-error' });
+    const done = h('div');
+    const go_ = h('button', { class: 'btn btn-primary', type: 'button', 'data-busy': 'Copying…' }, icon('download'), h('span', { text: 'Copy into Postgres' }));
+    const cancel = h('button', { class: 'btn', type: 'button', text: 'Cancel' });
+    const m = modal({ title: 'Copy a sample into your Postgres', body: h('div', null,
+      h('p', { class: 'small muted', text: "Postgres can't read the shared catalog directly, so this copies rows into a new table in your public schema. Row-level security is on with no policies: only you and the service_role key can read it until you add a policy." }),
+      h('div', { class: 'field' }, h('label', { for: 'cs-table', text: 'Sample table' }), sel),
+      h('div', { class: 'field' }, h('label', { for: 'cs-rows', text: 'Rows' }), rows, h('div', { class: 'hint', text: 'Up to ' + fmtCount(max) + ' rows, from the start of the table.' })),
+      h('div', { class: 'field' }, h('label', { for: 'cs-name', text: 'New table name (optional)' }), name),
+      err, done), foot: [cancel, go_] });
+    cancel.addEventListener('click', function () { m.close(); });
+    go_.addEventListener('click', function () {
+      const n = Number(rows.value);
+      const as = name.value.trim();
+      if (!Number.isInteger(n) || n < 1 || n > max) { mount(err, errorBox({ message: 'Enter a number of rows from 1 to ' + fmtCount(max) })); rows.focus(); return; }
+      if (as && !IDENT.test(as)) { mount(err, errorBox({ message: 'Use letters, digits and underscores for the name', next_step: 'Start with a letter or underscore, up to 63 characters.' })); name.focus(); return; }
+      busy(go_, async function () {
+        const body = { table: sel.value, rows: n };
+        if (as) body.as_name = as;
+        const r = await cp(ctx.orgId, '/strata/v1/projects/' + enc(ctx.pid) + '/datasets/copy', { method: 'POST', body: body });
+        ctx.tablesCache = null;
+        toast('Copied ' + fmtCount(r.rows) + ' rows into public.' + r.table);
+        err.replaceChildren();
+        mount(done, h('div', { class: 'notice ok small' }, h('strong', { text: 'public.' + r.table + ' is ready (' + fmtCount(r.rows) + ' rows)' }),
+          h('span', { text: 'Row-level security is on. To let anyone read it, run in the SQL editor: ' }), h('code', { text: 'create policy "read" on public.' + qi(r.table) + ' for select using (true);' }),
+          h('div', { class: 'row mt-s' }, h('a', { class: 'btn btn-sm', href: ctx.base + '/tables', text: 'Open in the table editor' }))));
+        go_.disabled = true;
+      }, err);
+    });
+  }
+
   TAB_FN.overview = async function (ctx, el) {
     mount(el, loading('Loading project…'));
     const p = await getProject(ctx);
@@ -1457,6 +1543,22 @@
     const tabLink = function (tab, title, desc, ic) {
       return h('a', { class: 'link-card', href: ctx.base + '/' + tab }, h('div', { class: 'link-icon' }, icon(ic)), h('div', null, h('h3', { text: title }), h('p', { class: 'muted small', text: desc })));
     };
+    // "Try it": a few gallery queries, one click from an answer (they open, and run, on the Analytics page).
+    const tryIt = h('div', { class: 'card try-it', hidden: true });
+    samplesQuiet(ctx).then(function (cat) {
+      if (!cat || !el.isConnected) return;
+      const duck = duckGallery(cat).slice(0, 4), pg = pgGallery(cat).slice(0, 3);
+      if (!duck.length && !pg.length) return;
+      tryIt.hidden = false;
+      mount(tryIt, h('h2', { text: 'Try it' }),
+        duck.length ? h('p', { class: 'muted small', text: 'Ask a question of the shared sample data (NYC taxi trips, TPC-H, TPC-DS). One click runs it in an analytics session.' }) : null,
+        duck.length ? galleryGrid(duck, function (g) { local.set('strata.duck.' + ctx.pid, g.sql); go(ctx.base + '/analytics'); },
+          function (g) { local.set('strata.duck.' + ctx.pid, g.sql); session.set('strata.duck.autorun.' + ctx.pid, '1'); go(ctx.base + '/analytics'); }) : null,
+        h('p', { class: 'muted small mt-s', text: 'Or start on your own Postgres data:' }),
+        h('div', { class: 'row' }, pg.map(function (g) {
+          return h('button', { class: 'btn btn-xs', type: 'button', onclick: function () { local.set('strata.sql.' + ctx.pid, g.sql); go(ctx.base + '/sql'); } }, icon('sql'), h('span', { text: g.title }));
+        })));
+    });
     const pausedNote = p.state === 'suspended'
       ? h('div', { class: 'notice info' }, h('strong', { text: 'This project is paused' }), h('span', { class: 'small', text: 'Its database is asleep to save resources. The next request wakes it up, which takes a few seconds.' }))
       : null;
@@ -1466,6 +1568,7 @@
       h('div', { class: 'stats' },
         stat('Status', stateBadge(p.state)), stat('Region', p.region || ctx.org.region), stat('Plan', p.plan === 'pro' || ctx.org.plan === 'pro' ? 'Pro' : 'Free'), stat('Created', fmtDate(p.created_at))),
       h('div', { class: 'card' }, h('h2', { text: 'Connect to your project' }), h('p', { class: 'muted small', text: 'Use the project URL and the anon key in your app. Row-level security decides what each request can see.' }), keyRows(api)),
+      tryIt,
       h('div', { class: 'card' }, h('h2', { text: 'Quick start' }),
         h('p', { class: 'muted small' }, 'Read rows from a table named ', h('code', { text: 'todos' }), '. Create one in the ', h('a', { href: ctx.base + '/tables', text: 'Table editor' }), ' first, or swap in one of your own tables.'),
         quickStart(api)),
@@ -1883,7 +1986,25 @@
   TAB_FN.sql = async function (ctx, el) {
     const key = 'strata.sql.' + ctx.pid;
     const ta = h('textarea', { class: 'sql-input mono', spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off', 'aria-label': 'SQL query', rows: '12' });
+    const fresh = !local.get(key);
     ta.value = local.get(key) || SNIPPETS[2][1];
+    // An editor that has never been used starts with the getting-started queries (dismissible).
+    const startHost = h('div');
+    const STARTERS_KEY = 'strata.sql.starters.dismissed';
+    if (fresh && local.get(STARTERS_KEY) !== '1') {
+      samplesQuiet(ctx).then(function (cat) {
+        const pg = pgGallery(cat);
+        if (!pg.length || !el.isConnected) return;
+        const close = h('button', { class: 'btn btn-ghost btn-xs icon-btn', type: 'button', 'aria-label': 'Dismiss', title: 'Hide the starter queries' }, icon('x'));
+        close.addEventListener('click', function () { local.set(STARTERS_KEY, '1'); startHost.replaceChildren(); });
+        mount(startHost, h('div', { class: 'card' },
+          h('div', { class: 'row between' }, h('h2', { text: 'Getting started' }), close),
+          h('p', { class: 'muted small' }, 'New to SQL on Strata? Run these in order: list your tables, create one protected by row-level security, add rows and read them back. ',
+            cat && cat.available ? h('span', null, 'For bigger sample data (NYC taxi trips, TPC-H, TPC-DS), use the ', h('a', { href: ctx.base + '/analytics', text: 'Analytics' }), ' page.') : null),
+          galleryGrid(pg, function (g) { ta.value = g.sql; local.set(key, ta.value); ta.focus(); },
+            function (g) { ta.value = g.sql; local.set(key, ta.value); run.click(); })));
+      });
+    }
     const run = h('button', { class: 'btn btn-primary', type: 'button', 'data-busy': 'Running…' }, icon('play'), h('span', { text: 'Run' }));
     const status = h('span', { class: 'small muted' });
     const results = h('div', { class: 'sql-results' }, h('p', { class: 'muted small pad', text: 'Run a query to see results here.' }));
@@ -1986,6 +2107,7 @@
         h('div', { class: 'sql-bar' }, run, h('span', { class: 'small muted hide-sm' }, h('kbd', { text: navigator.platform.indexOf('Mac') >= 0 ? '⌘' : 'Ctrl' }), ' + ', h('kbd', { text: 'Enter' }), ' to run · select text to run part of it'), h('span', { class: 'grow' }), status)]);
     mount(el,
       h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'SQL editor' }), h('p', { class: 'muted', text: 'Run SQL directly on your database as the owner. Several statements can run at once; the last result is shown.' }))),
+      startHost,
       card,
       resultsHead,
       results);
@@ -3119,6 +3241,10 @@
 
     const skey = 'strata.duck.session.' + ctx.pid;
     const qkey = 'strata.duck.' + ctx.pid;
+    const akey = 'strata.duck.autorun.' + ctx.pid;  // set by the Overview's "Try it" Run
+    const samplesCat = await samplesQuiet(ctx);
+    if (!el.isConnected) return;
+    const gallery = duckGallery(samplesCat);
     const listHost = h('div', { class: 'table-list' }, loading());
     const main = h('div', { class: 'table-main' });
     const newBtn = h('button', { class: 'btn btn-primary btn-sm btn-block', type: 'button' }, icon('plus'), h('span', { text: 'New session' }));
@@ -3153,8 +3279,24 @@
       mount(main, h('div', { class: 'empty' },
         h('div', { class: 'big-icon' }, icon('chart')),
         h('h2', { text: 'Start an analytics session' }),
-        h('p', { class: 'muted', text: 'A session is a private DuckDB database that lasts an hour or a few. Import tables from Postgres, then query them.' }),
-        h('button', { class: 'btn btn-primary', type: 'button', onclick: newSessionDialog }, icon('plus'), h('span', { text: 'New session' }))));
+        h('p', { class: 'muted', text: 'A session is a private DuckDB database that lasts an hour or a few. Query the shared sample data right away, or import tables from Postgres.' }),
+        h('button', { class: 'btn btn-primary', type: 'button', onclick: newSessionDialog }, icon('plus'), h('span', { text: 'New session' }))),
+        gallery.length ? h('div', { class: 'card mt' }, h('h2', { text: 'Example queries on the sample data' }), samplesIntro(samplesCat),
+          h('p', { class: 'muted small', text: 'Pick one: a session starts, and the query runs as soon as it is ready.' }),
+          galleryGrid(gallery, function (g) { local.set(qkey, g.sql); ta.value = g.sql; session.set(akey, '1'); newSessionDialog(); })) : null);
+    }
+    function samplesCard() {
+      if (!gallery.length) {
+        return h('p', { class: 'small muted', text: "Sample datasets aren't installed on this deployment yet. Import tables from Postgres to start." });
+      }
+      const copyBtn = h('button', { class: 'btn btn-sm', type: 'button', onclick: function () { copySampleDialog(ctx, samplesCat); } }, icon('download'), h('span', { text: 'Copy a sample into Postgres' }));
+      // Open the first time, and until a query of your own has been saved.
+      const det = h('details', { class: 'card samples-card', open: !usedBefore || local.get(INTRO_KEY) !== '1' },
+        h('summary', null, h('span', { class: 'samples-summary' }, icon('sparkle', 'inline-ic'), ' Sample data: ' + gallery.length + ' example queries')),
+        samplesIntro(samplesCat),
+        h('div', { class: 'row between mt-s' }, h('span', { class: 'small muted' }, 'Tables: ', samplesCat.datasets.map(function (d) { return d.name; }).join(', '), ' (read-only, shared by every project)'), copyBtn),
+        galleryGrid(gallery, function (g) { setQuery(g.sql); }, function (g) { setQuery(g.sql); run.click(); }));
+      return det;
     }
 
     function newSessionDialog() {
@@ -3191,7 +3333,8 @@
     const tablesHost = h('div', null);
     const importHost = h('div', { class: 'import-host' });
     const ta = h('textarea', { class: 'sql-input mono', spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off', 'aria-label': 'DuckDB query', rows: '8' });
-    ta.value = local.get(qkey) || SHOW_TABLES;
+    const usedBefore = !!local.get(qkey);
+    ta.value = local.get(qkey) || (gallery[0] ? gallery[0].sql : SHOW_TABLES);
     ta.addEventListener('input', function () { local.set(qkey, ta.value); });
     const run = h('button', { class: 'btn btn-primary', type: 'button', 'data-busy': 'Running…' }, icon('play'), h('span', { text: 'Run' }));
     const status = h('span', { class: 'small muted' });
@@ -3224,7 +3367,7 @@
           const sandbox = /disabled by configuration|permission error|not allowed|network/i.test(e.message);
           mount(results, h('div', { class: 'notice danger', role: 'alert' }, h('strong', { text: e.status === 422 ? (sandbox ? 'Blocked by the sandbox' : 'DuckDB error') : 'Error' }),
             h('pre', { class: 'err-pre', text: e.message }),
-            sandbox ? h('div', { class: 'small', text: 'Analytics sessions cannot read files or reach the network. Import tables from Postgres instead.' }) : (e.next_step ? h('div', { class: 'small', text: e.next_step }) : null),
+            sandbox ? h('div', { class: 'small', text: 'Analytics sessions cannot reach the network or read files, except the read-only sample datasets (tpch, tpcds, nyc_taxi). Import tables from Postgres instead.' }) : (e.next_step ? h('div', { class: 'small', text: e.next_step }) : null),
             // Postgres-only syntax pasted here by mistake: point to the Postgres SQL editor.
             !sandbox && /\b(row level security|policy|generated\s+(always|by default)\s+as\s+identity|serial|auth\.uid|timestamptz|generate_series)\b/i.test(q)
               ? h('p', { class: 'small' }, 'This box runs DuckDB on the session\'s copy of your data. To change your Postgres database, use the ', h('a', { href: ctx.base + '/sql', text: 'SQL editor' }), ', then import the table here.') : null));
@@ -3235,6 +3378,7 @@
     function drawSnippets() {
       const t = tables[0] && tables[0].table_name;
       const items = [['Show tables', function () { setQuery(SHOW_TABLES); }]];
+      if (gallery.length) items.push(['Sample: ' + gallery[0].title, function () { setQuery(gallery[0].sql); }]);
       if (t) {
         items.push(['Summarize ' + t, function () { setQuery('summarize ' + qi(t) + ';'); }]);
         items.push(['Group by', async function (ev) {
@@ -3361,14 +3505,17 @@
       status.textContent = '';
       const impBtn = h('button', { class: 'btn btn-sm', type: 'button', onclick: importDialog, disabled: s.state !== 'ready' && s.state !== 'suspended' }, icon('download'), h('span', { text: 'Import from Postgres' }));
       mount(main, sHead,
+        samplesCard(),
         h('div', { class: 'card' }, h('div', { class: 'row between' }, h('h2', { text: 'Tables' }), impBtn), importHost, tablesHost),
         h('div', { class: 'card flush mt' }, snippetBar, ta,
           h('div', { class: 'sql-bar' }, run, h('span', { class: 'small muted hide-sm' }, h('kbd', { text: navigator.platform.indexOf('Mac') >= 0 ? '⌘' : 'Ctrl' }), ' + ', h('kbd', { text: 'Enter' }), ' to run'), h('span', { class: 'grow' }), status)),
-        h('p', { class: 'small muted mt-s' }, icon('lock', 'inline-ic'), ' Queries run in an isolated DuckDB sandbox with no file or network access, and stop after 30 seconds.'),
+        h('p', { class: 'small muted mt-s' }, icon('lock', 'inline-ic'), ' Queries run in an isolated DuckDB sandbox with no network access and no files but the read-only sample data, and stop after 30 seconds.'),
         h('h2', { class: 'mt', text: 'Results' }),
         results);
-      if (s.state === 'ready' || s.state === 'suspended') loadTables();
-      else mount(tablesHost, loading('Session is ' + (STATE_LABEL[s.state] || s.state).toLowerCase() + '…'));
+      if (s.state === 'ready' || s.state === 'suspended') {
+        loadTables();
+        if (session.get(akey)) { session.del(akey); run.click(); }
+      } else mount(tablesHost, loading('Session is ' + (STATE_LABEL[s.state] || s.state).toLowerCase() + '…'));
     }
 
     mount(el, head, h('div', { class: 'split-pane' },

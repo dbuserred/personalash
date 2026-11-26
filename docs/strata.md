@@ -12,7 +12,7 @@ projects, the Mercury engine and the secret store), so it doubles as an end-to-e
 | Account API | `/strata/v1` |
 | Each project's API | `/p/<project id>/rest/v1`, `/auth/v1`, `/storage/v1` |
 | Code | [`control_plane/strata/`](../control_plane/strata) |
-| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability) |
+| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets) |
 
 ## The journey
 
@@ -130,14 +130,147 @@ step, the timeline (`/v1/operations/{id}/events`), and Retry from a failed step.
   - **Data:** import tables from Postgres (main or a branch), then run DuckDB SQL
     (`/strata/v1/projects/{id}/analytics/{session}/import`, `/query`, `/tables`).
   - **Isolation:** each query runs in its own process with external access off and locked (no
-    files, ATTACH, COPY TO, extensions or URLs). Limits: 512 MB of memory, 2 threads, 60 s of
-    CPU and 30 s of wall-clock time.
+    files, ATTACH, COPY TO, extensions or URLs). The only files it can read are the read-only
+    sample datasets (next section). Limits: 512 MB of memory, 2 threads, 60 s of CPU and 30 s of
+    wall-clock time.
 - **Engines:**
   - **Catalog:** every engine the plan includes, with its dependencies and limits.
   - **Enabling:** enabling an engine starts its dependencies first, as one durable workflow;
     Vector, for example, starts EC first. Vector search is real: see below.
   - **Disabling:** it shows what would be lost, and is refused while another engine depends on
     the engine.
+
+## Sample datasets and getting started
+
+Every project can query a shared catalog of public datasets with no setup, and every new user
+sees a gallery of example queries first.
+
+### What's in the catalog
+
+| Dataset | Tables | Size (approximate) | Source |
+|---|---|---|---|
+| `nyc_taxi` | `yellow_trips` (every NYC yellow-cab trip in 2024, about 41 million rows), `taxi_zones` (265 zones) | 0.7 GB | NYC TLC trip record data, downloaded by the build |
+| `tpch` | The 8 TPC-H tables at scale factor 1 (`lineitem` 6 million rows, `orders` 1.5 million) | 0.3 GB | DuckDB's `tpch` extension (dbgen) |
+| `tpcds` | The 24 TPC-DS tables at scale factor 1 (`store_sales` 2.9 million rows) | 0.4 GB | DuckDB's `tpcds` extension (dsdgen) |
+
+Each table is an **Apache Iceberg** table in one bucket per environment
+(`s3://cp-<env>-datasets-<account>/iceberg`, a SQL catalog at `iceberg/_catalog/catalog.db`), so any
+Iceberg engine (Spark, Trino, Athena, DuckDB) can read it with read access to the bucket. The build
+records `iceberg/manifest.json`: per table the snapshot id, metadata file, row count, bytes, columns
+and the exact data files of the current snapshot. The dashboard lists what's installed
+(`GET /strata/v1/projects/{id}/datasets`). Where the build used `--synthetic` (development
+machines without DuckDB's extensions), the dashboard says the data is a small stand-in.
+
+### Querying it
+
+| Engine | How it reads the catalog |
+|---|---|
+| **DuckDB analytics sessions** | Directly. Name the tables `tpch.lineitem`, `tpcds.store_sales`, `nyc_taxi.yellow_trips`. They work in any session, and join with tables imported from Postgres. `create table mine as select * from tpch.customer` makes a copy of your own in the session. |
+| **Postgres (your project's database)** | By copy. Analytics → **Copy a sample into Postgres** (`POST /strata/v1/projects/{id}/datasets/copy` with `{"table": "tpch.customer", "rows": 10000, "as_name": "customers"}`) copies up to **100,000 rows** of one table into a new table in your `public` schema. Row-level security is on, with no policies: only the owner and the `service_role` key can read it until you add one (`create policy "read" on public.customers for select using (true);`). An existing table is never replaced (409). |
+
+Postgres can't read Iceberg here: there's no Iceberg foreign data wrapper in the engine image, and
+giving tenant Postgres access to S3 would need credentials inside the database.
+
+### The gallery
+
+[`control_plane/strata/datasets.py`](../control_plane/strata/datasets.py) (`GALLERY`) holds the curated
+queries, each with a title and a one-line explanation:
+- **On the samples:** the busiest NYC pickup zones, average fare by hour, who tips and how much,
+  trips per month, airport runs, TPC-H Q1 and Q6, top customers by revenue, revenue by region and
+  year, TPC-DS store sales by state, best-selling categories, sales by channel, `SUMMARIZE`, and
+  copying a sample into your session.
+- **Postgres starters, on your own data, in order:** list my tables, create a table with
+  row-level security, insert rows, select rows, see the policies.
+
+Where it shows:
+- **Analytics** shows the gallery first, above the session's tables. Open puts a query in the
+  editor; Run also runs it. A new session's editor starts with the first query.
+- **Before any session exists,** picking a query starts a session and runs the query when the
+  session is ready.
+- **A first-visit panel** explains what the sample data is. Dismissing it is remembered in the
+  browser (`localStorage`, read and written in `try`/`catch`, so a browser that blocks storage
+  just shows it again).
+- **The SQL editor**, until it has been used, starts with the Postgres starters.
+- **Overview** has a **Try it** card: one click runs a sample query in Analytics.
+
+`tests/test_datasets.py` runs every gallery query against tiny datasets, so a query that stops
+working fails the build.
+
+### How it stays read-only (TM-SANDBOX-7)
+
+- **The runner has no network, extensions or credentials.** Analytics runners never read S3.
+  A trusted Job (`datasets sync`) copies the current snapshot to the region's shared volume
+  (`/data/datasets`): data files mode 0444, the manifest last, atomically. The API pods hold no
+  S3 credentials.
+- **Exact files only.** For a query that names `tpch`, `tpcds` or `nyc_taxi`, the runner sets
+  `allowed_paths` to exactly those datasets' data files, then turns external access off and locks
+  the configuration. It mounts each dataset as an in-memory catalog of views over
+  `system.main.read_parquet`, which a tenant macro can't shadow. Everything else stays
+  unreachable: the manifest and Iceberg metadata, other prefixes, globs, `/etc`, other sessions,
+  ATTACH of anything. `SET` and `RESET` are refused, because the configuration is locked.
+- **No writes through the allowance.** DuckDB lets `COPY ... TO` write a path that
+  `allowed_paths` names (with `USE_TMP_FILE false`). So COPY, EXPORT, ATTACH, DETACH, LOAD and
+  INSTALL are refused before any tenant SQL runs, bare or inside `PREPARE` or `EXPLAIN`. The
+  views refuse INSERT and DELETE. Tables a tenant creates in a dataset's catalog live only for
+  that query.
+- **Why not read S3 from DuckDB directly.** That was evaluated on DuckDB 2.0.1:
+  - it needs `httpfs` and an S3 secret in the runner;
+  - once one secret exists, a tenant can create their own, an S3 endpoint or HTTP proxy of their
+    choosing, which turns the fixed allowed paths into requests to any host;
+  - `allowed_directories` would also allow writes and ATTACH under the prefix.
+
+  The local mirror has none of these problems, and queries don't wait on S3.
+
+### Building and rebuilding
+
+```bash
+deploy/aws/deploy.sh datasets            # or: deploy/aws/deploy.sh datasets --image <tag>
+```
+
+1. **Build:** a Job in the region that writes runs `python -m control_plane datasets build
+   --warehouse s3://…/iceberg` as the `datasets-builder` service account, the only identity with
+   the write role.
+2. **Mirror:** a `datasets sync` Job then runs in each region, with the read-only role.
+
+The build is idempotent: a dataset that matches the manifest and whose tables are still at the
+recorded snapshots is skipped, so a repeat run only mirrors. To regenerate, run the build with
+`--force` (a new Iceberg snapshot per table). The mirror keeps the previous snapshot's files for
+queries already running, and removes older ones.
+
+Locally, or in tests:
+
+```bash
+python -m control_plane datasets build --warehouse file:///tmp/wh --scale 0.01 [--synthetic] \
+    [--only tpch,tpcds,nyc_taxi] [--months 2024-01] [--nyc-source <dir in the TLC layout>]
+python -m control_plane datasets sync --from file:///tmp/wh      # into <CP_DATA_DIR>/datasets
+```
+
+- **Dependencies:** `pip install '.[datasets]'` (pyiceberg and pyarrow, pinned). The image
+  includes them, and installs DuckDB's `tpch` and `tpcds` extensions at build time.
+- **Where sessions look:** `CP_STRATA_DATASETS_DIR` sets the mirror the API reads. The default is
+  `<CP_DATA_DIR>/datasets`.
+- **Without the extensions:** `--synthetic` makes small data with the benchmarks' table and column
+  names, for machines without the extensions.
+
+### Infrastructure and cost
+
+[`deploy/aws/terraform/staging/datasets.tf`](../deploy/aws/terraform/staging/datasets.tf) creates
+one bucket per environment, in the primary region:
+- **The bucket:** versioned, SSE-KMS with a bucket key, public access blocked, ACLs off, TLS only,
+  no lifecycle rules.
+- **A read role** for `datasets-sync` (GetObject and a prefix-scoped ListBucket on `iceberg/`,
+  KMS decrypt through S3), trusted by both clusters.
+- **A write role** for `datasets-builder`.
+- **The deploy config:** the bucket, warehouse and roles are under `datasets`.
+
+The recovery region reads the bucket cross-region when it syncs; there's no S3 replica. Its
+mirror is already on its volume when it takes over. If the primary region is lost for good, run
+`deploy.sh datasets` to rebuild the catalog.
+
+**Cost:** about $0.04 a month of S3 storage for 1.5 GB, plus about 1.5 GB of EFS per region
+(about $0.45 each, a month). Each rebuild with `--force` adds a few cents in requests and transfer,
+and keeps the replaced objects as noncurrent versions (another 1.5 GB). Delete those by hand if
+you rebuild often. Queries cost what any analytics session costs.
 
 ## Vector search (pgvector)
 

@@ -74,6 +74,9 @@ class Settings:
     # show the email-confirmation link in the sign-up reply instead. For demos and local
     # development only: it means anyone can sign up with any address.
     strata_show_links: bool = False
+    # Strata's shared sample datasets (control_plane/strata/datasets.py): the region-local mirror of
+    # the dataset catalog that `python -m control_plane datasets sync` writes. Default: <data_dir>/datasets.
+    strata_datasets_dir: str = ""
     # Strata's AI assistant (control_plane/strata/assistant.py): an Anthropic API key, from the
     # deployment's secret. Unset, the assistant is off.
     anthropic_api_key: str = field(default="", repr=False)
@@ -153,6 +156,7 @@ class Settings:
             smtp_tls=e("CP_SMTP_TLS", cls.smtp_tls),
             allow_private_webhooks=_bool(e("CP_ALLOW_PRIVATE_WEBHOOKS", "0")),
             strata_show_links=_bool(e("CP_STRATA_SHOW_LINKS", "0")),
+            strata_datasets_dir=e("CP_STRATA_DATASETS_DIR", ""),
             anthropic_api_key=e("ANTHROPIC_API_KEY", "").strip(),  # a stray newline breaks the header
             strata_assistant_model=e("CP_STRATA_ASSISTANT_MODEL", cls.strata_assistant_model),
             github_client_id=e("CP_GITHUB_CLIENT_ID", ""),

@@ -10,6 +10,8 @@
     python -m control_plane ship                                  # ship Tier 1 and 2 now (a planned switchover)
     python -m control_plane drill <scenario>                      # HA-09 recovery drill
     python -m control_plane ship-logs <csvlog> --url U --token T [--follow]   # OBS-02 database logs
+    python -m control_plane datasets build --warehouse s3://<bucket>/iceberg [--only tpch,tpcds,nyc_taxi] [--scale 1]
+    python -m control_plane datasets sync --from s3://<bucket>/iceberg [--to DIR]   # the region's read-only mirror
 """
 import sys
 
@@ -164,6 +166,11 @@ def main(argv: list[str]) -> None:
         ap.add_argument("--follow", action="store_true")
         a = ap.parse_args(argv[1:])
         print(f"shipped {ship(a.path, a.url, a.token, a.follow)} entries")
+    elif cmd == "datasets":
+        # Strata's shared sample datasets: build the Iceberg catalog, mirror it, show it.
+        from .datasets_build import main as datasets_main
+
+        datasets_main(argv[1:], settings)
     elif cmd == "digest":
         from .rebuild import release_digest
 
