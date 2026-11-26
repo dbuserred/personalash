@@ -10,7 +10,9 @@ plane itself.
 - **Fixes:** every confirmed finding got a regression test before its fix. Each such test was run
   against the unfixed code and failed there.
 - **Test files:** `tests/test_threat_model_engine.py`, `_analytics.py`, `_accounts.py` and
-  `_dataplane.py`; Elastic Compute's Teradata rows (TM-EC-*) in `tests/test_strata_ec_teradata.py`.
+  `_dataplane.py`; Elastic Compute's Teradata rows (TM-EC-*) in `tests/test_strata_ec_teradata.py`;
+  two-factor sign-in and email confirmation (TM-ACCOUNTS-6..15) in `tests/test_strata_mfa.py` and
+  `tests/test_strata_email_verify.py`.
 - **Severity:** as in the security review.
   - High: crosses a tenant or project boundary, escapes a sandbox, or leaks a secret.
   - Medium: crosses a boundary inside a tenant, or needs an unusual precondition.
@@ -23,7 +25,7 @@ plane itself.
 | **Assets** | Each project's data and API keys; end users' credentials; the password of each project's attached Teradata system, and that system's data; the shared Postgres engine (its superuser can reach every project); the control plane's environment (tokens, store URLs); other tenants' analytics files; plan limits; logs. |
 | **Attackers** | Anyone on the internet; an end user with the anon key or their own token; a project owner or editor (full SQL on their own database); a delegated AI agent; a member of another organization; a dev or CI identity bound to a non-production environment. |
 | **Trust boundaries** | Browser → `/strata/v1`; `/strata/v1` → `/v1` (organization token); project API → the project's Postgres (role switch, row-level security); project roles → the platform's own functions in each database; the API process → the DuckDB runner; tenant-chosen URLs → the outside network; the API process and controller → a tenant-chosen Teradata host (the teradatasql driver, in-process). |
-| **Entry points** | Sign-up, sign-in and verify; `/p/<project>/rest`, `/auth`, `/storage`, `/pg` and `/mcp`; the assistant; analytics; alert channels; the dashboard; `/strata/v1/projects/{id}/ec/teradata` (attach, check, query) and the `teradata_*` MCP tools. |
+| **Entry points** | Sign-up, sign-in (both steps) and verify; Settings, Security (MFA, password, email); an organization's settings; an end user's confirmation link and `/auth/v1/factors`; `/p/<project>/rest`, `/auth`, `/storage`, `/pg` and `/mcp`; the assistant; analytics; alert channels; the dashboard; `/strata/v1/projects/{id}/ec/teradata` (attach, check, query) and the `teradata_*` MCP tools. |
 
 ## Findings and fixes
 
@@ -40,7 +42,7 @@ plane itself.
 | ID | Finding | Fix |
 |---|---|---|
 | TM-ACCOUNTS-1 | Emailed sign-up links were built from the `Host` header. | Links come only from `CP_PUBLIC_URL`. With a mail relay and no public URL, nothing is sent. |
-| TM-ACCOUNTS-2 | A repeat sign-up replaced the password that a pending account's link would confirm. | A repeat sign-up never changes the password while a link is outstanding. Verify is single-use. *Residual: see below.* |
+| TM-ACCOUNTS-2 | A repeat sign-up replaced the password that a pending account's link would confirm. | A repeat sign-up never changes the password while a link is outstanding. Verify is single-use. The remaining race is closed by TM-ACCOUNTS-12. |
 | TM-ACCOUNTS-3 | Parallel wrong passwords skipped the 10-attempt lockout. | The failure count is one atomic `UPDATE`. |
 | TM-DATAPLANE-2 / TM-SANDBOX-4 | The pgvector dimension limit could be bypassed with an unsized column, a domain, an array or shadowing. | The check resolves domains, arrays and ranges, and refuses unsized vector columns. |
 | TM-DATAPLANE-3 | The storage quota was summed under the caller's row-level security, and concurrent uploads raced. | It is summed as the owner, under a per-project lock. |
@@ -67,6 +69,25 @@ plane itself.
 | TM-SANDBOX-6 | Anyone could write chosen text into a project's logs, and flood the shared buffer. | Control characters are stripped. Unauthenticated requests are tagged as such, with per-project and unauthenticated caps on the buffer. |
 | Hardening | DuckDB errors exposed host paths. Verify links switched accounts silently (login CSRF). | Paths are removed from errors. Opening a link while signed in asks before switching accounts. |
 
+### Two-factor sign-in and email confirmation (designed in)
+
+A threat-model pass over TOTP MFA for console accounts and project end users, and email
+confirmation for both, done with the feature. Each row has a regression test in
+`tests/test_strata_mfa.py` or `tests/test_strata_email_verify.py`.
+
+| ID | Severity | Threat | Mitigation |
+|---|---|---|---|
+| TM-ACCOUNTS-6 | Medium | **Replay of a TOTP code.** A code seen once (over a shoulder, in a proxy log, phished in real time) is valid for up to 90 s. | The step of every accepted code is stored (`last_step`) and a code is accepted only for a later step, claimed in one conditional `UPDATE` (console) or under `SELECT ... FOR UPDATE` (end users), so two requests with one code can't both pass. The verified factor's enrolment code is spent too. |
+| TM-ACCOUNTS-7 | Medium | **Guessing 6-digit codes.** One in a million per guess, three valid codes at a time. With the password, an attacker could also sign in again to reset a counter. | Console: wrong codes count in the account's atomic lockout with wrong passwords (10 in a row: 15 minutes), and a correct password at step one never clears that count; only a completed second step does. End users: 10 wrong codes lock the factor for 15 minutes (atomic, per factor), on top of the per-address limit. *Residual: see below.* |
+| TM-ACCOUNTS-8 | Medium | **Theft of the sign-in challenge.** The token between the password and the code step. | It is not a session: `/me`, org tokens and every other route refuse it. It is random (256 bits), stored as SHA-256, bound to one account, lasts 5 minutes and is claimed once (conditional `UPDATE`) only after a right code; a thief still needs the code. |
+| TM-ACCOUNTS-9 | High | **The TOTP secret leaks.** From a response, the database, or a project role. | Console secrets are encrypted with the platform master key, end users' with the tenant's key (customer-managed when it has one); neither is returned after enrolment (`/mfa`, `/me`, `/user` show status only). `auth.mfa_factors`, `auth.mfa_challenges` and `auth.email_tokens` are revoked from the anon, authenticated and read-only roles. Enrolment needs the password, so a stolen session can't add a factor and lock the owner out. |
+| TM-ACCOUNTS-10 | High | **Downgrade or bypass of the second factor.** A refresh token minting aal2 from an aal1 session; an aal1 (password-only) session adding the thief's own factor and verifying it to reach aal2, or removing the user's; an emailed link plus the password standing in for a session. | Refresh tokens keep the `aal`/`amr` they were issued with (aal1 never becomes aal2; aal2 drops to aal1 once no verified factor is left). Adding a factor once one is verified, and removing a verified one, need aal2 (`insufficient_aal`). A console confirmation link for an account with MFA confirms but issues no session. Sessions from before enrolment, and other sessions after a password or email change, are ended. |
+| TM-ACCOUNTS-11 | High | **Bypassing "Require MFA for members"** through an org token issued before, a long-lived `/v1` token, an agent token, or the MCP server. | The rule is checked where credentials are issued and used: `POST /orgs/{id}/token`, agent-token creation (whatever credential calls it) and every MCP call (the delegating person's account must have MFA). Turning the rule on ends the org tokens of members without MFA; turning MFA off ends the account's org tokens. Only an owner with MFA can turn it on. |
+| TM-ACCOUNTS-12 | Medium | **Pending sign-up race** (was open). A stranger signs up with someone's address first; the owner, signing up within the link's 10 minutes, clicks the link that confirms the stranger's password. | The confirmation page asks for the password: the link proves the mailbox, the password proves it is the person who signed up. A wrong password leaves the link unused and counts in the lockout. End users: each link carries the password of the sign-up it was sent for, and confirming sets that one, so the owner's own (newest) email confirms the owner's password; `POST /verify` can require it too. |
+| TM-ACCOUNTS-13 | Medium | **Open redirect through confirmation links.** `redirect_to` sending a user who trusts the project's email to another site. | Only `http(s)` URLs whose origin is exactly the site URL's or on the project's allow-list (scheme, host and port; no user info), checked at sign-up and again when the link is used. |
+| TM-ACCOUNTS-14 | Low | **Enumeration** (end-user sign-up's 409 was open). | With "Confirm email" on (the default for new projects), sign-up answers byte-for-byte the same for new, pending and existing addresses, with no session, and spends a password hash in every case. Resend, console resend and email change answer the same for every address. Unconfirmed users learn they must confirm (`email_not_confirmed`) only after the right password. |
+| TM-ACCOUNTS-15 | Low | **Recovery codes and links guessed or reused.** | Recovery codes: 10 random symbols of 32 (50 bits), shown once, stored as HMAC-SHA-256 under a key derived from the master key (a database copy alone can't test guesses), used once (conditional `UPDATE`), counted in the lockout; each use is audited and emailed. Links: 256 bits, SHA-256 at rest, single-use, 10 minutes (console) or 24 hours (end users); the end-user link opens a page with a button, so mail scanners that fetch links don't use them up. Notices go out when MFA is turned off, a recovery code is used, or the email changes. |
+
 ### Elastic Compute on Teradata (designed in)
 
 A threat-model pass over attaching a tenant's Teradata Vantage system to EC, done before it
@@ -84,13 +105,29 @@ shipped. Each row is a threat the design closes, with a test in `tests/test_stra
 
 ## Open, accepted or documented
 
-- **Pending sign-up race.** If an attacker signs up with someone's address first, and that person
-  signs up within the attacker's 10-minute link window, the link they click can still confirm the
-  attacker's password.
-  - Fix planned: the confirmation page asks for the password (the link proves mailbox ownership).
-- **Duplicate end-user sign-up answers 409.** This is the Supabase-like contract.
-  - Mitigation: the per-address limit slows harvesting.
-  - Fix: a reply that reveals nothing needs end-user confirmation emails.
+- **Pending sign-up race: fixed** (TM-ACCOUNTS-12). The confirmation page asks for the password.
+  - Residual: someone who signed up first with your address blocks your own sign-up until their
+    link expires (10 minutes; you learn this from the page). For end users, an older email from
+    a stranger's sign-up still confirms the stranger's password if the owner opens that one
+    instead of their own; apps that care can send `password` to `POST /auth/v1/verify`.
+- **Duplicate end-user sign-up answers 409: fixed for projects with "Confirm email" on**
+  (TM-ACCOUNTS-14), the default for new projects. Projects made before it keep the old contract
+  until their owner turns it on.
+  - Mitigation for those: the per-address limit slows harvesting.
+- **Guessing second-factor codes.** With the password, 10 guesses per 15 minutes is about 960 a
+  day, three valid codes each: roughly a 0.3% chance a day against one account.
+  - Mitigation: the password is needed first, failures are audited (`account.mfa_failed`), and a
+    lock means the owner can't sign in either, which they notice.
+  - Fix planned: an emailed notice after repeated failures, and longer locks for repeat offenders.
+- **Long-lived tokens and "Require MFA".** A `/v1` token a member made before the rule (see the
+  next item) keeps working for `/v1` itself; agent tokens and the MCP server check the rule on
+  every call, but `/v1` doesn't know about Strata accounts.
+  - Fix planned: with the parent-expiry cap below, such tokens end with the org token.
+- **Show-links mode reveals more.** In `CP_STRATA_SHOW_LINKS` mode (demos), replies carry links
+  and notices, so they differ for addresses with accounts, as before.
+- **Mail timing.** Sign-up for a new address sends an email in the request; for an existing one it
+  doesn't. A relay that answers slowly makes that measurable.
+  - Fix planned: send through a queue.
 - **Organization tokens and long-lived tokens.** The one-hour token can still create a long-lived
   token for its own tenant. That is what the owner could do anyway, but it outlives sign-out.
   - Fix planned: record the credential on the request context, and cap child tokens to their

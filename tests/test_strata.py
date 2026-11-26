@@ -34,7 +34,7 @@ def account(c, email="dev@example.com", password="correct horse"):
     assert r.status_code == 202, r.text
     link = r.json()["delivery"]["link"]
     assert "/dashboard/verify?token=" in link
-    r = c.post("/strata/v1/verify", json={"token": link.split("token=")[1]})
+    r = c.post("/strata/v1/verify", json={"token": link.split("token=")[1], "password": password})
     assert r.status_code == 200, r.text
     return {"Authorization": f"Bearer {r.json()['session']}"}
 
@@ -57,7 +57,9 @@ def test_sign_up_needs_the_emailed_link_before_signing_in(sc):
     # Not confirmed yet: signing in sends a new link instead.
     r = sc.post("/strata/v1/signin", json={"email": "new@example.com", "password": "pw-long-enough"})
     assert r.status_code == 403 and "confirm your email" in r.json()["error"]["message"]
-    r = sc.post("/strata/v1/verify", json={"token": link.split("token=")[1]})
+    # The link alone isn't enough: the page asks for the sign-up's password (TM-ACCOUNTS-12).
+    assert sc.post("/strata/v1/verify", json={"token": link.split("token=")[1]}).status_code == 403
+    r = sc.post("/strata/v1/verify", json={"token": link.split("token=")[1], "password": "pw-long-enough"})
     assert r.status_code == 200 and r.json()["account"]["email"] == "new@example.com"
     # A link works once.
     assert sc.post("/strata/v1/verify", json={"token": link.split("token=")[1]}).status_code == 422
@@ -70,7 +72,7 @@ def test_the_link_expires_after_ten_minutes(sc):
     r = sc.post("/strata/v1/signup", json={"email": "late@example.com", "password": "pw-long-enough"})
     token = r.json()["delivery"]["link"].split("token=")[1]
     clock.advance(11 * 60)
-    r = sc.post("/strata/v1/verify", json={"token": token})
+    r = sc.post("/strata/v1/verify", json={"token": token, "password": "pw-long-enough"})
     assert r.status_code == 422 and "expired" in r.json()["error"]["message"]
 
 
@@ -153,6 +155,10 @@ def project(sc, sapp):
     assert sc.get(f"/v1/projects/{pid}", headers=h).json()["state"] == "ready"
     api = sc.get(f"/strata/v1/projects/{pid}/api", headers=h).json()
     base = api["url"].split("://", 1)[1].split("/", 1)[1]
+    # These tests use end-user sign-up as it was before confirmation emails (a project from before
+    # them): signing up signs in. tests/test_strata_email_verify.py covers confirmation.
+    r = sc.patch(f"/strata/v1/projects/{pid}/auth/settings", json={"confirm_email": False}, headers=h)
+    assert r.status_code == 200, r.text
     return {"pid": pid, "h": h, "base": "/" + base, "anon": {"apikey": api["anon_key"]},
             "service": {"apikey": api["service_role_key"]}, "api": api}
 

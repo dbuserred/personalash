@@ -12,14 +12,16 @@ projects, the Mercury engine and the secret store), so it doubles as an end-to-e
 | Account API | `/strata/v1` |
 | Each project's API | `/p/<project id>/rest/v1`, `/auth/v1`, `/storage/v1` |
 | Code | [`control_plane/strata/`](../control_plane/strata) |
-| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver) |
+| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_mfa.py`](../tests/test_strata_mfa.py) and [`test_strata_email_verify.py`](../tests/test_strata_email_verify.py) (two-factor sign-in and email confirmation), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver) |
 
 ## The journey
 
 1. **Sign up.** The form takes an email and a password and sends a confirmation link, which
    expires in 10 minutes and works once. Without a mail relay (`CP_SMTP_HOST`), the
    link isn't sent. With `CP_STRATA_SHOW_LINKS=1` (demos only), the page shows it instead.
-2. **Confirm.** Following the link confirms the address and signs in.
+2. **Confirm.** The link opens a page that asks for the password you signed up with; then the
+   address is confirmed and you are signed in. (The link proves you own the mailbox, the password
+   that you are the person who signed up: see [Two-factor sign-in and email](#two-factor-sign-in-and-email).)
 3. **Create an organization.** Each organization is a control-plane **tenant**, on the Free or Pro
    (pay-as-you-go) plan. The control plane's own onboarding creates it, with the account as
    owner. The optional "who is it for" questions are kept with the membership.
@@ -81,9 +83,13 @@ create policy "own notes" on notes for all using (owner = auth.uid()) with check
 - **Schema:** `GET /rest/v1/` lists the tables and functions.
 
 **Auth** (`/auth/v1`):
-- `POST /signup`.
+- `POST /signup`. With the project's "Confirm email" on, it answers `{"session": null, ...}` and
+  emails a link; see [End users: confirmation emails and MFA](#end-users-confirmation-emails-and-mfa).
+- `GET|POST /verify` (the emailed link) and `POST /resend`.
 - `POST /token?grant_type=password` and `grant_type=refresh_token`. A refresh token works once.
 - `GET /user` and `POST /logout`.
+- `GET|POST /factors`, `POST /factors/<id>/challenge`, `POST /factors/<id>/verify` and
+  `DELETE /factors/<id>`: TOTP second factors.
 - With the service key: `GET`, `POST` and `DELETE` on `/admin/users`.
 
 Users live in the project's own `auth.users`, with scrypt-hashed passwords. Access tokens last an
@@ -681,6 +687,187 @@ names its columns' types, and the grids right-align numeric columns. Importing a
 analytics keeps `numeric(p,s)` columns as `DECIMAL(p,s)`. The REST API is unchanged: JSON numbers,
 as PostgREST returns them.
 
+## Two-factor sign-in and email
+
+This part is about **your own Strata account**: the one you use to sign in to the dashboard.
+
+### Turn on two-factor authentication (MFA)
+
+With two-factor authentication on, signing in needs your password **and** a 6-digit code from an
+app on your phone. Someone who learns your password still can't sign in.
+
+1. Install an authenticator app on your phone, if you don't have one: Google Authenticator,
+   Microsoft Authenticator, 1Password, Authy and Bitwarden all work.
+2. In the dashboard, open the account menu (your initial, top right) and choose
+   **Settings: Security**.
+3. Under **Two-factor authentication**, press **Set up authenticator app** and enter your
+   password.
+4. In the app, add an account (usually a **+** button) and scan the QR code. If you can't scan it,
+   choose "Enter a setup key" and type the key shown under the code (it is time-based).
+5. Type the 6-digit code the app now shows, and press **Turn on**.
+6. **Save your ten recovery codes** (Copy or Download). Each one signs you in once if you lose
+   your phone. They are shown only this once. Tick "I saved my recovery codes" and press **Done**.
+
+Turning it on signs you out on every other device.
+
+**Signing in from then on.** Enter your email and password as before, then the code from the
+app. The second step must be finished within 5 minutes. No phone? Choose **Use a recovery code
+instead**; we email you whenever one is used.
+
+**Running low on recovery codes?** Press **New recovery codes** (it needs a current code from the
+app): the old ones stop working.
+
+**Turning it off, changing your password or email** needs your password and a current code (or
+a recovery code, for turning it off after losing your phone). Turning it off sends a notice to
+your email.
+
+**For organizations.** An owner can open the organization's **Settings** (on its projects page)
+and tick **Require two-factor authentication for members**. The owner must have it on first.
+Members without it can still sign in, but see only a page asking them to set it up: they get no
+token for that organization (no projects, keys or AI agent tokens), and AI agent tokens they made
+stop working, until they turn it on. Turning the setting on signs such members out of the
+organization at once.
+
+How it works, for the curious:
+
+| | |
+|---|---|
+| Codes | TOTP (RFC 6238): HMAC-SHA-1, 6 digits, 30-second steps, one step of drift either way. Implemented with Python's standard library (`strata/mfa.py`), tested against the RFC's vectors. |
+| Replay | Each accepted code's step is recorded, and a code is accepted only for a later step: the same code never works twice. |
+| Guessing | Wrong codes count in the same lockout as wrong passwords (10 in a row pause the account for 15 minutes), and a correct password alone never clears that count. |
+| The secret | Encrypted with the platform master key (`strata_mfa_factors.secret_enc`); shown only during set-up. |
+| Recovery codes | 10 random characters each (50 bits), kept only as an HMAC under a key derived from the master key. |
+| The QR code | Drawn as SVG on the server by a small encoder (`strata/qr.py`, after Project Nayuki's MIT-licensed generator; licence in the file), so no script comes from a CDN. |
+| Sign-in | `POST /strata/v1/signin` answers `{"mfa_required": true, "challenge": "smc_..."}` instead of a session; `POST /strata/v1/signin/mfa` with `{"challenge", "code"}` returns the session. The challenge is single-use and lasts 5 minutes. |
+| Audit | `account.mfa_enroll`, `account.mfa_disable`, `account.mfa_failed`, `account.mfa_recovery_code_used`, `account.mfa_recovery_codes_regenerate`, `account.email_change_requested`, `account.email_change`, `org.require_mfa`. |
+
+Endpoints (all under `/strata/v1`, with the session): `GET /mfa`, `POST /mfa/totp` (password),
+`POST /mfa/totp/confirm` (code), `POST /mfa/disable` (password and code),
+`POST /mfa/recovery-codes` (code), `POST /account/password`, `POST /account/email`,
+`GET|PATCH /orgs/{id}/settings`.
+
+### Confirming your email, and changing it
+
+- **Sign-up.** The emailed link opens a page that asks for your password. If someone else signed
+  up with your address before you, the link they caused confirms only *their* password, which
+  you don't know, so their sign-up never becomes an account. Wait for it to expire (10 minutes)
+  and sign up again.
+- **Didn't get the email?** `POST /strata/v1/signup/resend` with `{"email": ...}` sends another,
+  up to 5 an hour. It answers the same for every address.
+- **Changing your email** (Settings: Security): we send a link to the **new** address, and a
+  notice to the current one. Nothing changes until the link is opened (with your password).
+
+## End users: confirmation emails and MFA
+
+This part is about **your app's users**: the people who sign up through your project's
+`/auth/v1` API.
+
+### Confirm email
+
+On the project's **Authentication** page, under **Sign-up settings**:
+
+- **Confirm email** (on for new projects; projects made before it existed keep it off, so their
+  apps keep working). New users must open an emailed link before they can sign in.
+- **Site URL**: where a confirmed user is sent by default, such as `https://app.example.com`.
+- **Redirect allow-list**: other origins your app may pass as `redirect_to`, one per line, such as
+  `http://localhost:3000`. The scheme, host and port must match exactly; anything else is refused,
+  so the links can't be used to send people to another site.
+
+With confirmation on:
+
+```bash
+# Sign up: no session yet, whether or not the address already has an account.
+curl -X POST "$STRATA_URL/auth/v1/signup?redirect_to=https://app.example.com/welcome" \
+  -H "apikey: $STRATA_ANON_KEY" -H "Content-Type: application/json" \
+  -d '{"email": "someone@example.com", "password": "a-strong-password"}'
+# {"user": null, "session": null, "confirmation_required": true, "message": "Check your email ..."}
+
+# Signing in before confirming:
+#   403 {"error": {"code": "email_not_confirmed", ...}}
+
+# Another email (the same reply for every address, at most 5 an hour per user):
+curl -X POST "$STRATA_URL/auth/v1/resend" -H "apikey: $STRATA_ANON_KEY" \
+  -H "Content-Type: application/json" -d '{"type": "signup", "email": "someone@example.com"}'
+```
+
+The email holds a link to `/p/<project>/auth/v1/verify?token=...`. It opens a page with a
+**Confirm my email** button (so a mail scanner that fetches links doesn't use them up); pressing
+it confirms the address and sends the user to `redirect_to` (or the site URL) with
+`#type=signup&email_confirmed=true`. Links work once, expire after 24 hours and are stored hashed.
+Each link confirms the password of the sign-up it was sent for, so a stranger signing up again
+with the same address can't change the password of the real owner. An app with its own page can
+confirm with `POST /auth/v1/verify` and `{"type": "signup", "token": ...}` (add `"password"` to
+require the sign-up's password too).
+
+Mail goes through the server's mail relay (`CP_SMTP_HOST`) with links built from `CP_PUBLIC_URL`.
+Without a relay, the link is returned in the reply only in show-links mode
+(`CP_STRATA_SHOW_LINKS`, for demos); otherwise nothing is sent.
+
+### MFA for your users (TOTP)
+
+Your users can add an authenticator app. Their access tokens then say how they signed in:
+
+| Claim | Meaning |
+|---|---|
+| `aal` | `"aal1"` after a password; `"aal2"` after a code from an authenticator app. |
+| `amr` | How: `[{"method": "password", ...}, {"method": "totp", ...}]`. |
+
+In Postgres, `auth.aal()` returns it, so a policy can require the second factor:
+
+```sql
+create policy "secrets need MFA" on public.secrets for all
+  using (owner = auth.uid() and auth.aal() = 'aal2')
+  with check (owner = auth.uid() and auth.aal() = 'aal2');
+```
+
+Enrol, then verify, with curl (`$TOKEN` is the user's access token):
+
+```bash
+H=(-H "apikey: $STRATA_ANON_KEY" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json")
+# 1. Enrol: show totp.qr_code (an SVG data: URL) as an <img>, or totp.secret for manual entry.
+curl -X POST "$STRATA_URL/auth/v1/factors" "${H[@]}" -d '{"factor_type": "totp", "friendly_name": "phone"}'
+# {"id": "<factor>", "type": "totp", "totp": {"qr_code": "data:image/svg+xml;...", "secret": "...", "uri": "otpauth://..."}}
+# 2. Challenge, then verify with the code from the app: the reply is a new session at aal2.
+curl -X POST "$STRATA_URL/auth/v1/factors/<factor>/challenge" "${H[@]}"
+curl -X POST "$STRATA_URL/auth/v1/factors/<factor>/verify" "${H[@]}" -d '{"challenge_id": "<challenge>", "code": "123456"}'
+```
+
+The same in JavaScript:
+
+```js
+const api = (path, token, body) => fetch(`${STRATA_URL}/auth/v1${path}`, {
+  method: body === undefined ? 'GET' : 'POST',
+  headers: { apikey: STRATA_ANON_KEY, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+  body: body === undefined ? undefined : JSON.stringify(body),
+}).then((r) => r.json());
+
+// Once, to turn it on: show the QR code, then check a code.
+const factor = await api('/factors', session.access_token, { factor_type: 'totp' });
+document.querySelector('#qr').src = factor.totp.qr_code;
+const ch = await api(`/factors/${factor.id}/challenge`, session.access_token, {});
+session = await api(`/factors/${factor.id}/verify`, session.access_token, { challenge_id: ch.id, code: codeFromUser });
+
+// At every sign-in: after the password, if the user has a verified factor, ask for a code.
+let s = await signIn(email, password);                 // aal1
+const { factors } = await api('/user', s.access_token);
+const totp = factors.find((f) => f.status === 'verified');
+if (totp) {
+  const c = await api(`/factors/${totp.id}/challenge`, s.access_token, {});
+  s = await api(`/factors/${totp.id}/verify`, s.access_token, { challenge_id: c.id, code: codeFromUser });  // aal2
+}
+```
+
+Rules worth knowing:
+- A refresh keeps the level: a refresh token from an aal2 session gives aal2 tokens, one from an
+  aal1 session gives aal1 (and aal2 drops to aal1 once the user has no verified factor).
+- A code works once; ten wrong codes lock the factor for 15 minutes.
+- Adding another factor once one is verified, and removing a verified factor, need an aal2 session.
+- Secrets are encrypted with the tenant's key (customer-managed when the tenant has one), and
+  `auth.mfa_factors`, `auth.mfa_challenges` and `auth.email_tokens` aren't readable by the anon,
+  authenticated or read-only roles.
+- The Authentication page shows, for each user, whether their email is **Confirmed** and whether
+  they use **MFA**.
+
 ## Security notes
 
 The full threat model, with every finding and its fix, is in
@@ -702,7 +889,14 @@ The full threat model, with every finding and its fix, is in
   - Ten wrong passwords in a row pause sign-in for 15 minutes. Paused, unknown and
     wrong-password sign-ins all answer the same 401.
   - Opening a confirmation link while signed in asks before switching accounts.
+  - The confirmation page asks for the sign-up's password, so a stranger's earlier sign-up with
+    your address can't be confirmed by you clicking its link.
+  - Two-factor sign-in (TOTP, recovery codes) with replay protection and the shared lockout; an
+    organization can require it, which org tokens, agent tokens and MCP calls all respect.
 - **End users (each project's auth):**
+  - With "Confirm email" on, sign-up answers the same for every address, and unconfirmed users
+    get no tokens. Links are single-use, hashed, 24 hours, and redirect only to allowed origins.
+  - TOTP factors put `aal`/`amr` in tokens; `auth.aal()` lets policies require aal2.
   - Sign-up and token requests are rate-limited per address. Ten failed passwords for an email
     in 15 minutes lock it for 15 minutes.
   - Refresh tokens work once and expire after 30 days. Reusing one signs the user out everywhere.

@@ -519,6 +519,59 @@ CREATE TABLE IF NOT EXISTS auth.sign_in_attempts (
 );
 CREATE INDEX IF NOT EXISTS refresh_tokens_user_id ON auth.refresh_tokens (user_id);
 
+-- Confirmation emails and second factors (strata/endusers.py). Users from before confirmation
+-- existed count as confirmed when they were created.
+DO $do$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'auth.users'::pg_catalog.regclass
+                 AND attname = 'email_confirmed_at' AND NOT attisdropped) THEN
+    ALTER TABLE auth.users ADD COLUMN email_confirmed_at timestamptz;
+    UPDATE auth.users SET email_confirmed_at = created_at;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'auth.refresh_tokens'::pg_catalog.regclass
+                 AND attname = 'aal' AND NOT attisdropped) THEN
+    ALTER TABLE auth.refresh_tokens ADD COLUMN aal text, ADD COLUMN amr jsonb;
+  END IF;
+END $do$;
+CREATE TABLE IF NOT EXISTS auth.email_tokens (
+  token_hash text PRIMARY KEY,
+  user_id uuid NOT NULL REFERENCES auth.users ON DELETE CASCADE,
+  purpose text NOT NULL DEFAULT 'signup',
+  redirect_to text,
+  password_hash text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz NOT NULL,
+  used_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS email_tokens_user_id ON auth.email_tokens (user_id, created_at);
+CREATE TABLE IF NOT EXISTS auth.mfa_factors (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES auth.users ON DELETE CASCADE,
+  friendly_name text,
+  factor_type text NOT NULL DEFAULT 'totp',
+  status text NOT NULL DEFAULT 'unverified',
+  secret_enc text NOT NULL,
+  last_step bigint,
+  failures int NOT NULL DEFAULT 0,
+  locked_until timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS mfa_factors_user_id ON auth.mfa_factors (user_id);
+CREATE TABLE IF NOT EXISTS auth.mfa_challenges (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  factor_id uuid NOT NULL REFERENCES auth.mfa_factors ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz NOT NULL,
+  verified_at timestamptz
+);
+-- The caller's assurance level ('aal1' or 'aal2'; NULL for anon), for policies that require a
+-- second factor. Like auth.uid(): SECURITY INVOKER, so it runs with the caller's own rights; its
+-- search_path is pinned besides, and every name in it is qualified.
+CREATE OR REPLACE FUNCTION auth.aal() RETURNS text LANGUAGE sql STABLE SECURITY INVOKER
+  SET search_path = pg_catalog, pg_temp AS
+  $f$ SELECT NULLIF(auth.jwt() OPERATOR(pg_catalog.->>) 'aal', '') $f$;
+GRANT EXECUTE ON FUNCTION auth.aal() TO "{anon}", "{authn}";
+
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO "{anon}", "{authn}";
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO "{anon}", "{authn}";
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO "{anon}", "{authn}";
@@ -537,8 +590,10 @@ DO $do$ DECLARE s name; BEGIN
     EXECUTE pg_catalog.format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I', s, '{ro}');
   END LOOP;
 END $do$;
-REVOKE ALL ON auth.users, auth.refresh_tokens, auth.sign_in_attempts FROM "{ro}";
-GRANT SELECT (id, email, raw_user_meta_data, created_at, last_sign_in_at, signed_out_at) ON auth.users TO "{ro}";
+REVOKE ALL ON auth.users, auth.refresh_tokens, auth.sign_in_attempts, auth.email_tokens, auth.mfa_factors,
+  auth.mfa_challenges FROM "{ro}";
+GRANT SELECT (id, email, raw_user_meta_data, created_at, last_sign_in_at, signed_out_at, email_confirmed_at)
+  ON auth.users TO "{ro}";
 ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO "{ro}";
 ALTER DEFAULT PRIVILEGES GRANT SELECT ON SEQUENCES TO "{ro}";
 ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO "{ro}";
@@ -946,25 +1001,31 @@ def _owner(pdb: ProjectDB) -> Caller:
     return Caller("service_role", {"role": "service_role"})
 
 
-def _session(pdb: ProjectDB, conn, user: dict) -> dict:
+def _session(pdb: ProjectDB, conn, user: dict, *, aal: str = "aal1", amr: list | None = None) -> dict:
+    """A new access token and refresh token. `aal`/`amr` (assurance level, and how the user
+    authenticated) go into the access token and are kept with the refresh token, so a refresh
+    doesn't raise them (strata/endusers.py)."""
     now = int(time.time())
+    amr = amr if amr is not None else [{"method": "password", "timestamp": now}]
     access = tokens.sign({"iss": "strata", "ref": pdb.project.id, "gen": pdb.generation, "role": "authenticated",
-                          "sub": str(user["id"]), "email": user["email"], "iat": now, "exp": now + ACCESS_TTL_S},
-                         pdb.secret)
+                          "sub": str(user["id"]), "email": user["email"], "aal": aal, "amr": amr,
+                          "iat": now, "exp": now + ACCESS_TTL_S}, pdb.secret)
     refresh = secrets.token_urlsafe(32)
-    conn.execute("INSERT INTO auth.refresh_tokens (token_hash, user_id, generation) VALUES (%s, %s, %s)",
-                 (hashlib.sha256(refresh.encode()).hexdigest(), user["id"], pdb.generation))
+    conn.execute("INSERT INTO auth.refresh_tokens (token_hash, user_id, generation, aal, amr) VALUES (%s, %s, %s, %s, %s)",
+                 (hashlib.sha256(refresh.encode()).hexdigest(), user["id"], pdb.generation, aal, json.dumps(amr)))
     return {"access_token": access, "token_type": "bearer", "expires_in": ACCESS_TTL_S, "expires_at": now + ACCESS_TTL_S,
             "refresh_token": refresh, "user": _user_view(user)}
 
 
 def _user_view(u: dict) -> dict:
+    confirmed = u.get("email_confirmed_at")
     return {"id": str(u["id"]), "email": u["email"], "user_metadata": u.get("raw_user_meta_data") or {},
             "created_at": u["created_at"].isoformat(),
-            "last_sign_in_at": u["last_sign_in_at"].isoformat() if u.get("last_sign_in_at") else None}
+            "last_sign_in_at": u["last_sign_in_at"].isoformat() if u.get("last_sign_in_at") else None,
+            "email_confirmed_at": confirmed.isoformat() if confirmed else None}
 
 
-USER_COLS = "id, email, encrypted_password, raw_user_meta_data, created_at, last_sign_in_at"
+USER_COLS = "id, email, encrypted_password, raw_user_meta_data, created_at, last_sign_in_at, email_confirmed_at"
 
 
 def _fetch_user(conn, where: str, arg) -> dict | None:
@@ -989,21 +1050,34 @@ def _anon_limit(request: Request) -> None:
 
 @router.post("/auth/v1/signup")
 async def auth_signup(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
+    """Sign up an end user. With the project's "Confirm email" on (the default for new projects),
+    the user must open an emailed link before signing in, and the reply is the same for every
+    address (strata/endusers.py). With it off, the user is signed in at once, and an address that
+    already has an account answers 409."""
+    from .endusers import check_redirect, settings_for, signup_confirming
+
     _anon_limit(request)
     pdb = project_db(request, db, ref)
     caller(pdb, apikey, authorization)
     body = await _body_json(request)
     email, password = _credentials(body)
     meta = body.get("data") or {}
+    st = settings_for(db, pdb.project)
+    if st.confirm_email:
+        opts = body.get("options") if isinstance(body.get("options"), dict) else {}
+        redirect_to = check_redirect(st, request.query_params.get("redirect_to") or body.get("redirect_to")
+                                     or opts.get("email_redirect_to"))
+        return signup_confirming(request, pdb, st, email, password, meta if isinstance(meta, dict) else {}, redirect_to)
 
     def go(conn):
         if _fetch_user(conn, "email = %s", email):
-            # This says the email has an account. A reply that didn't would need a confirmation
-            # email to send instead of a session, which the data plane doesn't have; the per-address
-            # limit above slows harvesting (TM-DATAPLANE-4).
+            # This says the email has an account: the contract with confirmation off. Turning on
+            # "Confirm email" gives a reply that doesn't (TM-ACCOUNTS-14); the per-address limit
+            # above slows harvesting (TM-DATAPLANE-4).
             raise errors.Conflict("a user with this email already exists", next_step="Sign in instead.")
-        conn.execute("INSERT INTO auth.users (email, encrypted_password, raw_user_meta_data, last_sign_in_at) "
-                     "VALUES (%s, %s, %s, now())", (email, tokens.hash_password(password), json.dumps(meta)))
+        conn.execute("INSERT INTO auth.users (email, encrypted_password, raw_user_meta_data, last_sign_in_at, "
+                     "email_confirmed_at) VALUES (%s, %s, %s, now(), now())",
+                     (email, tokens.hash_password(password), json.dumps(meta)))
         return _session(pdb, conn, _fetch_user(conn, "email = %s", email))
 
     return _run(pdb, _owner(pdb), go)
@@ -1053,6 +1127,11 @@ async def auth_token(ref: str, request: Request, db: DB, grant_type: str = "pass
                          "AND (locked_until IS NULL OR locked_until < now())")
             return errors.Unauthorized("invalid email or password")  # committed, then raised
         conn.execute("DELETE FROM auth.sign_in_attempts WHERE email = %s", (email,))
+        if user.get("email_confirmed_at") is None:
+            # Said only after the right password, so it tells nothing to someone who lacks it.
+            return EmailNotConfirmed("confirm your email first",
+                                     next_step="Open the link we emailed you, or ask for another with "
+                                               "POST /auth/v1/resend.")
         conn.execute("UPDATE auth.users SET last_sign_in_at = now() WHERE id = %s", (user["id"],))
         return _session(pdb, conn, user)
 
@@ -1064,7 +1143,8 @@ async def auth_token(ref: str, request: Request, db: DB, grant_type: str = "pass
         h = hashlib.sha256(str(body.get("refresh_token") or "").encode()).hexdigest()
         row = conn.execute("UPDATE auth.refresh_tokens SET revoked = true WHERE token_hash = %s AND NOT revoked "
                            "RETURNING user_id, coalesce(generation, 1) = %s, "
-                           f"created_at > now() - interval '{REFRESH_TTL_S} seconds'", (h, pdb.generation)).fetchone()
+                           f"created_at > now() - interval '{REFRESH_TTL_S} seconds', aal, amr",
+                           (h, pdb.generation)).fetchone()
         bad = errors.Unauthorized("invalid refresh token", next_step="Sign in again.")
         if row is None:
             spent = conn.execute("SELECT user_id FROM auth.refresh_tokens WHERE token_hash = %s", (h,)).fetchone()
@@ -1075,7 +1155,19 @@ async def auth_token(ref: str, request: Request, db: DB, grant_type: str = "pass
         if not (row[1] and row[2]):
             return bad
         user = _fetch_user(conn, "id = %s", row[0])
-        return _session(pdb, conn, user) if user else bad
+        if not user:
+            return bad
+        # The level the session reached is kept, never raised: a refresh token issued at aal1
+        # stays aal1. It drops to aal1 once the user has no verified factor left.
+        aal = row[3] if row[3] in ("aal1", "aal2") else "aal1"
+        if aal == "aal2" and not has_verified_factor(conn, user["id"]):
+            aal = "aal1"
+        amr = row[4] if isinstance(row[4], list) else None
+        if aal == "aal1" and amr:
+            amr = [m for m in amr if isinstance(m, dict) and m.get("method") != "totp"] or None
+        return _session(pdb, conn, user, aal=aal, amr=amr)
+
+    from .endusers import EmailNotConfirmed, has_verified_factor
 
     grants = {"password": password_grant, "refresh_token": refresh_grant}
     if grant_type not in grants or not isinstance(body, dict):
@@ -1095,6 +1187,8 @@ def _signed_in(pdb, apikey, authorization) -> Caller:
 
 @router.get("/auth/v1/user")
 def auth_user(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
+    from .endusers import _factor_view, factors_of
+
     pdb = project_db(request, db, ref)
     who = _signed_in(pdb, apikey, authorization)
     def go(conn):
@@ -1103,12 +1197,13 @@ def auth_user(ref: str, request: Request, db: DB, apikey: Key = None, authorizat
                              (who.user_id,)).fetchone()
         return user, ended[0] if ended else None
 
-    user, ended = _run(pdb, _owner(pdb), go)
+    user, ended, factors = _run(pdb, _owner(pdb), lambda conn: go(conn) + (factors_of(conn, who.user_id),))
     if user is None:
         raise errors.Unauthorized("this user no longer exists")
     if ended is not None and int(who.claims.get("iat") or 0) < int(ended):
         raise errors.Unauthorized("this session has ended", next_step="Sign in again.")
-    return _user_view(user)
+    return {**_user_view(user), "aal": who.claims.get("aal") or "aal1", "amr": who.claims.get("amr") or [],
+            "factors": [_factor_view(f) for f in factors]}
 
 
 @router.post("/auth/v1/logout", status_code=204)
@@ -1140,9 +1235,14 @@ def admin_users(ref: str, request: Request, db: DB, page: int = 1, per_page: int
     per_page = max(1, min(per_page, 200))
 
     def go(conn):
-        cur = conn.execute(f"SELECT {USER_COLS} FROM auth.users ORDER BY created_at DESC LIMIT %s OFFSET %s",
-                           (per_page, (max(page, 1) - 1) * per_page))
-        users = [_user_view(dict(zip([c.name for c in cur.description], r))) for r in cur.fetchall()]
+        cur = conn.execute(f"SELECT {USER_COLS}, (SELECT count(*) FROM auth.mfa_factors f WHERE f.user_id = u.id "
+                           "AND f.status = 'verified') AS verified_factors FROM auth.users u "
+                           "ORDER BY created_at DESC LIMIT %s OFFSET %s", (per_page, (max(page, 1) - 1) * per_page))
+        users = []
+        for r in cur.fetchall():
+            u = dict(zip([c.name for c in cur.description], r))
+            users.append({**_user_view(u), "mfa_enabled": u["verified_factors"] > 0,
+                          "factors": int(u["verified_factors"])})
         total = conn.execute("SELECT count(*) FROM auth.users").fetchone()[0]
         return {"users": users, "total": total}
 
@@ -1159,8 +1259,11 @@ async def admin_create_user(ref: str, request: Request, db: DB, apikey: Key = No
     def go(conn):
         if _fetch_user(conn, "email = %s", email):
             raise errors.Conflict("a user with this email already exists")
-        conn.execute("INSERT INTO auth.users (email, encrypted_password, raw_user_meta_data) VALUES (%s, %s, %s)",
-                     (email, tokens.hash_password(password), json.dumps(body.get("user_metadata") or {})))
+        # A user an admin adds is confirmed, unless `email_confirm` is false.
+        conn.execute("INSERT INTO auth.users (email, encrypted_password, raw_user_meta_data, email_confirmed_at) "
+                     "VALUES (%s, %s, %s, CASE WHEN %s THEN now() END)",
+                     (email, tokens.hash_password(password), json.dumps(body.get("user_metadata") or {}),
+                      body.get("email_confirm") is not False))
         return _user_view(_fetch_user(conn, "email = %s", email))
 
     return _run(pdb, _owner(pdb), go)
@@ -1429,6 +1532,11 @@ def purge(db, platform, proj: Project) -> None:
 
     purge_dashboards(db, proj)
 
+    from ..models import StrataAuthSettings
+
+    st = db.get(StrataAuthSettings, proj.id)
+    if st is not None:
+        db.delete(st)  # the auth settings (confirmation emails, redirect allow-list)
     from .teradata import remove as remove_teradata
 
     remove_teradata(db, proj.id)  # an attached Teradata system's connection, and its password's secret

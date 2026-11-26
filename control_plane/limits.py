@@ -52,7 +52,7 @@ ANONYMOUS_PATHS = ("/v1/signup", "/v1/oauth/token", "/v1/auth/", "/strata/v1/sig
 # A Strata project's end-user sign-up and token endpoints (TM-DATAPLANE-4): the project ID is in
 # the path, so they can't be a prefix above. The data plane limits them itself (dataplane.
 # _anon_limit, with the same burst and refill); the request middleware can use this too.
-END_USER_AUTH = re.compile(r"^/p/[^/]+/auth/v1/(signup|token)$")
+END_USER_AUTH = re.compile(r"^/p/[^/]+/auth/v1/(signup|token|verify|resend)$")
 
 
 def is_anonymous_post(path: str) -> bool:

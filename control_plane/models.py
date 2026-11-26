@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import (JSON, Boolean, Float, ForeignKey, Index, Integer, String, Text,
+from sqlalchemy import (JSON, BigInteger, Boolean, Float, ForeignKey, Index, Integer, String, Text,
                         UniqueConstraint)
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -902,7 +902,8 @@ class StrataSession(Base):
 
 
 class StrataEmailToken(Base):
-    """A link sent by email: confirming a new account's address."""
+    """A link sent by email: confirming a new account's address (purpose `signup`), or a new
+    address for an existing account (`email_change`, with the address in `new_email`)."""
     __tablename__ = "strata_email_tokens"
     token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     account_id: Mapped[str] = mapped_column(String(32), index=True)
@@ -910,6 +911,60 @@ class StrataEmailToken(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, index=True)
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
     used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    new_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+
+
+class StrataMfaFactor(TimestampMixin, Base):
+    """An account's authenticator app (TOTP, strata/mfa.py). The shared secret is encrypted with
+    the platform master key and never shown again after enrolment. `confirmed_at` is set once a
+    code from the app has been checked: until then the factor is pending and changes nothing.
+    `last_step` is the last 30-second step a code was accepted for (no code is accepted twice)."""
+    __tablename__ = "strata_mfa_factors"
+    account_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    secret_enc: Mapped[str] = mapped_column(Text)
+    confirmed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    last_step: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+
+class StrataRecoveryCode(Base):
+    """One single-use recovery code, kept as an HMAC under a key derived from the master key."""
+    __tablename__ = "strata_recovery_codes"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("rcv"))
+    account_id: Mapped[str] = mapped_column(String(32), index=True)
+    code_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StrataMfaChallenge(Base):
+    """The second step of a sign-in: issued once the password is right, for five minutes, used once."""
+    __tablename__ = "strata_mfa_challenges"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(32), index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StrataOrgSettings(TimestampMixin, Base):
+    """An organization's Strata settings: whether every member must use two-factor sign-in."""
+    __tablename__ = "strata_org_settings"
+    tenant_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    require_mfa: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class StrataAuthSettings(TimestampMixin, Base):
+    """A project's end-user auth settings. No row means a project made after these settings
+    existed: confirmation emails on. Migration 0014 wrote a row with them off for every project
+    that existed before, so their sign-up keeps working as it did."""
+    __tablename__ = "strata_auth_settings"
+    project_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    confirm_email: Mapped[bool] = mapped_column(Boolean, default=True)
+    site_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # Origins (scheme://host[:port]) a confirmation link may send the user back to.
+    redirect_urls: Mapped[list] = mapped_column(JSON, default=list)
 
 
 class StrataMembership(TimestampMixin, Base):

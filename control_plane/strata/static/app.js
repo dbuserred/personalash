@@ -345,7 +345,14 @@
     if (!force && t && t.exp - Date.now() > 120000) return t;
     if (tokenInflight.has(orgId)) return tokenInflight.get(orgId);
     const p = (async function () {
-      const r = await acct('/orgs/' + enc(orgId) + '/token', { method: 'POST' });
+      let r;
+      try { r = await acct('/orgs/' + enc(orgId) + '/token', { method: 'POST' }); }
+      catch (e) {
+        // The organization requires two-factor authentication and this account hasn't turned it
+        // on (or just turned it off): show the enrol screen instead of an error.
+        if (e.status === 403 && e.details && e.details.mfa_enrollment_required) { S.me = null; setTimeout(render, 0); throw new Halt(); }
+        throw e;
+      }
       const v = { token: r.token, exp: Date.now() + (r.expires_in_s || 3600) * 1000, workspace_id: r.workspace_id, tenant_id: r.tenant_id };
       session.set(key, JSON.stringify(v));
       return v;
@@ -442,7 +449,9 @@
     [/^\/dashboard\/sign-up\/?$/, rSignUp],
     [/^\/dashboard\/verify\/?$/, rVerify],
     [/^\/dashboard\/new-org\/?$/, rNewOrg],
+    [/^\/dashboard\/account\/security\/?$/, rSecurity],
     [/^\/dashboard\/org\/([^/]+)\/?$/, rOrg],
+    [/^\/dashboard\/org\/([^/]+)\/settings\/?$/, rOrgSettings],
     [/^\/dashboard\/org\/([^/]+)\/new-project\/?$/, rNewProject],
     [/^\/dashboard\/org\/([^/]+)\/project\/([^/]+)(?:\/([a-z-]+))?\/?$/, rProject]
   ];
@@ -526,6 +535,7 @@
       h('div', { class: 'menu-email', text: email }),
       h('div', { class: 'menu-sep' }),
       h('a', { class: 'menu-item', role: 'menuitem', href: '/dashboard' }, icon('home'), h('span', { text: 'All organizations' })),
+      h('a', { class: 'menu-item', role: 'menuitem', href: '/dashboard/account/security' }, icon('lock'), h('span', { text: 'Settings: Security' })),
       h('a', { class: 'menu-item', role: 'menuitem', href: '/docs', target: '_blank', rel: 'noopener' }, icon('docs'), h('span', { text: 'API reference' })),
       h('div', { class: 'menu-sep' }),
       h('button', { class: 'menu-item', role: 'menuitem', type: 'button', onclick: signOut }, icon('ext'), h('span', { text: 'Sign out' }))
@@ -560,7 +570,21 @@
       const e = new ApiError(404, { error: { message: "We couldn't find that organization", next_step: 'It may have been removed, or you may not be a member.' } });
       throw e;
     }
+    if (org.mfa_blocked) { mfaRequiredPage(me, org); throw new Halt(); }
     return { me: me, org: org };
+  }
+  // A member without two-factor authentication, in an organization that requires it, can sign in
+  // but sees only this until they turn it on.
+  function mfaRequiredPage(me, org) {
+    setTitle('Two-factor authentication required');
+    const here = location.pathname + location.search;
+    appPage(me, org, null, h('div', { class: 'narrow-page' }, h('div', { class: 'card center-text' },
+      h('div', { class: 'big-icon' }, icon('lock')),
+      h('h1', { text: 'Turn on two-factor authentication' }),
+      h('p', null, h('strong', { text: org.name }), ' requires every member to sign in with a second factor. Add an authenticator app to your account to open its projects.'),
+      h('div', { class: 'row center-row mt' },
+        h('a', { class: 'btn btn-primary', href: '/dashboard/account/security?next=' + enc(here) }, icon('lock'), h('span', { text: 'Set up two-factor authentication' })),
+        h('a', { class: 'btn', href: '/dashboard', text: 'All organizations' })))));
   }
 
   // ---------------------------------------------------------------- auth pages
@@ -667,6 +691,7 @@
       busy(btn, async function () {
         try {
           const r = await request('/strata/v1/signin', { method: 'POST', body: { email: email.value.trim(), password: pw.input.value } });
+          if (r.mfa_required) { mfaStep(card, r.challenge, next); return; }
           setSession(r.session, r.account);
           go(next || '/dashboard', true);
         } catch (e) {
@@ -687,10 +712,67 @@
     authLayout(card);
   }
 
+  // The second step of signing in, when two-factor authentication is on: a code from the
+  // authenticator app, or a recovery code, for the challenge the password step returned.
+  function otpInput(id) {
+    return h('input', { type: 'text', id: id, class: 'otp-input mono', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: '6', pattern: '[0-9]*', placeholder: '123456', spellcheck: 'false', autocapitalize: 'off' });
+  }
+  function mfaStep(card, challenge, next) {
+    setTitle('Two-factor authentication');
+    let recovery = false;
+    const code = otpInput('mfa-code');
+    const label = h('label', { for: 'mfa-code', text: 'Authentication code' });
+    const hint = h('div', { class: 'hint', text: 'Open your authenticator app and enter the 6-digit code it shows for Strata.' });
+    const err = h('div', { class: 'form-error' });
+    const btn = h('button', { class: 'btn btn-primary btn-block', type: 'submit', text: 'Verify', 'data-busy': 'Verifying…' });
+    const swap = h('button', { class: 'btn btn-ghost btn-sm', type: 'button', text: 'Use a recovery code instead' });
+    swap.addEventListener('click', function () {
+      recovery = !recovery;
+      code.value = '';
+      label.textContent = recovery ? 'Recovery code' : 'Authentication code';
+      hint.textContent = recovery ? 'One of the ten codes you saved when you turned on two-factor authentication, like abcde-12345. Each works once.' : 'Open your authenticator app and enter the 6-digit code it shows for Strata.';
+      swap.textContent = recovery ? 'Use your authenticator app instead' : 'Use a recovery code instead';
+      if (recovery) { code.removeAttribute('maxlength'); code.removeAttribute('pattern'); code.setAttribute('inputmode', 'text'); code.setAttribute('placeholder', 'abcde-12345'); code.setAttribute('autocomplete', 'off'); }
+      else { code.setAttribute('maxlength', '6'); code.setAttribute('pattern', '[0-9]*'); code.setAttribute('inputmode', 'numeric'); code.setAttribute('placeholder', '123456'); code.setAttribute('autocomplete', 'one-time-code'); }
+      code.focus();
+    });
+    const form = h('form', { novalidate: true }, h('div', { class: 'field' }, label, code, hint), err, btn);
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      err.replaceChildren();
+      const v = code.value.trim();
+      if (!v) { mount(err, errorBox({ message: recovery ? 'Enter a recovery code' : 'Enter the 6-digit code from your app' })); code.focus(); return; }
+      busy(btn, async function () {
+        try {
+          const r = await request('/strata/v1/signin/mfa', { method: 'POST', body: { challenge: challenge, code: v } });
+          setSession(r.session, r.account);
+          if (typeof r.recovery_codes_left === 'number') toast('Recovery code used. ' + r.recovery_codes_left + ' left: make new ones in Settings, Security.');
+          go(next || '/dashboard', true);
+        } catch (e) {
+          code.select();
+          if (e.status === 401 && /expired/.test(e.message)) {
+            mount(err, h('div', { class: 'notice warn', role: 'alert' }, h('strong', { text: 'This sign-in has expired' }), h('p', { class: 'small', text: 'For your security, the second step must be finished within 5 minutes.' }),
+              h('button', { class: 'btn btn-sm', type: 'button', text: 'Sign in again', onclick: function () { render(); } })));
+            return;
+          }
+          throw e;
+        }
+      }, err);
+    });
+    mount(card,
+      h('div', { class: 'big-icon' }, icon('lock')),
+      h('h1', { text: 'Two-factor authentication' }),
+      h('p', { class: 'muted', text: 'Your password was right. Now confirm it is you with your second factor.' }),
+      form,
+      h('div', { class: 'row mt-s center-row' }, swap),
+      h('p', { class: 'auth-alt' }, h('button', { class: 'btn btn-ghost btn-sm', type: 'button', text: 'Back to sign in', onclick: function () { render(); } })));
+    setTimeout(function () { code.focus(); }, 0);
+  }
+
   async function rVerify(my) {
-    setTitle('Confirming your email');
+    setTitle('Confirm your email');
     const token = new URLSearchParams(location.search).get('token');
-    const card = h('div', { class: 'auth-card' }, loading('Confirming your email…'));
+    const card = h('div', { class: 'auth-card' }, loading('Opening your link…'));
     authLayout(card);
     if (!token) {
       mount(card, h('h1', { text: 'This link is incomplete' }), h('p', { class: 'muted', text: 'The confirmation link is missing its token. Open the full link from your email, or sign up again to get a new one.' }),
@@ -712,19 +794,51 @@
       if (!alive(my)) return;
       if (!ok) { go('/dashboard', true); return; }
     }
-    try {
-      const r = await request('/strata/v1/verify', { method: 'POST', body: { token: token } });
-      if (!alive(my)) return;
-      clearAll();
-      setSession(r.session, r.account);
-      toast('Email confirmed. Welcome to Strata!');
-      go('/dashboard', true);
-    } catch (e) {
-      if (!alive(my)) return;
+    // The link proves you own the mailbox; your password proves you are the person who signed up
+    // (or asked for the change). Someone else's sign-up with your address can't be confirmed.
+    const pw = pwField('vf-pw', 'current-password');
+    const err = h('div', { class: 'form-error' });
+    const btn = h('button', { class: 'btn btn-primary btn-block', type: 'submit', text: 'Confirm email', 'data-busy': 'Confirming…' });
+    const form = h('form', { novalidate: true },
+      h('div', { class: 'field' }, h('label', { for: 'vf-pw', text: 'Password' }), pw.el,
+        h('div', { class: 'hint', text: 'The password you chose when you signed up (or your current password, for a change of email).' })),
+      err, btn);
+    function failed(e) {
       mount(card, h('h1', { text: "We couldn't confirm your email" }), errorBox(e),
         h('p', { class: 'muted small mt', text: 'Signing in with your email and password sends a fresh confirmation link.' }),
         h('div', { class: 'row' }, h('a', { class: 'btn btn-primary', href: '/dashboard/sign-in', text: 'Sign in' }), h('a', { class: 'btn', href: '/dashboard/sign-up', text: 'Sign up' })));
     }
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      err.replaceChildren();
+      if (!pw.input.value) { mount(err, errorBox({ message: 'Enter your password' })); pw.input.focus(); return; }
+      busy(btn, async function () {
+        let r;
+        try { r = await request('/strata/v1/verify', { method: 'POST', body: { token: token, password: pw.input.value } }); }
+        catch (e) {
+          if (e.status === 403) { mount(err, errorBox(e)); pw.input.select(); return; }
+          if (!alive(my)) return;
+          failed(e);
+          return;
+        }
+        if (!alive(my)) return;
+        clearAll();
+        if (!r.session) {
+          session.set('strata.flash', (r.purpose === 'email_change' ? 'Your new email is confirmed.' : 'Your email is confirmed.') + ' Sign in to continue.');
+          go('/dashboard/sign-in', true);
+          return;
+        }
+        setSession(r.session, r.account);
+        toast(r.purpose === 'email_change' ? 'Your email is now ' + r.account.email : 'Email confirmed. Welcome to Strata!');
+        go('/dashboard', true);
+      }, err);
+    });
+    mount(card,
+      h('div', { class: 'big-icon' }, icon('mail')),
+      h('h1', { text: 'Confirm your email' }),
+      h('p', { class: 'muted', text: 'Enter your password to finish. This makes sure the account is yours, even if someone else used your address first.' }),
+      form);
+    setTimeout(function () { pw.input.focus(); }, 0);
   }
 
   async function rHome(my) {
@@ -742,8 +856,258 @@
     }
   }
 
+  // ---------------------------------------------------------------- Settings: Security (account)
+  function safeNext(raw) {
+    const next = raw || '';
+    return /^\/dashboard\/[A-Za-z0-9/_\-.?=&%]*$/.test(next) && next.indexOf('//') < 0 ? next : '';
+  }
+  function recoveryCodesView(email, codes) {
+    const text = 'Strata recovery codes for ' + email + '\nCreated ' + new Date().toISOString().slice(0, 10) +
+      '\nEach code works once. Keep them somewhere safe, apart from your phone.\n\n' + codes.join('\n') + '\n';
+    const download = h('button', { class: 'btn btn-sm', type: 'button', onclick: function () {
+      const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+      const a = h('a', { href: url, download: 'strata-recovery-codes.txt' });
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    } }, icon('download'), h('span', { text: 'Download' }));
+    return h('div', { class: 'stack' },
+      h('div', { class: 'notice warn' }, h('strong', { text: 'Save these recovery codes now' }),
+        h('p', { class: 'small', text: "If you lose your phone, a recovery code lets you sign in. Each one works once, and they won't be shown again." })),
+      h('ul', { class: 'recovery-codes mono', 'aria-label': 'Recovery codes' }, codes.map(function (c) { return h('li', { text: c }); })),
+      h('div', { class: 'row' }, copyBtn(codes.join('\n'), 'Recovery codes'), download));
+  }
+  function codeField(id, mfaOn, allowRecovery) {
+    if (!mfaOn) return { el: null, input: { value: '' } };
+    const input = h('input', { type: 'text', id: id, class: 'mono', autocomplete: 'one-time-code', spellcheck: 'false', autocapitalize: 'off', placeholder: allowRecovery ? '123456 or a recovery code' : '123456' });
+    return { input: input, el: h('div', { class: 'field' }, h('label', { for: id, text: 'Authentication code' }), input,
+      h('div', { class: 'hint', text: allowRecovery ? 'The 6-digit code from your authenticator app, or a recovery code.' : 'The 6-digit code from your authenticator app.' })) };
+  }
+
+  async function rSecurity(my) {
+    if (!S.token) { signedOut(); return; }
+    setTitle('Security');
+    const next = safeNext(new URLSearchParams(location.search).get('next'));
+    mount(app, h('div', { class: 'center-page' }, loading('Loading your account…')));
+    const me = await loadMe(true);
+    if (!alive(my)) return;
+    const mfaCard = h('div', { class: 'card' }, loading());
+    const pwCard = h('div', { class: 'card' });
+    const emCard = h('div', { class: 'card' });
+    const blocked = (me.organizations || []).filter(function (o) { return o.mfa_blocked; });
+    appPage(me, null, [h('span', { class: 'crumb-name', text: 'Security' })], h('div', { class: 'narrow-page security-page' },
+      h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Security' }), h('p', { class: 'muted', text: 'Two-factor authentication, password and email for ' + me.email + '.' }))),
+      blocked.length ? h('div', { class: 'notice info mb' }, h('strong', { text: 'Two-factor authentication is required' }),
+        h('p', { class: 'small', text: blocked.map(function (o) { return o.name; }).join(', ') + (blocked.length === 1 ? ' requires' : ' require') + ' it of every member. Set it up below to open ' + (blocked.length === 1 ? 'its' : 'their') + ' projects.' })) : null,
+      mfaCard, pwCard, emCard));
+
+    async function refresh() {
+      S.me = await acct('/me');
+      if (!mfaCard.isConnected) return;
+      const st = await acct('/mfa');
+      if (!mfaCard.isConnected) return;
+      showMfa(st);
+      showPassword(st.enabled);
+      showEmail(st.enabled);
+    }
+    function showMfa(st) {
+      if (!st.enabled) {
+        const start = h('button', { class: 'btn btn-primary', type: 'button' }, icon('lock'), h('span', { text: 'Set up authenticator app' }));
+        start.addEventListener('click', function () { enrolStep1(); });
+        mount(mfaCard, h('div', { class: 'row between' }, h('h2', { text: 'Two-factor authentication' }), h('span', { class: 'badge', text: 'Off' })),
+          h('p', { class: 'small', text: 'Sign in with your password and a 6-digit code from an app on your phone, so a stolen password alone is not enough. Any authenticator app works: Google Authenticator, Microsoft Authenticator, 1Password, Authy, Bitwarden and others.' }),
+          start);
+        return;
+      }
+      const regen = h('button', { class: 'btn', type: 'button' }, icon('refresh'), h('span', { text: 'New recovery codes' }));
+      const off = h('button', { class: 'btn btn-danger', type: 'button' }, h('span', { text: 'Turn off' }));
+      regen.addEventListener('click', regenerate);
+      off.addEventListener('click', turnOff);
+      mount(mfaCard, h('div', { class: 'row between' }, h('h2', { text: 'Two-factor authentication' }), h('span', { class: 'badge ok', text: 'On' })),
+        h('div', { class: 'kv-list' },
+          h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: 'Method' }), h('div', { class: 'kv-v', text: 'Authenticator app (TOTP)' })),
+          h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: 'Turned on' }), h('div', { class: 'kv-v', text: fmtDate(st.enabled_at, true) })),
+          h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: 'Recovery codes left' }), h('div', { class: 'kv-v' },
+            h('span', { class: st.recovery_codes_left <= 2 ? 'danger-text strong' : '', text: String(st.recovery_codes_left) + ' of 10' })))),
+        h('div', { class: 'row mt' }, regen, off));
+    }
+    function enrolStep1() {
+      const pw = pwField('mfa-pw', 'current-password');
+      const err = h('div', { class: 'form-error' });
+      const btn = h('button', { class: 'btn btn-primary', type: 'submit', text: 'Continue', 'data-busy': 'Checking…' });
+      const cancel = h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: refresh });
+      const form = h('form', { novalidate: true },
+        h('div', { class: 'field' }, h('label', { for: 'mfa-pw', text: 'Your password' }), pw.el, h('div', { class: 'hint', text: 'To make sure it is you before adding a second factor.' })),
+        err, h('div', { class: 'row' }, btn, cancel));
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        busy(btn, async function () {
+          const r = await acct('/mfa/totp', { method: 'POST', body: { password: pw.input.value } });
+          enrolStep2(r);
+        }, err);
+      });
+      mount(mfaCard, h('h2', { text: 'Set up two-factor authentication' }), h('p', { class: 'small muted', text: 'Step 1 of 3' }), form);
+      setTimeout(function () { pw.input.focus(); }, 0);
+    }
+    function enrolStep2(r) {
+      const code = otpInput('mfa-confirm');
+      const err = h('div', { class: 'form-error' });
+      const btn = h('button', { class: 'btn btn-primary', type: 'submit', text: 'Turn on', 'data-busy': 'Checking…' });
+      const cancel = h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: refresh });
+      const grouped = (r.secret.match(/.{1,4}/g) || []).join(' ');
+      const form = h('form', { novalidate: true },
+        h('div', { class: 'field' }, h('label', { for: 'mfa-confirm', text: '3. Enter the 6-digit code the app shows' }), code), err, h('div', { class: 'row' }, btn, cancel));
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        busy(btn, async function () {
+          const out = await acct('/mfa/totp/confirm', { method: 'POST', body: { code: code.value.trim() } });
+          enrolStep3(out.recovery_codes);
+        }, err);
+      });
+      mount(mfaCard, h('h2', { text: 'Set up two-factor authentication' }), h('p', { class: 'small muted', text: 'Step 2 of 3' }),
+        h('p', { class: 'small', text: '1. Open your authenticator app and add an account (often a + button, then "Scan a QR code").' }),
+        h('div', { class: 'qr-row' },
+          h('img', { class: 'qr', src: 'data:image/svg+xml;base64,' + btoa(r.qr_svg), alt: 'QR code to scan with your authenticator app', width: '180', height: '180' }),
+          h('div', { class: 'stack grow' },
+            h('p', { class: 'small', text: '2. Scan this QR code with the app.' }),
+            h('p', { class: 'small muted', text: "Can't scan it? Choose \"Enter a setup key\" in the app, and type this key (time-based):" }),
+            h('div', { class: 'row' }, h('code', { class: 'secret-key', text: grouped }), copyBtn(r.secret, 'Setup key', 'btn-xs')))),
+        form);
+      setTimeout(function () { code.focus(); }, 0);
+    }
+    function enrolStep3(codes) {
+      const saved = h('input', { type: 'checkbox', id: 'mfa-saved' });
+      const done = h('button', { class: 'btn btn-primary', type: 'button', text: 'Done', disabled: true });
+      saved.addEventListener('change', function () { done.disabled = !saved.checked; });
+      done.addEventListener('click', async function () {
+        toast('Two-factor authentication is on. Other devices were signed out.');
+        await refresh();
+        if (next) go(next, true);
+      });
+      mount(mfaCard, h('h2', { text: 'Two-factor authentication is on' }), h('p', { class: 'small muted', text: 'Step 3 of 3' }),
+        recoveryCodesView(me.email, codes),
+        h('label', { class: 'check mt', for: 'mfa-saved' }, saved, h('span', { text: 'I saved my recovery codes' })),
+        h('div', { class: 'row mt' }, done));
+    }
+    function regenerate() {
+      const f = codeField('rc-code', true, false);
+      const err = h('div', { class: 'form-error' });
+      const go2 = h('button', { class: 'btn btn-primary', type: 'submit', text: 'Make new codes', 'data-busy': 'Making…' });
+      const body = h('form', { novalidate: true }, h('p', { class: 'small', text: 'Your current recovery codes stop working, and ten new ones are shown once.' }), f.el, err);
+      const m = modal({ title: 'New recovery codes', body: body, foot: [h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: function () { m.close(); } }), go2] });
+      function submit(e) {
+        if (e) e.preventDefault();
+        busy(go2, async function () {
+          const r = await acct('/mfa/recovery-codes', { method: 'POST', body: { code: f.input.value.trim() } });
+          mount(m.box.querySelector('.modal-body'), recoveryCodesView(me.email, r.recovery_codes));
+          mount(m.box.querySelector('.modal-foot'), h('button', { class: 'btn btn-primary', type: 'button', text: 'Done', onclick: function () { m.close(); refresh(); } }));
+        }, err);
+      }
+      body.addEventListener('submit', submit);
+      go2.addEventListener('click', submit);
+    }
+    function turnOff() {
+      const pw = pwField('off-pw', 'current-password');
+      const f = codeField('off-code', true, true);
+      const err = h('div', { class: 'form-error' });
+      const go2 = h('button', { class: 'btn btn-danger', type: 'submit', text: 'Turn off', 'data-busy': 'Turning off…' });
+      const body = h('form', { novalidate: true },
+        h('p', { class: 'small', text: 'Signing in will need only your password. We will email you that it was turned off. Organizations that require two-factor authentication will stop letting you in.' }),
+        h('div', { class: 'field' }, h('label', { for: 'off-pw', text: 'Password' }), pw.el), f.el, err);
+      const m = modal({ title: 'Turn off two-factor authentication?', body: body, foot: [h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: function () { m.close(); } }), go2] });
+      function submit(e) {
+        if (e) e.preventDefault();
+        busy(go2, async function () {
+          await acct('/mfa/disable', { method: 'POST', body: { password: pw.input.value, code: f.input.value.trim() } });
+          m.close(); toast('Two-factor authentication is off'); refresh();
+        }, err);
+      }
+      body.addEventListener('submit', submit);
+      go2.addEventListener('click', submit);
+    }
+    function showPassword(mfaOn) {
+      const cur = pwField('cp-cur', 'current-password');
+      const nw = pwField('cp-new', 'new-password');
+      const f = codeField('cp-code', mfaOn, true);
+      const err = h('div', { class: 'form-error' });
+      const btn = h('button', { class: 'btn', type: 'submit', text: 'Change password', 'data-busy': 'Saving…' });
+      const form = h('form', { novalidate: true },
+        h('div', { class: 'field' }, h('label', { for: 'cp-cur', text: 'Current password' }), cur.el),
+        h('div', { class: 'field' }, h('label', { for: 'cp-new', text: 'New password' }), nw.el, h('div', { class: 'hint', text: 'At least 8 characters.' })),
+        f.el, err, btn);
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        if (nw.input.value.length < 8) { mount(err, errorBox({ message: 'Your new password needs at least 8 characters' })); return; }
+        busy(btn, async function () {
+          await acct('/account/password', { method: 'POST', body: { current_password: cur.input.value, new_password: nw.input.value, code: f.input.value.trim() } });
+          toast('Password changed. Other devices were signed out.');
+          refresh();
+        }, err);
+      });
+      mount(pwCard, h('h2', { text: 'Password' }), form);
+    }
+    function showEmail(mfaOn) {
+      const em = h('input', { type: 'email', id: 'ce-email', autocomplete: 'email', placeholder: 'new@example.com' });
+      const pw = pwField('ce-pw', 'current-password');
+      const f = codeField('ce-code', mfaOn, true);
+      const err = h('div', { class: 'form-error' });
+      const out = h('div');
+      const btn = h('button', { class: 'btn', type: 'submit', text: 'Change email', 'data-busy': 'Sending link…' });
+      const form = h('form', { novalidate: true },
+        h('p', { class: 'small', text: 'We send a link to the new address; your email changes when you open it. Your current address gets a notice.' }),
+        h('div', { class: 'field' }, h('label', { for: 'ce-email', text: 'New email' }), em),
+        h('div', { class: 'field' }, h('label', { for: 'ce-pw', text: 'Password' }), pw.el),
+        f.el, err, btn, out);
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        const v = em.value.trim();
+        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v)) { mount(err, errorBox({ message: 'Enter a valid email address' })); return; }
+        busy(btn, async function () {
+          const r = await acct('/account/email', { method: 'POST', body: { email: v, password: pw.input.value, code: f.input.value.trim() } });
+          mount(out, h('div', { class: 'notice info mt' }, h('strong', { text: 'Check ' + v }), h('p', { class: 'small', text: r.message || 'Open the link we sent to finish the change.' })), demoBox(r.delivery));
+        }, err);
+      });
+      mount(emCard, h('h2', { text: 'Email' }), h('p', { class: 'small' }, 'Signed in as ', h('strong', { text: S.me ? S.me.email : me.email }), '.'), form);
+    }
+    try { await refresh(); } catch (e) { if (e instanceof Halt) throw e; mount(mfaCard, errorBox(e)); }
+  }
+
+  async function rOrgSettings(orgId, my) {
+    if (!S.token) { signedOut(); return; }
+    const r = await requireOrg(orgId);
+    if (!alive(my)) return;
+    const me = r.me, org = r.org;
+    setTitle('Settings · ' + org.name);
+    const host = h('div', { class: 'card' }, loading());
+    appPage(me, org, [h('span', { class: 'crumb-name', text: 'Settings' })], h('div', { class: 'narrow-page' },
+      h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Organization settings' }), h('p', { class: 'muted', text: org.name + ' · ' + (org.plan === 'pro' ? 'Pro plan' : 'Free plan') + ' · ' + org.region }))),
+      host));
+    const st = await acct('/orgs/' + enc(org.id) + '/settings');
+    if (!alive(my)) return;
+    const owner = st.role === 'owner';
+    const box = h('input', { type: 'checkbox', id: 'org-mfa', checked: !!st.require_mfa, disabled: !owner || (!st.require_mfa && !(me.mfa && me.mfa.enabled)) });
+    const err = h('div', { class: 'form-error' });
+    box.addEventListener('change', async function () {
+      err.replaceChildren();
+      box.disabled = true;
+      try {
+        const out = await acct('/orgs/' + enc(org.id) + '/settings', { method: 'PATCH', body: { require_mfa: box.checked } });
+        box.checked = !!out.require_mfa;
+        S.me = null;
+        toast(out.require_mfa ? 'Members now need two-factor authentication' : 'Two-factor authentication is optional for members');
+      } catch (e) { if (e instanceof Halt) throw e; box.checked = !box.checked; mount(err, errorBox(e)); }
+      finally { box.disabled = !owner; }
+    });
+    mount(host, h('h2', { text: 'Security' }),
+      h('label', { class: 'check', for: 'org-mfa' }, box, h('span', { text: 'Require two-factor authentication for members' })),
+      h('p', { class: 'small muted mt-s', text: 'Members without it can still sign in, but cannot open this organization, its projects, keys or AI agent tokens until they add an authenticator app. Turning this on signs such members out of the organization at once.' }),
+      !owner ? h('p', { class: 'small', text: 'Only an owner can change this.' }) : null,
+      owner && !(me.mfa && me.mfa.enabled) && !st.require_mfa ? h('div', { class: 'notice info mt-s' }, h('span', { class: 'small' }, 'Turn on two-factor authentication for your own account first, in ',
+        h('a', { href: '/dashboard/account/security?next=' + enc(location.pathname), text: 'Settings: Security' }), '.')) : null,
+      err);
+  }
+
   // ---------------------------------------------------------------- organizations
-  const AUDIENCE = [['personal', 'Personal'], ['company', 'Company'], ['agency', 'Agency'], ['education', 'Education'], ['other', 'Other']];
+  const AUDIENCE =[['personal', 'Personal'], ['company', 'Company'], ['agency', 'Agency'], ['education', 'Education'], ['other', 'Other']];
   const BUILDING = [['ai-agent', 'AI agent or assistant'], ['saas', 'SaaS application'], ['internal-tool', 'Internal tool'], ['mobile-web-app', 'Mobile or web app'],
     ['ecommerce', 'Online store or marketplace'], ['data-analytics', 'Data pipeline or analytics'], ['api-backend', 'API for an existing product'],
     ['game', 'Game or interactive app'], ['iot', 'IoT or device backend'], ['learning', 'Learning or a side project'], ['other', 'Other'], ['prefer-not', 'Prefer not to say']];
@@ -844,7 +1208,7 @@
     const body = h('div', { class: 'container' },
       h('div', { class: 'page-head' },
         h('div', null, h('h1', { text: 'Projects' }), h('p', { class: 'muted', text: org.name + ' · ' + (org.plan === 'pro' ? 'Pro plan (pay as you go)' : 'Free plan') + ' · ' + org.region })),
-        newBtn),
+        h('div', { class: 'row' }, h('a', { class: 'btn', href: '/dashboard/org/' + enc(org.id) + '/settings' }, icon('settings'), h('span', { text: 'Settings' })), newBtn)),
       list);
     appPage(me, org, null, body);
 
@@ -2191,6 +2555,7 @@
   TAB_FN.auth = async function (ctx, el) {
     const list = h('div', null, loading('Loading users…'));
     const pager = h('div', { class: 'pager' });
+    const settingsHost = h('div', { class: 'card' }, loading('Loading sign-up settings…'));
     let page = 1;
     const PER = 50;
     mount(el,
@@ -2200,12 +2565,48 @@
           h('button', { class: 'btn btn-sm', type: 'button', onclick: function () { load(); } }, icon('refresh'), h('span', { text: 'Refresh' })),
           h('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: addUser }, icon('plus'), h('span', { text: 'Add user' })))),
       h('div', { class: 'card flush' }, list, pager),
+      settingsHost,
       h('div', { class: 'card' },
         h('h2', { text: 'Protect data with policies' }),
         h('p', { class: 'small' }, 'When a signed-in user calls your API, their access token identifies them, and ', h('code', { text: 'auth.uid()' }),
           ' returns their user ID inside Postgres. Write row-level security policies with it so each user only reaches their own rows:'),
         codeBlock("alter table public.todos enable row level security;\n\ncreate policy \"own rows\" on public.todos\n  for all\n  using (user_id = auth.uid())\n  with check (user_id = auth.uid());", 'Policy SQL'),
-        h('p', { class: 'small muted mt-s' }, 'Requests made with only the anon key run as the ', h('code', { text: 'anon' }), ' role, where ', h('code', { text: 'auth.uid()' }), ' is NULL. See the ', h('a', { href: ctx.base + '/docs#auth', text: 'API docs' }), ' for sign-up and sign-in examples.')));
+        h('p', { class: 'small muted mt-s' }, 'Requests made with only the anon key run as the ', h('code', { text: 'anon' }), ' role, where ', h('code', { text: 'auth.uid()' }), ' is NULL. See the ', h('a', { href: ctx.base + '/docs#auth', text: 'API docs' }), ' for sign-up and sign-in examples.'),
+        h('p', { class: 'small mt' }, 'To require a second factor (users who verified an authenticator app), use ', h('code', { text: "auth.aal() = 'aal2'" }), ':'),
+        codeBlock("create policy \"own rows, with MFA\" on public.todos\n  for all\n  using (user_id = auth.uid() and auth.aal() = 'aal2')\n  with check (user_id = auth.uid() and auth.aal() = 'aal2');", 'Policy SQL')));
+
+    async function loadSettings() {
+      let st;
+      try { st = await cp(ctx.orgId, '/strata/v1/projects/' + enc(ctx.pid) + '/auth/settings'); }
+      catch (e) { if (e instanceof Halt) throw e; mount(settingsHost, h('h2', { text: 'Sign-up settings' }), errorBox(e)); return; }
+      if (!el.isConnected) return;
+      const confirm = h('input', { type: 'checkbox', id: 'as-confirm', checked: !!st.confirm_email });
+      const site = h('input', { type: 'text', inputmode: 'url', id: 'as-site', placeholder: 'https://app.example.com', value: st.site_url || '', autocomplete: 'off', spellcheck: 'false' });
+      const urls = h('textarea', { id: 'as-urls', rows: '3', class: 'mono', placeholder: 'http://localhost:3000\nhttps://preview.example.com', spellcheck: 'false', autocapitalize: 'off' });
+      urls.value = (st.redirect_urls || []).join('\n');
+      const err = h('div', { class: 'form-error' });
+      const save = h('button', { class: 'btn btn-primary btn-sm', type: 'submit', text: 'Save settings', 'data-busy': 'Saving…' });
+      const form = h('form', { novalidate: true },
+        h('label', { class: 'check', for: 'as-confirm' }, confirm, h('span', { text: 'Confirm email' })),
+        h('p', { class: 'small muted mt-s mb', text: 'New users must open a link we email them before they can sign in. Sign-up then answers the same for every address, so it never reveals who already has an account.' }),
+        st.mail_configured ? null : h('div', { class: 'notice warn mb' }, h('strong', { text: "This server can't send email yet" }),
+          h('p', { class: 'small', text: 'With no mail relay configured, confirmation links are only shown in the API reply in demo mode. Ask your administrator to set up outbound mail before relying on this.' })),
+        h('div', { class: 'field' }, h('label', { for: 'as-site', text: 'Site URL' }), site, h('div', { class: 'hint', text: 'Where a confirmed user is sent by default. Its origin is always allowed as a redirect.' })),
+        h('div', { class: 'field' }, h('label', { for: 'as-urls', text: 'Redirect allow-list' }), urls,
+          h('div', { class: 'hint', text: 'Other origins your app may pass as redirect_to, one per line (scheme, host and port must match exactly). Anything else is refused.' })),
+        err, save);
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        busy(save, async function () {
+          const list2 = urls.value.split(/[\s,]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+          const out = await cp(ctx.orgId, '/strata/v1/projects/' + enc(ctx.pid) + '/auth/settings', { method: 'PATCH', body: { confirm_email: confirm.checked, site_url: site.value.trim(), redirect_urls: list2 } });
+          urls.value = (out.redirect_urls || []).join('\n');
+          toast('Sign-up settings saved');
+        }, err);
+      });
+      mount(settingsHost, h('h2', { text: 'Sign-up settings' }), form);
+    }
+    loadSettings();
 
     async function load() {
       mount(list, loading('Loading users…'));
@@ -2223,11 +2624,14 @@
         return;
       }
       mount(list, h('div', { class: 'grid-wrap borderless' }, h('table', { class: 'grid' },
-        h('thead', null, h('tr', null, h('th', { text: 'Email' }), h('th', { text: 'User ID' }), h('th', { text: 'Created' }), h('th', { text: 'Last sign-in' }), h('th', { class: 'actions-col' }, h('span', { class: 'sr-only', text: 'Actions' })))),
+        h('thead', null, h('tr', null, h('th', { text: 'Email' }), h('th', { text: 'User ID' }), h('th', { text: 'Confirmed' }), h('th', { text: 'MFA' }), h('th', { text: 'Created' }), h('th', { text: 'Last sign-in' }), h('th', { class: 'actions-col' }, h('span', { class: 'sr-only', text: 'Actions' })))),
         h('tbody', null, users.map(function (u) {
           return h('tr', null,
             h('td', null, h('span', { class: 'cell strong', text: u.email || '—' })),
             h('td', null, h('span', { class: 'cell mono small muted', text: u.id })),
+            h('td', { title: u.email_confirmed_at ? fmtDate(u.email_confirmed_at, true) : 'Waiting for the user to open the confirmation link' },
+              u.email_confirmed_at ? h('span', { class: 'badge ok', text: 'Confirmed' }) : h('span', { class: 'badge warn', text: 'Waiting' })),
+            h('td', null, u.mfa_enabled ? h('span', { class: 'badge ok', text: 'On' }) : h('span', { class: 'cell small muted', text: 'Off' })),
             h('td', { title: fmtDate(u.created_at, true) }, h('span', { class: 'cell', text: fmtDate(u.created_at) })),
             h('td', { title: u.last_sign_in_at ? fmtDate(u.last_sign_in_at, true) : '' }, h('span', { class: 'cell', text: u.last_sign_in_at ? fmtAgo(u.last_sign_in_at) : 'Never' })),
             h('td', { class: 'actions-col' }, h('div', { class: 'row-actions' },
@@ -2534,7 +2938,7 @@
 
     const authSec = section('auth', 'Authentication', [
       h('p', { class: 'small' }, 'Users sign up and sign in with email and password. Sign-in returns an ', h('code', { text: 'access_token' }), ' to send as ', h('code', { text: 'Authorization: Bearer' }), ' with the anon key, so requests run as that user and ', h('code', { text: 'auth.uid()' }), ' returns their ID.'),
-      example('Sign up', 'Creates the user and signs them in.',
+      example('Sign up', 'Creates the user. With "Confirm email" on (Authentication page), the reply has no session: the user opens the emailed link first. Pass ?redirect_to= an allowed origin to send them back to your app.',
         'curl -X POST "' + U + '/auth/v1/signup" \\\n' + curlH + ' \\\n  -H "Content-Type: application/json" \\\n  -d \'{"email": "someone@example.com", "password": "a-strong-password"}\'',
         jsHead + "\nconst res = await fetch(`${STRATA_URL}/auth/v1/signup`, {\n  method: 'POST',\n  headers: { apikey: STRATA_ANON_KEY, 'Content-Type': 'application/json' },\n  body: JSON.stringify({ email: 'someone@example.com', password: 'a-strong-password' }),\n});\nconst { access_token, refresh_token, user } = await res.json();"),
       example('Sign in', 'Exchange an email and password for an access token.',
