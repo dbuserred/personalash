@@ -239,11 +239,136 @@ rules; organization owners manage delivery channels and act on alerts.
     minutes, request volume, database size (MB), and the control plane's other project metrics. A
     rule is evaluated on each controller pass, raises an alert when it starts breaching and
     resolves it when it recovers. Alerts are delivered to the organization's email and webhook
-    channels (webhooks signed with HMAC-SHA256), retried with backoff; the history shows each
-    alert's events and deliveries, with Acknowledge and Resolve.
+    channels (webhooks signed with HMAC-SHA256), Slack, Microsoft Teams, ServiceNow, Freshservice
+    and Jira Service Management (below), retried with backoff; the history shows each alert's
+    events, deliveries and tickets, with Acknowledge and Resolve.
   - **Operations:** every operation in the project, newest first, filtered by state and type
     (`GET /v1/projects/{id}/operations?state=failed&type=backup.create`). Each opens to its steps
     and timeline, with Retry for a failed one and Cancel while one runs.
+
+### Alerts: Slack, Teams and ticketing
+
+Besides email and signed webhooks, an organization's owners can send alerts to **Slack**,
+**Microsoft Teams**, **ServiceNow**, **Freshservice** and **Jira Service Management**. On the
+Alerts page, under **Delivery**, pick the kind in **Send alerts to**, fill in its fields and **Add
+channel**, then **Send a test**. Like every channel they belong to the organization, only its
+owners add, list, test or remove them, and the organization's email must be confirmed first.
+
+**What is sent.** Every kind carries the same content: the severity, the alert's title (the rule's
+name, or the kind of platform alert) and what happened, the project, the current value against the
+rule's threshold (metric rules), when it started, what to do, and a link to the project's Alerts
+page (`CP_PUBLIC_URL/dashboard/org/<org>/project/<project>/alerts`; set `CP_PUBLIC_URL` or the link
+is left out). When the alert resolves (the metric recovers, or someone presses Resolve), chat
+channels get a "Resolved" message and tickets are resolved. Acknowledging or assigning an alert
+adds a note to its tickets.
+
+**Credentials are write-only.** The webhook URLs (a Slack or Teams webhook URL is itself the
+secret), tokens, passwords and API keys go in the request's `secrets` and are kept encrypted in the
+vault. Listings show only the non-secret settings (`config`), a masked target and
+`credentials_stored: true`; they are never logged, audited or shown again. Removing the channel
+deletes them. To change one, add the channel again and remove the old one.
+
+**Only the vendor's own hosts.** Slack webhooks must be on `hooks.slack.com`, the Slack bot calls
+`slack.com/api/chat.postMessage`, Teams URLs must be on `*.logic.azure.com`,
+`*.environment.api.powerplatform.com` or `*.webhook.office.com`, and the ticketing instance must be
+a single name under `service-now.com`, `freshservice.com` or `atlassian.net` (enter `acme`,
+`acme.service-now.com` or its URL). Anything else is refused when the channel is added, and every
+call still goes through the platform's outbound checks: https only, public addresses only, no
+redirects.
+
+**Delivery.** The same pipeline as email and webhooks: each alert's delivery to each channel is
+retried with doubling backoff (6 attempts), and the alert's history shows every delivery's state,
+attempts, last HTTP status and error. A failing integration never holds up rule evaluation or the
+other channels. Each channel takes at most 30 messages a minute; the rest wait and go out in the
+next minute. A resolution waits until the alert's first message or ticket has gone out.
+
+#### Slack
+
+Two ways to connect:
+
+- **Incoming webhook** (simplest). At [api.slack.com/apps](https://api.slack.com/apps), create an
+  app (or open yours), turn on **Incoming Webhooks**, **Add New Webhook to Workspace**, pick the
+  channel, and copy the URL (`https://hooks.slack.com/services/T…/B…/…`). Each message goes to
+  that channel; the resolution is a new message.
+- **Bot token.** In the app's **OAuth & Permissions**, add the bot scope `chat:write`, install it
+  to the workspace and copy the **Bot User OAuth Token** (`xoxb-…`). Invite the app to the channel
+  (`/invite @your-app`) and give the channel's ID (`C…`, at the bottom of the channel's details).
+  The resolution is posted in the alert's thread (and also to the channel).
+
+Messages are Block Kit: a header (`[CRITICAL] <title>`, or `Resolved: <title>`), the summary, the
+facts as fields, the action required, an **Open in Strata** button, and the alert's ID.
+
+```
+POST /v1/tenants/{org}/notification-channels
+{"kind": "slack", "secrets": {"url": "https://hooks.slack.com/services/T…/B…/…"}}
+{"kind": "slack_bot", "config": {"channel": "C0123456789"}, "secrets": {"token": "xoxb-…"}}
+```
+
+#### Microsoft Teams
+
+In Teams, open the channel's **⋯ > Workflows** and choose **Post to a channel when a webhook
+request is received** (Power Automate). Finish the flow and copy its URL (on
+`….logic.azure.com` or `….environment.api.powerplatform.com`). A legacy **Incoming Webhook**
+connector URL (`….webhook.office.com`) works too, while Microsoft still accepts them. The message is
+an Adaptive Card (an attachment of type `application/vnd.microsoft.card.adaptive`, version 1.4):
+the headline in the severity's colour, the summary, a fact set and an **Open in Strata** action.
+
+```
+{"kind": "teams", "secrets": {"url": "https://prod-00.westus.logic.azure.com:443/workflows/…"}}
+```
+
+#### ServiceNow
+
+Create an integration user with the `itil` role (it creates and updates incidents), or an OAuth
+client and access token. When an alert fires, the channel opens an incident with
+`POST /api/now/table/incident` on `https://<instance>.service-now.com`: `short_description` is the
+headline, `description` has every fact, `urgency` and `impact` are 1 for critical, 2 for warning and
+3 for info, and `correlation_id` is `strata-<alert id>`. Acknowledging adds `work_notes`; resolving
+sets `state` 6 (Resolved) with `close_code` (default `Solution provided`, configurable as
+`close_code`) and `close_notes`. Optional: `assignment_group`, `caller_id`, `category`.
+
+```
+{"kind": "servicenow", "config": {"instance": "acme", "username": "strata.integration"},
+ "secrets": {"password": "…"}}
+{"kind": "servicenow", "config": {"instance": "acme", "auth": "bearer"}, "secrets": {"token": "…"}}
+```
+
+#### Freshservice
+
+Copy your API key from **Profile settings > Your API Key** (the agent needs permission to create
+and edit tickets). Tickets are created with `POST /api/v2/tickets` on
+`https://<domain>.freshservice.com` (basic auth `key:X`): priority 4 (Urgent) for critical, 3 (High)
+for warning, 2 (Medium) for info, status 2 (Open), on behalf of the `requester_email`, tagged
+`strata` and `strata-<alert id>`. Updates are private notes; resolving adds a note and sets status 4
+(Resolved). Optional: `group_id`.
+
+```
+{"kind": "freshservice", "config": {"domain": "acme", "requester_email": "ops@example.com"},
+ "secrets": {"api_key": "…"}}
+```
+
+#### Jira Service Management
+
+Create an API token at **id.atlassian.com > Security > API tokens** for an account that can create,
+comment on and transition issues in the project (for a service project: an agent). Issues are
+created with `POST /rest/api/3/issue` on `https://<site>.atlassian.net` (basic auth, email and
+token) in the `project_key` with the `issue_type` (its exact name, such as `[System] Incident`),
+labelled `strata`, `strata-<severity>` and `strata-<alert id>`. Updates are comments; resolving adds
+a comment and moves the issue through the transition named `resolve_transition` if you set one, or
+else one named like Resolve, Done or Close, or else any transition to a done status. If that
+transition's screen requires fields (a resolution, say), set them as defaults in the workflow.
+
+```
+{"kind": "jira", "config": {"site": "acme", "email": "bot@example.com", "project_key": "OPS",
+ "issue_type": "[System] Incident"}, "secrets": {"api_token": "…"}}
+```
+
+**One ticket per alert.** The ticket is recorded against the alert and channel (`tickets` in
+`GET /v1/alerts/{id}` and in the alert listing, with its key, link and state; the dashboard's
+history links to it). Before creating one, ServiceNow is searched by `correlation_id` and Jira by
+the alert's label, so a create whose response was lost isn't repeated. (Freshservice has no such
+search: there the record is written in the same step as the create.) **Send a test** on a
+ticketing channel opens a test ticket and then resolves it.
 
 **Exact numbers in results.** The SQL editor (`/pg/v1/query`), MCP `execute_sql` and analytics
 queries return `numeric`/`DECIMAL` values as their exact text (`"806663.00"`), and integers beyond

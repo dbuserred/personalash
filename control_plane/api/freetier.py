@@ -646,9 +646,16 @@ def restore_to_point(project_id: str, resource_id: str, body: PointIn, request: 
 
 # ---- alert delivery and rules (OBS-04) ------------------------------------------------------------------------
 
+CHANNEL_KINDS = ("email", "webhook", "slack", "slack_bot", "teams", "servicenow", "freshservice", "jira")
+
+
 class ChannelIn(BaseModel):
-    kind: Literal["email", "webhook"]
-    target: str
+    kind: Literal["email", "webhook", "slack", "slack_bot", "teams", "servicenow", "freshservice", "jira"]
+    target: str = Field(default="", description="email and webhook: the address or URL")
+    # Integrations (control_plane/integrations.py): non-secret settings, shown back in listings ...
+    config: dict[str, Any] = Field(default_factory=dict)
+    # ... and write-only credentials: kept in the vault, never returned, logged or audited.
+    secrets: dict[str, str] = Field(default_factory=dict, repr=False)
     alert_kinds: list[str] = []
     min_severity: Literal["info", "warning", "critical"] = "info"
     project_id: str | None = None
@@ -662,17 +669,31 @@ def create_channel(tenant_id: str, body: ChannelIn, request: Request, db: DB, ct
     p = _p(request)
     t = get_tenant(db, tenant_id)
     require_tenant_admin(db, ctx, tenant_id, "notification_channel.create")
-    validate_target(body.kind, body.target, p.settings)
-    if body.kind == "webhook":
+    from ..integrations import PROVIDERS, configure
+
+    config = creds = None
+    target = body.target
+    if body.kind in PROVIDERS:
+        config, creds, target = configure(body.kind, body.config, body.secrets)
+    else:
+        validate_target(body.kind, body.target, p.settings)
+    if body.kind != "email":
         from ..verification import require_verified
 
-        require_verified(t, "sending alerts to a webhook")
+        require_verified(t, "sending alerts to a webhook" if body.kind == "webhook"
+                         else f"sending alerts to {PROVIDERS[body.kind].label}")
     if body.project_id:
         proj = get_project(db, body.project_id)
         if proj.tenant_id != t.id:
             raise errors.NotFound("project not found")
-    c = NotificationChannel(tenant_id=t.id, kind=body.kind, target=body.target, alert_kinds=body.alert_kinds,
-                            min_severity=body.min_severity, project_id=body.project_id)
+    c = NotificationChannel(tenant_id=t.id, kind=body.kind, target=target[:500], alert_kinds=body.alert_kinds,
+                            min_severity=body.min_severity, project_id=body.project_id, config=config)
+    if creds is not None:
+        from ..crypto import secret_ref
+
+        sec = put_secret(db, p.vault, tenant_id=t.id, project_id=None, region=t.home_region,
+                         name=f"alert-channel-{body.kind}", value=json.dumps(creds))
+        c.credentials_ref = secret_ref(sec)
     signing_secret = None
     if body.kind == "webhook":
         signing_secret = "whsec_" + pysecrets.token_urlsafe(32)
@@ -711,6 +732,12 @@ def delete_channel(tenant_id: str, channel_id: str, db: DB, ctx: CTX):
     if c is None or c.tenant_id != tenant_id or c.deleted_at is not None:
         raise errors.NotFound("channel not found")
     c.deleted_at, c.enabled = clock.now(), False
+    from ..models import Secret
+
+    for ref in (c.secret_ref, c.credentials_ref):  # its signing key and credentials go with it
+        sec = db.get(Secret, ref.split("/")[-1].split("#")[0]) if ref else None
+        if sec is not None and sec.tenant_id == tenant_id:
+            sec.deleted_at = clock.now()
     audit(db, ctx, "notification_channel.delete", tenant_id=tenant_id, resource_id=c.id, result="ok")
     db.commit()
     return {"deleted": True}
@@ -719,7 +746,8 @@ def delete_channel(tenant_id: str, channel_id: str, db: DB, ctx: CTX):
 @router.post("/tenants/{tenant_id}/notification-channels/{channel_id}:test", status_code=202,
              tags=["observability"])
 def test_channel(tenant_id: str, channel_id: str, db: DB, ctx: CTX):
-    """Raise a test alert; the controller delivers it to this channel like any other."""
+    """Raise a test alert for this channel only; the controller delivers it like any other. A
+    ticketing channel opens a test ticket and then resolves it."""
     from ..observability import raise_alert
 
     get_tenant(db, tenant_id)
@@ -728,10 +756,12 @@ def test_channel(tenant_id: str, channel_id: str, db: DB, ctx: CTX):
     if c is None or c.tenant_id != tenant_id or c.deleted_at is not None:
         raise errors.NotFound("channel not found")
     a = raise_alert(db, tenant_id=tenant_id, kind="test", severity="critical",
-                    reason=f"test notification for channel {c.id}", action_required=None,
-                    project_id=c.project_id)
+                    reason=f"test notification for channel {c.id}",
+                    action_required="Nothing: this is a test from the Alerts page.",
+                    project_id=c.project_id, channel_id=c.id)
+    audit(db, ctx, "notification_channel.test", tenant_id=tenant_id, resource_id=c.id, result="ok", kind=c.kind)
     db.commit()
-    return {"alert_id": a.id}
+    return {"alert_id": a.id, "channel_id": c.id}
 
 
 @router.get("/alerts/{alert_id}", tags=["observability"])
@@ -750,9 +780,16 @@ def get_alert(alert_id: str, db: DB, ctx: CTX):
         pr = db.get(Project, a.project_id)
         if pr is not None and effective_level(db, ctx, a.tenant_id, pr.workspace_id, pr.id)[0] < VIEWER:
             raise errors.NotFound("not found")
-    deliveries = [notification_view(n) for n in db.scalars(select(Notification).where(Notification.alert_id == a.id)
-                                                            .order_by(Notification.created_at))]
-    return {"id": a.id, "kind": a.kind, "severity": a.severity, "reason": a.reason,
+    from ..integrations import links_for
+
+    channels = {c.id: c for c in db.scalars(select(NotificationChannel).where(NotificationChannel.tenant_id == a.tenant_id))}
+    deliveries = []
+    for n in db.scalars(select(Notification).where(Notification.alert_id == a.id).order_by(Notification.created_at)):
+        v = notification_view(n)
+        ch = channels.get(n.channel_id)
+        v["channel_kind"], v["channel_target"] = (ch.kind, ch.target) if ch is not None else (None, None)
+        deliveries.append(v)
+    return {"tickets": links_for(db, [a.id]).get(a.id, []),"id": a.id, "kind": a.kind, "severity": a.severity, "reason": a.reason,
             "action_required": a.action_required, "project_id": a.project_id, "resource_id": a.resource_id,
             "state": a.state, "assignee_id": a.assignee_id, "history": a.history,
             "created_at": a.created_at.isoformat(), "updated_at": a.updated_at.isoformat(), "deliveries": deliveries}
@@ -810,11 +847,12 @@ def delete_rule(project_id: str, rule_id: str, db: DB, ctx: CTX):
 @router.get("/alerting", tags=["observability"])
 def alerting_meta(request: Request):
     """What is published about alerting: the delivery target and the metrics rules can watch."""
-    from ..notify import BACKOFF_S, MAX_ATTEMPTS, METRICS
+    from ..notify import BACKOFF_S, MAX_ATTEMPTS, METRICS, RATE_PER_MIN
 
     p = _p(request)
     return {"delivery_target_s": p.settings.notification_target_s, "retry": {"attempts": MAX_ATTEMPTS,
-            "backoff_s": BACKOFF_S, "backoff": "doubling"}, "channels": ["email", "webhook"], "metrics": METRICS,
+            "backoff_s": BACKOFF_S, "backoff": "doubling"}, "channels": list(CHANNEL_KINDS),
+            "rate_limit_per_channel_per_min": RATE_PER_MIN, "metrics": METRICS,
             "platform_alerts": ["cap", "budget", "incident", "deployment_failed", "recovery"]}
 
 

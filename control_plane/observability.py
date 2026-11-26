@@ -80,7 +80,8 @@ def log(db: Session, *, tenant_id: str, project_id: str | None, region: str, ser
 
 def raise_alert(db: Session, *, tenant_id: str, kind: str, severity: str, reason: str,
                 action_required: str | None = None, project_id: str | None = None,
-                resource_id: str | None = None, dedupe_key: str | None = None) -> Alert | None:
+                resource_id: str | None = None, dedupe_key: str | None = None,
+                channel_id: str | None = None) -> Alert | None:
     if dedupe_key and db.scalars(select(Alert).where(Alert.dedupe_key == dedupe_key)).first():
         return None
     alert = Alert(tenant_id=tenant_id, project_id=project_id, resource_id=resource_id, kind=kind,
@@ -94,5 +95,5 @@ def raise_alert(db: Session, *, tenant_id: str, kind: str, severity: str, reason
         return None
     from .notify import enqueue
 
-    enqueue(db, alert)  # OBS-04: delivered to the tenant's channels by the controller
+    enqueue(db, alert, channel_id=channel_id)  # OBS-04: delivered to the tenant's channels by the controller
     return alert

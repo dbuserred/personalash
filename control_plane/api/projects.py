@@ -1364,6 +1364,11 @@ def list_alerts(tenant_id: str, db: DB, ctx: CTX, project_id: str | None = None,
             if effective_level(db, ctx, tenant_id, pr.workspace_id, pr.id)[0] < VIEWER:
                 continue
         items.append(_alert_view(a))
+    from ..integrations import links_for
+
+    tickets = links_for(db, [a["id"] for a in items])
+    for a in items:
+        a["tickets"] = tickets.get(a["id"], [])
     return {"items": items}
 
 
@@ -1397,6 +1402,16 @@ def alert_action(alert_id: str, body: AlertAction, db: DB, ctx: CTX):
                "resolve": "resolved"}[body.action]
     a.history = [*a.history, {"at": clock.now().isoformat(), "event": body.action, "by": ctx.principal_id,
                               "assignee_id": body.assignee_id, "note": body.note}]
+    from ..integrations import PROVIDERS, TICKETING
+    from ..notify import enqueue
+
+    # Chat and ticketing channels follow the alert: a resolve closes its tickets and posts the
+    # all-clear; an acknowledgement or assignment is noted on the ticket. (Email and webhook
+    # channels keep their behaviour: they hear about raising, and a metric's recovery.)
+    if body.action == "resolve":
+        enqueue(db, a, "resolved", kinds=set(PROVIDERS))
+    else:
+        enqueue(db, a, {"acknowledge": "acknowledged", "assign": "assigned"}[body.action], kinds=TICKETING)
     audit(db, ctx, f"alert.{body.action}", tenant_id=a.tenant_id, project_id=a.project_id, resource_id=a.id, result="ok")
     db.commit()
     return _alert_view(a)

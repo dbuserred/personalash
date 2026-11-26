@@ -74,7 +74,7 @@ that file unless another file is named.
 
 ### Outbound requests (SSRF)
 
-Every request to an address a tenant chooses goes through [`control_plane/outbound.py`](../control_plane/outbound.py). That covers alert webhooks, telemetry collectors, customer key services, and SSO discovery, token and JWKS endpoints.
+Every request to an address a tenant chooses goes through [`control_plane/outbound.py`](../control_plane/outbound.py). That covers alert webhooks, telemetry collectors, customer key services, and SSO discovery, token and JWKS endpoints. Alert integrations (Slack, Teams, ServiceNow, Freshservice, Jira: [`control_plane/integrations.py`](../control_plane/integrations.py)) also go through it, always with private addresses refused, and accept only their vendor's own hosts on top (tests in `tests/test_integrations.py`). httpx's own request log is off, since a Slack or Teams webhook URL is a credential.
 
 | ID | Severity | Finding | Fix | Test |
 |---|---|---|---|---|

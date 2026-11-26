@@ -3910,23 +3910,101 @@
     }
 
     // -- delivery channels (organization-wide, managed by its owners)
-    const chKind = h('select', { id: 'ch-kind', 'aria-label': 'Channel type' }, h('option', { value: 'email', text: 'Email' }), h('option', { value: 'webhook', text: 'Webhook' }));
-    const chTarget = h('input', { type: 'text', id: 'ch-target', autocomplete: 'off', spellcheck: 'false', placeholder: 'ops@example.com', 'aria-label': 'Address or URL' });
+    // Each kind: its fields (where each goes: target, config, or write-only secrets) and short help.
+    // Slack and ServiceNow have variants (how to connect / how to authenticate).
+    const F = function (key, label, where, opts) { return Object.assign({ key: key, label: label, where: where }, opts || {}); };
+    const CH_KINDS = [
+      { kind: 'email', label: 'Email', icon: 'mail', help: 'An address that receives every alert as an email.',
+        fields: [F('target', 'Email address', 'target', { placeholder: 'ops@example.com', type: 'email' })] },
+      { kind: 'webhook', label: 'Webhook', icon: 'link', help: 'Your endpoint receives a JSON POST signed with X-CP-Signature (HMAC-SHA256). The signing secret is shown once.',
+        fields: [F('target', 'URL', 'target', { placeholder: 'https://example.com/hooks/strata' })] },
+      { kind: 'slack', label: 'Slack', icon: 'send', help: 'Posts a Block Kit message when an alert fires, and again when it resolves.',
+        variants: [
+          { kind: 'slack', label: 'Incoming webhook', help: 'In api.slack.com/apps: your app > Incoming Webhooks > Add New Webhook to Workspace, pick the channel, copy the URL.',
+            fields: [F('url', 'Webhook URL', 'secrets', { placeholder: 'https://hooks.slack.com/services/T…/B…/…', secret: true })] },
+          { kind: 'slack_bot', label: 'Bot token', help: 'Needs the chat:write scope; invite the app to the channel (/invite @your-app). Resolutions are posted in the alert\'s thread.',
+            fields: [F('token', 'Bot User OAuth Token', 'secrets', { placeholder: 'xoxb-…', secret: true }),
+              F('channel', 'Channel ID', 'config', { placeholder: 'C0123456789', hint: 'Channel details > About: the ID is at the bottom.' })] }
+        ] },
+      { kind: 'teams', label: 'Microsoft Teams', icon: 'send', help: 'In Teams: the channel\'s ⋯ > Workflows > "Post to a channel when a webhook request is received", then copy the URL. Older Incoming Webhook connector URLs (…webhook.office.com) work too. Posts an Adaptive Card.',
+        fields: [F('url', 'Workflow URL', 'secrets', { placeholder: 'https://….logic.azure.com/workflows/…', secret: true })] },
+      { kind: 'servicenow', label: 'ServiceNow', icon: 'list', help: 'Opens an incident when an alert fires (urgency and impact from its severity), adds work notes when it is acknowledged, and resolves it when the alert resolves. Use an integration user with the itil role.',
+        variants: [
+          { kind: 'servicenow', auth: 'basic', label: 'Username and password', fields: [
+            F('instance', 'Instance', 'config', { placeholder: 'acme.service-now.com' }),
+            F('username', 'Username', 'config', { placeholder: 'strata.integration' }),
+            F('password', 'Password', 'secrets', { secret: true })] },
+          { kind: 'servicenow', auth: 'bearer', label: 'OAuth access token', fields: [
+            F('instance', 'Instance', 'config', { placeholder: 'acme.service-now.com' }),
+            F('token', 'Access token', 'secrets', { secret: true })] }
+        ],
+        extra: [F('assignment_group', 'Assignment group (optional)', 'config', { placeholder: 'Database On-Call', optional: true })] },
+      { kind: 'freshservice', label: 'Freshservice', icon: 'list', help: 'Opens a ticket (priority from the alert\'s severity), adds private notes on updates, and sets it to Resolved when the alert resolves. The API key is under Profile settings > Your API Key.',
+        fields: [F('domain', 'Domain', 'config', { placeholder: 'acme.freshservice.com' }),
+          F('api_key', 'API key', 'secrets', { secret: true }),
+          F('requester_email', 'Requester email', 'config', { placeholder: 'ops@example.com', type: 'email', hint: 'Tickets are raised on behalf of this address.' })] },
+      { kind: 'jira', label: 'Jira Service Management', icon: 'list', help: 'Creates an issue, comments on updates, and moves it through the Resolve (or Done) transition when the alert resolves. Create an API token at id.atlassian.com > Security; the account needs permission to create and transition issues.',
+        fields: [F('site', 'Site', 'config', { placeholder: 'acme.atlassian.net' }),
+          F('email', 'Account email', 'config', { placeholder: 'bot@example.com', type: 'email' }),
+          F('api_token', 'API token', 'secrets', { secret: true }),
+          F('project_key', 'Project key', 'config', { placeholder: 'OPS' }),
+          F('issue_type', 'Issue type', 'config', { placeholder: '[System] Incident', hint: 'Its exact name in the project.' })] }
+    ];
+    const KIND_LABEL = { email: 'Email', webhook: 'Webhook', slack: 'Slack', slack_bot: 'Slack', teams: 'Microsoft Teams', servicenow: 'ServiceNow', freshservice: 'Freshservice', jira: 'Jira' };
+    const chKind = h('select', { id: 'ch-kind', 'aria-label': 'Channel type' }, CH_KINDS.map(function (k) { return h('option', { value: k.kind, text: k.label }); }));
+    const chVariant = h('select', { id: 'ch-variant', 'aria-label': 'How to connect' });
+    const chVariantField = h('div', { class: 'field' }, h('label', { for: 'ch-variant', text: 'Connect with' }), chVariant);
+    const chHelp = h('p', { class: 'small muted' });
+    const chFields = h('div', { class: 'form-grid two' });
     const chOnly = h('input', { type: 'checkbox', id: 'ch-only', checked: true });
     const chErr = h('div', { class: 'form-error' });
     const chBtn = h('button', { class: 'btn btn-sm', type: 'submit', 'data-busy': 'Adding…' }, icon('plus'), h('span', { text: 'Add channel' }));
-    chKind.addEventListener('change', function () { chTarget.placeholder = chKind.value === 'email' ? 'ops@example.com' : 'https://example.com/hooks/strata'; });
+    let chInputs = []; // [{ def, input }]
+    function chSpec() {
+      const k = CH_KINDS.find(function (x) { return x.kind === chKind.value; });
+      const v = k.variants ? k.variants[Number(chVariant.value) || 0] : null;
+      return { k: k, v: v, kind: v ? v.kind : k.kind, fields: (v ? v.fields : k.fields).concat(k.extra || []) };
+    }
+    function chRender() {
+      const s = chSpec();
+      chHelp.textContent = s.k.help + (s.v && s.v.help ? ' ' + s.v.help : '');
+      chFields.replaceChildren();
+      chInputs = s.fields.map(function (f) {
+        const id = 'ch-f-' + f.key;
+        const input = h('input', { id: id, type: f.secret ? 'password' : (f.type || 'text'), autocomplete: f.secret ? 'new-password' : 'off', spellcheck: 'false', placeholder: f.placeholder || '' });
+        chFields.appendChild(h('div', { class: 'field' }, h('label', { for: id, text: f.label }), input,
+          f.secret ? h('div', { class: 'hint', text: 'Write-only: stored encrypted, never shown again.' }) : f.hint ? h('div', { class: 'hint', text: f.hint }) : null));
+        return { def: f, input: input };
+      });
+    }
+    chKind.addEventListener('change', function () {
+      const k = CH_KINDS.find(function (x) { return x.kind === chKind.value; });
+      mount(chVariant, (k.variants || []).map(function (v, i) { return h('option', { value: String(i), text: v.label }); }));
+      chVariantField.hidden = !k.variants;
+      chRender();
+    });
+    chVariant.addEventListener('change', chRender);
     const chForm = h('form', { class: 'channel-form', novalidate: true },
-      h('div', { class: 'input-row' }, chKind, chTarget, chBtn),
-      h('label', { class: 'check small' }, chOnly, h('span', { text: 'Only alerts from this project' })), chErr);
+      h('div', { class: 'form-grid two' }, h('div', { class: 'field' }, h('label', { for: 'ch-kind', text: 'Send alerts to' }), chKind), chVariantField),
+      chHelp, chFields,
+      h('div', { class: 'row' }, chBtn, h('label', { class: 'check small' }, chOnly, h('span', { text: 'Only alerts from this project' }))), chErr);
+    chKind.dispatchEvent(new Event('change'));
     chForm.addEventListener('submit', function (e) {
       e.preventDefault();
       chErr.replaceChildren();
-      if (!chTarget.value.trim()) { mount(chErr, errorBox({ message: chKind.value === 'email' ? 'Enter an email address' : 'Enter the webhook URL' })); chTarget.focus(); return; }
+      const s = chSpec();
+      const body = { kind: s.kind, project_id: chOnly.checked ? ctx.pid : null, config: {}, secrets: {} };
+      if (s.v && s.v.auth) body.config.auth = s.v.auth;
+      for (const it of chInputs) {
+        const val = it.input.value.trim();
+        if (!val && !it.def.optional) { mount(chErr, errorBox({ message: 'Enter the ' + it.def.label.toLowerCase() })); it.input.focus(); return; }
+        if (!val) continue;
+        if (it.def.where === 'target') body.target = val; else body[it.def.where][it.def.key] = val;
+      }
       busy(chBtn, async function () {
-        const r = await cp(ctx.orgId, '/v1/tenants/' + enc(ctx.orgId) + '/notification-channels', { method: 'POST', body: { kind: chKind.value, target: chTarget.value.trim(), project_id: chOnly.checked ? ctx.pid : null } });
-        chTarget.value = '';
-        toast('Channel added');
+        const r = await cp(ctx.orgId, '/v1/tenants/' + enc(ctx.orgId) + '/notification-channels', { method: 'POST', body: body });
+        chInputs.forEach(function (it) { it.input.value = ''; });
+        toast((KIND_LABEL[r.kind] || 'Channel') + ' channel added. Send a test to check it.');
         if (r.signing_secret) {
           const m = modal({ title: 'Webhook signing secret', body: h('div', null,
             h('p', { class: 'small', text: 'Each delivery carries X-CP-Signature: sha256=HMAC-SHA256(secret, X-CP-Timestamp + "." + body). Verify it to reject forgeries. This secret is shown once.' }),
@@ -3948,13 +4026,35 @@
       if (!el.isConnected) return;
       const items = ((r && r.items) || []).filter(function (c) { return !c.project_id || c.project_id === ctx.pid; });
       mount(chanHost, items.length ? h('ul', { class: 'channel-list' }, items.map(function (c) {
+        const k = CH_KINDS.find(function (x) { return x.kind === c.kind || (x.variants || []).some(function (v) { return v.kind === c.kind; }); });
+        const name = c.label || KIND_LABEL[c.kind] || c.kind;
         const test = h('button', { class: 'btn btn-xs', type: 'button', 'data-busy': 'Sending…', text: 'Send a test' });
-        test.addEventListener('click', function () { busy(test, async function () { await cp(ctx.orgId, '/v1/tenants/' + enc(ctx.orgId) + '/notification-channels/' + enc(c.id) + ':test', { method: 'POST' }); toast('Test alert raised: it is delivered within seconds'); loadHistory(); }); });
-        const del = h('button', { class: 'btn btn-ghost btn-xs danger-text', type: 'button', 'aria-label': 'Remove channel', 'data-busy': '…' }, icon('trash'));
-        del.addEventListener('click', function () { busy(del, async function () { await cp(ctx.orgId, '/v1/tenants/' + enc(ctx.orgId) + '/notification-channels/' + enc(c.id), { method: 'DELETE' }); toast('Channel removed'); loadChannels(); }); });
-        return h('li', null, icon(c.kind === 'email' ? 'mail' : 'link'), h('span', { class: 'grow ellipsis', title: c.target, text: c.target }),
-          h('span', { class: 'badge plain tiny', text: c.project_id ? 'This project' : 'All projects' }), c.signed ? h('span', { class: 'badge plain tiny hide-sm', text: 'Signed' }) : null, test, del);
-      })) : h('p', { class: 'small muted', text: 'No channels yet: alerts are only listed under History. Add an email address or a webhook to be told when one fires.' }), chForm);
+        test.addEventListener('click', function () { busy(test, async function () { await cp(ctx.orgId, '/v1/tenants/' + enc(ctx.orgId) + '/notification-channels/' + enc(c.id) + ':test', { method: 'POST' }); toast(c.ticketing ? 'Test alert raised: a test ticket is opened, then resolved' : 'Test alert raised: it is delivered within seconds'); loadHistory(); }); });
+        const del = h('button', { class: 'btn btn-ghost btn-xs danger-text', type: 'button', 'aria-label': 'Remove channel ' + name, 'data-busy': '…' }, icon('trash'));
+        del.addEventListener('click', async function () {
+          const ok = await confirmBox({ title: 'Remove this ' + name + ' channel?', danger: true, confirmText: 'Remove channel', message: 'Alerts stop going to ' + c.target + '. Its stored credentials are deleted; tickets it already opened stay open in ' + name + '.' });
+          if (!ok) return;
+          busy(del, async function () { await cp(ctx.orgId, '/v1/tenants/' + enc(ctx.orgId) + '/notification-channels/' + enc(c.id), { method: 'DELETE' }); toast('Channel removed'); loadChannels(); });
+        });
+        return h('li', null, icon(k ? k.icon : 'link'), h('span', { class: 'badge plain tiny', text: name }), h('span', { class: 'grow ellipsis', title: c.target, text: c.target }),
+          h('span', { class: 'badge plain tiny', text: c.project_id ? 'This project' : 'All projects' }), c.signed ? h('span', { class: 'badge plain tiny hide-sm', text: 'Signed' }) : null,
+          c.ticketing ? h('span', { class: 'badge plain tiny hide-sm', text: 'Tickets' }) : null, test, del);
+      })) : h('p', { class: 'small muted', text: 'No channels yet: alerts are only listed under History. Add email, a webhook, Slack, Microsoft Teams or a ticketing system to be told when one fires.' }), chForm);
+    }
+
+    // Ticket links (only https links the server built from the vendor's own host).
+    function ticketLinks(tickets) {
+      return (tickets || []).filter(function (t) { return /^https:\/\//.test(t.url || ''); }).map(function (t) {
+        return h('a', { class: 'badge plain tiny', href: t.url, target: '_blank', rel: 'noopener noreferrer', title: 'Open in ' + t.label, text: (t.key || t.label) + (t.state === 'resolved' ? ' · resolved' : '') });
+      });
+    }
+    function deliveryList(deliveries) {
+      if (!(deliveries || []).length) return h('p', { class: 'small muted mt-s', text: 'Not sent anywhere: no delivery channel matched.' });
+      return h('ul', { class: 'small muted mt-s delivery-list' }, deliveries.map(function (n) {
+        const where = (KIND_LABEL[n.channel_kind] || n.channel_kind || 'Removed channel') + (n.channel_target ? ' (' + n.channel_target + ')' : '');
+        return h('li', null, h('span', { class: 'badge plain tiny ' + (n.state === 'delivered' ? 'ok' : n.state === 'failed' ? 'danger' : n.state === 'pending' ? 'warn' : ''), text: n.state }), ' ',
+          h('span', { text: where + ' · ' + n.event + ' · ' + n.attempts + ' attempt' + (n.attempts === 1 ? '' : 's') + (n.last_status ? ' · HTTP ' + n.last_status : '') + (n.last_error ? ' · ' + n.last_error : '') }));
+      }));
     }
 
     // -- history
@@ -3970,7 +4070,7 @@
         const stateB = h('span', { class: 'badge ' + (a.state === 'open' ? 'danger' : a.state === 'acknowledged' ? 'warn' : 'ok plain'), text: cap(a.state) });
         const d = h('details', { class: 'op-item' },
           h('summary', null, h('span', { class: 'op-item-title' }, h('span', { class: 'badge plain tiny ' + (a.severity === 'critical' ? 'danger' : a.severity === 'warning' ? 'warn' : ''), text: a.severity }), ' ',
-            h('strong', { text: a.reason }), h('span', { class: 'small muted', text: ' · ' + fmtAgo(a.created_at) })), stateB), body);
+            h('strong', { text: a.reason }), h('span', { class: 'small muted', text: ' · ' + fmtAgo(a.created_at) }), ' ', ticketLinks(a.tickets)), stateB), body);
         d.addEventListener('toggle', async function () {
           if (!d.open) return;
           mount(body, loading());
@@ -3988,7 +4088,8 @@
             h('ol', { class: 'op-event-list' }, (full.history || []).map(function (ev) {
               return h('li', null, h('span', { class: 'mono small muted op-ev-time', text: fmtDate(ev.at, true) }), h('span', { class: 'op-ev-text small', text: cap(ev.event) + (ev.kind ? ' by ' + ev.kind : '') + (ev.by && ev.by !== 'system' ? ' · ' + ev.by : '') + (ev.note ? ' · ' + ev.note : '') }));
             })),
-            (full.deliveries || []).length ? h('p', { class: 'small muted mt-s', text: full.deliveries.map(function (n) { return n.state + (n.last_error ? ' (' + n.last_error + ')' : '') + ', ' + n.attempts + ' attempt' + (n.attempts === 1 ? '' : 's'); }).join(' · ') }) : h('p', { class: 'small muted mt-s', text: 'Not sent anywhere: no delivery channel matched.' }),
+            (full.tickets || []).length ? h('p', { class: 'small mt-s' }, h('span', { text: 'Tickets: ' }), ticketLinks(full.tickets)) : null,
+            deliveryList(full.deliveries),
             acts.length ? h('div', { class: 'row mt-s' }, acts) : null);
         });
         return d;
@@ -4000,7 +4101,7 @@
         h('p', { class: 'muted', text: 'Rules watch your project\'s error rate, latency and database size, and raise an alert when they cross a line. Alerts clear themselves when the metric recovers.' }))),
       form,
       h('div', { class: 'card' }, h('div', { class: 'row between' }, h('h2', { text: 'Rules' }), h('button', { class: 'btn btn-ghost btn-xs', type: 'button', 'aria-label': 'Refresh rules', onclick: function () { loadRules(); } }, icon('refresh'))), rulesHost),
-      h('div', { class: 'card' }, h('h2', { text: 'Delivery' }), h('p', { class: 'small muted', text: 'Where alerts are sent: email, or a webhook signed with a secret. Failed deliveries are retried with backoff.' }), chanHost),
+      h('div', { class: 'card' }, h('h2', { text: 'Delivery' }), h('p', { class: 'small muted', text: 'Where alerts are sent: email, a signed webhook, Slack, Microsoft Teams, or a ticket in ServiceNow, Freshservice or Jira Service Management. Failed deliveries are retried with backoff; each channel takes at most 30 messages a minute.' }), chanHost),
       h('div', { class: 'card' }, h('div', { class: 'row between' }, h('h2', { text: 'History' }), h('button', { class: 'btn btn-ghost btn-xs', type: 'button', 'aria-label': 'Refresh alert history', onclick: function () { loadHistory(); } }, icon('refresh'))), histHost));
     loadChannels();
     loadHistory();
