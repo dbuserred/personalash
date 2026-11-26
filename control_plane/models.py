@@ -904,3 +904,25 @@ class StrataProjectKey(TimestampMixin, Base):
     tenant_id: Mapped[str] = mapped_column(String(32), index=True)
     secret_ref: Mapped[str] = mapped_column(String(200))
     generation: Mapped[int] = mapped_column(Integer, default=1)
+
+
+class StrataAgentToken(TimestampMixin, Base):
+    """An AI agent's credential for one Strata project's MCP server.
+
+    The agent is a control-plane agent principal; the person who created the token delegated
+    their access on the project to it (a Delegation). Revoking the token, the delegation, or the
+    person's own access stops the agent's next call."""
+    __tablename__ = "strata_agent_tokens"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("sat"))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    agent_id: Mapped[str] = mapped_column(String(32))
+    delegation_id: Mapped[str] = mapped_column(String(32))
+    person_id: Mapped[str] = mapped_column(String(32))
+    name: Mapped[str] = mapped_column(String(100))
+    mode: Mapped[str] = mapped_column(String(16), default="read_only")  # read_only | read_write
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    calls: Mapped[int] = mapped_column(Integer, default=0)

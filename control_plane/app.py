@@ -293,10 +293,14 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     app.include_router(ingest.router)
     app.include_router(keys.router)
     app.include_router(mcp_router)
-    from .strata import accounts as strata_accounts, dataplane as strata_dataplane, site as strata_site
+    from .strata import accounts as strata_accounts, agents as strata_agents, assistant as strata_assistant
+    from .strata import dataplane as strata_dataplane, site as strata_site
 
     app.include_router(strata_accounts.router)
     app.include_router(strata_dataplane.manage)
+    app.include_router(strata_agents.manage)
+    app.include_router(strata_agents.mcp_router)
+    app.include_router(strata_assistant.router)
     app.include_router(strata_dataplane.router)
     app.include_router(strata_site.router)
     return app

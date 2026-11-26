@@ -1,0 +1,266 @@
+"""AI agents for a Strata project, and the project's MCP server.
+
+An agent (Claude Desktop, Claude Code, Cursor, a script) connects to
+`POST /p/<project>/mcp` (MCP over streamable HTTP, JSON responses) with an agent token made in the
+dashboard. Behind each token is control-plane identity, not a shared secret:
+  * an agent principal registered in the organization (TEN-03),
+  * a delegation from the person who made the token to that agent, scoped to the project.
+Each call checks the token, the delegation, and that the person can still edit the project, so
+revoking any of the three stops the agent at its next call. Every tool call is audited as the
+agent acting for the person.
+
+Tokens are read-only (the default: tables, SQL in a read-only transaction, logs, advisors) or
+read-write (adds `apply_migration`).
+"""
+from __future__ import annotations
+
+import secrets
+from datetime import timedelta
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Header, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from .. import clock, errors
+from ..api.deps import CTX, DB
+from ..crypto import sha256
+from ..models import Delegation, Principal, Project, StrataAgentToken
+from . import tools as T
+
+manage = APIRouter(prefix="/strata/v1", tags=["strata"])
+mcp_router = APIRouter(tags=["strata mcp"])
+PROTOCOL_VERSION = "2025-06-18"
+
+
+# ---- agent tokens (dashboard; control-plane token) -------------------------------------------------
+
+class AgentTokenIn(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    mode: Literal["read_only", "read_write"] = "read_only"
+    expires_in_days: int = Field(default=30, ge=1, le=365)
+
+
+def _token_view(t: StrataAgentToken) -> dict:
+    now = clock.now()
+    state = "revoked" if t.revoked_at else ("expired" if t.expires_at <= now else "active")
+    return {"id": t.id, "name": t.name, "mode": t.mode, "state": state, "agent_id": t.agent_id,
+            "delegation_id": t.delegation_id, "created_at": t.created_at.isoformat(),
+            "expires_at": t.expires_at.isoformat(), "last_used_at": t.last_used_at.isoformat() if t.last_used_at else None,
+            "calls": t.calls}
+
+
+@manage.post("/projects/{project_id}/agents", status_code=201)
+def create_agent_token(project_id: str, body: AgentTokenIn, request: Request, db: DB, ctx: CTX):
+    """Register an AI agent for this project and delegate the caller's access to it. The token
+    is shown once."""
+    from ..api.projects import _project_for
+    from ..authz import EDITOR, audit
+
+    if ctx.kind != "user" or ctx.is_delegated:
+        raise errors.Forbidden("only a person can create an agent token", next_step="Sign in to the dashboard.")
+    proj = _project_for(db, ctx, project_id, EDITOR, "credentials.reveal")
+    agent = Principal(tenant_id=proj.tenant_id, kind="agent", name=f"{body.name} ({proj.name})", auth_source="token")
+    db.add(agent)
+    db.flush()
+    d = Delegation(tenant_id=proj.tenant_id, person_id=ctx.principal_id, agent_id=agent.id, scopes=[proj.id])
+    db.add(d)
+    db.flush()
+    token = "sat_" + secrets.token_urlsafe(32)
+    t = StrataAgentToken(token_hash=sha256(token), tenant_id=proj.tenant_id, project_id=proj.id, agent_id=agent.id,
+                         delegation_id=d.id, person_id=ctx.principal_id, name=body.name, mode=body.mode,
+                         expires_at=clock.now() + timedelta(days=body.expires_in_days))
+    db.add(t)
+    audit(db, ctx, "agent.register", tenant_id=proj.tenant_id, project_id=proj.id, resource_id=agent.id,
+          result="ok", mode=body.mode, delegation_id=d.id)
+    db.commit()
+    base = request.app.state.platform.settings.public_url or str(request.base_url).rstrip("/")
+    return {**_token_view(t), "token": token, "mcp_url": f"{base}/p/{proj.id}/mcp"}
+
+
+@manage.get("/projects/{project_id}/agents")
+def list_agent_tokens(project_id: str, db: DB, ctx: CTX):
+    from ..api.projects import _project_for
+    from ..authz import VIEWER
+
+    proj = _project_for(db, ctx, project_id, VIEWER, "project.read")
+    rows = db.scalars(select(StrataAgentToken).where(StrataAgentToken.project_id == proj.id)
+                      .order_by(StrataAgentToken.created_at.desc()))
+    return {"items": [_token_view(t) for t in rows]}
+
+
+@manage.delete("/projects/{project_id}/agents/{token_id}")
+def revoke_agent_token(project_id: str, token_id: str, db: DB, ctx: CTX):
+    """Revoke the token and its delegation; the agent's next call is refused."""
+    from ..api.projects import _project_for
+    from ..authz import EDITOR, audit
+
+    proj = _project_for(db, ctx, project_id, EDITOR, "credentials.reveal")
+    t = db.get(StrataAgentToken, token_id)
+    if t is None or t.project_id != proj.id:
+        raise errors.NotFound("agent token not found")
+    now = clock.now()
+    t.revoked_at = t.revoked_at or now
+    d = db.get(Delegation, t.delegation_id)
+    if d is not None:
+        d.revoked_at = d.revoked_at or now
+    audit(db, ctx, "delegation.revoke", tenant_id=proj.tenant_id, project_id=proj.id, resource_id=t.delegation_id,
+          result="ok", agent_id=t.agent_id)
+    db.commit()
+    return _token_view(t)
+
+
+# ---- the MCP server ---------------------------------------------------------------------------------
+
+READ_TOOLS = [
+    ("list_tables", "List the tables in the public schema with their columns, row-level security and policy count.",
+     {}, []),
+    ("execute_sql", "Run one read-only SQL statement (SELECT, EXPLAIN, SHOW) and get up to 200 rows. Runs in a "
+                    "READ ONLY transaction: writes fail. Use apply_migration to change anything.",
+     {"query": {"type": "string", "description": "One SQL statement."}}, ["query"]),
+    ("list_migrations", "List migrations applied to this project, oldest first.", {}, []),
+    ("get_advisors", "Security and performance findings for the schema: tables without row-level security, "
+                     "SECURITY DEFINER functions, foreign keys without an index. Each has a suggested fix.", {}, []),
+    ("get_logs", "Recent logs for the project (API requests, connections, operations), newest first.",
+     {"limit": {"type": "integer", "minimum": 1, "maximum": 200},
+      "level": {"type": "string", "enum": ["info", "warn", "error"]}}, []),
+    ("get_project_info", "The project's name, region, state, API URL and anon key (safe for browsers).", {}, []),
+    ("list_storage_buckets", "List storage buckets, whether each is public, and how many files it holds.", {}, []),
+    ("generate_typescript_types", "TypeScript types for the tables in public, for a typed client.", {}, []),
+]
+WRITE_TOOLS = [
+    ("apply_migration", "Apply a schema change (DDL, or data changes) in one transaction, recorded as a named "
+                        "migration. Enable row-level security on new tables.",
+     {"name": {"type": "string", "description": "snake_case, e.g. create_todos"},
+      "query": {"type": "string", "description": "SQL; several statements allowed."}}, ["name", "query"]),
+]
+
+
+def tool_specs(mode: str) -> list[dict]:
+    specs = READ_TOOLS + (WRITE_TOOLS if mode == "read_write" else [])
+    return [{"name": n, "description": d,
+             "inputSchema": {"type": "object", "properties": p, "required": r, "additionalProperties": False},
+             "annotations": {"readOnlyHint": n != "apply_migration", "destructiveHint": n == "apply_migration"}}
+            for n, d, p, r in specs]
+
+
+def call_tool(request: Request, db, pdb, proj: Project, name: str, args: dict, *, mode: str, actor: str) -> dict:
+    """Run one tool. Shared by the MCP server and the dashboard assistant."""
+    if name == "list_tables":
+        return T.list_tables(pdb)
+    if name == "execute_sql":
+        return T.run_sql(pdb, str(args.get("query") or ""), read_only=True)
+    if name == "list_migrations":
+        return T.list_migrations(pdb)
+    if name == "get_advisors":
+        return T.get_advisors(pdb)
+    if name == "get_logs":
+        return T.get_logs(db, proj.id, int(args.get("limit") or 50), args.get("level"))
+    if name == "get_project_info":
+        from .dataplane import _url, api_keys, project_secret
+
+        row, secret = project_secret(db, request.app.state.platform, proj)
+        return {"id": proj.id, "name": proj.name, "region": proj.region, "state": proj.state,
+                "url": _url(request, proj), "anon_key": api_keys(proj, secret, row.generation)["anon"]}
+    if name == "list_storage_buckets":
+        return T.list_storage_buckets(pdb)
+    if name == "generate_typescript_types":
+        return T.generate_typescript_types(pdb)
+    if name == "apply_migration" and mode == "read_write":
+        return T.apply_migration(pdb, str(args.get("name") or ""), str(args.get("query") or ""), applied_by=actor)
+    raise errors.NotFound(f"unknown tool {name}")
+
+
+def _rpc(id_, result=None, error=None) -> dict:
+    return {"jsonrpc": "2.0", "id": id_, **({"error": error} if error is not None else {"result": result})}
+
+
+def _agent(db, ref: str, authorization: str | None) -> tuple[StrataAgentToken, Project]:
+    """The calling agent: a live token, its live delegation, and a person who can still edit."""
+    from ..authz import EDITOR, Ctx, effective_level
+
+    raw = (authorization or "")[7:].strip() if (authorization or "").lower().startswith("bearer ") else ""
+    t = db.scalars(select(StrataAgentToken).where(StrataAgentToken.token_hash == sha256(raw))).first() if raw else None
+    if t is None or t.project_id != ref:
+        raise errors.Unauthorized("invalid agent token", next_step="Create one on the project's AI page.")
+    if t.revoked_at or t.expires_at <= clock.now():
+        raise errors.Unauthorized("this agent token was revoked or has expired", next_step="Create a new one.")
+    d = db.get(Delegation, t.delegation_id)
+    person = db.get(Principal, t.person_id)
+    proj = db.get(Project, t.project_id)
+    if d is None or d.revoked_at or proj is None or proj.deleted_at or person is None \
+            or getattr(person, "status", "active") != "active":
+        raise errors.Unauthorized("this agent's delegation is no longer valid")
+    pctx = Ctx(principal_id=person.id, kind="user", tenant_id=person.tenant_id, client="mcp", request_id="")
+    level, _ = effective_level(db, pctx, proj.tenant_id, proj.workspace_id, proj.id)
+    if level < EDITOR:
+        raise errors.Unauthorized("the person who delegated to this agent can no longer edit the project")
+    return t, proj
+
+
+@mcp_router.post("/p/{ref}/mcp")
+async def mcp(ref: str, request: Request, authorization: Annotated[str | None, Header()] = None):
+    try:
+        msg = await request.json()
+    except ValueError:
+        return JSONResponse(_rpc(None, error={"code": -32700, "message": "parse error"}), status_code=400)
+    with request.app.state.platform.sessions() as db:
+        try:
+            t, proj = await run_in_threadpool(_agent, db, ref, authorization)
+        except errors.ControlPlaneError as exc:
+            return JSONResponse({"error": "invalid_token", "error_description": exc.message}, status_code=401,
+                                headers={"WWW-Authenticate": "Bearer"})
+        if isinstance(msg, list):
+            return JSONResponse([await _handle(request, db, t, proj, m) for m in msg])
+        if not isinstance(msg, dict) or "id" not in msg:
+            return Response(status_code=202)  # a notification
+        return JSONResponse(await _handle(request, db, t, proj, msg))
+
+
+async def _handle(request: Request, db, t: StrataAgentToken, proj: Project, msg: dict) -> dict:
+    id_, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+    if method == "initialize":
+        return _rpc(id_, {"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {"listChanged": False}},
+                          "serverInfo": {"name": f"strata-{proj.name}", "version": "1.0"},
+                          "instructions": (f"Tools for the Strata project {proj.name}: a Postgres database with a "
+                                           "REST API, auth and storage. Inspect with list_tables before writing SQL. "
+                                           + ("Change the schema only with apply_migration, and enable row-level "
+                                              "security on new tables." if t.mode == "read_write"
+                                              else "This token is read-only."))})
+    if method == "ping":
+        return _rpc(id_, {})
+    if method == "tools/list":
+        return _rpc(id_, {"tools": tool_specs(t.mode)})
+    if method != "tools/call":
+        return _rpc(id_, error={"code": -32601, "message": f"method not found: {method}"})
+    name, args = params.get("name"), dict(params.get("arguments") or {})
+    if name not in {s["name"] for s in tool_specs(t.mode)}:
+        return _rpc(id_, error={"code": -32602, "message": f"unknown tool {name}"})
+
+    def run():
+        from ..authz import Ctx, audit
+        from .dataplane import project_db
+
+        actor = Ctx(principal_id=t.agent_id, kind="agent", tenant_id=t.tenant_id, person_id=t.person_id,
+                    agent_id=t.agent_id, delegation_id=t.delegation_id, via="strata-mcp", client="mcp",
+                    request_id=getattr(request.state, "request_id", ""))
+        t.last_used_at, t.calls = clock.now(), (t.calls or 0) + 1
+        try:
+            pdb = project_db(request, db, proj.id)
+            result = call_tool(request, db, pdb, proj, name, args, mode=t.mode, actor=f"agent:{t.name}")
+            audit(db, actor, f"mcp.{name}", tenant_id=proj.tenant_id, project_id=proj.id, result="ok",
+                  delegation_id=t.delegation_id, person_id=t.person_id)
+            db.commit()
+            return {"content": [{"type": "text", "text": T.clip(result)}], "structuredContent": result,
+                    "isError": False}
+        except errors.ControlPlaneError as exc:
+            db.rollback()
+            audit(db, actor, f"mcp.{name}", tenant_id=proj.tenant_id, project_id=proj.id, result="error",
+                  delegation_id=t.delegation_id, reason=exc.message[:300])
+            db.commit()
+            return {"content": [{"type": "text", "text": f"Error: {exc.message}"
+                                 + (f" ({exc.next_step})" if exc.next_step else "")}], "isError": True}
+
+    return _rpc(id_, await run_in_threadpool(run))

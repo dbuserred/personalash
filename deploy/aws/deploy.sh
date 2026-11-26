@@ -25,6 +25,7 @@
 #   deploy/aws/deploy.sh sql       <primary|recovery|rehearsal> [-c "SQL"]   psql on the control plane's store
 #   deploy/aws/deploy.sh diagnose  <primary|recovery|rehearsal>  controller errors, heartbeats, pods, warning events
 #   deploy/aws/deploy.sh retry-operation <op_…>        retry a failed operation from the step that failed
+#   deploy/aws/deploy.sh assistant-key [both|remove]    set Strata's AI assistant key (asked for, hidden)
 #
 # The tour, tokens, operator-token, report and console-service always use the region that writes.
 #
@@ -377,12 +378,16 @@ control_plane_secret() {
   engine_url="$(pg_url postgresql "$eng_user" "$eng_pw" engine-rw.$NS.svc:5432 postgres)"
   dataplane="$(secret_field cp-secrets CP_DATAPLANE_TOKEN 2>/dev/null || true)"
   [ -n "$dataplane" ] || dataplane="$(python3 -c "import secrets;print(secrets.token_urlsafe(32))")"
+  # Strata's AI assistant: its key lives in its own secret (assistant-key) and is carried over.
+  local anthropic
+  anthropic="$(secret_field cp-assistant ANTHROPIC_API_KEY 2>/dev/null || true)"
   env_file() {
     printf 'CP_ADMIN_TOKEN=%s\nCP_MASTER_KEY=%s\nCP_DATABASE_URL=%s\nCP_METRICS_TOKEN=%s\n' \
       "$admin" "$master" "$db" "$metrics"
     printf 'CP_MERCURY_ADMIN_URL=%s\nCP_DATAPLANE_TOKEN=%s\n' "$engine_url" "$dataplane"
     [ -n "$replica" ] && printf 'CP_REPLICA_URL=%s\n' "$replica"
     [ -n "$directory" ] && printf 'CP_DIRECTORY_URL=%s\n' "$directory"
+    [ -n "$anthropic" ] && printf 'ANTHROPIC_API_KEY=%s\n' "$anthropic"
     true
   }
   kubectl create secret generic cp-secrets -n "$NS" --from-env-file=<(env_file) --dry-run=client -o yaml \
@@ -736,6 +741,42 @@ tokens() {
 # The platform operator token, for signing in to the console's operator view during a demo. It is
 # the platform's master key, so it is printed only here, on request: never by the tour, and never in
 # CI (where the output is kept in a log). Run it in a terminal the audience can't see.
+# Strata's AI assistant (control_plane/strata/assistant.py) calls the Anthropic API with this key.
+# It's read from the terminal (input hidden) or stdin, never from the command line, and kept in
+# its own secret in each region (deploys carry it into cp-secrets). The API pods restart to load it.
+assistant_key() {  # assistant_key [both|primary|recovery|remove]
+  local which=${1:-both} key="" mode
+  [ -z "${GITHUB_ACTIONS:-}" ] || die "not in GitHub Actions: its log would keep the key"
+  load_config
+  if [ "$which" != remove ]; then
+    if [ -t 0 ]; then
+      printf 'Anthropic API key (input hidden): ' >&2; IFS= read -rs key; echo >&2
+    else
+      IFS= read -r key
+    fi
+    case "$key" in sk-ant-*) ;; *) die "that doesn't look like an Anthropic API key (sk-ant-...)" ;; esac
+  fi
+  case "$which" in both|remove) set -- primary recovery ;; primary|recovery) set -- "$which" ;;
+    *) die "usage: deploy/aws/deploy.sh assistant-key [both|primary|recovery|remove]" ;; esac
+  for mode in "$@"; do
+    use_cluster "$mode"
+    if [ "$which" = remove ]; then
+      kubectl delete secret -n "$NS" cp-assistant --ignore-not-found >/dev/null
+      kubectl patch secret -n "$NS" cp-secrets --type json \
+        -p '[{"op":"remove","path":"/data/ANTHROPIC_API_KEY"}]' >/dev/null 2>&1 || true
+    else
+      kubectl create secret generic cp-assistant -n "$NS" --from-file=ANTHROPIC_API_KEY=<(printf '%s' "$key") \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+      kubectl patch secret -n "$NS" cp-secrets --type merge --patch-file <(python3 -c '
+import base64, json, sys
+print(json.dumps({"data": {"ANTHROPIC_API_KEY": base64.b64encode(sys.stdin.read().encode()).decode()}}))' <<<"$key") >/dev/null
+    fi
+    kubectl rollout restart -n "$NS" deploy/cp-control-plane-api >/dev/null
+    kubectl rollout status -n "$NS" deploy/cp-control-plane-api --timeout=5m >/dev/null
+    if [ "$which" = remove ]; then log "$mode: assistant key removed"; else log "$mode: assistant key set"; fi
+  done
+}
+
 operator_token() {
   local mode=${1:-primary}
   [ -z "${GITHUB_ACTIONS:-}" ] || die "not in GitHub Actions: its log would keep the platform operator token"
@@ -1116,5 +1157,6 @@ case "$cmd" in
   alerts-check) alerts_check "${arg:-primary}" "${inject:-}" ;;
   sql) store_sql "${arg:-primary}" "${query:-}" ;;
   retry-operation) retry_operation "${arg:-}" ;;
-  *) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  assistant-key) assistant_key "${arg:-both}" ;;
+  *) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

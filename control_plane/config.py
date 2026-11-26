@@ -74,6 +74,10 @@ class Settings:
     # show the email-confirmation link in the sign-up reply instead. For demos and local
     # development only: it means anyone can sign up with any address.
     strata_show_links: bool = False
+    # Strata's AI assistant (control_plane/strata/assistant.py): an Anthropic API key, from the
+    # deployment's secret. Unset, the assistant is off.
+    anthropic_api_key: str = field(default="", repr=False)
+    strata_assistant_model: str = "claude-opus-5-5"
     notification_target_s: int = 60
     # Git-provider sign-in (TEN-02): a GitHub OAuth app. The URLs point at GitHub by default and
     # can point at GitHub Enterprise.
@@ -149,6 +153,8 @@ class Settings:
             smtp_tls=e("CP_SMTP_TLS", cls.smtp_tls),
             allow_private_webhooks=_bool(e("CP_ALLOW_PRIVATE_WEBHOOKS", "0")),
             strata_show_links=_bool(e("CP_STRATA_SHOW_LINKS", "0")),
+            anthropic_api_key=e("ANTHROPIC_API_KEY", ""),
+            strata_assistant_model=e("CP_STRATA_ASSISTANT_MODEL", cls.strata_assistant_model),
             github_client_id=e("CP_GITHUB_CLIENT_ID", ""),
             github_client_secret=e("CP_GITHUB_CLIENT_SECRET", ""),
             github_oauth_url=e("CP_GITHUB_OAUTH_URL", cls.github_oauth_url),
