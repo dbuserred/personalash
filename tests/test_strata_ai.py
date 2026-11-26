@@ -242,3 +242,43 @@ def test_a_rejected_key_says_so(sc, project, sapp):
     r = sc.post(f"/strata/v1/projects/{project['pid']}/assistant", json={"prompt": "x"}, headers=project["h"])
     assert r.status_code == 503 and "rejected this server's API key" in r.json()["error"]["message"]
     assert "assistant-key" in r.text
+
+
+@needs_pg
+def test_a_fallback_block_goes_back_with_its_wire_names(sc, project, sapp):
+    """A server-side fallback adds a `fallback` block whose "from" field is from_ in Python;
+    the history sent back must use the wire name, or the next question is a 400."""
+    from anthropic.types.beta import BetaFallbackBlock, BetaTextBlock
+
+    class Real:
+        def __init__(self, content, stop_reason):
+            self.content, self.stop_reason, self.usage = content, stop_reason, None
+
+    fb = BetaFallbackBlock.model_validate({"type": "fallback", "from": {"model": "claude-opus-5-5"},
+                                           "to": {"model": "claude-opus-5"},
+                                           "trigger": {"type": "refusal", "category": "cyber"}})
+    fake = FakeClaude(Real([fb, BetaTextBlock(type="text", text="Done.")], "end_turn"))
+    sapp.state.platform.assistant_client = fake
+    out = sc.post(f"/strata/v1/projects/{project['pid']}/assistant", json={"prompt": "x"},
+                  headers=project["h"]).json()
+    block = out["messages"][-1]["content"][0]
+    assert block["type"] == "fallback" and "from" in block and "from_" not in block, block
+
+
+@needs_pg
+def test_a_refused_request_says_why_and_suggests_a_new_conversation(sc, project, sapp):
+    import anthropic
+    import httpx
+
+    class Bad(FakeClaude):
+        def create(self, **kw):
+            req = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+            body = {"type": "error", "error": {"type": "invalid_request_error",
+                                               "message": "messages.1.content.0.from_: Extra inputs are not permitted"}}
+            raise anthropic.BadRequestError("bad", response=httpx.Response(400, request=req, json=body), body=body)
+
+    sapp.state.platform.assistant_client = Bad()
+    r = sc.post(f"/strata/v1/projects/{project['pid']}/assistant", json={"prompt": "x"}, headers=project["h"])
+    assert r.status_code == 422, r.text
+    assert "Extra inputs are not permitted" in r.json()["error"]["message"]
+    assert "new conversation" in r.text
