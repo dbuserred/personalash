@@ -123,11 +123,50 @@ replication.
    deploy/aws/deploy.sh verify primary
    ```
 
+## The load balancer
+
+The control plane is served through an AWS Application Load Balancer:
+- **Created by:** the AWS Load Balancer Controller, from the chart's Ingress.
+- **Where it runs:** across every zone, in front of the API's three replicas, with health checks on
+  `/healthz`.
+
+**To turn it on**, once:
+1. Run `terraform apply` in `terraform/staging`. This creates the controller's IAM role in both
+   regions.
+2. Deploy, or run the staging workflow.
+
+`deploy.sh` then installs the controller in `kube-system` and creates the load balancer. It also
+sets `CP_PUBLIC_URL` to the load balancer's address, so emailed links and the console's own links
+use it. `deploy/aws/deploy.sh url` prints that address.
+
+| | |
+|---|---|
+| **HTTPS** | It needs a domain you own. Get an ACM certificate for it in each region and set `certificate_arn` (Terraform variable). Then `terraform apply`, deploy, and point a CNAME at the load balancer. The load balancer then serves HTTPS with TLS 1.2+ and redirects HTTP. Without a certificate it serves **plain HTTP** on its own `…elb.amazonaws.com` address: fine for testing, not for real users. |
+| **Who can reach it** | `public_ingress_cidrs` (default: everyone). Narrow it to your own addresses while staging is on plain HTTP. |
+| **Client addresses** | The API believes `X-Forwarded-For` only from inside the VPC (`CP_TRUSTED_PROXY_CIDRS`). Per-address rate limits and the private-network check therefore see the real client, not the load balancer, and a client can't spoof its own address (`control_plane/clientip.py`). |
+| **Before it exists** | Until the role exists, deploys skip the load balancer. The console is then reachable through `deploy.sh proxy` or `console-service` as before; both still work afterwards. |
+
+## Stop paying for it
+
+[`shutdown.sh`](shutdown.sh) stops the bill. It works on both regions, and asks you to type a
+confirmation before changing anything.
+
+| Command | What it does | What still bills |
+|---|---|---|
+| `deploy/aws/shutdown.sh status` | Lists what's running in each region (nodes, NAT gateways, load balancers, disks, RDS) and a rough monthly cost. Changes nothing. | – |
+| `deploy/aws/shutdown.sh pause` | <ul><li>Deletes the load balancers.</li><li>Scales the node groups to 0.</li><li>Stops the RDS stores.</li></ul> Bring it back with `shutdown.sh resume`, then the staging workflow (about 10 minutes). | **About $215/month.** AWS can't stop EKS control planes or NAT gateways. RDS **starts itself again after 7 days**: pause again then, or destroy. |
+| `deploy/aws/shutdown.sh destroy [--keep-backups]` | <ol><li>Deletes what Kubernetes created in AWS: load balancers, database disks.</li><li>Runs `terraform destroy` on both regions.</li><li>Checks for anything left behind that still bills.</li></ol> Recreate with `terraform apply` and the staging workflow (about 30 minutes). | **About $0–2/month:** the Terraform state bucket, its lock table and the CI role (`terraform/bootstrap`). With `--keep-backups`, also the engine backup buckets. |
+
+- **Order:** run `destroy` from the same machine and Terraform setup you ran `apply` with. Set
+  `TF_VAR_FILE` if you used a var file.
+- **This machine:** the EC2 instance you run it from keeps billing until you stop it in the EC2
+  console. A stopped instance costs only its disk.
+
 ## Operate it
 
 | | |
 |---|---|
-| Console and API | `deploy/aws/deploy.sh proxy` (the region that writes), then http://localhost:8080/console. The operator token is `CP_ADMIN_TOKEN` in the `cp-staging/control-plane` secret. |
+| Console and API | The load balancer's address (`deploy/aws/deploy.sh url`), or `deploy/aws/deploy.sh proxy` (the region that writes), then http://localhost:8080/console. The operator token is `CP_ADMIN_TOKEN` in the `cp-staging/control-plane` secret. |
 | Live demo | [`docs/demo-script.md`](../../docs/demo-script.md): what to show and say, step by step. `deploy.sh demo` runs the guided tour, pausing before each chapter for the presenter to narrate; it never prints the operator token. `deploy.sh tokens` shows the last tour's console tokens again. `deploy.sh console-service install` keeps the console reachable on the machine's port 8080 (a systemd service). |
 | Availability and drills | `deploy/aws/deploy.sh report`. The workflow also writes it to the run summary daily. |
 | Canary | A CronJob runs `k8s/canary.py` every 5 minutes. It signs up, creates a project, connects, deletes it and offboards the tenant. `kubectl get jobs -n cp` shows failures. |

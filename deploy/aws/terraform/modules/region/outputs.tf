@@ -50,3 +50,7 @@ output "store_password" {
   value     = random_password.db.result
   sensitive = true
 }
+
+output "lb_controller_role_arn" {
+  value = module.lb_controller_irsa.iam_role_arn
+}

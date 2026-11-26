@@ -72,8 +72,11 @@ service:
 ingress:
   enabled: false
   className: ""
-  host: cp.example.com
-  tlsSecret: cp-tls
+  # Both optional: with no host the rule matches any (e.g. an AWS load balancer's own address);
+  # tlsSecret is for in-cluster TLS termination. An ALB terminates TLS with an ACM certificate
+  # named in its annotations instead.
+  host: ""
+  tlsSecret: ""
   annotations: {}
 
 tls:

@@ -26,6 +26,7 @@
 #   deploy/aws/deploy.sh diagnose  <primary|recovery|rehearsal>  controller errors, heartbeats, pods, warning events
 #   deploy/aws/deploy.sh retry-operation <op_…>        retry a failed operation from the step that failed
 #   deploy/aws/deploy.sh assistant-key [both|remove]    set Strata's AI assistant key (asked for, hidden)
+#   deploy/aws/deploy.sh url       [primary|recovery]   the public address (the load balancer; default: the writer)
 #
 # The tour, tokens, operator-token, report and console-service always use the region that writes.
 #
@@ -40,6 +41,7 @@ ENV_NAME="${CP_ENV:-staging}"
 CONFIG_REGION="${CP_CONFIG_REGION:-us-east-1}"   # where to read the deploy config from (it is in both)
 CNPG_CHART_VERSION="${CNPG_CHART_VERSION:-0.23.0}"
 ENGINE_IMAGE="${ENGINE_IMAGE:-ghcr.io/cloudnative-pg/postgresql:17.12-system-trixie}"  # major 17: not newer than the image's pg_dump; "system" has barman-cloud for backups, and pgvector
+LBC_CHART_VERSION="${LBC_CHART_VERSION:-1.13.0}"  # eks/aws-load-balancer-controller
 NS=cp
 
 log() { printf '\033[1m==> %s\033[0m\n' "$*"; }
@@ -422,6 +424,80 @@ seed_standby() {  # seed_standby <image> <--if-empty|--replace>
         --command -- python -m control_plane seed-recovery "$how"
 }
 
+# The AWS Load Balancer Controller (staging only). It turns the control plane's Ingress into an
+# Application Load Balancer: HTTPS when a certificate is configured, HTTP on the load balancer's own
+# address otherwise. Its IAM role comes from Terraform (lb_role in the deploy config); before that
+# role exists, the control plane stays reachable only through deploy.sh proxy / console-service.
+lb_role() { cfg "c['regions']['$1'].get('lb_role', '')"; }
+
+lb_controller() {  # lb_controller <primary|recovery>
+  local mode=$1 role
+  role="$(lb_role "$mode")"
+  if [ -z "$role" ]; then
+    log "load balancer: skipped (run terraform apply in deploy/aws/terraform/staging to create its IAM role)"
+    return 0
+  fi
+  log "load balancer controller (chart $LBC_CHART_VERSION)"
+  helm repo add eks https://aws.github.io/eks-charts >/dev/null 2>&1 || true
+  helm repo update eks >/dev/null
+  helm upgrade --install aws-load-balancer-controller eks/aws-load-balancer-controller \
+    --version "$LBC_CHART_VERSION" --namespace kube-system \
+    --set-string clusterName="$(cfg "c['regions']['$mode']['cluster']")" \
+    --set-string region="$(region_of "$mode")" \
+    --set-string vpcId="$(cfg "c['regions']['$mode']['vpc_id']")" \
+    --set serviceAccount.create=true --set-string serviceAccount.name=aws-load-balancer-controller \
+    --set-string "serviceAccount.annotations.eks\.amazonaws\.com/role-arn=$role" \
+    --set replicaCount=2 --wait --timeout 10m \
+    || die "the load balancer controller didn't install; if chart $LBC_CHART_VERSION doesn't exist, set LBC_CHART_VERSION"
+}
+
+# Helm values for the Ingress, written to a file (annotation keys have dots, values have commas).
+ingress_values() {  # ingress_values <primary|recovery> <file>
+  python3 - "$CFG_FILE" "$1" "$2" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1])); slot, out = sys.argv[2], sys.argv[3]
+ing = c.get("ingress", {})
+cert = ing.get("certificate_arn") or ""
+a = {
+    "alb.ingress.kubernetes.io/scheme": "internet-facing",
+    "alb.ingress.kubernetes.io/target-type": "ip",
+    "alb.ingress.kubernetes.io/healthcheck-path": "/healthz",
+    "alb.ingress.kubernetes.io/success-codes": "200",
+    # The assistant can take up to two minutes; malformed headers are dropped, not forwarded.
+    "alb.ingress.kubernetes.io/load-balancer-attributes":
+        "idle_timeout.timeout_seconds=300,routing.http.drop_invalid_header_fields.enabled=true",
+    "alb.ingress.kubernetes.io/inbound-cidrs": ",".join(ing.get("cidrs") or ["0.0.0.0/0"]),
+    "alb.ingress.kubernetes.io/tags": f"cp-environment={c['environment']},cp-region-slot={slot}",
+}
+if cert:
+    a["alb.ingress.kubernetes.io/listen-ports"] = '[{"HTTP": 80}, {"HTTPS": 443}]'
+    a["alb.ingress.kubernetes.io/certificate-arn"] = cert
+    a["alb.ingress.kubernetes.io/ssl-redirect"] = "443"
+    a["alb.ingress.kubernetes.io/ssl-policy"] = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+else:
+    a["alb.ingress.kubernetes.io/listen-ports"] = '[{"HTTP": 80}]'
+vals = {"ingress": {"enabled": True, "className": "alb", "annotations": a},
+        # Only the load balancer's subnets (the VPC) may vouch for a client's address.
+        "config": {"CP_TRUSTED_PROXY_CIDRS": c["regions"][slot]["vpc_cidr"]}}
+json.dump(vals, open(out, "w"))  # JSON is YAML
+PY
+}
+
+lb_address() {  # the load balancer's DNS name, once the controller has made it ("" before)
+  kubectl get ingress -n "$NS" cp-control-plane -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true
+}
+
+public_url() {  # the address people use: https with a certificate, else http on the ALB's name
+  local host
+  host="$(lb_address)"
+  [ -n "$host" ] || return 0
+  if [ -n "$(cfg "(c.get('ingress') or {}).get('certificate_arn') or ''" 2>/dev/null)" ]; then
+    echo "https://$host"
+  else
+    echo "http://$host"
+  fi
+}
+
 control_plane() {
   local mode=$1 image=$2 repo tag
   repo="${image%:*}"; tag="${image##*:}"
@@ -437,9 +513,31 @@ control_plane() {
       sets+=(--set-string "region=$PRIMARY_REGION" --set-string "config.CP_WRITER_REGION=$(region_of "$WRITER")"
              --set-string "config.CP_RECOVERY_REGION=$(region_of "$STANDBY")") ;;
   esac
+  local ingress_file="" url=""
+  if [ "$mode" != rehearsal ] && [ -n "$(lb_role "$mode")" ]; then
+    ingress_file="$(mktemp --suffix=.yaml)"
+    ingress_values "$mode" "$ingress_file"
+    values+=(-f "$ingress_file")
+    # Emailed links and the console's own links use the load balancer's address (CP_PUBLIC_URL),
+    # never the request's Host header.
+    url="$(public_url)"
+    [ -z "$url" ] || sets+=(--set-string "config.CP_PUBLIC_URL=$url")
+  fi
   local role=writer; [ "$mode" != rehearsal ] && [ "$mode" != "$WRITER" ] && role=standby
   log "control plane ($mode, the $role) $image"
   helm upgrade --install cp "$CHART" -n "$NS" "${values[@]}" "${sets[@]}" --wait --timeout 15m
+  if [ -n "$ingress_file" ] && [ -z "$url" ]; then
+    # First deploy with a load balancer: AWS names it only after the Ingress exists.
+    log "waiting for the load balancer's address"
+    for _ in $(seq 60); do url="$(public_url)"; [ -n "$url" ] && break; sleep 5; done
+    if [ -n "$url" ]; then
+      helm upgrade --install cp "$CHART" -n "$NS" "${values[@]}" "${sets[@]}" \
+        --set-string "config.CP_PUBLIC_URL=$url" --wait --timeout 15m
+    else
+      log "the load balancer has no address yet: kubectl describe ingress -n $NS cp-control-plane"
+    fi
+  fi
+  [ -z "$url" ] || log "public address: $url (it can take a few minutes to answer after it's first created)"
   kubectl get pods -n "$NS" -o wide
 }
 
@@ -637,6 +735,7 @@ deploy() {
     ensure_directory_db "$image"
     [ -n "${AS_WRITER:-}" ] || seed_standby "$image" --if-empty
   fi
+  [ "$mode" = rehearsal ] || lb_controller "$mode"
   control_plane "$mode" "$image"
   monitoring "$mode"
   if [ "$mode" != rehearsal ] && [ "$mode" = "$WRITER" ]; then
@@ -795,7 +894,9 @@ operator_token() {
 # Where a presenter's browser finds the console (console-service): this machine's public address on
 # port 8080 when it is an EC2 instance (IMDSv2), else a placeholder that says so.
 console_url() {
-  local t ip=""
+  local t ip="" lb
+  lb="$(public_url 2>/dev/null || true)"
+  if [ -n "$lb" ]; then echo "$lb"; return; fi
   t="$(curl -s -m 2 -X PUT http://169.254.169.254/latest/api/token \
     -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' 2>/dev/null || true)"
   [ -n "$t" ] && ip="$(curl -s -m 2 -H "X-aws-ec2-metadata-token: $t" \
@@ -1160,5 +1261,7 @@ case "$cmd" in
   sql) store_sql "${arg:-primary}" "${query:-}" ;;
   retry-operation) retry_operation "${arg:-}" ;;
   assistant-key) assistant_key "${arg:-both}" ;;
+  url) load_config; load_topology lenient; use_cluster "${arg:-$WRITER}"; u="$(public_url)"
+       [ -n "$u" ] && echo "$u" || die "no load balancer address yet (deploy, after terraform apply)" ;;
   *) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

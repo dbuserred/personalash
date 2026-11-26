@@ -32,6 +32,8 @@ class Settings:
     # The control plane's external base URL, for links it sends (email verification). Unset: the
     # URL the request arrived on.
     public_url: str = ""
+    # Proxies whose X-Forwarded-For is believed (e.g. the VPC CIDR behind an ALB); see clientip.py.
+    trusted_proxy_cidrs: str = ""
     # Key for encryption at rest (secrets, signing keys, backups). Fernet key, urlsafe base64.
     master_key: str = ""
     idempotency_ttl_hours: float = 24.0
@@ -138,6 +140,7 @@ class Settings:
             mercury_admin_url=e("CP_MERCURY_ADMIN_URL", ""),
             mercury_public_address=e("CP_MERCURY_PUBLIC_ADDRESS", ""),
             public_url=e("CP_PUBLIC_URL", "").rstrip("/"),
+            trusted_proxy_cidrs=e("CP_TRUSTED_PROXY_CIDRS", ""),
             master_key=e("CP_MASTER_KEY", ""),
             capacity_units=int(e("CP_CAPACITY_UNITS", cls.capacity_units)),
             replica_url=e("CP_REPLICA_URL", ""),
