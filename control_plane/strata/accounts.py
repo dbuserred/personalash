@@ -1,9 +1,23 @@
-"""Strata accounts: sign up with an email and a password, confirm the address by a link, sign in,
-and create organizations.
+"""Strata accounts: sign up with an email and a password, confirm the address by a link, sign in
+(with a second step when two-factor authentication is on), and create organizations.
 
 An organization is a control-plane tenant, created by the control plane's own sign-up flow
 (TEN-04) with the account as its owner. The dashboard then manages projects through /v1 with
 a short-lived token for that tenant (POST /strata/v1/orgs/{id}/token), like any other client.
+
+Confirmation links. The emailed link proves the reader owns the mailbox; the confirmation page
+also asks for the password the sign-up was made with, which proves it is the same person. So a
+stranger who signs up with someone else's address first can't have that person confirm the
+stranger's password by clicking the link (the pending sign-up race, now closed).
+
+Two-factor sign-in (strata/mfa.py). An account can add an authenticator app (TOTP). Signing in
+then takes two steps: the password gives a five-minute, single-use challenge, and a code from
+the app (or one of ten single-use recovery codes) turns it into a session. Wrong codes count in
+the same lockout as wrong passwords, and a correct password alone never resets that count.
+Turning it off, regenerating recovery codes, and changing the email or the password need a
+current code again. An organization's owner can require it of every member: a member without it
+can sign in, but gets no token for that organization (so no projects, keys or agent tokens)
+until they turn it on.
 """
 from __future__ import annotations
 
@@ -16,14 +30,15 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Header, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import case, func, literal, or_, select, update
+from sqlalchemy import case, delete, func, literal, or_, select, update
 
 from .. import clock, errors
 from ..crypto import sha256
-from ..models import (Credential, Principal, StrataAccount, StrataEmailToken, StrataMembership, StrataSession,
-                      Tenant, Workspace)
+from ..models import (Credential, Principal, StrataAccount, StrataEmailToken, StrataMembership, StrataMfaChallenge,
+                      StrataMfaFactor, StrataOrgSettings, StrataRecoveryCode, StrataSession, Tenant, Workspace)
 from ..api.deps import DB
 from ..api.tenancy import EmailStr
+from . import mfa
 from .tokens import check_password, hash_password
 
 router = APIRouter(prefix="/strata/v1", tags=["strata"])
@@ -32,9 +47,10 @@ log = logging.getLogger("control_plane.strata")
 SESSION_TTL = timedelta(days=7)
 LINK_TTL = timedelta(minutes=10)
 LINKS_PER_HOUR = 5
-LOCK_AFTER = 10                 # failed sign-ins in a row
+LOCK_AFTER = 10                 # failed sign-ins (wrong passwords or codes) in a row
 LOCK_FOR = timedelta(minutes=15)
 ORG_TOKEN_TTL_S = 3600
+MFA_CHALLENGE_TTL = timedelta(minutes=5)
 PLANS = {"free": "free", "pro": "payg"}  # Strata's plan names -> the control plane's
 
 
@@ -61,8 +77,35 @@ def _new_session(db, account: StrataAccount) -> str:
     return token
 
 
+def _bearer(authorization: str | None) -> str:
+    return (authorization or "")[7:].strip() if (authorization or "").lower().startswith("bearer ") else ""
+
+
+def _revoke_org_tokens(db, account_id: str, tenant_id: str | None = None) -> None:
+    """Revoke the dashboard's one-hour org tokens (`strata` credentials) of the account's
+    memberships (of one organization's, with `tenant_id`)."""
+    principals = select(StrataMembership.principal_id).where(StrataMembership.account_id == account_id)
+    if tenant_id:
+        principals = principals.where(StrataMembership.tenant_id == tenant_id)
+    db.execute(update(Credential)
+               .where(Credential.principal_id.in_(principals), Credential.name == "strata",
+                      Credential.revoked_at.is_(None))
+               .values(revoked_at=clock.now()).execution_options(synchronize_session=False))
+
+
+def _end_other_sessions(db, account_id: str, keep: str | None) -> None:
+    """End every session of the account but `keep` (a session token), and the org tokens sessions
+    hand out: after two-factor sign-in is turned on, or the password or email changes, a session
+    that predates it (perhaps a stolen one) doesn't carry on."""
+    q = delete(StrataSession).where(StrataSession.account_id == account_id)
+    if keep:
+        q = q.where(StrataSession.token_hash != sha256(keep))
+    db.execute(q.execution_options(synchronize_session=False))
+    _revoke_org_tokens(db, account_id)
+
+
 def current_account(db, authorization: str | None) -> StrataAccount:
-    token = (authorization or "")[7:].strip() if (authorization or "").lower().startswith("bearer ") else ""
+    token = _bearer(authorization)
     if not token.startswith("sts_"):
         raise errors.Unauthorized("sign in first", next_step="POST /strata/v1/signin.")
     s = db.get(StrataSession, sha256(token))
@@ -81,14 +124,165 @@ def _account_view(db, acc: StrataAccount) -> dict:
     rows = db.execute(select(StrataMembership, Tenant).join(Tenant, Tenant.id == StrataMembership.tenant_id)
                       .where(StrataMembership.account_id == acc.id, Tenant.state.notin_(("offboarding", "deleted")))
                       .order_by(StrataMembership.created_at)).all()
-    return {"id": acc.id, "email": acc.email,
-            "organizations": [_org_view(m, t) for m, t in rows]}
+    on = mfa_enabled(db, acc.id)
+    return {"id": acc.id, "email": acc.email, "mfa": {"enabled": on},
+            "organizations": [_org_view(m, t, db=db, mfa_on=on) for m, t in rows]}
 
 
-def _org_view(m: StrataMembership, t: Tenant) -> dict:
+def _org_view(m: StrataMembership, t: Tenant, *, db=None, mfa_on: bool | None = None) -> dict:
     plan = next((k for k, v in PLANS.items() if v == t.plan), t.plan)
-    return {"id": t.id, "name": t.name, "slug": t.slug, "plan": plan, "region": t.home_region, "role": m.role,
-            "state": t.state, "created_at": t.created_at.isoformat()}
+    out = {"id": t.id, "name": t.name, "slug": t.slug, "plan": plan, "region": t.home_region, "role": m.role,
+           "state": t.state, "created_at": t.created_at.isoformat()}
+    if db is not None:
+        req = org_requires_mfa(db, t.id)
+        on = mfa_enabled(db, m.account_id) if mfa_on is None else mfa_on
+        out.update(require_mfa=req, mfa_blocked=req and not on)
+    return out
+
+
+# ---- two-factor state ---------------------------------------------------------------------------------
+
+def _factor(db, account_id: str, *, confirmed: bool = True) -> StrataMfaFactor | None:
+    f = db.get(StrataMfaFactor, account_id)
+    if f is None or (confirmed and f.confirmed_at is None):
+        return None
+    return f
+
+
+def mfa_enabled(db, account_id: str) -> bool:
+    return _factor(db, account_id) is not None
+
+
+def org_requires_mfa(db, tenant_id: str) -> bool:
+    st = db.get(StrataOrgSettings, tenant_id)
+    return bool(st and st.require_mfa)
+
+
+def require_member_mfa(db, tenant_id: str, principal_id: str | None) -> None:
+    """Refuse a credential (an org token, an agent token, an MCP call) for a person who hasn't
+    turned on two-factor sign-in, in an organization that requires it. A principal that isn't a
+    Strata member (a /v1 identity) counts as one without it."""
+    if not org_requires_mfa(db, tenant_id):
+        return
+    m = db.scalars(select(StrataMembership).where(StrataMembership.tenant_id == tenant_id,
+                                                  StrataMembership.principal_id == principal_id)).first() \
+        if principal_id else None
+    if m is None or not mfa_enabled(db, m.account_id):
+        raise errors.Forbidden("this organization requires two-factor authentication",
+                               next_step="Turn it on in Settings, Security, then try again.",
+                               mfa_enrollment_required=True)
+
+
+def _recovery_key(request: Request) -> str:
+    return _p(request).vault.derive("strata-recovery-codes")
+
+
+def _audit(db, request: Request | None, account_id: str, action: str, *, result: str = "ok",
+           tenant_id: str | None = None, **details) -> None:
+    from ..authz import Ctx, audit
+
+    rid = getattr(getattr(request, "state", None), "request_id", None) or secrets.token_hex(8)
+    ctx = Ctx(principal_id=account_id, kind="system", tenant_id=None, client="strata", request_id=rid)
+    audit(db, ctx, action, tenant_id=tenant_id, resource_id=account_id, result=result, **details)
+
+
+def _notice(request: Request, to: str, subject: str, text: str) -> dict | None:
+    """A notice by email (two-factor sign-in turned off, a recovery code used, an email change).
+    Without a mail relay, show-links mode returns it for the reply instead, as it does links."""
+    p = _p(request)
+    if p.settings.smtp_host:
+        msg = EmailMessage()
+        msg["From"], msg["To"], msg["Subject"] = p.settings.smtp_from, to, subject
+        msg.set_content(text)
+        from ..mail import MailError, send
+
+        try:
+            send(p.settings, msg)
+        except MailError:
+            log.exception("notice email failed")
+        return None
+    if p.settings.strata_show_links:
+        return {"to": to, "subject": subject, "text": text}
+    log.warning("notice not sent: email delivery isn't configured on this server (CP_SMTP_HOST)")
+    return None
+
+
+def _use_code(db, request: Request, acc: StrataAccount, code: str, *, recovery: bool) -> str | None:
+    """Check a second-factor code: a TOTP code for a step later than the last one accepted
+    (claimed in one conditional UPDATE, so a code works once even when sent twice at once), or,
+    when `recovery`, an unused recovery code (marked used the same way). "totp", "recovery" or None."""
+    f = _factor(db, acc.id)
+    if f is None:
+        return None
+    if mfa.is_totp_shaped(code):
+        secret = _p(request).vault.decrypt_str(f.secret_enc)
+        step = mfa.match(secret, code, clock.now().timestamp(), f.last_step)
+        if step is None:
+            return None
+        res = db.execute(update(StrataMfaFactor)
+                         .where(StrataMfaFactor.account_id == acc.id, StrataMfaFactor.confirmed_at.is_not(None),
+                                or_(StrataMfaFactor.last_step.is_(None), StrataMfaFactor.last_step < step))
+                         .values(last_step=step).execution_options(synchronize_session=False))
+        return "totp" if res.rowcount == 1 else None
+    if recovery and mfa.normalize_recovery(code):
+        res = db.execute(update(StrataRecoveryCode)
+                         .where(StrataRecoveryCode.account_id == acc.id,
+                                StrataRecoveryCode.code_hash == mfa.recovery_hash(_recovery_key(request), acc.id, code),
+                                StrataRecoveryCode.used_at.is_(None))
+                         .values(used_at=clock.now()).execution_options(synchronize_session=False))
+        return "recovery" if res.rowcount == 1 else None
+    return None
+
+
+def _codes_left(db, account_id: str) -> int:
+    return db.scalar(select(func.count()).select_from(StrataRecoveryCode).where(
+        StrataRecoveryCode.account_id == account_id, StrataRecoveryCode.used_at.is_(None))) or 0
+
+
+def _recovery_used(db, request: Request, acc: StrataAccount) -> dict | None:
+    left = _codes_left(db, acc.id)
+    _audit(db, request, acc.id, "account.mfa_recovery_code_used", remaining=left)
+    return _notice(request, acc.email, "A Strata recovery code was used",
+                   f"A recovery code was just used for your Strata account ({acc.email}). {left} recovery "
+                   f"code{'s' if left != 1 else ''} left.\n\nIf this wasn't you, change your password and "
+                   "create new recovery codes in Settings, Security.")
+
+
+def _locked(acc: StrataAccount) -> bool:
+    return bool(acc.locked_until and acc.locked_until > clock.now())
+
+
+def _paused() -> errors.Forbidden:
+    return errors.Forbidden("too many wrong attempts: this account is paused for 15 minutes",
+                            next_step="Wait, then try again.")
+
+
+def _reauth(db, request: Request, acc: StrataAccount, password: str | None, code: str | None, *,
+            recovery: bool = True) -> dict:
+    """Re-authentication for a sensitive change: the password, and a current second-factor code
+    when two-factor sign-in is on. Failures count in the sign-in lockout. Refusals are 403, never
+    401: the session is fine, and a 401 would sign the dashboard out. Returns what the reply may
+    carry (a notice shown in show-links mode when a recovery code was used)."""
+    if _locked(acc):
+        raise _paused()
+    if not check_password(password or "", acc.password_hash):
+        _record_failure(db, acc.id)
+        raise errors.Forbidden("wrong password", next_step="Enter your current password.")
+    if not mfa_enabled(db, acc.id):
+        return {}
+    how = _use_code(db, request, acc, code or "", recovery=recovery)
+    if how is None:
+        db.rollback()
+        _audit(db, request, acc.id, "account.mfa_failed", result="denied", during="reauth")
+        _record_failure(db, acc.id)
+        raise errors.Forbidden("wrong or already used code" if code else "enter a code from your authenticator app",
+                               next_step="Use the current 6-digit code from your authenticator app"
+                                         + (", or a recovery code." if recovery else "."),
+                               mfa_required=True)
+    if how == "recovery":
+        n = _recovery_used(db, request, acc)
+        return {"notice": n} if n else {}
+    return {}
 
 
 # ---- sign-up and the confirmation link ----------------------------------------------------------------
@@ -98,16 +292,18 @@ class SignUpIn(BaseModel):
     password: str = Field(min_length=8, max_length=200)
 
 
-def _new_link(db, acc: StrataAccount, base: str) -> str:
+def _new_link(db, acc: StrataAccount, base: str, new_email: str | None = None) -> str:
     token = secrets.token_urlsafe(32)
-    db.add(StrataEmailToken(token_hash=sha256(token), account_id=acc.id, purpose="signup",
+    db.add(StrataEmailToken(token_hash=sha256(token), account_id=acc.id,
+                            purpose="email_change" if new_email else "signup", new_email=new_email,
                             expires_at=clock.now() + LINK_TTL))
     return f"{base}/dashboard/verify?token={token}"
 
 
-def _send_link(db, request: Request, acc: StrataAccount) -> dict:
-    """Mail a confirmation link. Without a mail relay, the reply carries the link only if
-    CP_STRATA_SHOW_LINKS is on (demos). `issued` says whether a link was made.
+def _send_link(db, request: Request, acc: StrataAccount, new_email: str | None = None) -> dict:
+    """Mail a confirmation link: for the account's own address, or (`new_email`) for an address it
+    is changing to, which is where that link goes. Without a mail relay, the reply carries the link
+    only if CP_STRATA_SHOW_LINKS is on (demos). `issued` says whether a link was made.
 
     Nothing in what this returns may reach the reply except a shown link: whether a link was sent,
     refused (over the hourly quota) or failed says whether the address has an account."""
@@ -127,11 +323,17 @@ def _send_link(db, request: Request, acc: StrataAccount) -> dict:
                       "link is never built from the request's Host header. Set CP_PUBLIC_URL to the dashboard's "
                       "public address (e.g. https://strata.example.com).")
             return {"issued": False, "sent": False}
-        link = _new_link(db, acc, base)
+        link = _new_link(db, acc, base, new_email)
         msg = EmailMessage()
-        msg["From"], msg["To"], msg["Subject"] = p.settings.smtp_from, acc.email, "Confirm your Strata account"
-        msg.set_content(f"Confirm your email to finish signing up for Strata:\n\n{link}\n\n"
-                        f"The link expires in 10 minutes. If you didn't sign up, ignore this email.")
+        if new_email:
+            msg["From"], msg["To"], msg["Subject"] = p.settings.smtp_from, new_email, "Confirm your new Strata email"
+            msg.set_content(f"Confirm this address for your Strata account:\n\n{link}\n\nYou'll be asked for your "
+                            f"password. The link expires in 10 minutes. If you didn't ask for this, ignore this email.")
+        else:
+            msg["From"], msg["To"], msg["Subject"] = p.settings.smtp_from, acc.email, "Confirm your Strata account"
+            msg.set_content(f"Confirm your email to finish signing up for Strata:\n\n{link}\n\n"
+                            f"You'll be asked for the password you signed up with. The link expires in 10 minutes. "
+                            f"If you didn't sign up, ignore this email.")
         from ..mail import MailError, send
 
         try:
@@ -141,7 +343,7 @@ def _send_link(db, request: Request, acc: StrataAccount) -> dict:
             return {"issued": True, "sent": False}
         return {"issued": True, "sent": True}
     if p.settings.strata_show_links:
-        link = _new_link(db, acc, _link_base(request, mailed=False))
+        link = _new_link(db, acc, _link_base(request, mailed=False), new_email)
         return {"issued": True, "sent": False, "link": link, "expires_in_s": int(LINK_TTL.total_seconds()),
                 "reason": "email delivery isn't configured on this server, so the link is shown here (demo mode)"}
     log.warning("confirmation link not sent: email delivery isn't configured on this server (CP_SMTP_HOST)")
@@ -156,8 +358,12 @@ def _shown(delivery: dict) -> dict:
 
 def _live_link(db, acc: StrataAccount) -> bool:
     return db.scalar(select(func.count()).select_from(StrataEmailToken).where(
-        StrataEmailToken.account_id == acc.id, StrataEmailToken.used_at.is_(None),
-        StrataEmailToken.expires_at > clock.now())) > 0
+        StrataEmailToken.account_id == acc.id, StrataEmailToken.purpose == "signup",
+        StrataEmailToken.used_at.is_(None), StrataEmailToken.expires_at > clock.now())) > 0
+
+
+_CHECK_EMAIL = {"status": "check_your_email",
+                "message": "We sent you a link to finish signing up. It expires in 10 minutes."}
 
 
 @router.post("/signup", status_code=202)
@@ -169,7 +375,9 @@ def signup(body: SignUpIn, request: Request, db: DB):
     link already sent will confirm (whoever repeats it may not own the address): with the same
     password it sends another link; with another one nothing changes. Only once every link sent
     has expired or been used does a sign-up start over with its own password, so an abandoned
-    sign-up by someone else doesn't decide the password of the address's owner."""
+    sign-up by someone else doesn't decide the password of the address's owner. The link itself
+    only confirms with the sign-up's password (verify), so even a pending sign-up by a stranger
+    can't be confirmed by the address's owner clicking it."""
     email = body.email.lower()
     acc = db.scalars(select(StrataAccount).where(StrataAccount.email == email)).first()
     delivery: dict = {}
@@ -192,8 +400,28 @@ def signup(body: SignUpIn, request: Request, db: DB):
         # password hash takes is spent all the same, so timing doesn't tell this case apart.
         check_password(body.password, None)
     db.commit()
-    out = {"status": "check_your_email",
-           "message": "We sent you a link to finish signing up. It expires in 10 minutes."}
+    out = dict(_CHECK_EMAIL)
+    if _shown(delivery):
+        out["delivery"] = _shown(delivery)
+    return out
+
+
+class ResendIn(BaseModel):
+    email: EmailStr
+    password: str | None = Field(default=None, max_length=200)
+
+
+@router.post("/signup/resend", status_code=202)
+def resend(body: ResendIn, request: Request, db: DB):
+    """Send another confirmation link to an address whose sign-up isn't confirmed yet, within the
+    same hourly quota. The reply is the same for every address (confirmed, pending, unknown, or
+    over the quota)."""
+    acc = db.scalars(select(StrataAccount).where(StrataAccount.email == body.email.lower())).first()
+    delivery: dict = {}
+    if acc is not None and acc.verified_at is None:
+        delivery = _send_link(db, request, acc)
+    db.commit()
+    out = dict(_CHECK_EMAIL)
     if _shown(delivery):
         out["delivery"] = _shown(delivery)
     return out
@@ -215,21 +443,65 @@ def _claim_link(db, token: str) -> str | None:
 
 class VerifyIn(BaseModel):
     token: str = Field(min_length=10, max_length=200)
+    password: str = Field(default="", max_length=200)
+
+
+def _bad_link() -> errors.InvalidRequest:
+    return errors.InvalidRequest("this link is invalid or has expired",
+                                 next_step="Sign up again with the same email to get a new link.")
 
 
 @router.post("/verify")
 def verify(body: VerifyIn, request: Request, db: DB):
-    """Follow the emailed link: the address is confirmed and the account is signed in."""
-    account_id = _claim_link(db, body.token)
-    acc = db.get(StrataAccount, account_id) if account_id else None
+    """Follow an emailed link, with the account's password: the address is confirmed (a new
+    account's, or the new address of an email change) and the account is signed in.
+
+    The link proves the mailbox; the password proves it is the person who signed up (or asked for
+    the change). A wrong password leaves the link unused and counts in the sign-in lockout. An
+    account with two-factor sign-in on is confirmed but not signed in: that takes the code."""
+    row = db.get(StrataEmailToken, sha256(body.token))
+    if row is None or row.used_at is not None or row.expires_at <= clock.now():
+        raise _bad_link()
+    acc = db.get(StrataAccount, row.account_id)
     if acc is None:
+        raise _bad_link()
+    if _locked(acc):
+        raise _paused()
+    if not check_password(body.password, acc.password_hash):
+        _record_failure(db, acc.id)
+        raise errors.Forbidden(
+            "that isn't the password this account was signed up with" if row.purpose == "signup"
+            else "wrong password",
+            next_step="Enter the password you chose when you signed up. If you didn't start this sign-up, "
+                      "wait 10 minutes for the link to expire, then sign up again." if row.purpose == "signup"
+            else "Enter your current password.", password_required=True)
+    if _claim_link(db, body.token) is None:
         db.rollback()
-        raise errors.InvalidRequest("this link is invalid or has expired",
-                                    next_step="Sign up again with the same email to get a new link.")
+        raise _bad_link()
+    extra: dict = {}
+    if row.purpose == "email_change":
+        new = (row.new_email or "").lower()
+        taken = db.scalars(select(StrataAccount.id).where(StrataAccount.email == new)).first()
+        if not new or taken:
+            db.rollback()
+            raise errors.InvalidRequest("this address can't be used for your account",
+                                        next_step="Choose another address in Settings, Security.")
+        old, acc.email = acc.email, new
+        _end_other_sessions(db, acc.id, keep=None)
+        _audit(db, request, acc.id, "account.email_change", result="ok")
+        n = _notice(request, old, "Your Strata email was changed",
+                    f"The email of your Strata account was changed from {old} to {new}.\n\nIf this wasn't "
+                    "you, contact support right away.")
+        if n:
+            extra["notice"] = n
     acc.verified_at = acc.verified_at or clock.now()
+    if mfa_enabled(db, acc.id):
+        # A link and a password are one factor short: sign in as usual, with the code.
+        db.commit()
+        return {"session": None, "confirmed": True, "mfa_required": True, "purpose": row.purpose, **extra}
     token = _new_session(db, acc)
     db.commit()
-    return {"session": token, "account": _account_view(db, acc)}
+    return {"session": token, "confirmed": True, "account": _account_view(db, acc), "purpose": row.purpose, **extra}
 
 
 class SignInIn(BaseModel):
@@ -238,10 +510,11 @@ class SignInIn(BaseModel):
 
 
 def _record_failure(db, account_id: str) -> tuple[int, object] | None:
-    """Count one failed sign-in in a single UPDATE (`failed_signins = failed_signins + 1`), setting
-    the lock in the same statement when the count reaches LOCK_AFTER: concurrent failures can't
-    overwrite each other's counts (the database serializes updates of a row). Failures while the
-    account is locked aren't counted. Returns (failed_signins, locked_until) after the update."""
+    """Count one failed sign-in (a wrong password or a wrong second-factor code) in a single
+    UPDATE (`failed_signins = failed_signins + 1`), setting the lock in the same statement when
+    the count reaches LOCK_AFTER: concurrent failures can't overwrite each other's counts (the
+    database serializes updates of a row). Failures while the account is locked aren't counted.
+    Returns (failed_signins, locked_until) after the update."""
     now = clock.now()
     n = StrataAccount.failed_signins + 1
     res = db.execute(update(StrataAccount)
@@ -265,12 +538,28 @@ def _wrong() -> errors.Unauthorized:
                                          "signing in to that account pauses for 15 minutes.")
 
 
+def _signed_in(db, acc: StrataAccount) -> dict | None:
+    """Clear the failure count and open a session, unless parallel failures locked the account
+    while this sign-in was checked (then None)."""
+    now = clock.now()
+    res = db.execute(update(StrataAccount)
+                     .where(StrataAccount.id == acc.id,
+                            or_(StrataAccount.locked_until.is_(None), StrataAccount.locked_until <= now))
+                     .values(failed_signins=0, locked_until=None).execution_options(synchronize_session=False))
+    if res.rowcount != 1:
+        return None
+    return {"session": _new_session(db, acc)}
+
+
 @router.post("/signin")
 def signin(body: SignInIn, request: Request, db: DB):
+    """Sign in with the password. With two-factor sign-in on, the reply is a challenge for the
+    second step (POST /signin/mfa), not a session; the failure count isn't cleared by a password
+    alone, so a correct password can't be used to reset the count of wrong codes."""
     acc = db.scalars(select(StrataAccount).where(StrataAccount.email == body.email.lower())).first()
     # The hash is checked in every case (unknown address, locked or not), so timing says nothing.
     ok = check_password(body.password, acc.password_hash if acc else None)
-    if acc is None or (acc.locked_until and acc.locked_until > clock.now()):
+    if acc is None or _locked(acc):
         raise _wrong()
     if not ok:
         _record_failure(db, acc.id)
@@ -280,18 +569,70 @@ def signin(body: SignInIn, request: Request, db: DB):
         db.commit()
         raise errors.Forbidden("confirm your email first: we sent a new link", next_step="Open the link we emailed you.",
                                **({"delivery": _shown(delivery)} if _shown(delivery) else {}))
-    # Clear the count unless parallel failures locked the account while this password was checked.
-    now = clock.now()
-    res = db.execute(update(StrataAccount)
-                     .where(StrataAccount.id == acc.id,
-                            or_(StrataAccount.locked_until.is_(None), StrataAccount.locked_until <= now))
-                     .values(failed_signins=0, locked_until=None).execution_options(synchronize_session=False))
-    if res.rowcount != 1:
+    if mfa_enabled(db, acc.id):
+        challenge = "smc_" + secrets.token_urlsafe(32)
+        db.execute(delete(StrataMfaChallenge).where(StrataMfaChallenge.expires_at <= clock.now())
+                   .execution_options(synchronize_session=False))
+        db.add(StrataMfaChallenge(token_hash=sha256(challenge), account_id=acc.id,
+                                  expires_at=clock.now() + MFA_CHALLENGE_TTL))
+        db.commit()
+        return {"mfa_required": True, "challenge": challenge,
+                "expires_in_s": int(MFA_CHALLENGE_TTL.total_seconds()), "methods": ["totp", "recovery_code"]}
+    out = _signed_in(db, acc)
+    if out is None:
         db.rollback()
         raise _wrong()
-    token = _new_session(db, acc)
     db.commit()
-    return {"session": token, "account": _account_view(db, acc)}
+    return {**out, "account": _account_view(db, acc)}
+
+
+class SignInMfaIn(BaseModel):
+    challenge: str = Field(min_length=10, max_length=200)
+    code: str = Field(min_length=1, max_length=40)
+
+
+def _expired_challenge() -> errors.Unauthorized:
+    return errors.Unauthorized("this sign-in has expired", next_step="Sign in again with your email and password.")
+
+
+@router.post("/signin/mfa")
+def signin_mfa(body: SignInMfaIn, request: Request, db: DB):
+    """The second step: a code from the authenticator app, or a recovery code, for a challenge
+    from POST /signin. Only now is a session issued. The challenge is used once, and is good for
+    five minutes; a wrong code counts in the account's lockout."""
+    ch = db.get(StrataMfaChallenge, sha256(body.challenge))
+    if ch is None or ch.used_at is not None or ch.expires_at <= clock.now():
+        raise _expired_challenge()
+    acc = db.get(StrataAccount, ch.account_id)
+    if acc is None or acc.verified_at is None:
+        raise _expired_challenge()
+    if _locked(acc):
+        raise errors.Unauthorized("too many wrong attempts: signing in to this account is paused for 15 minutes",
+                                  next_step="Wait, then sign in again.")
+    how = _use_code(db, request, acc, body.code, recovery=True)
+    if how is None:
+        db.rollback()
+        _audit(db, request, acc.id, "account.mfa_failed", result="denied", during="signin")
+        _record_failure(db, acc.id)
+        raise errors.Unauthorized("wrong or already used code",
+                                  next_step="Enter the current 6-digit code from your authenticator app, or a "
+                                            "recovery code. After ten wrong attempts, signing in pauses for 15 minutes.")
+    now = clock.now()
+    res = db.execute(update(StrataMfaChallenge)
+                     .where(StrataMfaChallenge.token_hash == ch.token_hash, StrataMfaChallenge.used_at.is_(None),
+                            StrataMfaChallenge.expires_at > now)
+                     .values(used_at=now).execution_options(synchronize_session=False))
+    out = _signed_in(db, acc) if res.rowcount == 1 else None
+    if out is None:
+        db.rollback()
+        raise _expired_challenge()
+    if how == "recovery":
+        n = _recovery_used(db, request, acc)
+        if n:
+            out["notice"] = n
+        out["recovery_codes_left"] = _codes_left(db, acc.id)
+    db.commit()
+    return {**out, "account": _account_view(db, acc)}
 
 
 @router.post("/signout", status_code=204)
@@ -302,11 +643,7 @@ def signout(db: DB, authorization: Auth = None):
     token = (authorization or "")[7:].strip()
     s = db.get(StrataSession, sha256(token)) if token else None
     if s is not None:
-        principals = select(StrataMembership.principal_id).where(StrataMembership.account_id == s.account_id)
-        db.execute(update(Credential)
-                   .where(Credential.principal_id.in_(principals), Credential.name == "strata",
-                          Credential.revoked_at.is_(None))
-                   .values(revoked_at=clock.now()).execution_options(synchronize_session=False))
+        _revoke_org_tokens(db, s.account_id)
         db.delete(s)
         db.commit()
 
@@ -314,6 +651,185 @@ def signout(db: DB, authorization: Auth = None):
 @router.get("/me")
 def me(db: DB, authorization: Auth = None):
     return _account_view(db, current_account(db, authorization))
+
+
+# ---- Settings, Security: two-factor sign-in, password and email ---------------------------------------
+
+@router.get("/mfa")
+def mfa_status(db: DB, authorization: Auth = None):
+    acc = current_account(db, authorization)
+    f = _factor(db, acc.id)
+    return {"enabled": f is not None, "enabled_at": f.confirmed_at.isoformat() if f else None,
+            "recovery_codes_left": _codes_left(db, acc.id) if f else 0, "methods": ["totp"] if f else []}
+
+
+class PasswordIn(BaseModel):
+    password: str = Field(max_length=200)
+
+
+@router.post("/mfa/totp")
+def mfa_enroll(body: PasswordIn, request: Request, db: DB, authorization: Auth = None):
+    """Start adding an authenticator app (with the password: a stolen session alone can't add a
+    factor and lock the owner out). The secret is shown here, once, as an otpauth:// URI, a QR
+    code (SVG) and text for manual entry; it is stored encrypted, and turns on only when a code
+    from the app is confirmed (POST /mfa/totp/confirm)."""
+    from . import qr
+
+    acc = current_account(db, authorization)
+    if mfa_enabled(db, acc.id):
+        raise errors.Conflict("two-factor authentication is already on",
+                              next_step="Turn it off first to move to a new authenticator app.")
+    if _locked(acc):
+        raise _paused()
+    if not check_password(body.password, acc.password_hash):
+        _record_failure(db, acc.id)
+        raise errors.Forbidden("wrong password", next_step="Enter your current password.")
+    secret = mfa.new_secret()
+    f = db.get(StrataMfaFactor, acc.id)
+    enc = _p(request).vault.encrypt_str(secret)
+    if f is None:
+        db.add(StrataMfaFactor(account_id=acc.id, secret_enc=enc))
+    else:
+        f.secret_enc, f.confirmed_at, f.last_step = enc, None, None
+    db.commit()
+    uri = mfa.otpauth_uri(secret, acc.email)
+    return {"secret": secret, "uri": uri, "qr_svg": qr.svg(uri), "digits": mfa.DIGITS, "period": mfa.PERIOD}
+
+
+class CodeIn(BaseModel):
+    code: str = Field(min_length=1, max_length=40)
+
+
+def _new_recovery_codes(db, request: Request, acc: StrataAccount) -> list[str]:
+    db.execute(delete(StrataRecoveryCode).where(StrataRecoveryCode.account_id == acc.id)
+               .execution_options(synchronize_session=False))
+    codes = mfa.new_recovery_codes()
+    key = _recovery_key(request)
+    for c in codes:
+        db.add(StrataRecoveryCode(account_id=acc.id, code_hash=mfa.recovery_hash(key, acc.id, c)))
+    return codes
+
+
+@router.post("/mfa/totp/confirm")
+def mfa_confirm(body: CodeIn, request: Request, db: DB, authorization: Auth = None):
+    """Turn two-factor sign-in on with a code from the app just added. The reply carries the ten
+    recovery codes, shown this once. Every other session of the account ends."""
+    acc = current_account(db, authorization)
+    f = _factor(db, acc.id, confirmed=False)
+    if f is None or f.confirmed_at is not None:
+        raise errors.Conflict("there's no authenticator app waiting to be confirmed",
+                              next_step="Start again from Settings, Security.")
+    if _locked(acc):
+        raise _paused()
+    step = mfa.match(_p(request).vault.decrypt_str(f.secret_enc), body.code, clock.now().timestamp())
+    if step is None:
+        _record_failure(db, acc.id)
+        raise errors.Forbidden("that code doesn't match",
+                               next_step="Check the app shows Strata and your email, and enter its current code.")
+    f.confirmed_at, f.last_step = clock.now(), step
+    codes = _new_recovery_codes(db, request, acc)
+    _end_other_sessions(db, acc.id, keep=_bearer(authorization))
+    _audit(db, request, acc.id, "account.mfa_enroll", method="totp")
+    db.commit()
+    return {"enabled": True, "recovery_codes": codes}
+
+
+class ReauthIn(BaseModel):
+    password: str = Field(default="", max_length=200)
+    code: str = Field(default="", max_length=40)
+
+
+@router.post("/mfa/disable")
+def mfa_disable(body: ReauthIn, request: Request, db: DB, authorization: Auth = None):
+    """Turn two-factor sign-in off: needs the password and a current code (or a recovery code, for
+    a lost phone). Org tokens end, and the account's email gets a notice."""
+    acc = current_account(db, authorization)
+    if not mfa_enabled(db, acc.id):
+        raise errors.Conflict("two-factor authentication is already off")
+    out = _reauth(db, request, acc, body.password, body.code, recovery=True)
+    db.execute(delete(StrataMfaFactor).where(StrataMfaFactor.account_id == acc.id)
+               .execution_options(synchronize_session=False))
+    db.execute(delete(StrataRecoveryCode).where(StrataRecoveryCode.account_id == acc.id)
+               .execution_options(synchronize_session=False))
+    _revoke_org_tokens(db, acc.id)
+    _audit(db, request, acc.id, "account.mfa_disable")
+    n = _notice(request, acc.email, "Two-factor authentication was turned off",
+                f"Two-factor authentication was just turned off for your Strata account ({acc.email}).\n\n"
+                "If this wasn't you, change your password right away and turn it back on in Settings, Security.")
+    db.commit()
+    return {"enabled": False, **({"notice": n} if n else out)}
+
+
+@router.post("/mfa/recovery-codes")
+def mfa_regenerate(body: CodeIn, request: Request, db: DB, authorization: Auth = None):
+    """Ten new recovery codes (the old ones stop working), for a fresh code from the app."""
+    acc = current_account(db, authorization)
+    if not mfa_enabled(db, acc.id):
+        raise errors.Conflict("two-factor authentication is off", next_step="Turn it on first.")
+    if _locked(acc):
+        raise _paused()
+    if _use_code(db, request, acc, body.code, recovery=False) is None:
+        db.rollback()
+        _audit(db, request, acc.id, "account.mfa_failed", result="denied", during="regenerate")
+        _record_failure(db, acc.id)
+        raise errors.Forbidden("wrong or already used code",
+                               next_step="Enter the current 6-digit code from your authenticator app.",
+                               mfa_required=True)
+    codes = _new_recovery_codes(db, request, acc)
+    _audit(db, request, acc.id, "account.mfa_recovery_codes_regenerate")
+    db.commit()
+    return {"recovery_codes": codes}
+
+
+class PasswordChangeIn(BaseModel):
+    current_password: str = Field(max_length=200)
+    new_password: str = Field(min_length=8, max_length=200)
+    code: str = Field(default="", max_length=40)
+
+
+@router.post("/account/password")
+def change_password(body: PasswordChangeIn, request: Request, db: DB, authorization: Auth = None):
+    acc = current_account(db, authorization)
+    out = _reauth(db, request, acc, body.current_password, body.code)
+    acc.password_hash = hash_password(body.new_password)
+    _end_other_sessions(db, acc.id, keep=_bearer(authorization))
+    _audit(db, request, acc.id, "account.password_change")
+    db.commit()
+    return {"changed": True, **out}
+
+
+class EmailChangeIn(BaseModel):
+    email: EmailStr
+    password: str = Field(max_length=200)
+    code: str = Field(default="", max_length=40)
+
+
+@router.post("/account/email", status_code=202)
+def change_email(body: EmailChangeIn, request: Request, db: DB, authorization: Auth = None):
+    """Ask to move the account to another address: a link goes to the NEW address (confirmed with
+    the password, like a sign-up), and the current address gets a notice. The reply is the same
+    whether or not the new address already has an account (nothing is sent to it then)."""
+    acc = current_account(db, authorization)
+    out = _reauth(db, request, acc, body.password, body.code)
+    new = body.email.lower()
+    delivery: dict = {}
+    if new != acc.email and db.scalars(select(StrataAccount.id).where(StrataAccount.email == new)).first() is None:
+        delivery = _send_link(db, request, acc, new_email=new)
+        if delivery.get("issued"):
+            _audit(db, request, acc.id, "account.email_change_requested")
+            n = _notice(request, acc.email, "A change of your Strata email was requested",
+                        f"Someone signed in to your Strata account asked to change its email from {acc.email} to "
+                        f"another address. Nothing changes unless the link sent there is opened.\n\nIf this wasn't "
+                        "you, change your password right away.")
+            if n:
+                out = {**out, "notice": n}
+    db.commit()
+    reply = {"status": "check_your_email",
+             "message": "We sent a link to the new address. Open it to finish the change; it expires in 10 minutes.",
+             **out}
+    if _shown(delivery):
+        reply["delivery"] = _shown(delivery)
+    return reply
 
 
 # ---- organizations ----------------------------------------------------------------------------------
@@ -362,7 +878,7 @@ def create_org(body: OrgIn, request: Request, db: DB, authorization: Auth = None
                                                     "coding": body.coding}.items() if v})
     db.add(m)
     db.commit()
-    return {**_org_view(m, t), "operation": out.get("operation")}
+    return {**_org_view(m, t, db=db), "operation": out.get("operation")}
 
 
 def _membership(db, acc: StrataAccount, tenant_id: str) -> StrataMembership:
@@ -376,7 +892,8 @@ def _membership(db, acc: StrataAccount, tenant_id: str) -> StrataMembership:
 @router.post("/orgs/{tenant_id}/token")
 def org_token(tenant_id: str, db: DB, authorization: Auth = None):
     """A control-plane API token for this organization, valid for an hour: the dashboard's
-    credential for /v1 (projects, usage, operations)."""
+    credential for /v1 (projects, usage, operations). Refused (403, `mfa_enrollment_required`)
+    to a member without two-factor sign-in when the organization requires it."""
     from ..api.tenancy import _token_for
 
     acc = current_account(db, authorization)
@@ -385,6 +902,7 @@ def org_token(tenant_id: str, db: DB, authorization: Auth = None):
     t = db.get(Tenant, tenant_id)
     if user is None or t is None or t.state in ("offboarding", "deleted"):
         raise errors.NotFound("organization not found")
+    require_member_mfa(db, t.id, m.principal_id)
     # Expired dashboard tokens are tidied as new ones are issued.
     for c in db.scalars(select(Credential).where(Credential.principal_id == user.id, Credential.name == "strata",
                                                  Credential.expires_at <= clock.now())):
@@ -393,4 +911,40 @@ def org_token(tenant_id: str, db: DB, authorization: Auth = None):
     ws = db.scalars(select(Workspace).where(Workspace.tenant_id == t.id, Workspace.is_default.is_(True))).first()
     db.commit()
     return {"token": token, "expires_in_s": ORG_TOKEN_TTL_S, "tenant_id": t.id, "workspace_id": ws.id if ws else None,
-            "organization": _org_view(m, t)}
+            "organization": _org_view(m, t, db=db)}
+
+
+@router.get("/orgs/{tenant_id}/settings")
+def org_settings(tenant_id: str, db: DB, authorization: Auth = None):
+    acc = current_account(db, authorization)
+    m = _membership(db, acc, tenant_id)
+    return {"require_mfa": org_requires_mfa(db, tenant_id), "role": m.role}
+
+
+class OrgSettingsIn(BaseModel):
+    require_mfa: bool
+
+
+@router.patch("/orgs/{tenant_id}/settings")
+def update_org_settings(tenant_id: str, body: OrgSettingsIn, request: Request, db: DB, authorization: Auth = None):
+    """The organization's settings (owners only). Requiring two-factor sign-in needs it on the
+    owner's own account first; turning it on ends the org tokens of members without it."""
+    acc = current_account(db, authorization)
+    m = _membership(db, acc, tenant_id)
+    if m.role != "owner":
+        raise errors.Forbidden("only an owner can change the organization's settings")
+    if body.require_mfa and not mfa_enabled(db, acc.id):
+        raise errors.Conflict("turn on two-factor authentication for your own account first",
+                              next_step="Settings, Security: add an authenticator app.")
+    st = db.get(StrataOrgSettings, tenant_id)
+    if st is None:
+        st = StrataOrgSettings(tenant_id=tenant_id)
+        db.add(st)
+    st.require_mfa, st.updated_by = body.require_mfa, acc.id
+    if body.require_mfa:
+        for other in db.scalars(select(StrataMembership).where(StrataMembership.tenant_id == tenant_id)):
+            if not mfa_enabled(db, other.account_id):
+                _revoke_org_tokens(db, other.account_id, tenant_id)
+    _audit(db, request, acc.id, "org.require_mfa", tenant_id=tenant_id, enabled=body.require_mfa)
+    db.commit()
+    return {"require_mfa": st.require_mfa, "role": m.role}

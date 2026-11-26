@@ -83,7 +83,7 @@ def test_repeat_signup_cannot_replace_the_password_alices_link_confirms(mailing,
     alices = _link(mailbox[-1])
     r = mailing.post("/strata/v1/signup", json={"email": "alice@example.com", "password": "mallory-pw-9"})
     assert r.status_code == 202 and "delivery" not in r.json()
-    assert mailing.post("/strata/v1/verify", json={"token": _token(alices)}).status_code == 200
+    assert mailing.post("/strata/v1/verify", json={"token": _token(alices), "password": "alice-real-pw"}).status_code == 200
     assert _signin(mailing, "alice@example.com", "mallory-pw-9").status_code == 401
     assert _signin(mailing, "alice@example.com", "alice-real-pw").status_code == 200
 
@@ -92,7 +92,8 @@ def test_a_repeat_signup_with_the_same_password_resends_and_both_links_work(sc):
     r1 = sc.post("/strata/v1/signup", json={"email": "two@example.com", "password": "pw-long-enough"}).json()
     r2 = sc.post("/strata/v1/signup", json={"email": "two@example.com", "password": "pw-long-enough"}).json()
     assert r2["delivery"]["link"] != r1["delivery"]["link"]
-    assert sc.post("/strata/v1/verify", json={"token": _token(r1["delivery"]["link"])}).status_code == 200
+    assert sc.post("/strata/v1/verify", json={"token": _token(r1["delivery"]["link"]),
+                                              "password": "pw-long-enough"}).status_code == 200
 
 
 def test_an_abandoned_signup_doesnt_fix_the_password_for_good(mailing, mailbox):
@@ -101,11 +102,13 @@ def test_an_abandoned_signup_doesnt_fix_the_password_for_good(mailing, mailbox):
     mailing.post("/strata/v1/signup", json={"email": "bob@example.com", "password": "mallory-pw-9"})
     clock.advance(11 * 60)
     mailing.post("/strata/v1/signup", json={"email": "bob@example.com", "password": "bob-real-pw"})
-    assert mailing.post("/strata/v1/verify", json={"token": _token(_link(mailbox[-1]))}).status_code == 200
+    assert mailing.post("/strata/v1/verify", json={"token": _token(_link(mailbox[-1])),
+                                                   "password": "bob-real-pw"}).status_code == 200
     assert _signin(mailing, "bob@example.com", "mallory-pw-9").status_code == 401
     assert _signin(mailing, "bob@example.com", "bob-real-pw").status_code == 200
     # The first (expired) link stays dead.
-    assert mailing.post("/strata/v1/verify", json={"token": _token(_link(mailbox[0]))}).status_code == 422
+    assert mailing.post("/strata/v1/verify", json={"token": _token(_link(mailbox[0])),
+                                                   "password": "mallory-pw-9"}).status_code == 422
 
 
 def test_a_link_signs_in_once_even_when_used_twice_at_once(sc, sapp):
@@ -180,7 +183,7 @@ def test_a_locked_account_replies_like_an_unknown_one(sc):
 
 def test_the_link_quota_replies_202_like_a_verified_address(mailing, mailbox):
     mailing.post("/strata/v1/signup", json={"email": "conf@example.com", "password": "pw-long-enough"})
-    mailing.post("/strata/v1/verify", json={"token": _token(_link(mailbox[-1]))})
+    mailing.post("/strata/v1/verify", json={"token": _token(_link(mailbox[-1])), "password": "pw-long-enough"})
 
     def sixth(email):
         return [mailing.post("/strata/v1/signup", json={"email": email, "password": "pw-long-enough"})

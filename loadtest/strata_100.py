@@ -82,7 +82,8 @@ def account(c: Client) -> dict:
     link = (r.json().get("delivery") or {}).get("link")
     if not link:
         sys.exit("this server doesn't show confirmation links (set CP_STRATA_SHOW_LINKS=1)")
-    s = ok(c.call("POST", "/strata/v1/verify", json={"token": link.split("token=")[1]})).json()["session"]
+    s = ok(c.call("POST", "/strata/v1/verify", json={"token": link.split("token=")[1],
+                                                    "password": "strata-100-test"})).json()["session"]
     return {"email": email, "h": {"Authorization": f"Bearer {s}"}}
 
 
@@ -113,6 +114,8 @@ def create_project(c: Client, o: dict, name: str) -> dict:
         raise AssertionError(f"project {name} not ready after 10 minutes")
     api = ok(c.call("GET", f"/strata/v1/projects/{pid}/api", headers=o["h"])).json()
     base = "/" + api["url"].split("://", 1)[1].split("/", 1)[1]
+    # The scenarios sign end users up and in at once: confirmation emails off for this project.
+    ok(c.call("PATCH", f"/strata/v1/projects/{pid}/auth/settings", json={"confirm_email": False}, headers=o["h"]))
     return {"id": pid, "name": name, "org": o, "base": base, "anon": {"apikey": api["anon_key"]},
             "svc": {"apikey": api["service_role_key"]}, "ready_s": time.monotonic() - t0}
 
