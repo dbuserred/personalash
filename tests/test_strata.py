@@ -88,7 +88,7 @@ def test_repeated_wrong_passwords_lock_the_account_for_a_while(sc):
     for _ in range(10):
         sc.post("/strata/v1/signin", json={"email": "lock@example.com", "password": "nope"})
     r = sc.post("/strata/v1/signin", json={"email": "lock@example.com", "password": "correct horse"})
-    assert r.status_code == 429
+    assert r.status_code == 401  # the same answer as an unknown address (threat model TM-ACCOUNTS-4)
     clock.advance(16 * 60)
     assert sc.post("/strata/v1/signin", json={"email": "lock@example.com",
                                               "password": "correct horse"}).status_code == 200

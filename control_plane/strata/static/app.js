@@ -696,6 +696,21 @@
         h('div', { class: 'row' }, h('a', { class: 'btn btn-primary', href: '/dashboard/sign-up', text: 'Sign up' }), h('a', { class: 'btn', href: '/dashboard/sign-in', text: 'Sign in' })));
       return;
     }
+    if (S.token) {
+      // Already signed in: a confirmation link signs in to whichever account it was made for, and
+      // that may be someone else's (a link sent to you to work inside their account). Ask first.
+      let who = null, ended = false;
+      try { who = (await acct('/me', { public: true })).email; } catch (e) { ended = e.status === 401; }
+      if (!alive(my)) return;
+      const ok = ended || await confirmBox({
+        title: 'Switch accounts?',
+        message: (who ? 'You are signed in as ' + who + '. ' : 'You are already signed in. ') +
+          'Opening this confirmation link signs you out and into the account it confirms, which may not be yours. Only continue if you just signed up with another email.',
+        confirmText: 'Sign out and continue'
+      });
+      if (!alive(my)) return;
+      if (!ok) { go('/dashboard', true); return; }
+    }
     try {
       const r = await request('/strata/v1/verify', { method: 'POST', body: { token: token } });
       if (!alive(my)) return;

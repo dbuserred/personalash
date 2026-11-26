@@ -16,7 +16,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Header, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import case, func, literal, or_, select, update
 
 from .. import clock, errors
 from ..crypto import sha256
@@ -42,8 +42,15 @@ def _p(request: Request):
     return request.app.state.platform
 
 
-def _base_url(request: Request) -> str:
-    return _p(request).settings.public_url or str(request.base_url).rstrip("/")
+def _link_base(request: Request, *, mailed: bool) -> str | None:
+    """Where confirmation links point. A mailed link goes to whoever owns the address, so it is built
+    only from CP_PUBLIC_URL, never from the request's Host header (which the requester chooses):
+    None when that isn't set. A link shown only in the reply (CP_STRATA_SHOW_LINKS) goes back to the
+    requester, so the request's own origin is fine there."""
+    public = _p(request).settings.public_url.rstrip("/")
+    if mailed:
+        return public or None
+    return public or str(request.base_url).rstrip("/")
 
 
 # ---- sessions ------------------------------------------------------------------------------------
@@ -91,21 +98,36 @@ class SignUpIn(BaseModel):
     password: str = Field(min_length=8, max_length=200)
 
 
+def _new_link(db, acc: StrataAccount, base: str) -> str:
+    token = secrets.token_urlsafe(32)
+    db.add(StrataEmailToken(token_hash=sha256(token), account_id=acc.id, purpose="signup",
+                            expires_at=clock.now() + LINK_TTL))
+    return f"{base}/dashboard/verify?token={token}"
+
+
 def _send_link(db, request: Request, acc: StrataAccount) -> dict:
     """Mail a confirmation link. Without a mail relay, the reply carries the link only if
-    CP_STRATA_SHOW_LINKS is on (demos)."""
+    CP_STRATA_SHOW_LINKS is on (demos). `issued` says whether a link was made.
+
+    Nothing in what this returns may reach the reply except a shown link: whether a link was sent,
+    refused (over the hourly quota) or failed says whether the address has an account."""
     p = _p(request)
     hour_ago = clock.now() - timedelta(hours=1)
     recent = db.scalar(select(func.count()).select_from(StrataEmailToken).where(
         StrataEmailToken.account_id == acc.id, StrataEmailToken.created_at >= hour_ago)) or 0
     if recent >= LINKS_PER_HOUR:
-        raise errors.QuotaExceeded("too many confirmation emails in the last hour", retry_after=3600,
-                                   next_step="Use the newest link we sent, or try again later.")
-    token = secrets.token_urlsafe(32)
-    db.add(StrataEmailToken(token_hash=sha256(token), account_id=acc.id, purpose="signup",
-                            expires_at=clock.now() + LINK_TTL))
-    link = f"{_base_url(request)}/dashboard/verify?token={token}"
+        # Same reply as any other sign-up (202), nothing sent: a 429 here would tell an unconfirmed
+        # address from a confirmed one (which never gets links).
+        log.info("confirmation link not sent: %d already sent to this account in the last hour", recent)
+        return {"issued": False, "sent": False}
     if p.settings.smtp_host:
+        base = _link_base(request, mailed=True)
+        if base is None:
+            log.error("confirmation email not sent: CP_SMTP_HOST is set but CP_PUBLIC_URL is not, and an emailed "
+                      "link is never built from the request's Host header. Set CP_PUBLIC_URL to the dashboard's "
+                      "public address (e.g. https://strata.example.com).")
+            return {"issued": False, "sent": False}
+        link = _new_link(db, acc, base)
         msg = EmailMessage()
         msg["From"], msg["To"], msg["Subject"] = p.settings.smtp_from, acc.email, "Confirm your Strata account"
         msg.set_content(f"Confirm your email to finish signing up for Strata:\n\n{link}\n\n"
@@ -116,37 +138,79 @@ def _send_link(db, request: Request, acc: StrataAccount) -> dict:
             send(p.settings, msg)
         except MailError:
             log.exception("confirmation email failed")
-            return {"sent": False, "reason": "the confirmation email could not be sent; try again shortly"}
-        return {"sent": True, "expires_in_s": int(LINK_TTL.total_seconds())}
+            return {"issued": True, "sent": False}
+        return {"issued": True, "sent": True}
     if p.settings.strata_show_links:
-        return {"sent": False, "link": link, "expires_in_s": int(LINK_TTL.total_seconds()),
+        link = _new_link(db, acc, _link_base(request, mailed=False))
+        return {"issued": True, "sent": False, "link": link, "expires_in_s": int(LINK_TTL.total_seconds()),
                 "reason": "email delivery isn't configured on this server, so the link is shown here (demo mode)"}
-    return {"sent": False, "reason": "email delivery isn't configured on this server (CP_SMTP_HOST)"}
+    log.warning("confirmation link not sent: email delivery isn't configured on this server (CP_SMTP_HOST)")
+    return {"issued": False, "sent": False}
+
+
+def _shown(delivery: dict) -> dict:
+    """What of a delivery the reply may carry: only a link shown in show-links mode (a mode that is
+    for demos and private networks: its replies differ for addresses that already have accounts)."""
+    return {k: v for k, v in delivery.items() if k != "issued"} if "link" in delivery else {}
+
+
+def _live_link(db, acc: StrataAccount) -> bool:
+    return db.scalar(select(func.count()).select_from(StrataEmailToken).where(
+        StrataEmailToken.account_id == acc.id, StrataEmailToken.used_at.is_(None),
+        StrataEmailToken.expires_at > clock.now())) > 0
 
 
 @router.post("/signup", status_code=202)
 def signup(body: SignUpIn, request: Request, db: DB):
     """Start a new account. The reply is the same whether or not the address already has one, so
-    the form can't be used to find out who has an account."""
+    the form can't be used to find out who has an account.
+
+    A repeat sign-up of an address that isn't confirmed yet never changes the password that a
+    link already sent will confirm (whoever repeats it may not own the address): with the same
+    password it sends another link; with another one nothing changes. Only once every link sent
+    has expired or been used does a sign-up start over with its own password, so an abandoned
+    sign-up by someone else doesn't decide the password of the address's owner."""
     email = body.email.lower()
     acc = db.scalars(select(StrataAccount).where(StrataAccount.email == email)).first()
-    delivery: dict = {"sent": True, "expires_in_s": int(LINK_TTL.total_seconds())}
+    delivery: dict = {}
     if acc is None:
         acc = StrataAccount(email=email, password_hash=hash_password(body.password))
         db.add(acc)
         db.flush()
         delivery = _send_link(db, request, acc)
     elif acc.verified_at is None:
-        acc.password_hash = hash_password(body.password)  # the latest attempt's password counts
-        delivery = _send_link(db, request, acc)
-    # else: already confirmed. Nothing is sent or changed; signing in is the way back.
+        if _live_link(db, acc):
+            if check_password(body.password, acc.password_hash):
+                delivery = _send_link(db, request, acc)
+        else:
+            new_hash = hash_password(body.password)
+            delivery = _send_link(db, request, acc)
+            if delivery.get("issued"):
+                acc.password_hash = new_hash
+    else:
+        # Already confirmed: nothing is sent or changed; signing in is the way back. The time a
+        # password hash takes is spent all the same, so timing doesn't tell this case apart.
+        check_password(body.password, None)
     db.commit()
     out = {"status": "check_your_email",
            "message": "We sent you a link to finish signing up. It expires in 10 minutes."}
-    if "link" in delivery or not delivery.get("sent"):
-        if acc.verified_at is None:
-            out["delivery"] = delivery
+    if _shown(delivery):
+        out["delivery"] = _shown(delivery)
     return out
+
+
+def _claim_link(db, token: str) -> str | None:
+    """Mark an unused, unexpired link used, in one statement: two requests with the same link can't
+    both get past it. The link's account ID, or None."""
+    now = clock.now()
+    h = sha256(token)
+    res = db.execute(update(StrataEmailToken)
+                     .where(StrataEmailToken.token_hash == h, StrataEmailToken.used_at.is_(None),
+                            StrataEmailToken.expires_at > now)
+                     .values(used_at=now).execution_options(synchronize_session=False))
+    if res.rowcount != 1:
+        return None
+    return db.scalar(select(StrataEmailToken.account_id).where(StrataEmailToken.token_hash == h))
 
 
 class VerifyIn(BaseModel):
@@ -156,12 +220,12 @@ class VerifyIn(BaseModel):
 @router.post("/verify")
 def verify(body: VerifyIn, request: Request, db: DB):
     """Follow the emailed link: the address is confirmed and the account is signed in."""
-    t = db.get(StrataEmailToken, sha256(body.token))
-    if t is None or t.used_at is not None or t.expires_at <= clock.now():
+    account_id = _claim_link(db, body.token)
+    acc = db.get(StrataAccount, account_id) if account_id else None
+    if acc is None:
+        db.rollback()
         raise errors.InvalidRequest("this link is invalid or has expired",
                                     next_step="Sign up again with the same email to get a new link.")
-    acc = db.get(StrataAccount, t.account_id)
-    t.used_at = clock.now()
     acc.verified_at = acc.verified_at or clock.now()
     token = _new_session(db, acc)
     db.commit()
@@ -173,26 +237,58 @@ class SignInIn(BaseModel):
     password: str = Field(max_length=200)
 
 
+def _record_failure(db, account_id: str) -> tuple[int, object] | None:
+    """Count one failed sign-in in a single UPDATE (`failed_signins = failed_signins + 1`), setting
+    the lock in the same statement when the count reaches LOCK_AFTER: concurrent failures can't
+    overwrite each other's counts (the database serializes updates of a row). Failures while the
+    account is locked aren't counted. Returns (failed_signins, locked_until) after the update."""
+    now = clock.now()
+    n = StrataAccount.failed_signins + 1
+    res = db.execute(update(StrataAccount)
+                     .where(StrataAccount.id == account_id,
+                            or_(StrataAccount.locked_until.is_(None), StrataAccount.locked_until <= now))
+                     .values(failed_signins=case((n >= LOCK_AFTER, 0), else_=n),
+                             locked_until=case((n >= LOCK_AFTER, literal(now + LOCK_FOR, StrataAccount.locked_until.type)),
+                                                else_=None))
+                     .returning(StrataAccount.failed_signins, StrataAccount.locked_until)
+                     .execution_options(synchronize_session=False))
+    row = res.first()
+    db.commit()
+    return tuple(row) if row else None
+
+
+def _wrong() -> errors.Unauthorized:
+    # One reply for an unknown address, a wrong password and a locked account: no reply says
+    # whether an address has an account.
+    return errors.Unauthorized("wrong email or password",
+                               next_step="Check both, or sign up. After ten wrong passwords in a row, "
+                                         "signing in to that account pauses for 15 minutes.")
+
+
 @router.post("/signin")
 def signin(body: SignInIn, request: Request, db: DB):
     acc = db.scalars(select(StrataAccount).where(StrataAccount.email == body.email.lower())).first()
-    if acc is not None and acc.locked_until and acc.locked_until > clock.now():
-        raise errors.Throttled("too many failed sign-ins; try again in a few minutes", retry_after=900,
-                               next_step="Wait 15 minutes, then sign in.")
+    # The hash is checked in every case (unknown address, locked or not), so timing says nothing.
     ok = check_password(body.password, acc.password_hash if acc else None)
-    if acc is None or not ok:
-        if acc is not None:
-            acc.failed_signins += 1
-            if acc.failed_signins >= LOCK_AFTER:
-                acc.locked_until, acc.failed_signins = clock.now() + LOCK_FOR, 0
-            db.commit()
-        raise errors.Unauthorized("wrong email or password", next_step="Check both, or sign up.")
+    if acc is None or (acc.locked_until and acc.locked_until > clock.now()):
+        raise _wrong()
+    if not ok:
+        _record_failure(db, acc.id)
+        raise _wrong()
     if acc.verified_at is None:
         delivery = _send_link(db, request, acc)
         db.commit()
         raise errors.Forbidden("confirm your email first: we sent a new link", next_step="Open the link we emailed you.",
-                               **({"delivery": delivery} if "link" in delivery else {}))
-    acc.failed_signins, acc.locked_until = 0, None
+                               **({"delivery": _shown(delivery)} if _shown(delivery) else {}))
+    # Clear the count unless parallel failures locked the account while this password was checked.
+    now = clock.now()
+    res = db.execute(update(StrataAccount)
+                     .where(StrataAccount.id == acc.id,
+                            or_(StrataAccount.locked_until.is_(None), StrataAccount.locked_until <= now))
+                     .values(failed_signins=0, locked_until=None).execution_options(synchronize_session=False))
+    if res.rowcount != 1:
+        db.rollback()
+        raise _wrong()
     token = _new_session(db, acc)
     db.commit()
     return {"session": token, "account": _account_view(db, acc)}
@@ -200,9 +296,17 @@ def signin(body: SignInIn, request: Request, db: DB):
 
 @router.post("/signout", status_code=204)
 def signout(db: DB, authorization: Auth = None):
+    """End the session, and with it the account's dashboard org tokens (the one-hour `strata`
+    control-plane credentials of its memberships): those are owner credentials and must not
+    outlive a sign-out. Other signed-in devices get new ones on their next request."""
     token = (authorization or "")[7:].strip()
     s = db.get(StrataSession, sha256(token)) if token else None
     if s is not None:
+        principals = select(StrataMembership.principal_id).where(StrataMembership.account_id == s.account_id)
+        db.execute(update(Credential)
+                   .where(Credential.principal_id.in_(principals), Credential.name == "strata",
+                          Credential.revoked_at.is_(None))
+                   .values(revoked_at=clock.now()).execution_options(synchronize_session=False))
         db.delete(s)
         db.commit()
 

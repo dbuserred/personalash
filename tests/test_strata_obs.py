@@ -105,7 +105,7 @@ def test_requests_become_logs_with_source_status_and_role_but_no_secrets(sc, sap
     assert ("rest", 200, "anon") in by
     assert ("auth", 200, "anon") in by and ("auth", 200, "authenticated") in by and ("auth", 401, "anon") in by
     assert ("storage", 200, "service_role") in by and ("sql", 422, "service_role") in by
-    assert ("rest", 401, None) in by and ("mcp", 200, "agent") in by
+    assert ("rest", 401, "unauthenticated") in by and ("mcp", 200, "agent") in by
     mcp_entry = next(e for e in logs if e["attrs"]["source"] == "mcp")
     assert mcp_entry["attrs"]["tool"] == "list_tables" and mcp_entry["attrs"]["path"] == f"/p/{p['pid']}/mcp"
     bad_sql = next(e for e in logs if e["attrs"]["source"] == "sql" and e["attrs"]["status"] == 422)
