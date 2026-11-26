@@ -36,6 +36,10 @@ class Controller:
         self._last_tier2 = None
         self._last_run: dict = {}
         self.on_pass = None  # e.g. flush SLI counters
+        # Branch databases whose platform functions this process has brought up to date (see
+        # _harden_databases); the pass stops once every live branch is done.
+        self._hardened: set[str] = set()
+        self._harden_pending = True
         if not platform.standby:
             self._ensure_schedules()
 
@@ -80,6 +84,8 @@ class Controller:
         if self.p.standby or (rep is not None and rep.fenced):
             return 0  # a standby or fenced control plane does no work
         try:
+            if self._harden_pending:
+                self._harden_databases()
             n = self.dispatch_events()
             n += self.run_schedules()
             n += self.sweep()
@@ -95,6 +101,36 @@ class Controller:
         except Fenced:
             return 0
         return n
+
+    HARDEN_BATCH = 200  # branch databases per pass, so a large fleet doesn't stall the first passes
+
+    def _harden_databases(self) -> None:
+        """After an upgrade, existing branch databases still carry the platform functions installed
+        when they were created. Each controller process brings every live one up to date once
+        (TM-DATAPLANE-1): idempotent, one catalog query per database that is already current, and
+        retried on the next pass if a database couldn't be reached."""
+        try:
+            mercury = self.p.registry.get("mercury")
+        except errors.InvalidRequest:
+            mercury = None
+        if mercury is None or not getattr(mercury, "real", False):
+            self._harden_pending = False
+            return
+        with self.p.sessions() as db:
+            rows = db.execute(select(Resource.id, Resource.tenant_id).where(
+                Resource.deleted_at.is_(None), Resource.kind == "branch", Resource.service == "mercury")).all()
+            todo = [rid for rid, tid in rows if rid not in self._hardened and self._mine(db, tid)]
+        failed = False
+        for rid in todo[:self.HARDEN_BATCH]:
+            try:
+                if mercury.harden(rid):
+                    log.info("hardened the platform functions in branch %s", rid)
+                self._hardened.add(rid)
+            except Exception:  # noqa: BLE001 - one unreachable database must not stop the pass
+                failed = True
+                log.warning("could not harden branch %s; retrying next pass", rid, exc_info=True)
+        if not failed and len(todo) <= self.HARDEN_BATCH:
+            self._harden_pending = False
 
     def _deliver(self) -> None:
         """Alert notifications (OBS-04) and telemetry export (OBS-05). Network calls to customer

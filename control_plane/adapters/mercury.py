@@ -27,6 +27,7 @@ with the same behaviour.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
@@ -315,6 +316,14 @@ class MercuryAdapter(Adapter):
         Path(artifact["path"]).unlink(missing_ok=True)
         return {"pitr_since": None}
 
+    def harden(self, branch_id: str) -> bool:
+        """Re-apply the platform's safe function definitions to one existing branch database
+        (TM-DATAPLANE-1); a no-op once done, and for a database that isn't there."""
+        name = db_name(branch_id)
+        if not self.backend.database_exists(name):
+            return False
+        return self.backend.harden(name)
+
     def enable_pitr(self, res: Snapshot, on: bool = True) -> dict:
         name = db_name(res.id)
         self.backend.install_pitr(name, enabled=on, fresh=False)
@@ -384,6 +393,9 @@ class SimulatedPostgres:
 
     def remove_vector(self, name: str) -> None:
         getattr(self, "vector", {}).pop(name, None)
+
+    def harden(self, name: str) -> bool:
+        return False  # no platform SQL runs in a simulated database
 
     def drop_database(self, name: str) -> None:
         self.databases.pop(name, None)
@@ -513,7 +525,12 @@ class RealPostgres:
         import psycopg
 
         url = self.url if dbname is None else _with_db(self.url, dbname)
-        with psycopg.connect(url, autocommit=True) as conn:
+        # In a tenant's database the platform runs as the superuser next to schemas the tenant owns
+        # (public). A fixed search_path keeps an unqualified name in platform SQL (format(),
+        # pg_namespace...) from resolving to the tenant's own function or temp relation.
+        tenant_db = dbname is not None and dbname != (urlparse(self.url).path.lstrip("/") or "postgres")
+        extra = {"options": "-c search_path=pg_catalog,pg_temp"} if tenant_db else {}
+        with psycopg.connect(url, autocommit=True, **extra) as conn:
             cur = conn.execute(sql, params)
             return cur.fetchall() if fetch else None
 
@@ -538,15 +555,43 @@ class RealPostgres:
         """Install (or update) the change journal in a branch database. `fresh`: the database was
         copied from another branch, whose history is not this branch's."""
         self._run(PITR_SQL, dbname=name)
-        if not self._run("SELECT 1 FROM pg_event_trigger WHERE evtname = '_cp_pitr_ddl'", dbname=name, fetch=True):
-            self._run("CREATE EVENT TRIGGER _cp_pitr_ddl ON ddl_command_end EXECUTE FUNCTION _cp_pitr.on_ddl()",
-                      dbname=name)
+        self._ensure_pitr_trigger(name)
         if fresh:
             self._run("TRUNCATE _cp_pitr.journal", dbname=name)
         self._run("SELECT _cp_pitr.attach_all()", dbname=name)
         self._run("DELETE FROM _cp_pitr.settings", dbname=name)
         self._run("INSERT INTO _cp_pitr.settings (enabled, since) VALUES (%s, clock_timestamp())", (enabled,),
                   dbname=name)
+
+    def _ensure_pitr_trigger(self, name: str) -> None:
+        if not self._run("SELECT 1 FROM pg_event_trigger WHERE evtname = '_cp_pitr_ddl'", dbname=name, fetch=True):
+            self._run("CREATE EVENT TRIGGER _cp_pitr_ddl ON ddl_command_end EXECUTE FUNCTION _cp_pitr.on_ddl()",
+                      dbname=name)
+
+    def harden(self, name: str) -> bool:
+        """Bring the platform's functions in an existing branch database up to the current, safe
+        definitions (PLATFORM_HARDENING): re-creates the _cp_pitr and _cp_vector functions and their
+        privileges only. The journal, the PITR settings and the vector limit are left as they are.
+        Idempotent and cheap once done (one catalog query); True when something was changed."""
+        # Current means: the marker, on a schema the superuser owns (a tenant can comment on a
+        # schema of its own making).
+        rows = self._run("SELECT n.nspname, pg_catalog.obj_description(n.oid, 'pg_namespace'), r.rolsuper, "
+                         "EXISTS (SELECT 1 FROM pg_catalog.pg_extension e WHERE e.extname = 'vector') "
+                         "FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner "
+                         "WHERE n.nspname IN ('_cp_pitr', '_cp_vector')", dbname=name, fetch=True)
+        stale = {nsp: has_vector for nsp, note, su, has_vector in rows if note != PLATFORM_HARDENING or not su}
+        if not stale:
+            return False
+        # One implicit transaction per script; concurrent passes on the same database wait their turn.
+        lock = "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('cp-platform-harden'));\n"
+        if "_cp_pitr" in stale:
+            self._run(lock + PITR_SQL, dbname=name)
+            self._ensure_pitr_trigger(name)
+        if "_cp_vector" in stale:
+            self._run(lock + VECTOR_SQL, dbname=name)
+            if stale["_cp_vector"]:
+                self._ensure_vector_trigger(name)
+        return True
 
     def ensure_database(self, name: str, owner: str, template: str | None) -> None:
         if self.database_exists(name):
@@ -573,6 +618,9 @@ class RealPostgres:
         self._run(VECTOR_SQL, dbname=name)
         self._run("DELETE FROM _cp_vector.settings", dbname=name)
         self._run("INSERT INTO _cp_vector.settings (max_dimensions) VALUES (%s)", (max_dimensions,), dbname=name)
+        self._ensure_vector_trigger(name)
+
+    def _ensure_vector_trigger(self, name: str) -> None:
         if not self._run("SELECT 1 FROM pg_event_trigger WHERE evtname = '_cp_vector_dims'", dbname=name, fetch=True):
             self._run("CREATE EVENT TRIGGER _cp_vector_dims ON ddl_command_end WHEN TAG IN ('CREATE TABLE', "
                       "'ALTER TABLE', 'CREATE TABLE AS', 'SELECT INTO', 'CREATE MATERIALIZED VIEW') "
@@ -629,11 +677,11 @@ class RealPostgres:
 DO $$
 DECLARE s text;
 BEGIN
-  FOR s IN SELECT nspname FROM pg_namespace
-           WHERE nspname NOT LIKE 'pg\\_%' AND nspname NOT IN ('information_schema', '_cp_pitr') LOOP
-    EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', s, '{role}');
-    EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', s, '{role}');
-    EXECUTE format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I', s, '{role}');
+  FOR s IN SELECT n.nspname FROM pg_catalog.pg_namespace n
+           WHERE n.nspname NOT LIKE 'pg\\_%' AND n.nspname NOT IN ('information_schema', '_cp_pitr', '_cp_vector') LOOP
+    EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO %I', s, '{role}');
+    EXECUTE pg_catalog.format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', s, '{role}');
+    EXECUTE pg_catalog.format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I', s, '{role}');
   END LOOP;
 END $$""", dbname=database)
         for what, priv in (("TABLES", "SELECT"), ("SEQUENCES", "SELECT"), ("SCHEMAS", "USAGE")):
@@ -692,7 +740,7 @@ END $$""", dbname=database)
         import psycopg
 
         env = {**os.environ, **_pg_env(self.url)}
-        with psycopg.connect(_with_db(self.url, name)) as conn:
+        with psycopg.connect(_with_db(self.url, name), options="-c search_path=pg_catalog,pg_temp") as conn:
             conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
             snap = conn.execute("SELECT pg_export_snapshot()").fetchone()[0]
             current, at = conn.execute("SELECT pg_current_snapshot()::text, clock_timestamp()").fetchone()
@@ -705,6 +753,37 @@ END $$""", dbname=database)
             conn.rollback()
         return out.stdout, {"journaling": journaling, "snapshot": current, "at": at.isoformat()}
 
+    @contextlib.contextmanager
+    def _owner_login(self, owner: str, database: str, replica: bool = False):
+        """A temporary login role that is only a member of `owner`, for running customer-controlled
+        SQL (a dump, journaled statements) in `database`. A superuser session with SET ROLE would
+        not do: the customer's code could RESET ROLE back to the superuser. Yields (user, password)."""
+        import secrets as _secrets
+
+        from psycopg import sql
+
+        tmp, pw = f"r_{_secrets.token_hex(8)}", _secrets.token_urlsafe(24)
+        self._run(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {} IN ROLE {}").format(
+            sql.Identifier(tmp), sql.Literal(pw), sql.Identifier(owner)))
+        try:
+            self._run(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(sql.Identifier(database),
+                                                                            sql.Identifier(tmp)))
+            if replica:
+                self._run(sql.SQL("GRANT SET ON PARAMETER session_replication_role TO {}").format(
+                    sql.Identifier(tmp)))
+            yield tmp, pw
+        finally:
+            self._run("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s", (tmp,))
+            if replica:
+                self._run(sql.SQL("REVOKE SET ON PARAMETER session_replication_role FROM {}").format(
+                    sql.Identifier(tmp)))
+            self._run(sql.SQL("REVOKE ALL ON DATABASE {} FROM {}").format(sql.Identifier(database),
+                                                                           sql.Identifier(tmp)))
+            if self.database_exists(database):  # anything the customer's code made after RESET ROLE
+                self._run(sql.SQL("REASSIGN OWNED BY {} TO {}; DROP OWNED BY {}").format(
+                    sql.Identifier(tmp), sql.Identifier(owner), sql.Identifier(tmp)), dbname=database)
+            self._run(sql.SQL("DROP ROLE {}").format(sql.Identifier(tmp)))
+
     def restore(self, name: str, owner: str, data: bytes) -> None:
         if self.database_exists(name):
             self._run(f'DROP DATABASE "{name}" WITH (FORCE)')
@@ -715,16 +794,23 @@ END $$""", dbname=database)
         # Journaling stays off until the control plane turns it on for this branch.
         self.install_pitr(name, enabled=False, fresh=True)
         env = {**os.environ, **_pg_env(self.url)}
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, self._owner_login(owner, name) as (user, pw):
             dump, listing = Path(tmp) / "data.dump", Path(tmp) / "list.txt"
             dump.write_bytes(data)
             toc = subprocess.run([str(self.bin / "pg_restore"), "-l", str(dump)], env=env, capture_output=True,
                                  text=True, check=True).stdout
-            # Event triggers are the platform's, created by install_pitr; never from a dump.
-            listing.write_text("\n".join(line for line in toc.splitlines() if "EVENT TRIGGER" not in line))
+            # Event triggers are the platform's, created by install_pitr; never from a dump. Nor are
+            # the journal's row triggers: the owner restoring the dump may not execute
+            # _cp_pitr.capture(), and attach_all() below puts them back on every table.
+            listing.write_text("\n".join(line for line in toc.splitlines()
+                                         if "EVENT TRIGGER" not in line
+                                         and not (" TRIGGER " in line and " _cp_pitr_" in line)))
+            # The dump is the customer's: its CHECK constraints, defaults and the like run their
+            # functions while rows load. pg_restore therefore logs in as a role that can never be
+            # more than the owner; a superuser session with --role could be RESET by that code.
             out = subprocess.run([str(self.bin / "pg_restore"), "--no-owner", "--no-privileges",
-                                  f"--role={owner}", "-L", str(listing), "-d", name, str(dump)], env=env,
-                                 capture_output=True, text=True)
+                                  f"--role={owner}", "-L", str(listing), "-d", name, str(dump)],
+                                 env={**env, "PGUSER": user, "PGPASSWORD": pw}, capture_output=True, text=True)
         if not restore_succeeded(out.returncode, out.stderr):
             raise RuntimeError(f"pg_restore failed: {out.stderr.strip()[-500:]}")
         self._run("SELECT _cp_pitr.attach_all()", dbname=name)
@@ -745,19 +831,10 @@ END $$""", dbname=database)
         if not rows:
             return 0
         # Customer statements are replayed in a session that can never be more than the branch's
-        # owner: a temporary login role that is only a member of the owner role. A superuser
-        # session with SET ROLE would not do, since the statement text could RESET ROLE.
-        import secrets as _secrets
-
-        tmp, pw = f"r_{_secrets.token_hex(8)}", _secrets.token_urlsafe(24)
+        # owner (see _owner_login).
         major = int(self._run("SHOW server_version_num", fetch=True)[0][0]) // 10000
-        self._run(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {} IN ROLE {}").format(
-            sql.Identifier(tmp), sql.Literal(pw), sql.Identifier(owner)))
-        self._run(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(sql.Identifier(target), sql.Identifier(tmp)))
         replica = major >= 15
-        if replica:
-            self._run(sql.SQL("GRANT SET ON PARAMETER session_replication_role TO {}").format(sql.Identifier(tmp)))
-        try:
+        with self._owner_login(owner, target, replica=replica) as (tmp, pw):
             with psycopg.connect(host=self.host, port=self.port, dbname=target, user=tmp, password=pw,
                                  **self._tls()) as conn:
                 if replica:
@@ -782,29 +859,64 @@ END $$""", dbname=database)
                         conn.execute(sql.SQL("DELETE FROM {t}").format(t=rel))
                 conn.execute(SYNC_SEQUENCES_SQL)
                 conn.commit()
-        finally:
-            self._run("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s", (tmp,))
-            if replica:
-                self._run(sql.SQL("REVOKE SET ON PARAMETER session_replication_role FROM {}").format(
-                    sql.Identifier(tmp)))
-            self._run(sql.SQL("REVOKE ALL ON DATABASE {} FROM {}").format(sql.Identifier(target),
-                                                                           sql.Identifier(tmp)))
-            self._run(sql.SQL("DROP ROLE {}").format(sql.Identifier(tmp)))
         self._run("SELECT _cp_pitr.attach_all()", dbname=target)
         return len(rows)
 
 
-# The change journal (DAT-02). Installed by the admin role; every function runs as its owner with a
-# fixed search_path, and tenant roles have no privileges on the schema's tables.
-PITR_SQL = r"""
+# The change journal (DAT-02). Installed by the admin role.
+#
+# These functions live in a database whose owner is a tenant, so everything in them is written to
+# be safe against that tenant (TM-DATAPLANE-1):
+# - `SET search_path = pg_catalog, pg_temp`: pg_temp listed explicitly, and last. Left out, it is
+#   searched FIRST for relations, and a tenant's TEMP VIEW named pg_roles / pg_class would be read
+#   by a function running as the superuser, calling the tenant's own functions as the superuser.
+# - every catalog relation and function is schema-qualified as well;
+# - no PUBLIC EXECUTE: triggers and event triggers fire without it, and nobody else needs to call
+#   them (the platform calls attach_all as the superuser);
+# - the row trigger evaluates to_jsonb(OLD/NEW), which calls any cast to json the tenant defines on
+#   their own types (an enum, a range...). It therefore runs as PITR_ROLE, a NOLOGIN role that can
+#   only append to the journal and read its settings, never as the superuser.
+# The event trigger (on_ddl) and attach/attach_all evaluate nothing the tenant defines: they read
+# catalogs and create triggers on the tenant's tables, which needs the superuser.
+# PLATFORM_HARDENING is recorded on the schema; harden() re-applies these definitions to databases
+# that carry an older one.
+PITR_ROLE = "cp_pitr_journal"
+PLATFORM_HARDENING = "cp-platform-functions v2"
+
+
+# The database's owner (the tenant) may create schemas, so a `_cp_*` schema that exists but isn't
+# the superuser's is the tenant's: its functions would run in platform sessions (an event trigger
+# fires on the platform's own DDL too), and its tables' triggers on the platform's writes. Before
+# any other statement, the event trigger pointing into such a schema is dropped, then the schema is
+# moved aside (kept, under another name) and the platform's is created afresh.
+RESERVED_SCHEMAS_SQL = r"""
+DO $guard$ DECLARE g record;
+BEGIN
+    FOR g IN SELECT n.nspname, v.trg
+               FROM (VALUES ('_cp_pitr', '_cp_pitr_ddl'), ('_cp_vector', '_cp_vector_dims')) v (nsp, trg)
+               JOIN pg_catalog.pg_namespace n ON n.nspname = v.nsp
+               LEFT JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
+              WHERE NOT coalesce(r.rolsuper, false) LOOP
+        EXECUTE pg_catalog.format('DROP EVENT TRIGGER IF EXISTS %I', g.trg);
+    END LOOP;
+    FOR g IN SELECT n.nspname
+               FROM pg_catalog.pg_namespace n LEFT JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
+              WHERE n.nspname IN ('_cp_pitr', '_cp_vector') AND NOT coalesce(r.rolsuper, false) LOOP
+        EXECUTE pg_catalog.format('ALTER SCHEMA %I RENAME TO %I', g.nspname,
+            g.nspname || '_moved_' || pg_catalog.to_char(pg_catalog.clock_timestamp(), 'YYYYMMDDHH24MISSUS'));
+    END LOOP;
+END $guard$;
+"""
+
+PITR_SQL = RESERVED_SCHEMAS_SQL + r"""
 CREATE SCHEMA IF NOT EXISTS _cp_pitr;
 REVOKE ALL ON SCHEMA _cp_pitr FROM PUBLIC;
 GRANT USAGE ON SCHEMA _cp_pitr TO PUBLIC;
 CREATE TABLE IF NOT EXISTS _cp_pitr.settings (enabled boolean NOT NULL, since timestamptz);
 CREATE TABLE IF NOT EXISTS _cp_pitr.journal (
     seq bigserial PRIMARY KEY,
-    at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    xid xid8 NOT NULL DEFAULT pg_current_xact_id(),
+    at timestamptz NOT NULL DEFAULT pg_catalog.clock_timestamp(),
+    xid xid8 NOT NULL DEFAULT pg_catalog.pg_current_xact_id(),
     tbl text NOT NULL,
     op char(1) NOT NULL,
     old_row jsonb,
@@ -813,69 +925,85 @@ CREATE TABLE IF NOT EXISTS _cp_pitr.journal (
 CREATE INDEX IF NOT EXISTS journal_xid ON _cp_pitr.journal (xid);
 REVOKE ALL ON ALL TABLES IN SCHEMA _cp_pitr FROM PUBLIC;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA _cp_pitr FROM PUBLIC;
+""" + f"""
+DO $do$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = '{PITR_ROLE}') THEN
+        CREATE ROLE {PITR_ROLE} NOLOGIN NOINHERIT;
+    END IF;
+EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL;  -- another database's install won the race
+END $do$;
+GRANT USAGE ON SCHEMA _cp_pitr TO {PITR_ROLE};
+GRANT SELECT ON _cp_pitr.settings TO {PITR_ROLE};
+GRANT INSERT ON _cp_pitr.journal TO {PITR_ROLE};
+GRANT USAGE ON SEQUENCE _cp_pitr.journal_seq_seq TO {PITR_ROLE};
+""" + r"""
 
 CREATE OR REPLACE FUNCTION _cp_pitr.capture() RETURNS trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-    IF NOT coalesce((SELECT enabled FROM _cp_pitr.settings LIMIT 1), false) THEN
+    IF NOT coalesce((SELECT s.enabled FROM _cp_pitr.settings s LIMIT 1), false) THEN
         RETURN NULL;
     END IF;
     INSERT INTO _cp_pitr.journal (tbl, op, old_row, new_row) VALUES (
-        format('%I.%I', TG_TABLE_SCHEMA, TG_TABLE_NAME), left(TG_OP, 1),
-        CASE WHEN TG_OP IN ('UPDATE', 'DELETE') THEN to_jsonb(OLD) END,
-        CASE WHEN TG_OP IN ('UPDATE', 'INSERT') THEN to_jsonb(NEW) END);
+        pg_catalog.format('%I.%I', TG_TABLE_SCHEMA, TG_TABLE_NAME), pg_catalog.left(TG_OP, 1),
+        CASE WHEN TG_OP IN ('UPDATE', 'DELETE') THEN pg_catalog.to_jsonb(OLD) END,
+        CASE WHEN TG_OP IN ('UPDATE', 'INSERT') THEN pg_catalog.to_jsonb(NEW) END);
     RETURN NULL;
 END $$;
+""" + f"ALTER FUNCTION _cp_pitr.capture() OWNER TO {PITR_ROLE};" + r"""
 
 CREATE OR REPLACE FUNCTION _cp_pitr.attach(rel regclass) RETURNS void
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = rel AND tgname = '_cp_pitr_row') THEN
-        EXECUTE format('CREATE TRIGGER _cp_pitr_row AFTER INSERT OR UPDATE OR DELETE ON %s '
-                       'FOR EACH ROW EXECUTE FUNCTION _cp_pitr.capture()', rel);
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid = rel AND t.tgname = '_cp_pitr_row') THEN
+        EXECUTE pg_catalog.format('CREATE TRIGGER _cp_pitr_row AFTER INSERT OR UPDATE OR DELETE ON %s '
+                                  'FOR EACH ROW EXECUTE FUNCTION _cp_pitr.capture()', rel);
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = rel AND tgname = '_cp_pitr_truncate') THEN
-        EXECUTE format('CREATE TRIGGER _cp_pitr_truncate AFTER TRUNCATE ON %s '
-                       'FOR EACH STATEMENT EXECUTE FUNCTION _cp_pitr.capture()', rel);
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid = rel AND t.tgname = '_cp_pitr_truncate') THEN
+        EXECUTE pg_catalog.format('CREATE TRIGGER _cp_pitr_truncate AFTER TRUNCATE ON %s '
+                                  'FOR EACH STATEMENT EXECUTE FUNCTION _cp_pitr.capture()', rel);
     END IF;
 END $$;
 
 CREATE OR REPLACE FUNCTION _cp_pitr.attach_all() RETURNS void
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE r record;
 BEGIN
-    PERFORM set_config('cp_pitr.busy', 'on', true);
-    FOR r IN SELECT c.oid::regclass AS rel FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    PERFORM pg_catalog.set_config('cp_pitr.busy', 'on', true);
+    FOR r IN SELECT c.oid::pg_catalog.regclass AS rel
+               FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
               WHERE c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog', 'information_schema', '_cp_pitr')
                 AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%' LOOP
         PERFORM _cp_pitr.attach(r.rel);
     END LOOP;
-    PERFORM set_config('cp_pitr.busy', 'off', true);
+    PERFORM pg_catalog.set_config('cp_pitr.busy', 'off', true);
 END $$;
 
 -- Schema changes: recorded once per statement, and new tables get the row triggers. The
 -- platform's own maintenance (superuser sessions) is not customer history and is not recorded.
 CREATE OR REPLACE FUNCTION _cp_pitr.on_ddl() RETURNS event_trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE r record;
 BEGIN
-    IF coalesce(current_setting('cp_pitr.busy', true), '') = 'on'
-       OR (SELECT rolsuper FROM pg_roles WHERE rolname = session_user) THEN
+    IF coalesce(pg_catalog.current_setting('cp_pitr.busy', true), '') = 'on'
+       OR (SELECT a.rolsuper FROM pg_catalog.pg_roles a WHERE a.rolname = session_user) THEN
         RETURN;
     END IF;
-    PERFORM set_config('cp_pitr.busy', 'on', true);
-    IF coalesce((SELECT enabled FROM _cp_pitr.settings LIMIT 1), false) AND NOT EXISTS (
-            SELECT 1 FROM _cp_pitr.journal WHERE xid = pg_current_xact_id() AND op = 'X'
-               AND stmt = current_query()) THEN
-        INSERT INTO _cp_pitr.journal (tbl, op, stmt) VALUES ('', 'X', current_query());
+    PERFORM pg_catalog.set_config('cp_pitr.busy', 'on', true);
+    IF coalesce((SELECT s.enabled FROM _cp_pitr.settings s LIMIT 1), false) AND NOT EXISTS (
+            SELECT 1 FROM _cp_pitr.journal j WHERE j.xid = pg_catalog.pg_current_xact_id() AND j.op = 'X'
+               AND j.stmt = pg_catalog.current_query()) THEN
+        INSERT INTO _cp_pitr.journal (tbl, op, stmt) VALUES ('', 'X', pg_catalog.current_query());
     END IF;
-    FOR r IN SELECT objid FROM pg_event_trigger_ddl_commands()
-              WHERE object_type = 'table' AND command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO') LOOP
-        PERFORM _cp_pitr.attach(r.objid::regclass);
+    FOR r IN SELECT d.objid FROM pg_catalog.pg_event_trigger_ddl_commands() d
+              WHERE d.object_type = 'table' AND d.command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO') LOOP
+        PERFORM _cp_pitr.attach(r.objid::pg_catalog.regclass);
     END LOOP;
-    PERFORM set_config('cp_pitr.busy', 'off', true);
+    PERFORM pg_catalog.set_config('cp_pitr.busy', 'off', true);
 END $$;
-"""
+
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA _cp_pitr FROM PUBLIC;
+""" + f"COMMENT ON SCHEMA _cp_pitr IS '{PLATFORM_HARDENING}';\n"
 
 # After a replay, every identity or serial sequence continues after the highest value restored.
 SYNC_SEQUENCES_SQL = r"""
@@ -943,28 +1071,68 @@ def _pg_bin(major: int | None = None) -> Path:
     return Path("/usr/bin")
 
 
-# Vector search: the plan's dimension limit, checked after each table change.
-VECTOR_SQL = r"""
+# Vector search: the plan's dimension limit, checked after each table change (TM-DATAPLANE-2).
+# The checker runs as the session's own user (SECURITY INVOKER): it needs nothing the tenant lacks,
+# since the limit itself is not a secret, so nothing in it can ever run with more than the tenant's
+# privileges. The search_path is fixed with pg_temp last, and every catalog is qualified, so a temp
+# table or view can't hide a column from it either. Each column's type is resolved through domains
+# (typbasetype), arrays (typelem) and ranges (rngsubtype), and a vector column that stores data must
+# declare its dimension count.
+VECTOR_SQL = RESERVED_SCHEMAS_SQL + r"""
 CREATE SCHEMA IF NOT EXISTS _cp_vector;
 REVOKE ALL ON SCHEMA _cp_vector FROM PUBLIC;
+GRANT USAGE ON SCHEMA _cp_vector TO PUBLIC;
 CREATE TABLE IF NOT EXISTS _cp_vector.settings (max_dimensions int NOT NULL);
+REVOKE ALL ON _cp_vector.settings FROM PUBLIC;
+GRANT SELECT ON _cp_vector.settings TO PUBLIC;
 CREATE OR REPLACE FUNCTION _cp_vector.check_dimensions() RETURNS event_trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
-DECLARE lim int; bad record;
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE lim int; vec oid[]; bad record;
 BEGIN
-    SELECT max_dimensions INTO lim FROM _cp_vector.settings LIMIT 1;
-    IF lim IS NULL OR to_regtype('public.vector') IS NULL THEN
+    SELECT s.max_dimensions INTO lim FROM _cp_vector.settings s LIMIT 1;
+    vec := ARRAY[pg_catalog.to_regtype('public.vector'), pg_catalog.to_regtype('public.halfvec'),
+                 pg_catalog.to_regtype('public.sparsevec')]::oid[];
+    IF lim IS NULL OR vec[1] IS NULL THEN
         RETURN;
     END IF;
-    SELECT c.relname, a.attname, a.atttypmod AS dims INTO bad
-      FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-     WHERE a.atttypid = to_regtype('public.vector') AND a.atttypmod > lim AND NOT a.attisdropped
-       AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+    WITH RECURSIVE cols AS (
+        SELECT c.relname, a.attname, c.relkind, a.atttypid AS t, a.atttypmod AS m, 0 AS depth
+          FROM pg_catalog.pg_attribute a
+          JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE a.attnum > 0 AND NOT a.attisdropped
+           AND c.relkind IN ('r', 'p', 'm', 'f', 'c', 'v')
+           AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+        UNION ALL
+        SELECT cols.relname, cols.attname, cols.relkind,
+               CASE WHEN ty.typtype = 'd' THEN ty.typbasetype
+                    WHEN ty.typtype IN ('r', 'm') THEN rg.rngsubtype
+                    ELSE ty.typelem END,
+               CASE WHEN ty.typtype = 'd' THEN ty.typtypmod   -- a domain column's own typmod is always -1
+                    WHEN ty.typtype IN ('r', 'm') THEN -1      -- a range's bounds have no dimension count
+                    ELSE cols.m END,                           -- an array column's typmod is its element's
+               cols.depth + 1
+          FROM cols
+          JOIN pg_catalog.pg_type ty ON ty.oid = cols.t
+          LEFT JOIN pg_catalog.pg_range rg ON (ty.typtype = 'r' AND rg.rngtypid = ty.oid)
+                                           OR (ty.typtype = 'm' AND rg.rngmultitypid = ty.oid)
+         WHERE cols.depth < 32
+           AND (ty.typtype IN ('d', 'r', 'm') OR (ty.typcategory = 'A' AND ty.typelem <> 0))
+    )
+    SELECT cols.relname, cols.attname, cols.m AS dims INTO bad
+      FROM cols
+     WHERE cols.t = ANY (vec) AND (cols.m > lim OR (cols.m < 0 AND cols.relkind <> 'v'))
+     ORDER BY (cols.m > lim) DESC
      LIMIT 1;
-    IF FOUND THEN
+    IF FOUND AND bad.dims > lim THEN
         RAISE EXCEPTION 'vector(%) on %.% is more dimensions than this plan allows (%)',
             bad.dims, bad.relname, bad.attname, lim
             USING HINT = 'Use an embedding model with fewer dimensions, or a plan with a higher limit.';
+    ELSIF FOUND THEN
+        RAISE EXCEPTION 'the vector column %.% has no dimension count; this plan allows up to % dimensions',
+            bad.relname, bad.attname, lim
+            USING HINT = pg_catalog.format('Declare the column''s dimensions, e.g. vector(%s).', lim);
     END IF;
 END $$;
-"""
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA _cp_vector FROM PUBLIC;
+""" + f"COMMENT ON SCHEMA _cp_vector IS '{PLATFORM_HARDENING}';\n"
