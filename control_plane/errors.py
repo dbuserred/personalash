@@ -52,6 +52,10 @@ class InvalidRequest(ControlPlaneError):
     status_code, code = 422, "invalid_request"
 
 
+class PayloadTooLarge(ControlPlaneError):
+    status_code, code = 413, "payload_too_large"
+
+
 class QuotaExceeded(ControlPlaneError):
     status_code, code = 429, "quota_exceeded"
 

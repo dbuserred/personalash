@@ -13,5 +13,7 @@ storage) built as a customer of the multi-tenant control plane.
     API keys, a REST API generated from its tables, end-user auth, file storage and SQL.
   * teradata/ and ec.py: Elastic Compute as the project's Teradata Vantage system (attach, check,
     query; the teradata_* MCP tools and the vendored syntax library from tdsql-mcp).
+  * github/: sign in with GitHub, and a project's repository through the platform's GitHub App
+    (migrations on push, a preview branch per pull request).
   * static/: the website and the dashboard, served at / and /dashboard.
 """

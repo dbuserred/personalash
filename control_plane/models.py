@@ -1076,3 +1076,106 @@ class StrataTeradataConnection(TimestampMixin, Base):
     status_detail: Mapped[str | None] = mapped_column(String(300), nullable=True)
     checked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+# ---- Strata's GitHub integration (control_plane/strata/github) -----------------------------------------
+
+class StrataGithubIdentity(TimestampMixin, Base):
+    """A GitHub user linked to a Strata account by signing in with GitHub (one each way)."""
+    __tablename__ = "strata_github_identities"
+    github_user_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(32), unique=True)
+    login: Mapped[str | None] = mapped_column(String(100), nullable=True)
+
+
+class StrataGithubState(Base):
+    """One GitHub round trip in progress (installing the app, authorizing): single use, bound to the
+    account that started it, with its PKCE verifier. Only the state's SHA-256 is kept."""
+    __tablename__ = "strata_github_states"
+    state_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    purpose: Mapped[str] = mapped_column(String(16))  # install | authorize
+    account_id: Mapped[str] = mapped_column(String(32))
+    principal_id: Mapped[str] = mapped_column(String(32))
+    tenant_id: Mapped[str] = mapped_column(String(32))
+    project_id: Mapped[str] = mapped_column(String(32))
+    installation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    code_verifier: Mapped[str] = mapped_column(String(128))
+    redirect_uri: Mapped[str] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    consumed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StrataGithubConnection(TimestampMixin, Base):
+    """A project's GitHub repository, through the platform's GitHub App installation. Nothing here
+    is secret: installation tokens are minted per call and kept only in memory.
+    status: choose_repo (installed and authorized, no repository picked yet) | active | suspended
+    (the installation is suspended) | removed (uninstalled, or the repository was taken away)."""
+    __tablename__ = "strata_github_connections"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("ghc"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), unique=True)
+    installation_id: Mapped[str] = mapped_column(String(32), index=True)
+    account_login: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    repository_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    repository: Mapped[str | None] = mapped_column(String(200), nullable=True)  # owner/name
+    directory: Mapped[str] = mapped_column(String(200), default="strata")
+    production_branch: Mapped[str] = mapped_column(String(200), default="main")
+    allow_forks: Mapped[bool] = mapped_column(Boolean, default=False)
+    status: Mapped[str] = mapped_column(String(16), default="choose_repo")
+    # The repositories the connecting person could see in the installation when they authorized
+    # (id, full_name, default_branch, private): the only ones they may pick.
+    authorized_repos: Mapped[list] = mapped_column(JSON, default=list)
+    connected_by: Mapped[str | None] = mapped_column(String(32), nullable=True)  # principal
+    github_login: Mapped[str | None] = mapped_column(String(100), nullable=True)  # who authorized
+
+
+class StrataGithubPull(TimestampMixin, Base):
+    """A pull request with a preview branch: its one Strata comment and the branch it got."""
+    __tablename__ = "strata_github_pulls"
+    __table_args__ = (UniqueConstraint("connection_id", "number", name="uq_strata_github_pull"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("ghp"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    connection_id: Mapped[str] = mapped_column(String(32))
+    number: Mapped[int] = mapped_column(Integer)
+    title: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    state: Mapped[str] = mapped_column(String(16), default="open")  # open | closed
+    head_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    branch_name: Mapped[str] = mapped_column(String(63))
+    comment_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    status: Mapped[str | None] = mapped_column(String(16), nullable=True)  # the last run's
+
+
+class StrataGithubRun(TimestampMixin, Base):
+    """One piece of work a webhook asked for: migrations on a push to the production branch, or a
+    pull request's preview branch. The work itself is an operation (strata.github.sync)."""
+    __tablename__ = "strata_github_runs"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("ghr"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    connection_id: Mapped[str] = mapped_column(String(32), index=True)
+    delivery_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    kind: Mapped[str] = mapped_column(String(16))  # push | preview | close
+    pr_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ref: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    head_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # queued | running | succeeded | failed | skipped | limited | superseded
+    status: Mapped[str] = mapped_column(String(16), default="queued")
+    summary: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
+    check_run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    operation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StrataGithubDelivery(Base):
+    """A webhook delivery already accepted (X-GitHub-Delivery): a replay of it does nothing."""
+    __tablename__ = "strata_github_deliveries"
+    delivery_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    event: Mapped[str] = mapped_column(String(40))
+    installation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    project_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    outcome: Mapped[str] = mapped_column(String(200))
+    received_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, index=True)

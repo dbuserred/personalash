@@ -474,6 +474,20 @@
   .engine-limits { overflow-wrap: anywhere; }
   .engine-actions { margin-top: auto; display: flex; gap: 8px; align-items: center; }
 
+  /* ---------- GitHub: sign-in, the settings card, branches' pull requests */
+  .or-line { display: flex; align-items: center; gap: 12px; margin: 18px 0 14px; color: var(--muted); font-size: 13px; }
+  .or-line::before, .or-line::after { content: ""; flex: 1 1 0; height: 1px; background: var(--border); }
+  .gh-form { margin-top: 8px; }
+  .row.wrap { flex-wrap: wrap; }
+  .gh-runs { display: flex; flex-direction: column; }
+  .gh-run { display: flex; flex-direction: column; gap: 4px; padding: 10px 2px; border-bottom: 1px solid var(--border); min-width: 0; }
+  .gh-run:last-child { border-bottom: 0; }
+  .gh-run-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  .gh-run-summary { overflow-wrap: anywhere; color: var(--text-2); }
+  .gh-files, .gh-deliveries { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
+  .br-pr { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+  .br-pr .ellipsis { max-width: 100%; }
+
   /* ---------- responsive */
   @media (max-width: 1100px) {
     .tab-backups .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }

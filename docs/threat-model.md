@@ -12,7 +12,8 @@ plane itself.
 - **Test files:** `tests/test_threat_model_engine.py`, `_analytics.py`, `_accounts.py` and
   `_dataplane.py`; Elastic Compute's Teradata rows (TM-EC-*) in `tests/test_strata_ec_teradata.py`;
   two-factor sign-in and email confirmation (TM-ACCOUNTS-6..15) in `tests/test_strata_mfa.py` and
-  `tests/test_strata_email_verify.py`.
+  `tests/test_strata_email_verify.py`; the GitHub
+  integration's (TM-GITHUB-*) in `tests/test_strata_github.py`.
 - **Severity:** as in the security review.
   - High: crosses a tenant or project boundary, escapes a sandbox, or leaks a secret.
   - Medium: crosses a boundary inside a tenant, or needs an unusual precondition.
@@ -25,7 +26,7 @@ plane itself.
 | **Assets** | Each project's data and API keys; end users' credentials; the password of each project's attached Teradata system, and that system's data; the shared Postgres engine (its superuser can reach every project); the control plane's environment (tokens, store URLs); other tenants' analytics files; plan limits; logs. |
 | **Attackers** | Anyone on the internet; an end user with the anon key or their own token; a project owner or editor (full SQL on their own database); a delegated AI agent; a member of another organization; a dev or CI identity bound to a non-production environment. |
 | **Trust boundaries** | Browser → `/strata/v1`; `/strata/v1` → `/v1` (organization token); project API → the project's Postgres (role switch, row-level security); project roles → the platform's own functions in each database; the API process → the DuckDB runner; tenant-chosen URLs → the outside network; the API process and controller → a tenant-chosen Teradata host (the teradatasql driver, in-process). |
-| **Entry points** | Sign-up, sign-in (both steps) and verify; Settings, Security (MFA, password, email); an organization's settings; an end user's confirmation link and `/auth/v1/factors`; `/p/<project>/rest`, `/auth`, `/storage`, `/pg` and `/mcp`; the assistant; analytics; alert channels; the dashboard; `/strata/v1/projects/{id}/ec/teradata` (attach, check, query) and the `teradata_*` MCP tools. |
+| **Entry points** | Sign-up, sign-in (both steps) and verify; Settings, Security (MFA, password, email); an organization's settings; an end user's confirmation link and `/auth/v1/factors`; `/p/<project>/rest`, `/auth`, `/storage`, `/pg` and `/mcp`; the assistant; analytics; alert channels; the dashboard; `/strata/v1/projects/{id}/ec/teradata` (attach, check, query) and the `teradata_*` MCP tools; `/strata/v1/github/*` (sign-in, connect, the webhook). |
 
 ## Findings and fixes
 
@@ -103,6 +104,24 @@ shipped. Each row is a threat the design closes, with a test in `tests/test_stra
 | TM-EC-5 | Medium | **One tenant ties up the API process.** A huge result, a query that never ends, a host that never answers, or many queries at once. | Results capped like Postgres's (rows, 4 MB in all, 64 KB a value, `truncated`), read in batches and abandoned at the cap. A 15 s logon timeout, a 10 s TCP timeout, a 30 s request timeout Teradata enforces, and a 40 s deadline that cancels the request from here. At most 2 queries at once per project and 16 per API process; beyond that, 429. |
 | TM-EC-6 | Low | **Data in the logs.** SQL literals and Teradata's error messages (a syntax error quotes the text around it) would put row data in the project's logs. | Each query's log entry keeps its SQL redacted (literals and numbers replaced, comments dropped, 200 characters) and its SHA-256; a database error is logged as its code only. |
 
+### GitHub integration (designed in)
+
+A threat-model pass over signing in with GitHub, connecting a repository through the platform's
+GitHub App, migrations on push and preview branches per pull request, done before it shipped. Each
+row has a test in `tests/test_strata_github.py` named after it (`test_tm_github_<n>_...`), against
+a fake GitHub (`tests/fake_github.py`).
+
+| ID | Severity | Threat | Mitigation |
+|---|---|---|---|
+| TM-GITHUB-1 | High | **Webhook forgery and replay.** The webhook is unauthenticated: anyone could post a `push` or `pull_request` naming a project's installation and repository, replay a real delivery, or send a huge body. | `X-Hub-Signature-256` (HMAC-SHA256 with `CP_GITHUB_WEBHOOK_SECRET`) is checked in constant time on the raw body before anything is parsed; bodies over 2 MB are refused (413) before and while reading. A delivery naming an installation no project connected is refused (404) and not recorded. Each `X-GitHub-Delivery` is accepted once (a replay answers "duplicate" and does nothing). A delivery only triggers work: what is done is decided from GitHub's API at the time (the pull request's current state and head, the branch's current head), so even a replay of an old signed delivery past the dedupe window can't reopen a closed PR's branch or apply an old commit. |
+| TM-GITHUB-2 | High | **Installation hijack.** The installation ID comes back from GitHub through the browser: an owner could send someone else's installation ID (from a link or a guess) and connect their repository, reading its migrations into their own project. | After the redirect, Strata exchanges the code for the person's own user token (OAuth web flow with state and PKCE, the state bound to the Strata account that started it, single use, 10 minutes) and lists `GET /user/installations` and `/user/installations/{id}/repositories` with it. Only an installation that person can reach, and only repositories they can access in it, can be connected; the owner role is checked again at the end. One repository connects to one project. |
+| TM-GITHUB-3 | High | **Malicious migrations.** A migration file is SQL from a repository: it could try to escalate to the superuser, `COMMIT` part-way, or reach other projects. | Migrations run on the SQL editor's path: the project's endpoint login, `SET ROLE` to the project's owner role (never a superuser), inside a `DO` block (no transaction control, TM-AI-4), one transaction per file, the 15 s statement timeout and the 20 s deadline. Each applied file is recorded in the project's `strata.schema_migrations` and its SHA-256 audited in the control plane. A file changed after it was applied is a failure, never run again. Limits: 200 files, 256 KB each, 2 MB in all, seed 1 MB. |
+| TM-GITHUB-4 | High | **Pull requests from forks.** Anyone can fork a public repository and open a pull request: its SQL would run on a preview branch copied from production data, and its seed or errors could carry that data out (check output, the comment), or use up the plan's branches. | Off by default: a fork's pull request gets a neutral check run ("skipped") and no branch. An owner can allow forks per project, and the setting's hint says why it is off. Same-repository pull requests come from people with push access, who could merge to production anyway. |
+| TM-GITHUB-5 | High | **Secrets and data in PR comments, check runs and logs.** Repositories may be public; a comment or check run showing a key, a connection string, or a Postgres error quoting a production value would publish it. | Comments and check runs carry only the branch name, status, commit, file names and errors, and a link to the console ("connection details and API keys are in the Strata dashboard; they are never posted here"). Postgres errors that echo a value become their SQLSTATE; every text is redacted like the logs; the project's own secrets (JWT secret, both API keys, every endpoint password) are struck out before anything is sent. The test reads every request body sent to GitHub. Installation tokens, the App's key, the webhook secret and the client secret are never logged (`repr=False`, httpx's request log off). |
+| TM-GITHUB-6 | Medium | **SSRF through the GitHub URLs.** GitHub Enterprise needs configurable URLs; a tenant who could set them could aim the platform at internal hosts. | `CP_GITHUB_API_URL` / `CP_GITHUB_OAUTH_URL` are operator configuration only. Tenants choose names (repository, directory, branch), which are validated and URL-encoded into paths of that host. Every call goes through `outbound` (https only, addresses checked and pinned, no redirects, bounded responses); a private address is refused unless the operator sets `CP_GITHUB_ALLOW_PRIVATE` (an internal GitHub Enterprise Server), and URLs GitHub returns are never followed. |
+| TM-GITHUB-7 | Medium | **Token scope.** A broad, long-lived GitHub credential stored by the platform would be a prize. | No personal tokens: the App mints installation tokens per call (JWT RS256, 9 minutes), each limited to the connected repository and to `metadata:read`, `contents:read`, `pull_requests:write`, `checks:write`, kept in process memory only until five minutes before they expire. User tokens are used once and dropped. |
+| TM-GITHUB-8 | Medium | **Account takeover through a pending sign-up.** Someone signs up with another person's email and a password of their own, unconfirmed; GitHub sign-in by the address's real owner would then link to an account whose password the squatter knows. | GitHub sign-in matches by GitHub's verified primary email. Linking to an unconfirmed account confirms it and removes its password and outstanding confirmation links. An account linked to one GitHub user can't be taken by another. An account with two-step verification must still pass it (until the MFA work merges, such accounts are refused GitHub sign-in: fail closed). |
+
 ## Open, accepted or documented
 
 - **Pending sign-up race: fixed** (TM-ACCOUNTS-12). The confirmation page asks for the password.
@@ -157,6 +176,12 @@ shipped. Each row is a threat the design closes, with a test in `tests/test_stra
   analytics runner cap.
 - **Teradata readiness in the controller.** Enabling EC with a system attached signs in from the
   controller's pass, which can wait up to the logon timeout.
+- **GitHub delivery dedupe window.** Delivery IDs are kept 30 days. A signed delivery replayed later
+  is processed again, but the work is decided from GitHub's current state, and migrations run once,
+  so the effect is at most a preview branch rebuilt for a pull request that is still open.
+- **GitHub preview branches copy production data.** A same-repository pull request's migrations run
+  on a copy of main, as the owner role. Anyone with push access can read that copy through SQL in a
+  migration; that is the access they already have by merging to the production branch.
 - **Teradata revocation checks are off.** `sslcrc=DISABLE` (TM-EC-1) means a revoked certificate
   isn't noticed with `VERIFY-CA` or `VERIFY-FULL`.
 

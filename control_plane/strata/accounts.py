@@ -569,21 +569,33 @@ def signin(body: SignInIn, request: Request, db: DB):
         db.commit()
         raise errors.Forbidden("confirm your email first: we sent a new link", next_step="Open the link we emailed you.",
                                **({"delivery": _shown(delivery)} if _shown(delivery) else {}))
-    if mfa_enabled(db, acc.id):
-        challenge = "smc_" + secrets.token_urlsafe(32)
-        db.execute(delete(StrataMfaChallenge).where(StrataMfaChallenge.expires_at <= clock.now())
-                   .execution_options(synchronize_session=False))
-        db.add(StrataMfaChallenge(token_hash=sha256(challenge), account_id=acc.id,
-                                  expires_at=clock.now() + MFA_CHALLENGE_TTL))
+    pending = mfa_challenge(db, acc)
+    if pending is not None:
         db.commit()
-        return {"mfa_required": True, "challenge": challenge,
-                "expires_in_s": int(MFA_CHALLENGE_TTL.total_seconds()), "methods": ["totp", "recovery_code"]}
+        return pending
     out = _signed_in(db, acc)
     if out is None:
         db.rollback()
         raise _wrong()
     db.commit()
     return {**out, "account": _account_view(db, acc)}
+
+
+def mfa_challenge(db, acc: StrataAccount) -> dict | None:
+    """When the account has two-factor sign-in on: a new single-use challenge for the second step
+    (POST /signin/mfa), as the reply to send instead of a session. None when it's off.
+
+    Every first factor ends here, the password and GitHub alike (strata/github/routes.py), so no
+    way in skips the second step. The caller commits."""
+    if not mfa_enabled(db, acc.id):
+        return None
+    challenge = "smc_" + secrets.token_urlsafe(32)
+    db.execute(delete(StrataMfaChallenge).where(StrataMfaChallenge.expires_at <= clock.now())
+               .execution_options(synchronize_session=False))
+    db.add(StrataMfaChallenge(token_hash=sha256(challenge), account_id=acc.id,
+                              expires_at=clock.now() + MFA_CHALLENGE_TTL))
+    return {"mfa_required": True, "challenge": challenge,
+            "expires_in_s": int(MFA_CHALLENGE_TTL.total_seconds()), "methods": ["totp", "recovery_code"]}
 
 
 class SignInMfaIn(BaseModel):

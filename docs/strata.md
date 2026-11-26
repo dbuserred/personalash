@@ -12,7 +12,7 @@ projects, the Mercury engine and the secret store), so it doubles as an end-to-e
 | Account API | `/strata/v1` |
 | Each project's API | `/p/<project id>/rest/v1`, `/auth/v1`, `/storage/v1` |
 | Code | [`control_plane/strata/`](../control_plane/strata) |
-| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_mfa.py`](../tests/test_strata_mfa.py) and [`test_strata_email_verify.py`](../tests/test_strata_email_verify.py) (two-factor sign-in and email confirmation), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver) |
+| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_mfa.py`](../tests/test_strata_mfa.py) and [`test_strata_email_verify.py`](../tests/test_strata_email_verify.py) (two-factor sign-in and email confirmation), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver), [`test_strata_github.py`](../tests/test_strata_github.py) (GitHub integration, with a fake GitHub) |
 
 ## The journey
 
@@ -476,8 +476,8 @@ rules; organization owners manage delivery channels and act on alerts.
     minutes, request volume, database size (MB), and the control plane's other project metrics. A
     rule is evaluated on each controller pass, raises an alert when it starts breaching and
     resolves it when it recovers. Alerts are delivered to the organization's email and webhook
-    channels (webhooks signed with HMAC-SHA256), Slack, Microsoft Teams, ServiceNow, Freshservice
-    and Jira Service Management (below), retried with backoff; the history shows each alert's
+    channels (webhooks signed with HMAC-SHA256), Slack, Microsoft Teams, ServiceNow, Freshservice,
+    Jira Service Management (below) and GitHub Issues (see GitHub integration), retried with backoff; the history shows each alert's
     events, deliveries and tickets, with Acknowledge and Resolve.
   - **Operations:** every operation in the project, newest first, filtered by state and type
     (`GET /v1/projects/{id}/operations?state=failed&type=backup.create`). Each opens to its steps
@@ -606,6 +606,175 @@ history links to it). Before creating one, ServiceNow is searched by `correlatio
 the alert's label, so a create whose response was lost isn't repeated. (Freshservice has no such
 search: there the record is written in the same step as the create.) **Send a test** on a
 ticketing channel opens a test ticket and then resolves it.
+
+## GitHub integration
+
+Like Supabase's: connect a project to a GitHub repository, keep your database changes in it as
+SQL files, and Strata applies them. Code: [`control_plane/strata/github/`](../control_plane/strata/github);
+tests: [`tests/test_strata_github.py`](../tests/test_strata_github.py), with a fake GitHub.
+
+- **Sign in with GitHub.** The sign-in and sign-up pages show **Continue with GitHub** when the
+  server has it set up. Strata matches your account by GitHub's *verified primary* email (or
+  creates one) and remembers your GitHub user, so a later email change on GitHub still reaches the
+  same account. An account with two-step verification still has to pass it.
+- **Migrations on push.** On every push to the **production branch** (default `main`), the files
+  `<directory>/migrations/*.sql` (default directory `strata`) are applied to the project's main
+  database, in filename order, each once, each in its own transaction.
+- **Preview branches.** Every pull request gets a database branch `pr-<number>`, copied from main,
+  with the pull request's new migrations and `<directory>/seed.sql` applied, one comment on the pull
+  request kept up to date, and a check run. A new push to the pull request rebuilds the branch from
+  main. Closing the pull request deletes it.
+
+### 1. Create the GitHub App (operator, once)
+
+On GitHub: **Settings → Developer settings → GitHub Apps → New GitHub App** (for an organization:
+the organization's **Settings → Developer settings**). With `https://strata.example.com` as your
+`CP_PUBLIC_URL`:
+
+| Field | Value |
+|---|---|
+| GitHub App name | e.g. `Strata (yourcompany)`; its URL slug becomes `CP_GITHUB_APP_SLUG` |
+| Homepage URL | `https://strata.example.com` |
+| Callback URL | `https://strata.example.com/dashboard/github/callback` |
+| Request user authorization (OAuth) during installation | off (either way works) |
+| Setup URL | `https://strata.example.com/dashboard/github/setup`, with **Redirect on update** on |
+| Webhook | Active; URL `https://strata.example.com/strata/v1/github/webhook`; a long random **Webhook secret** (`openssl rand -hex 32`) |
+| Repository permissions | **Metadata: Read-only**, **Contents: Read-only**, **Pull requests: Read and write**, **Checks: Read and write**. Nothing else. |
+| Account permissions | **Email addresses: Read-only** (for sign-in) |
+| Subscribe to events | **Push**, **Pull request** (installation events are sent to every app) |
+| Where can this GitHub App be installed? | Any account (or only yours, for a private deployment) |
+
+Then, on the App's page: note the **App ID** and the **Client ID**, **Generate a new client
+secret**, and **Generate a private key** (a `.pem` file downloads).
+
+### 2. Configure the server (operator)
+
+| Setting | What |
+|---|---|
+| `CP_GITHUB_APP_ID` | The App ID |
+| `CP_GITHUB_APP_SLUG` | The slug in the App's URL (`github.com/apps/<slug>`) |
+| `CP_GITHUB_APP_PRIVATE_KEY` | The `.pem` file's contents (secret; `\n` escapes are accepted) |
+| `CP_GITHUB_WEBHOOK_SECRET` | The webhook secret (secret) |
+| `CP_GITHUB_CLIENT_ID` / `CP_GITHUB_CLIENT_SECRET` | The **App's** client ID and secret (secret). These also enable sign-in; with only these two set, sign-in works and connecting repositories doesn't. |
+| `CP_GITHUB_OAUTH_URL` / `CP_GITHUB_API_URL` | GitHub Enterprise Server only: `https://ghe.example.com` and `https://ghe.example.com/api/v3` |
+| `CP_GITHUB_ALLOW_PRIVATE` | `1` only for a GitHub Enterprise Server on a private network |
+| `CP_PUBLIC_URL` | Must be set: links in pull request comments point at it |
+
+Secrets go in the deployment's secret (Helm `secrets.values` or `existingSecret`; on AWS, a
+`cp-github` secret that deploys carry over, see `deploy/aws/README.md`), never in plain config. They are never logged.
+`GET /strata/v1/github/config` says what is enabled.
+
+### 3. Connect a repository (project owner)
+
+1. Open the project, **Settings**, card **Integrations · GitHub**, and choose **Connect GitHub**.
+2. GitHub asks where to install the app: pick your account or organization and the repositories
+   it may see. (If the app is installed already, use **Already installed? Authorize**.)
+3. GitHub asks you to authorize the app, and sends you back to the project's Settings.
+4. Pick the **repository**, the **directory** (default `strata`), the **production branch**
+   (default `main`) and **Save**.
+
+Only repositories that you (your GitHub user) can reach in the installation are offered, and a
+repository can be connected to one project at a time. **Disconnect** stops it; uninstall the app on
+GitHub to remove its access.
+
+### 4. Write a first migration
+
+In the repository:
+
+```
+strata/
+  migrations/
+    20261126120000_create_orders.sql
+  seed.sql            (optional: preview branches only)
+```
+
+```sql
+-- strata/migrations/20261126120000_create_orders.sql
+create table orders (
+  id bigint generated by default as identity primary key,
+  total numeric not null,
+  created_at timestamptz not null default now()
+);
+alter table orders enable row level security;
+```
+
+Rules:
+- **Names:** `<version>_<name>.sql`, where the version is digits (a timestamp is easiest) and the
+  name letters, digits, `_` or `-`. Files run in filename order. Two files with the same version are
+  an error.
+- **Once each:** every applied file is recorded in the project's `strata.schema_migrations`
+  (version, name, SHA-256, commit, applied_at). A later push runs only new files. **Never edit an
+  applied file**: Strata reports it as a failure ("changed after it was applied") and stops; add a
+  new migration instead.
+- **One transaction per file**, as the project's owner role (the same as the SQL editor; never a
+  superuser), with the SQL editor's limits (15 s per file). `BEGIN`, `COMMIT` and `ROLLBACK` aren't
+  allowed inside a file. A failing file is rolled back and later files don't run.
+- **Limits:** 200 files, 256 KB each, 2 MB in all; `seed.sql` up to 1 MB.
+
+Push to `main`. Within seconds:
+- The commit gets a check run **Strata migrations** (success, or failure with the file and error).
+- **Settings → Integrations · GitHub → Recent runs** shows the run; **Operations** shows its
+  operation (`strata.github.sync`); **Logs**, source **GitHub** (service `strata-github`) has an entry.
+- A failure on the production branch also raises a **Deployment failed** alert, delivered to the
+  organization's alert channels. Fix it with a new commit, or **Retry** the operation: it runs the
+  migrations again from the first one not applied.
+
+### 5. Open a pull request, see the preview branch
+
+Add `strata/migrations/20261126130000_add_note.sql` (`alter table orders add column note text;`)
+on a branch and open a pull request. Strata:
+1. creates the branch **`pr-<number>`** from main (it shows on the **Branches** page with a link to
+   the pull request);
+2. applies the migrations main doesn't have yet, then `seed.sql`;
+3. comments once on the pull request (branch, status, commit, a link to the branch in Strata) and
+   adds a check run **Strata preview branch**. Each new push rebuilds the branch from main and
+   updates the same comment.
+
+Open the branch in the SQL editor to try it. Merge, and the push to `main` applies the migration
+to production. Closing the pull request deletes the branch.
+
+**Plan limits.** Preview branches count against the plan's branches per database (Free: 3,
+including main) and get the plan's expiry (Free: 7 days; a new push makes the branch again). At the
+limit, the check run says "Branch limit reached" and no branch is made; close another pull request
+or delete a branch.
+
+**Forks don't run by default.** Anyone can fork a public repository and open a pull request. Its
+SQL would run on a copy of your production data, with your project's owner role, and could put that
+data in its own output. So pull requests from forks get a neutral check ("skipped") and no branch,
+unless an owner turns on **Preview branches for pull requests from forks**. Only do that for a
+private repository whose forks you trust.
+
+**Nothing secret is posted.** Comments and check runs never contain API keys, connection strings,
+passwords or database values: errors that would quote a value are shown as their SQLSTATE, and
+connection details stay in the dashboard.
+
+### How it works
+
+- **Webhook** (`POST /strata/v1/github/webhook`): the signature (`X-Hub-Signature-256`) is checked
+  before the body is parsed; bodies are capped at 2 MB; deliveries for installations no project
+  connected are refused; each delivery ID is accepted once. The reply is immediate: the work is a
+  durable operation (`strata.github.sync`: prepare, database, migrate, report), retried when GitHub
+  or the database is briefly unavailable, and visible on the Operations page. It decides from
+  GitHub's API, not the payload: a stale or replayed `opened` for a pull request that is closed now
+  makes nothing. A newer push to the same pull request replaces a run still waiting.
+- **Credentials:** the App's JWT (RS256, 9 minutes) mints an installation token per repository with
+  only `metadata:read`, `contents:read`, `pull_requests:write` and `checks:write`, kept in memory
+  until shortly before it expires. Nothing GitHub-related is stored as a secret.
+- **API** (organization token): `GET /strata/v1/projects/{id}/github` (the connection, recent runs,
+  deliveries and pull requests), `POST .../github:connect` (owners: the install and authorize
+  links), `PUT .../github` (owners: `repository_id`, `directory`, `production_branch`,
+  `allow_forks`), `DELETE .../github`.
+- **Security:** TM-GITHUB-1 to TM-GITHUB-8 in the [threat model](threat-model.md).
+
+**GitHub Issues for alerts.** Separately, an organization can send alerts to GitHub Issues: on the
+Alerts page add a **GitHub Issues** channel with the repository (`owner/name`) and a fine-grained
+personal access token with **Issues: Read and write** on that repository only. Each alert opens an
+issue (labelled `strata`, `strata-<severity>` and `strata-<alert id>`), acknowledging or assigning
+adds a comment, and resolving comments and closes it. Calls go only to `CP_GITHUB_API_URL`.
+
+```
+{"kind": "github_issues", "config": {"repository": "acme/ops"}, "secrets": {"token": "github_pat_…"}}
+```
 
 ## Dashboards
 
@@ -919,6 +1088,9 @@ The full threat model, with every finding and its fix, is in
   load into an empty database before the session is attached. Sessions have per-plan size caps.
 - **Files:** downloads are served with `nosniff`, a restrictive CSP, and `attachment` for anything
   but images. Bucket names are validated, and the storage quota counts every file in the project.
+- **GitHub:** signed, deduplicated webhooks; installations checked against the owner's own GitHub
+  user; migrations as the owner role; forks off by default; nothing secret posted to GitHub. See
+  the GitHub integration section above.
 - **Pages:** the website and dashboard are served with a strict CSP (no third-party scripts) and
   `frame-ancestors 'none'`.
 - **Logs:** keys, JWTs, passwords and bodies are never recorded. Postgres errors that would echo

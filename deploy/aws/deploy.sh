@@ -385,6 +385,14 @@ control_plane_secret() {
   # Strata's AI assistant: its key lives in its own secret (assistant-key) and is carried over.
   local anthropic
   anthropic="$(secret_field cp-assistant ANTHROPIC_API_KEY 2>/dev/null || true)"
+  # Strata's GitHub integration: an optional secret of its own (cp-github, made by hand; see the
+  # README), carried over. Multi-line values (the App's private key) travel with \n escapes.
+  local github="" k v
+  for k in CP_GITHUB_APP_ID CP_GITHUB_APP_SLUG CP_GITHUB_CLIENT_ID CP_GITHUB_CLIENT_SECRET \
+           CP_GITHUB_APP_PRIVATE_KEY CP_GITHUB_WEBHOOK_SECRET; do
+    v="$(secret_field cp-github "$k" 2>/dev/null || true)"
+    [ -n "$v" ] && github+="$k=$(printf '%s' "$v" | awk 'BEGIN { ORS = "\\n" } 1' | sed 's/\\n$//')"$'\n'
+  done
   env_file() {
     printf 'CP_ADMIN_TOKEN=%s\nCP_MASTER_KEY=%s\nCP_DATABASE_URL=%s\nCP_METRICS_TOKEN=%s\n' \
       "$admin" "$master" "$db" "$metrics"
@@ -392,6 +400,7 @@ control_plane_secret() {
     [ -n "$replica" ] && printf 'CP_REPLICA_URL=%s\n' "$replica"
     [ -n "$directory" ] && printf 'CP_DIRECTORY_URL=%s\n' "$directory"
     [ -n "$anthropic" ] && printf 'ANTHROPIC_API_KEY=%s\n' "$anthropic"
+    [ -n "$github" ] && printf '%s' "$github"
     true
   }
   kubectl create secret generic cp-secrets -n "$NS" --from-env-file=<(env_file) --dry-run=client -o yaml \
