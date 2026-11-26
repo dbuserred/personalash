@@ -167,13 +167,14 @@ def fake(tmp_path):
             path.write_text(json.dumps(cur))
             return cur
 
-        def run(self, *args, down="", tag="v1", check=True):
+        def run(self, *args, down="", tag="v1", check=True, input=None):
             env = {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "FAKE_STATE": str(state),
                    "FAKE_LOG": str(logf), "FAKE_CONFIG": json.dumps(CONFIG), "FAKE_SECRET": json.dumps(SECRET),
                    "FAKE_TAG": tag, "FAKE_DOWN": down, "CP_YES": "1"}
             env.pop("GITHUB_ACTIONS", None)
             r = subprocess.run(["bash", str(SCRIPT), *args], env=env, capture_output=True, text=True,
-                               stdin=subprocess.DEVNULL, timeout=120)
+                               **({"input": input} if input is not None else {"stdin": subprocess.DEVNULL}),
+                               timeout=120)
             if check:
                 assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
             return r
@@ -392,3 +393,18 @@ def test_retry_operation_retries_from_inside_the_api_pod_without_printing_the_to
     assert not any("admin" == a for c in calls for a in c["argv"])   # the token's value is never in argv
     r = fake.run("retry-operation", "not-an-op", check=False)
     assert r.returncode != 0 and "usage" in r.stderr
+
+
+def test_assistant_key_is_set_in_both_regions_without_ever_being_in_argv(fake):
+    """Strata's AI assistant key: read from stdin (or the terminal, hidden), stored in its own
+    secret in each region (deploys carry it into cp-secrets), and the API pods restart to load it."""
+    key = "sk-ant-test-0123456789abcdef"
+    fake.run("assistant-key", input=key + "\n")
+    calls = fake.calls()
+    for slot in ("primary", "recovery"):
+        assert any(_kube(c, slot, "create", "secret") and "cp-assistant" in c["argv"] for c in calls), slot
+        assert any(_kube(c, slot, "patch", "secret") and "cp-secrets" in c["argv"] for c in calls), slot
+        assert any(_kube(c, slot, "rollout", "restart") for c in calls), slot
+    assert not any(key in a for c in calls for a in c.get("argv", []))
+    r = fake.run("assistant-key", input="not-a-key\n", check=False)
+    assert r.returncode != 0 and "doesn't look like an Anthropic API key" in r.stderr

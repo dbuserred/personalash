@@ -104,6 +104,44 @@ service key can upload). Bytes are kept on the platform's data volume. Each file
 - **Recovery:** organizations, accounts, sessions and key references are ordinary control-plane
   rows, so they replicate to the recovery region and move with a failover.
 
+## AI: the assistant, agents and the MCP server
+
+**Assistant.** Every project page has an **Ask AI** drawer.
+- **Model:** Claude Opus 5.5 (`CP_STRATA_ASSISTANT_MODEL` overrides it).
+- **How it answers:** it looks before it answers, using read-only tools: tables, SQL in a
+  read-only transaction, advisors and logs.
+- **Changes:** it never changes anything itself. A change comes back as a SQL proposal, which
+  the person copies, opens in the SQL editor, or runs after confirming.
+- **API:** `POST /strata/v1/projects/{id}/assistant`, for editors.
+- **Request settings:**
+  - server-side refusal fallbacks are on;
+  - effort is `medium`;
+  - the fixed system prompt and tools are cached.
+- **Conversation:** it round-trips through the browser, exactly as the API returned it.
+- **Rate limit:** 60 questions per project per hour, per API process.
+- **Set-up:** it needs an Anthropic API key. On staging: `deploy/aws/deploy.sh assistant-key`,
+  which asks for it with input hidden. Without a key, the drawer says the assistant isn't set up.
+
+**AI agents and the MCP server.** Claude Code, Claude Desktop, Cursor or any MCP client
+connects to a project's MCP server at `POST /p/<project>/mcp` (streamable HTTP, JSON responses)
+with an agent token made on the project's **AI agents** page.
+- **Identity:** each token is a control-plane agent principal (TEN-03) plus a delegation of
+  the creating person's access, scoped to the project.
+- **Stopping an agent:** each call checks the token, the delegation, and that the person can
+  still edit the project. Revoking any of the three stops the agent's next call.
+- **Audit:** every tool call is audited as the agent, on behalf of the person.
+
+| Tool | Read-only token | Read-write token |
+|---|---|---|
+| `list_tables`, `get_advisors`, `get_logs`, `get_project_info`, `list_storage_buckets`, `generate_typescript_types`, `list_migrations` | yes | yes |
+| `execute_sql`: one statement, as a prepared statement in a READ ONLY transaction, so `; COMMIT; ...` tails and writes fail | yes | yes |
+| `apply_migration`: DDL and data changes in one transaction, recorded in `strata.migrations` | no | yes |
+
+```
+claude mcp add --transport http strata-myapp https://<host>/p/<project>/mcp \
+  --header "Authorization: Bearer sat_..."
+```
+
 ## Security notes
 
 - **Credentials:**

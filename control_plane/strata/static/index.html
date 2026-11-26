@@ -54,6 +54,7 @@
   .feature h3 { font-size: 17px; margin-bottom: 8px; }
   .feature p { color: var(--text-2); font-size: 14.5px; margin: 0; }
   .feature code { font-size: 12.5px; }
+  .feature.wide { grid-column: 1 / -1; border-color: var(--accent); }
   .grid.platform .feature { background: transparent; }
   .grid.platform .feature .icon { background: var(--surface); border: 1px solid var(--border); }
 
@@ -194,6 +195,11 @@
           <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 3.5v4M12 16.5v4M5 12H3.5M20.5 12H19M7 7l-1.5-1.5M18.5 18.5 17 17M7 17l-1.5 1.5M18.5 5.5 17 7"/><circle cx="12" cy="12" r="3.2"/></svg></div>
           <h3>Keys you control</h3>
           <p>A public anon key for your app and a secret service key for your servers. Rotate both from the dashboard whenever you need to.</p>
+        </div>
+        <div class="feature wide">
+          <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 3.5 12.8 9 18.5 11l-5.7 2-1.8 5.5L9.2 13 3.5 11l5.7-2z"/><path d="M18.5 3.5v4M16.5 5.5h4M18 16.5v3M16.5 18h3"/></svg></div>
+          <h3>AI-native: an assistant in every project, and an MCP server for your agents</h3>
+          <p>Ask the built-in assistant about your schema and data. It looks before it answers and proposes SQL for you to review, never changing anything on its own. Connect Claude Code, Claude Desktop or Cursor through each project's MCP server, with a separate, revocable token per agent and every call audited.</p>
         </div>
       </div>
     </div>

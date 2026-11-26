@@ -134,6 +134,7 @@ replication.
 | Alerts | Prometheus and Alertmanager run in each region (`cp-monitoring`); see [`../monitoring`](../monitoring/README.md). Every alert links its runbook in [`docs/runbooks`](../../docs/runbooks/README.md). To send alerts to Slack or a webhook (PagerDuty, Opsgenie), add the repository secrets `ALERT_SLACK_WEBHOOK_URL` or `ALERT_WEBHOOK_URL`. |
 | The control plane's store | `deploy/aws/deploy.sh sql primary` (psql inside an API pod, with its credentials) |
 | Recovery drills | Console → Platform → Run, or `POST /v1/platform/drills`. Each runs in its own process. |
+| Strata's AI assistant | `deploy/aws/deploy.sh assistant-key` asks for an Anthropic API key (input hidden), stores it in each region and restarts the API pods; `assistant-key remove` turns it off. See [docs/strata.md](../../docs/strata.md). |
 | Kubeconfig | `terraform output kubeconfig_commands` |
 
 ### Move the writer between regions
