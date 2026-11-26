@@ -1,7 +1,10 @@
 """Elastic Compute (EC) and Vector search: two engines one depends on the other (cross-engine
 orchestration).
 
-EC is a dedicated compute allocation for a project, charged once when it is allocated. Vector
+EC is a dedicated compute allocation for a project, charged once when it is allocated. In Strata,
+a project's owner can attach a Teradata Vantage system to it (strata/teradata): EC then runs the
+project's Teradata SQL, and passes its readiness check only once that system answers SELECT 1
+(platform.engine_checks). Without one it stays the allocation described here. Vector
 search runs on the project's EC allocation, so enabling Vector starts EC first (its manifest
 declares the dependency), all under one operation, and Vector is ready only once both pass their
 readiness checks.
@@ -65,7 +68,9 @@ class ElasticComputeAdapter(_SimulatedEngine):
         limits={"free": {"ec_vcpus": 2}, "payg": {"ec_vcpus": 32}, "committed": {"ec_vcpus": 256}},
         meters={"ec.allocation": "A dedicated compute allocation, charged once when it is made"},
         backup_coverage=(), state_map=_STATES,
-        data_retention_on_disable="The compute allocation is released; engines running on it stop.")
+        data_retention_on_disable="The compute allocation is released; engines running on it stop. An attached "
+                                  "Teradata system and its data are not changed; its connection is kept until "
+                                  "removed.")
 
     def _outputs(self, req: ActionRequest) -> dict:
         # One allocation per EC resource: the same ID however many times setup is retried.

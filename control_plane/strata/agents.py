@@ -10,7 +10,10 @@ revoking any of the three stops the agent at its next call. Every tool call is a
 agent acting for the person.
 
 Tokens are read-only (the default: tables, SQL in a read-only transaction, logs, advisors) or
-read-write (adds `apply_migration`).
+read-write (adds `apply_migration`). With Elastic Compute enabled, the `teradata_*` tools and the
+`teradata://syntax/{topic}` resources come too (strata/teradata): the syntax library always, and the
+query tools once a Teradata system is attached; `teradata_execute_statement` only for read-write
+tokens.
 """
 from __future__ import annotations
 
@@ -28,7 +31,7 @@ from .. import clock, errors
 from ..api.deps import CTX, DB
 from ..crypto import sha256
 from ..models import Delegation, Principal, Project, StrataAgentToken
-from . import obs, tools as T
+from . import obs, teradata as TD, tools as T
 
 manage = APIRouter(prefix="/strata/v1", tags=["strata"])
 mcp_router = APIRouter(tags=["strata mcp"])
@@ -143,11 +146,17 @@ WRITE_TOOLS = [
 ]
 
 
-def tool_specs(mode: str) -> list[dict]:
-    specs = READ_TOOLS + (WRITE_TOOLS if mode == "read_write" else [])
+WRITING_TOOLS = ("apply_migration", "teradata_execute_statement")
+
+
+def tool_specs(mode: str, teradata: str = "off") -> list[dict]:
+    """The tools a token gets. `teradata`: TD.availability() of the project: the teradata_* tools
+    come only with Elastic Compute (all of them once a Teradata system is attached)."""
+    specs = READ_TOOLS + (WRITE_TOOLS if mode == "read_write" else []) \
+        + TD.specs(teradata, write=mode == "read_write")
     return [{"name": n, "description": d,
              "inputSchema": {"type": "object", "properties": p, "required": r, "additionalProperties": False},
-             "annotations": {"readOnlyHint": n != "apply_migration", "destructiveHint": n == "apply_migration"}}
+             "annotations": {"readOnlyHint": n not in WRITING_TOOLS, "destructiveHint": n in WRITING_TOOLS}}
             for n, d, p, r in specs]
 
 
@@ -155,6 +164,9 @@ def call_tool(request: Request, db, pdb, proj: Project, name: str, args: dict, *
               environment_id: str | None = None) -> dict:
     """Run one tool. Shared by the MCP server and the dashboard assistant. `environment_id`: the
     caller is bound to that environment, and logs are limited to it."""
+    if name.startswith("teradata_"):
+        return TD.call(request, db, proj, name, args, write=mode == "read_write",
+                       role="assistant" if actor == "assistant" else "agent")
     if name == "list_tables":
         return T.list_tables(pdb)
     if name == "execute_sql":
@@ -230,22 +242,47 @@ async def mcp(ref: str, request: Request, authorization: Annotated[str | None, H
 
 async def _handle(request: Request, db, t: StrataAgentToken, proj: Project, msg: dict) -> dict:
     id_, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+    if not isinstance(params, dict):
+        params = {}
+    td = await run_in_threadpool(TD.availability, db, proj.id)
     if method == "initialize":
-        return _rpc(id_, {"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {"listChanged": False}},
+        teradata_note = {"off": "", "syntax": (" The project's Elastic Compute has no Teradata system attached yet: "
+                                               "teradata_get_syntax_help still explains Teradata SQL."),
+                         "on": (" The project's Elastic Compute is a Teradata Vantage system: use the teradata_* "
+                                "tools for it, and call teradata_get_syntax_help before writing any native Teradata "
+                                "function (start with topic 'guidelines').")}[td]
+        return _rpc(id_, {"protocolVersion": PROTOCOL_VERSION,
+                          "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False}},
                           "serverInfo": {"name": f"strata-{proj.name}", "version": "1.0"},
                           "instructions": (f"Tools for the Strata project {proj.name}: a Postgres database with a "
                                            "REST API, auth and storage. Inspect with list_tables before writing SQL. "
                                            + ("Change the schema only with apply_migration, and enable row-level "
                                               "security on new tables." if t.mode == "read_write"
-                                              else "This token is read-only."))})
+                                              else "This token is read-only.") + teradata_note)})
     if method == "ping":
         return _rpc(id_, {})
     if method == "tools/list":
-        return _rpc(id_, {"tools": tool_specs(t.mode)})
+        return _rpc(id_, {"tools": tool_specs(t.mode, td)})
+    if method == "resources/list":
+        return _rpc(id_, {"resources": [] if td == "off" else [
+            {"uri": f"teradata://syntax/{n}", "name": f"Teradata SQL: {n}", "mimeType": "text/markdown"}
+            for n in TD.topics()]})
+    if method == "resources/templates/list":
+        return _rpc(id_, {"resourceTemplates": [] if td == "off" else [
+            {"uriTemplate": "teradata://syntax/{topic}", "name": "Teradata SQL syntax reference",
+             "description": "Teradata Vantage syntax by topic. Start with 'guidelines', then 'index'.",
+             "mimeType": "text/markdown"}]})
+    if method == "resources/read":
+        uri = str(params.get("uri") or "")
+        topic = uri[len("teradata://syntax/"):] if uri.startswith("teradata://syntax/") else None
+        text = TD.read_topic(topic) if topic is not None else None
+        if text is None:
+            return _rpc(id_, error={"code": -32002, "message": "resource not found", "data": {"uri": uri[:200]}})
+        return _rpc(id_, {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]})
     if method != "tools/call":
         return _rpc(id_, error={"code": -32601, "message": f"method not found: {method}"})
     name, args = params.get("name"), dict(params.get("arguments") or {})
-    if name not in {s["name"] for s in tool_specs(t.mode)}:
+    if name not in {s["name"] for s in tool_specs(t.mode, td)}:
         return _rpc(id_, error={"code": -32602, "message": f"unknown tool {name}"})
     obs.note(tool=str(name)[:64])
 
@@ -259,13 +296,19 @@ async def _handle(request: Request, db, t: StrataAgentToken, proj: Project, msg:
         t.last_used_at, t.calls = clock.now(), (t.calls or 0) + 1
         # A migration's SQL is kept in the control plane's audit (hash and excerpt): the project's
         # own strata.migrations is the tenant's to edit (TM-AI-4).
-        what = T.sql_digest(str(args.get("query") or "")) if name == "apply_migration" else {}
+        what = T.sql_digest(str(args.get("query") or "")) if name == "apply_migration" \
+            else T.sql_digest(str(args.get("sql") or "")) if name == "teradata_execute_statement" else {}
         try:
-            pdb = project_db_waiting(request, db, proj.id)  # a waking database is waited for, not an error
+            # The project's Postgres (a waking database is waited for, not an error); the
+            # teradata_* tools don't use it.
+            pdb = None if name.startswith("teradata_") else project_db_waiting(request, db, proj.id)
             result = call_tool(request, db, pdb, proj, name, args, mode=t.mode, actor=f"agent:{t.name}")
             audit(db, actor, f"mcp.{name}", tenant_id=proj.tenant_id, project_id=proj.id, result="ok",
                   delegation_id=t.delegation_id, person_id=t.person_id, **what)
             db.commit()
+            if name == "teradata_get_syntax_help":  # a reference page: the Markdown itself, whole
+                return {"content": [{"type": "text", "text": result["text"]}],
+                        "structuredContent": {"topic": result["topic"], "chars": len(result["text"])}, "isError": False}
             return {"content": [{"type": "text", "text": T.clip(result)}],
                     "structuredContent": T.clip_structured(result), "isError": False}
         except errors.ControlPlaneError as exc:

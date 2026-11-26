@@ -60,11 +60,26 @@ PROPOSE = ("propose_sql", "Propose SQL that changes the project, for the person 
             "sql": {"type": "string", "description": "The SQL to run."}}, ["title", "sql"])
 ASSISTANT_TOOLS = [t for t in READ_TOOLS if t[0] != "get_project_info"] + [PROPOSE]
 ASSISTANT_NAMES = frozenset(t[0] for t in ASSISTANT_TOOLS)  # what the model may call, nothing else
+TERADATA = """
+
+This project's Elastic Compute is a Teradata Vantage system, reached with the teradata_* tools \
+(read-only: you can't change it either; propose Teradata SQL in a code block instead of propose_sql, which \
+is for the project's Postgres). Before writing any native Teradata function or table operator, load its \
+syntax with teradata_get_syntax_help (start with topic 'guidelines'); summarize in-database rather than \
+pulling rows."""
 
 
-def _anthropic_tools() -> list[dict]:
+def _tools(teradata: str) -> list[tuple]:
+    """The assistant's tools: the read-only ones, propose_sql, and the read-only teradata_* tools
+    when the project's Elastic Compute has a Teradata system attached (TD.availability "on")."""
+    from . import teradata as TD
+
+    return ASSISTANT_TOOLS + (TD.specs("on", write=False) if teradata == "on" else [])
+
+
+def _anthropic_tools(teradata: str = "off") -> list[dict]:
     out = []
-    for name, desc, props, required in ASSISTANT_TOOLS:
+    for name, desc, props, required in _tools(teradata):
         tool = {"name": name, "description": desc,
                 "input_schema": {"type": "object", "properties": props, "required": required,
                                  "additionalProperties": False}}
@@ -149,6 +164,11 @@ def ask(project_id: str, body: AskIn, request: Request, db: DB, ctx: CTX):
         raise errors.Throttled("the assistant has answered a lot for this project in the last hour", retry_after=600,
                                next_step="Try again in a few minutes.")
     pdb = project_db_waiting(request, db, proj.id)
+    from . import teradata as TD
+
+    td = TD.availability(db, proj.id)
+    tools, names = _anthropic_tools(td), frozenset(t[0] for t in _tools(td))
+    system = SYSTEM + (TERADATA if td == "on" else "")
     model = request.app.state.platform.settings.strata_assistant_model
     messages = _valid_history(body.messages) + [{"role": "user", "content": body.prompt}]
     steps, proposals, reply, usage = [], [], "", {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0}
@@ -166,7 +186,7 @@ def ask(project_id: str, body: AskIn, request: Request, db: DB, ctx: CTX):
                 thinking={"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
                 output_config={"effort": "medium"},
                 cache_control={"type": "ephemeral"},
-                system=SYSTEM, tools=_anthropic_tools(), messages=messages)
+                system=system, tools=tools, messages=messages)
         except anthropic.RateLimitError:
             raise errors.Throttled("the AI service is busy", retry_after=30, next_step="Try again shortly.") from None
         except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as exc:
@@ -219,7 +239,7 @@ def ask(project_id: str, body: AskIn, request: Request, db: DB, ctx: CTX):
                 continue
             args = b.input if isinstance(b.input, dict) else {}
             try:
-                if b.name not in ASSISTANT_NAMES:
+                if b.name not in names:
                     raise errors.NotFound(f"unknown tool {b.name}")
                 if b.name == "propose_sql":
                     sql, title = str(args.get("sql") or ""), str(args.get("title") or "Proposed change")
@@ -233,7 +253,8 @@ def ask(project_id: str, body: AskIn, request: Request, db: DB, ctx: CTX):
             steps.append({"tool": b.name, "input": args, "ok": ok})
             from .tools import clip
 
-            results.append({"type": "tool_result", "tool_use_id": b.id, "content": clip(out),
+            text = out["text"] if ok and b.name == "teradata_get_syntax_help" else clip(out)  # a page, whole
+            results.append({"type": "tool_result", "tool_use_id": b.id, "content": text,
                             **({} if ok else {"is_error": True})})
         messages.append({"role": "user", "content": results})
     else:

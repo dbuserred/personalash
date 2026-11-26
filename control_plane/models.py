@@ -1002,3 +1002,22 @@ class StrataWidget(TimestampMixin, Base):
     refreshed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     duration_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
     error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+
+
+class StrataTeradataConnection(TimestampMixin, Base):
+    """The Teradata Vantage system a Strata project's Elastic Compute runs on, when its owner
+    attached one. The password is in the regional secret store (by reference); nothing here is
+    secret. `status` is the last readiness check: unchecked | ok | error."""
+    __tablename__ = "strata_teradata_connections"
+    project_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    host: Mapped[str] = mapped_column(String(253))
+    port: Mapped[int] = mapped_column(Integer, default=1025)
+    username: Mapped[str] = mapped_column(String(128))
+    database: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    params: Mapped[dict] = mapped_column(JSON, default=dict)  # logmech, sslmode, encryptdata
+    secret_ref: Mapped[str] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(16), default="unchecked")
+    status_detail: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    checked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)

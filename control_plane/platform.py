@@ -37,6 +37,9 @@ class Platform:
     billing: object | None = None  # BillingProvider (FIN-04)
     notifier: object | None = None  # alert delivery (OBS-04)
     keyring: object | None = None  # customer-managed keys (CMP-02)
+    # Extra readiness checks an engine passes before it is ready, by service: fn(db, platform,
+    # resource) -> an error message, or None (Strata: EC's attached Teradata system).
+    engine_checks: dict = field(default_factory=dict)
 
     def compute_unit(self, res: Resource) -> str:
         meters = self.registry.get(res.service).manifest.meters
