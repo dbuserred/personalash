@@ -754,6 +754,7 @@ assistant_key() {  # assistant_key [both|primary|recovery|remove]
     else
       IFS= read -r key
     fi
+    key="$(printf '%s' "$key" | tr -d '[:space:]')"  # a pasted key can carry spaces or a carriage return
     case "$key" in sk-ant-*) ;; *) die "that doesn't look like an Anthropic API key (sk-ant-...)" ;; esac
   fi
   case "$which" in both|remove) set -- primary recovery ;; primary|recovery) set -- "$which" ;;
@@ -769,7 +770,8 @@ assistant_key() {  # assistant_key [both|primary|recovery|remove]
         --dry-run=client -o yaml | kubectl apply -f - >/dev/null
       kubectl patch secret -n "$NS" cp-secrets --type merge --patch-file <(python3 -c '
 import base64, json, sys
-print(json.dumps({"data": {"ANTHROPIC_API_KEY": base64.b64encode(sys.stdin.read().encode()).decode()}}))' <<<"$key") >/dev/null
+print(json.dumps({"data": {"ANTHROPIC_API_KEY": base64.b64encode(sys.stdin.read().strip().encode()).decode()}}))' \
+        < <(printf '%s' "$key")) >/dev/null
     fi
     kubectl rollout restart -n "$NS" deploy/cp-control-plane-api >/dev/null
     kubectl rollout status -n "$NS" deploy/cp-control-plane-api --timeout=5m >/dev/null

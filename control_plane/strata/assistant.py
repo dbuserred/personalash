@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from collections import deque
@@ -30,6 +31,7 @@ from .agents import READ_TOOLS, call_tool
 
 router = APIRouter(prefix="/strata/v1", tags=["strata"])
 log = logging.getLogger("control_plane.strata.assistant")
+SECRET = re.compile(r"(sk-ant-[A-Za-z0-9_\-]+|Bearer\s+\S+)")
 
 MAX_ROUNDS = 8            # model calls per question
 MAX_HISTORY_BYTES = 400_000
@@ -158,7 +160,8 @@ def ask(project_id: str, body: AskIn, request: Request, db: DB, ctx: CTX):
             # The operator needs the real cause (DNS, TLS, egress); the person sees a plain message.
             cause, chain = exc, []
             while cause is not None and len(chain) < 5:
-                chain.append(f"{type(cause).__name__}: {cause}"[:300])
+                # Never log a credential: HTTP libraries quote bad header values, keys included.
+                chain.append(SECRET.sub("[redacted]", f"{type(cause).__name__}: {cause}")[:300])
                 cause = cause.__cause__ or cause.__context__
             log.warning("assistant: the AI service can't be reached: %s", " <- ".join(chain))
             raise errors.Unavailable("the AI service can't be reached", retry_after=10,

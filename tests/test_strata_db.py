@@ -1,0 +1,99 @@
+"""Strata phase 2, database features: branches in the SQL editor, waiting for a waking database
+over MCP, and deeper advisors."""
+from sqlalchemy import select
+
+from tests.test_strata import account, needs_pg, org, project, run, sapp, sc, sql  # noqa: F401  (fixtures)
+from tests.test_strata_ai import agent_token, call
+
+
+def resources(sc, p, kind):
+    items = sc.get(f"/v1/projects/{p['pid']}/resources", headers=p["h"]).json()["items"]
+    return [r for r in items if r["kind"] == kind and r.get("service", "mercury") == "mercury"]
+
+
+def make_branch(sc, sapp, p, name):
+    """What the dashboard does: a branch of main, then a read-write endpoint on it."""
+    main = next(b for b in resources(sc, p, "branch") if b["name"] == "main")
+    r = sc.post(f"/v1/projects/{p['pid']}/resources", headers=p["h"],
+                json={"service": "mercury", "kind": "branch", "name": name, "parent_id": main["parent_id"],
+                      "spec": {"from_branch": main["id"]}})
+    assert r.status_code == 202, r.text
+    run(sapp, 10)
+    br = next(b for b in resources(sc, p, "branch") if b["name"] == name)
+    assert br["state"] == "ready", br
+    r = sc.post(f"/v1/projects/{p['pid']}/resources", headers=p["h"],
+                json={"service": "mercury", "kind": "endpoint", "name": f"{name}-rw", "parent_id": br["id"],
+                      "spec": {"mode": "read_write", "min_cu": 0, "max_cu": 1, "suspend_when_idle": True}})
+    assert r.status_code == 202, r.text
+    run(sapp, 10)
+    return br
+
+
+@needs_pg
+def test_the_sql_editor_works_on_a_branch_without_touching_main(sc, project, sapp):
+    p = project
+    sql(sc, p, "create table notes (id int primary key, body text); insert into notes values (1, 'main')")
+    make_branch(sc, sapp, p, "dev")
+    q = f"{p['base']}/pg/v1/query?branch=dev"
+    r = sc.post(q, json={"query": "select body from notes"}, headers=p["service"])
+    assert r.status_code == 200, r.text
+    assert r.json()["rows"] == [["main"]]                               # a copy of main's data
+    sc.post(q, json={"query": "insert into notes values (2, 'dev only'); alter table notes add column x int"},
+            headers=p["service"])
+    assert sql(sc, p, "select count(*) from notes")["rows"] == [[1]]    # main untouched
+    cols = [c["name"] for c in sc.get(f"{p['base']}/pg/v1/tables?branch=dev", headers=p["service"]).json()
+            ["tables"][0]["columns"]]
+    assert "x" in cols
+    assert sc.post(f"{p['base']}/pg/v1/query?branch=nope", json={"query": "select 1"},
+                   headers=p["service"]).status_code == 404
+
+
+@needs_pg
+def test_a_branch_without_an_endpoint_says_how_to_add_one(sc, project, sapp):
+    p = project
+    main = next(b for b in resources(sc, p, "branch") if b["name"] == "main")
+    sc.post(f"/v1/projects/{p['pid']}/resources", headers=p["h"],
+            json={"service": "mercury", "kind": "branch", "name": "bare", "parent_id": main["parent_id"],
+                  "spec": {"from_branch": main["id"]}})
+    run(sapp, 10)
+    r = sc.post(f"{p['base']}/pg/v1/query?branch=bare", json={"query": "select 1"}, headers=p["service"])
+    assert r.status_code == 409 and "no read-write endpoint" in r.json()["error"]["message"]
+
+
+@needs_pg
+def test_an_agent_waits_for_a_sleeping_database_instead_of_failing(sc, project, sapp, monkeypatch):
+    """Staging: Claude Code's first calls failed with "waking up" and it had to retry. The MCP
+    server now waits for the database to resume."""
+    from control_plane import clock
+    from control_plane.strata import dataplane
+
+    p = project
+    a = agent_token(sc, p)
+    sql(sc, p, "create table t (a int)")
+    clock.advance(400)
+    run(sapp, 5)
+    proj = sc.get(f"/v1/projects/{p['pid']}", headers=p["h"]).json()
+    assert proj["state"] == "suspended"
+    # While the MCP server waits, the controller (its own process in production) resumes the database.
+    monkeypatch.setattr(dataplane, "_sleep", lambda s: run(sapp, 3))
+    res = call(sc, p, a["token"], "list_tables")
+    assert not res["isError"], res
+    assert res["structuredContent"]["tables"][0]["name"] == "t"
+
+
+@needs_pg
+def test_advisors_check_policy_coverage_and_policy_columns_without_an_index(sc, project):
+    p = project
+    sql(sc, p, """create table posts (id serial primary key, user_id uuid not null default auth.uid(), body text);
+                  alter table posts enable row level security;
+                  create policy "read own" on posts for select using (user_id = auth.uid())""")
+    a = agent_token(sc, p)
+    adv = call(sc, p, a["token"], "get_advisors")["structuredContent"]["advisors"]
+    titles = {x["title"] for x in adv if x.get("table") == "posts"}
+    assert "No policy allows INSERT, UPDATE, DELETE" in titles
+    assert "Policy column user_id has no index" in titles
+    # Fix both; the findings go away.
+    sql(sc, p, """create index on posts (user_id);
+                  create policy "write own" on posts for all using (user_id = auth.uid()) with check (user_id = auth.uid())""")
+    adv = call(sc, p, a["token"], "get_advisors")["structuredContent"]["advisors"]
+    assert not [x for x in adv if x.get("table") == "posts"]

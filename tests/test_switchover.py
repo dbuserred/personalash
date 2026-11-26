@@ -85,7 +85,12 @@ if a[:2] == ["config", "use-context"]:
     open(S + "/current", "w").write(a[2]); sys.exit(0)
 if a[:1] == ["config"] and "current-context" in a:
     print(ctx); sys.exit(0)
-log(stdin=stdin[:4000])
+files = {}
+for i, x in enumerate(a):  # what kubectl would read from files (process substitutions)
+    src = a[i + 1] if x == "--patch-file" and i + 1 < len(a) else (x.split("=", 2)[-1] if x.startswith("--from-file=") else None)
+    if src and os.path.exists(src):
+        files[x.split("=")[1] if x.startswith("--from-file=") else "patch"] = open(src).read()
+log(stdin=stdin[:4000], files=files)
 if "cp-topology" in joined and a[0] == "get":
     t = st.get("topology")
     print(f"{t['epoch']} {t['writer']}" if t else "", end="")
@@ -406,5 +411,16 @@ def test_assistant_key_is_set_in_both_regions_without_ever_being_in_argv(fake):
         assert any(_kube(c, slot, "patch", "secret") and "cp-secrets" in c["argv"] for c in calls), slot
         assert any(_kube(c, slot, "rollout", "restart") for c in calls), slot
     assert not any(key in a for c in calls for a in c.get("argv", []))
+    # Exactly the key: a trailing newline made an invalid Authorization header on staging.
+    stored = [c["files"] for c in calls if c.get("files")]
+    assert any(f.get("ANTHROPIC_API_KEY") == key for f in stored)
+    import base64
+
+    patches = [json.loads(f["patch"]) for f in stored if "patch" in f]
+    assert patches and all(base64.b64decode(p["data"]["ANTHROPIC_API_KEY"]).decode() == key for p in patches)
+    fake.reset_log()
+    fake.run("assistant-key", input=" " + key + "\r\n")   # a paste with stray whitespace
+    patches = [json.loads(c["files"]["patch"]) for c in fake.calls() if c.get("files", {}).get("patch")]
+    assert all(base64.b64decode(p["data"]["ANTHROPIC_API_KEY"]).decode() == key for p in patches)
     r = fake.run("assistant-key", input="not-a-key\n", check=False)
     assert r.returncode != 0 and "doesn't look like an Anthropic API key" in r.stderr
