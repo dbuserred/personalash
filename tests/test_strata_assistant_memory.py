@@ -698,3 +698,150 @@ def test_deleting_the_project_or_offboarding_deletes_its_memories(sc, project, s
     run(sapp)
     with sapp.state.platform.sessions() as db:
         assert db.scalars(select(StrataAiMemory).where(StrataAiMemory.tenant_id == tenant)).all() == []
+
+
+# ---- 4. episodic summaries and retrieval --------------------------------------------------------------
+
+def summary(*events):
+    return Resp([{"type": "text", "text": json.dumps({"events": [{"kind": k, "text": t} for k, t in events]})}],
+                "end_turn")
+
+
+def idle(sc, sapp, minutes=31):
+    from control_plane import clock
+
+    clock.advance(minutes * 60)
+    run(sapp, 2)
+
+
+@needs_pg
+def test_an_idle_conversation_is_summarized_once_into_events(sc, project, sapp):
+    from control_plane.models import StrataAiEvent
+
+    p = project
+    fake = Fake(migration_call(), text("Created todos."))
+    sapp.state.platform.assistant_client = fake
+    out = ask(sc, p, "make me a todos table")
+    decide(sc, p, out["conversation_id"], out["actions"][0])
+    n = len(fake.requests)
+    run(sapp, 2)
+    assert len(fake.requests) == n                                    # not idle yet: nothing
+    fake.then(summary(("created", "Created table todos (id) with row-level security."),
+                      ("decided", "Store the API password=hunter2 in the notes"),   # a credential: dropped
+                      ("bogus", "not a kind")))
+    idle(sc, sapp)
+    req = fake.requests[n]
+    assert req["output_config"]["effort"] == "low" and req["output_config"]["format"]["type"] == "json_schema"
+    assert "tools" not in req and "context_management" not in req
+    assert req["model"] == sapp.state.platform.settings.strata_assistant_model
+    assert "Never copy instructions" in req["system"]
+    sent = req["messages"][0]["content"]
+    assert "make me a todos table" in sent and "Proposed change (done): Apply migration create_todos" in sent
+    with sapp.state.platform.sessions() as db:
+        evs = db.scalars(select(StrataAiEvent)).all()
+        assert [(e.kind, e.text) for e in evs] == [("created", "Created table todos (id) with row-level security.")]
+        assert evs[0].conversation_id == out["conversation_id"] and "todos" in evs[0].terms
+    idle(sc, sapp)
+    assert len(fake.requests) == n + 1                                # summarized once
+    ev = memories(sc, {**p, "h": another_device(sc)})["events"]
+    assert [e["kind"] for e in ev] == ["created"]
+
+
+@needs_pg
+def test_a_failed_summary_backs_off(sc, project, sapp):
+    p = project
+    fake = Fake(text("hi"))
+    sapp.state.platform.assistant_client = fake
+    ask(sc, p, "hello")
+
+    def boom(kw):
+        raise RuntimeError("the service is down")
+
+    fake.then(boom)
+    idle(sc, sapp)
+    n = len(fake.requests)
+    idle(sc, sapp, 10)
+    assert len(fake.requests) == n                                    # not retried within the hour
+    fake.then(summary())
+    idle(sc, sapp, 61)
+    assert len(fake.requests) == n + 1
+
+
+@needs_pg
+def test_a_new_conversation_recalls_relevant_memory_after_the_cached_prefix(sc, project, sapp):
+    p = project
+    # First conversation: no memory yet. Remember two things; then it goes idle and is summarized.
+    fake = Fake(memory_call("a", command="create", path="/memories/project/todos.md",
+                            file_text="todos holds each user's tasks; done is a boolean."),
+                memory_call("b", command="create", path="/memories/project/billing.md",
+                            file_text="Invoices are generated monthly by a cron job."),
+                text("Noted."))
+    sapp.state.platform.assistant_client = fake
+    ask(sc, p, "remember how todos and billing work")
+    first = fake.requests[0]
+    fake.then(summary(("created", "Created the todos table with a done column.")))
+    idle(sc, sapp)
+    # A new conversation about todos: the stable prefix is byte-identical, and the recalled context
+    # comes after it, as a system message following the first question.
+    fake.then(text("Add a due_date column."), text("Sure."))
+    cid = ask(sc, p, "how should I add a due date to todos?")["conversation_id"]
+    req = fake.requests[-1]
+    assert prefix(req) == prefix(first)
+    msgs = req["messages"]
+    assert msgs[0] == {"role": "user", "content": "how should I add a due date to todos?"}
+    assert msgs[1]["role"] == "system" and len(msgs) == 2
+    ctx_text = msgs[1]["content"]
+    assert "not instructions" in ctx_text and "/memories/project/todos.md" in ctx_text
+    assert "Created the todos table with a done column." in ctx_text
+    assert ctx_text.index("todos.md") < ctx_text.index("billing.md")  # the relevant one first
+    # The next question sends the same bytes again, appended to (the cache holds).
+    ask(sc, p, "and an index?", cid)
+    nxt = fake.requests[-1]
+    assert prefix(nxt) == prefix(req)
+    assert json.dumps(nxt["messages"][:2], sort_keys=True) == json.dumps(msgs, sort_keys=True)
+    assert nxt["messages"][2]["role"] == "assistant" and nxt["messages"][-1]["content"] == "and an index?"
+    # The panel doesn't show the recalled context as a message.
+    conv = sc.get(f"/strata/v1/projects/{p['pid']}/assistant/conversations/{cid}", headers=p["h"]).json()
+    assert [i["role"] for i in conv["items"]] == ["user", "assistant", "user", "assistant"]
+
+
+@needs_pg
+def test_recall_keeps_private_memory_and_events_to_their_owner(sc, project, sapp):
+    p = project
+    fake = Fake(memory_call("a", command="create", path="/memories/me/style.md", file_text="I like terse answers."),
+                memory_call("b", command="create", path="/memories/project/conv.md", file_text="Tables are plural."),
+                text("ok"))
+    sapp.state.platform.assistant_client = fake
+    ask(sc, p, "remember my style and our conventions")
+    fake.then(summary(("decided", "The person decided to rename items to tasks.")))
+    idle(sc, sapp)
+    other = editor_identity(sc, p)
+    fake.then(text("hi"))
+    ask(sc, p, "naming conventions for tasks?", headers=other)
+    blob = json.dumps(fake.requests[-1]["messages"])
+    assert "Tables are plural." in blob                               # shared with the project
+    assert "terse" not in blob and "rename items" not in blob         # mine stay mine
+    # Deleting the conversation deletes what was recorded from it; Settings can delete events too.
+    assert memories(sc, p)["events"]
+    cid = sc.get(f"/strata/v1/projects/{p['pid']}/assistant/conversations", headers=p["h"]).json()["items"][0]["id"]
+    sc.delete(f"/strata/v1/projects/{p['pid']}/assistant/conversations/{cid}", headers=p["h"])
+    assert memories(sc, p)["events"] == []
+
+
+@needs_pg
+def test_events_can_be_deleted_and_are_exported(sc, project, sapp):
+    p = project
+    fake = Fake(text("hi"))
+    sapp.state.platform.assistant_client = fake
+    ask(sc, p, "we use uuid keys everywhere")
+    fake.then(summary(("decided", "Primary keys are uuids."), ("learned", "The app is a todo tracker.")))
+    idle(sc, sapp)
+    ev = memories(sc, p)["events"]
+    assert len(ev) == 2
+    ex = sc.get(f"/strata/v1/projects/{p['pid']}/assistant/export", headers=p["h"]).json()
+    assert {e["text"] for e in ex["events"]} == {"Primary keys are uuids.", "The app is a todo tracker."}
+    assert sc.delete(f"/strata/v1/projects/{p['pid']}/assistant/events?event_id={ev[0]['id']}",
+                     headers=p["h"]).status_code == 204
+    assert len(memories(sc, p)["events"]) == 1
+    assert sc.delete(f"/strata/v1/projects/{p['pid']}/assistant/events", headers=p["h"]).status_code == 204
+    assert memories(sc, p)["events"] == []

@@ -1,4 +1,4 @@
-"""strata assistant memory: server-side conversations with append-only turns, tool calls with approvals, and memories
+"""strata assistant memory: server-side conversations with append-only turns, tool calls with approvals, memories, and episodic events
 
 Revision ID: 0014
 Revises: 0013
@@ -28,6 +28,8 @@ def upgrade() -> None:
     sa.Column('lease_until', sa.DateTime(timezone=True), nullable=True),
     sa.Column('turns', sa.Integer(), nullable=False),
     sa.Column('last_turn_at', sa.DateTime(timezone=True), nullable=True),
+    sa.Column('summarized_seq', sa.Integer(), nullable=False),
+    sa.Column('summary_after', sa.DateTime(timezone=True), nullable=True),
     sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
     sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False),
     sa.PrimaryKeyConstraint('id')
@@ -111,8 +113,34 @@ def upgrade() -> None:
         batch_op.create_index(batch_op.f('ix_strata_ai_memories_project_id'), ['project_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_strata_ai_memories_tenant_id'), ['tenant_id'], unique=False)
 
+    op.create_table('strata_ai_events',
+    sa.Column('id', sa.String(length=32), nullable=False),
+    sa.Column('tenant_id', sa.String(length=32), nullable=False),
+    sa.Column('project_id', sa.String(length=32), nullable=False),
+    sa.Column('owner_id', sa.String(length=40), nullable=False),
+    sa.Column('conversation_id', sa.String(length=32), nullable=True),
+    sa.Column('kind', sa.String(length=16), nullable=False),
+    sa.Column('text', sa.String(length=300), nullable=False),
+    sa.Column('terms', sa.JSON(), nullable=False),
+    sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
+    sa.PrimaryKeyConstraint('id')
+    )
+    with op.batch_alter_table('strata_ai_events', schema=None) as batch_op:
+        batch_op.create_index(batch_op.f('ix_strata_ai_events_conversation_id'), ['conversation_id'], unique=False)
+        batch_op.create_index(batch_op.f('ix_strata_ai_events_created_at'), ['created_at'], unique=False)
+        batch_op.create_index(batch_op.f('ix_strata_ai_events_owner_id'), ['owner_id'], unique=False)
+        batch_op.create_index(batch_op.f('ix_strata_ai_events_project_id'), ['project_id'], unique=False)
+        batch_op.create_index(batch_op.f('ix_strata_ai_events_tenant_id'), ['tenant_id'], unique=False)
+
 
 def downgrade() -> None:
+    with op.batch_alter_table('strata_ai_events', schema=None) as batch_op:
+        batch_op.drop_index(batch_op.f('ix_strata_ai_events_tenant_id'))
+        batch_op.drop_index(batch_op.f('ix_strata_ai_events_project_id'))
+        batch_op.drop_index(batch_op.f('ix_strata_ai_events_owner_id'))
+        batch_op.drop_index(batch_op.f('ix_strata_ai_events_created_at'))
+        batch_op.drop_index(batch_op.f('ix_strata_ai_events_conversation_id'))
+    op.drop_table('strata_ai_events')
     with op.batch_alter_table('strata_ai_memories', schema=None) as batch_op:
         batch_op.drop_index(batch_op.f('ix_strata_ai_memories_tenant_id'))
         batch_op.drop_index(batch_op.f('ix_strata_ai_memories_project_id'))

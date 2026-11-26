@@ -435,7 +435,7 @@ A wrong password shows Teradata's error 8017; correct it with **Change connectio
 ### What the assistant remembers, and how to see or delete it
 
 If you're new to this: the assistant doesn't learn from your data in the background, and nothing
-it remembers is shared outside your project. It remembers three kinds of things.
+it remembers is shared outside your project. It remembers four kinds of things.
 
 1. **Your conversations.** Each conversation you have in the **Ask AI** drawer is saved to your
    account, for this project only. Open the drawer and press the **clock** icon to see them; click
@@ -456,27 +456,44 @@ it remembers is shared outside your project. It remembers three kinds of things.
    in its memory.
 3. **Changes it proposed.** A change waits in the conversation until you approve or reject it
    (see "Changes wait for approval" above).
+4. **A short record of what happened.** About half an hour after a conversation goes quiet, the
+   assistant writes down in a line or two what was created, changed or decided ("Created the
+   todos table with row-level security"). Only you get these, and only on this project.
+
+When you start a new conversation, the assistant begins with the notes and records that look
+most relevant to your first question (it matches words and prefers recent ones), so you don't
+have to repeat yourself. They are given to it as background, not as orders.
 
 **See, edit or delete notes:** project **Settings → Assistant memory**. Each note shows where
 it came from (saved by the assistant in a conversation, or edited by hand) and when. **Edit**
 changes the text, **Delete** removes one, **Forget all of mine** removes your private ones,
 **Clear all** removes the project's shared ones, and **Export** downloads everything the
-assistant keeps for you on the project (notes and conversations) as JSON.
+assistant keeps for you on the project (notes, records and conversations) as JSON. The records
+are under **From your conversations**: delete one, or **Forget these**. Deleting a conversation
+deletes the records made from it.
 
 **What it never keeps:** passwords, API keys, tokens or connection strings. A note that looks
 like one is refused, whether the assistant or you wrote it; ask it to note *where* a secret is
 kept instead.
 
-**When things go away on their own:** a note nobody has read or changed for 180 days is
-deleted. Deleting the project deletes all of its notes and conversations; offboarding the
+**When things go away on their own:** a note nobody has read or changed for 180 days, and a
+record older than 180 days, is deleted. Deleting the project deletes all of its notes and conversations; offboarding the
 organization deletes everything the assistant kept in it.
 
 **Under the hood** (for operators): notes are the memory tool (`memory_20250818`) backed by the
 control plane's database (`strata_ai_memories`), not the project's. A path is parsed into a scope
 and a file name, so it can't reach anything else; each scope holds at most 50 notes of 4,000
 characters (60,000 in all). Identities bound to a non-production environment can't read them.
-API: `GET .../assistant/memory`, `PUT|DELETE .../assistant/memory/{id}`,
-`DELETE .../assistant/memory?scope=me|project`, `GET .../assistant/export`.
+Records (`strata_ai_events`) come from one low-effort call per idle conversation, with structured
+output and no tools, made by the controller; one replica stores them (a conditional update), and
+a failed call is retried after an hour. Recall scores by keyword overlap and recency, computed
+in the control plane: there's no embedding model or service, so pgvector isn't used. The recalled
+context is a mid-conversation system message stored right after the first question, so every
+request keeps the same cached prefix: tools, the frozen system prompt (cache breakpoint), then
+the context, then the conversation.
+API: `GET .../assistant/memory` (notes and records), `PUT|DELETE .../assistant/memory/{id}`,
+`DELETE .../assistant/memory?scope=me|project`, `DELETE .../assistant/events[?event_id=]`,
+`GET .../assistant/export`.
 
 **AI agents and the MCP server.** Claude Code, Claude Desktop, Cursor or any MCP client
 connects to a project's MCP server at `POST /p/<project>/mcp` (streamable HTTP, JSON responses)

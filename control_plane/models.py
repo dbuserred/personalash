@@ -1040,6 +1040,9 @@ class StrataAiConversation(TimestampMixin, Base):
     lease_until: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     turns: Mapped[int] = mapped_column(Integer, default=0)  # the next turn's seq
     last_turn_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True, index=True)
+    # Episodic summaries: the turns summarized so far, and when the next try may run (backoff).
+    summarized_seq: Mapped[int] = mapped_column(Integer, default=0)
+    summary_after: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
 
 class StrataAiTurn(Base):
@@ -1118,3 +1121,20 @@ class StrataAiMemory(TimestampMixin, Base):
     updated_conversation: Mapped[str | None] = mapped_column(String(32), nullable=True)
     updated_turn: Mapped[int | None] = mapped_column(Integer, nullable=True)
     last_used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True, index=True)
+
+
+class StrataAiEvent(Base):
+    """A short structured record of what happened in a conversation (created, changed, decided,
+    learned), extracted once it went idle (strata/assistant.py summarize_idle). Private to the
+    conversation's owner on the project; recalled into their new conversations. `terms`: the
+    keywords retrieval scores it by."""
+    __tablename__ = "strata_ai_events"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("aie"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    owner_id: Mapped[str] = mapped_column(String(40), index=True)
+    conversation_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    kind: Mapped[str] = mapped_column(String(16))  # created | changed | decided | learned
+    text: Mapped[str] = mapped_column(String(300))
+    terms: Mapped[list] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, index=True)

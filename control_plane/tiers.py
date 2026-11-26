@@ -82,6 +82,9 @@ STORES: dict[str, StoreTier] = {
     # The assistant's long-term memory (strata/memory.py): notes the person can see and edit.
     "strata_ai_memories": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
                                     "updated_at", 60),
+    # Episodic records extracted from idle conversations (append-only).
+    "strata_ai_events": StoreTier(1, "strata", "asynchronous shipping (append-only)",
+                                  "test_tier1_shipping_within_rpo", "created_at", 60),
     "notification_channels": StoreTier(1, "observability", "asynchronous shipping",
                                        "test_tier1_shipping_within_rpo", "updated_at", 60),
     "alert_rules": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo",

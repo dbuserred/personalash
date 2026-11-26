@@ -335,10 +335,14 @@
   .mem-item { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); padding: 10px 12px; min-width: 0; }
   .mem-head { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; min-width: 0; }
   .mem-path { font-size: 12.5px; overflow-wrap: anywhere; }
+  .mem-event { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .mem-event-text { font-size: 13.5px; min-width: 0; overflow-wrap: anywhere; flex: 1 1 200px; }
   .mem-text { margin: 8px 0 6px; font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
   .ai-action.waiting { border-color: color-mix(in srgb, var(--warn) 55%, var(--border)); }
   .ai-action .ai-proposal-head .ic { color: var(--accent); margin-top: 2px; flex: none; }
   .ai-action > p { margin: 0; }
+  .ai-action .code pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .ai-steps summary > span:first-child { margin-right: 4px; }
   .ai-head .icon-btn.active { background: var(--accent-soft); color: var(--accent-text); }
   .ai-history { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
   .ai-history-item { display: flex; align-items: center; gap: 4px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); padding-right: 6px; min-width: 0; }

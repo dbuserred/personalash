@@ -171,12 +171,12 @@ class Controller:
             return 0
 
     def assistant_pass(self) -> int:
-        """Strata's assistant (strata/assistant.py): retention of memories and old conversations.
-        Never fails the pass."""
+        """Strata's assistant (strata/assistant.py): summaries of conversations that went idle, and
+        retention of memories, events and old conversations. Never fails the pass."""
         try:
             from .strata.assistant import controller_pass
 
-            return controller_pass(self.p)
+            return controller_pass(self.p, None if self.cells is None else self._mine)
         except Exception:  # noqa: BLE001
             log.exception("assistant pass failed")
             return 0

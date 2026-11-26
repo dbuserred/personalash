@@ -1370,7 +1370,7 @@
       if (it.role === 'error') {
         return h('div', { class: 'ai-msg bot' }, h('div', { class: 'notice danger small', role: 'alert' }, h('strong', { text: it.message }), it.next_step ? h('span', { text: it.next_step }) : null));
       }
-      const looked = (it.steps || []).filter(function (s) { return s.tool !== 'propose_sql'; });
+      const looked = (it.steps || []).filter(function (s) { return s.tool !== 'propose_sql' && !s.action; });
       const steps = looked.length ? h('details', { class: 'ai-steps' },
         h('summary', null, h('span', { text: 'Looked at: ' }), looked.map(function (s, i) {
           return [i ? ', ' : '', h('span', { class: 'mono' + (s.ok ? '' : ' danger-text'), text: s.tool + (s.ok ? '' : ' ✕') })];
@@ -5162,6 +5162,26 @@
         items.length ? h('ul', { class: 'mem-list' }, items.map(function (m) { return row(m, reload); }))
           : h('p', { class: 'small muted empty-note', text: 'Nothing yet.' }));
     }
+    function eventsSection(items, reload) {
+      const clear = items.length ? h('button', { class: 'btn btn-ghost btn-xs', type: 'button' }, icon('trash'), h('span', { text: 'Forget these' })) : null;
+      if (clear) clear.addEventListener('click', async function () {
+        const ok = await confirmBox({ title: 'Forget what it noted from your conversations?', danger: true, confirmText: 'Delete all',
+          message: 'The short records the assistant keeps of what you created, changed and decided are deleted. Your conversations and notes stay.' });
+        if (!ok) return;
+        busy(clear, async function () { await cp(ctx.orgId, api + '/events', { method: 'DELETE' }); toast('Deleted'); reload(); });
+      });
+      return h('div', { class: 'mem-section' },
+        h('div', { class: 'row' }, h('h3', { class: 'grow', text: 'From your conversations' }), clear),
+        h('p', { class: 'small muted', text: 'After a conversation goes quiet, the assistant writes down in a line or two what was created, changed or decided, so a new conversation can pick up from there. Only you get these.' }),
+        items.length ? h('ul', { class: 'mem-list' }, items.map(function (e) {
+          const del = h('button', { class: 'btn btn-ghost btn-xs icon-btn', type: 'button', 'aria-label': 'Delete this record', title: 'Delete' }, icon('trash'));
+          del.addEventListener('click', function () {
+            busy(del, async function () { await cp(ctx.orgId, api + '/events?event_id=' + enc(e.id), { method: 'DELETE' }); reload(); });
+          });
+          return h('li', { class: 'mem-item mem-event' }, h('span', { class: 'badge plain', text: e.kind }),
+            h('span', { class: 'grow mem-event-text', text: e.text }), h('span', { class: 'tiny-hint muted nowrap', text: fmtDate(e.created_at) }), del);
+        })) : h('p', { class: 'small muted empty-note', text: 'Nothing yet.' }));
+    }
     async function load() {
       let r;
       try { r = await cp(ctx.orgId, api + '/memory'); }
@@ -5174,7 +5194,8 @@
       if (!host.isConnected && host.parentNode) return;
       mount(host,
         section('Shared with this project', 'Notes every editor\'s assistant reads: what tables are for, decisions, conventions.', r.project || [], 'project', load),
-        section('Only you', 'Your preferences. Other people on the project never see these.', r.me || [], 'me', load));
+        section('Only you', 'Your preferences. Other people on the project never see these.', r.me || [], 'me', load),
+        eventsSection(r.events || [], load));
     }
     load();
     return h('div', { class: 'card' },
