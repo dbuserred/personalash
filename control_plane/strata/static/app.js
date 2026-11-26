@@ -3186,7 +3186,10 @@
           const sandbox = /disabled by configuration|permission error|not allowed|network/i.test(e.message);
           mount(results, h('div', { class: 'notice danger', role: 'alert' }, h('strong', { text: e.status === 422 ? (sandbox ? 'Blocked by the sandbox' : 'DuckDB error') : 'Error' }),
             h('pre', { class: 'err-pre', text: e.message }),
-            sandbox ? h('div', { class: 'small', text: 'Analytics sessions cannot read files or reach the network. Import tables from Postgres instead.' }) : (e.next_step ? h('div', { class: 'small', text: e.next_step }) : null)));
+            sandbox ? h('div', { class: 'small', text: 'Analytics sessions cannot read files or reach the network. Import tables from Postgres instead.' }) : (e.next_step ? h('div', { class: 'small', text: e.next_step }) : null),
+            // Postgres-only syntax pasted here by mistake: point to the Postgres SQL editor.
+            !sandbox && /\b(row level security|policy|generated\s+(always|by default)\s+as\s+identity|serial|auth\.uid|timestamptz|generate_series)\b/i.test(q)
+              ? h('p', { class: 'small' }, 'This box runs DuckDB on the session\'s copy of your data. To change your Postgres database, use the ', h('a', { href: ctx.base + '/sql', text: 'SQL editor' }), ', then import the table here.') : null));
         }
       });
     });
