@@ -964,7 +964,7 @@ def _anon_limit(request: Request) -> None:
     if lim is None:
         s = st.platform.settings
         lim = st.strata_anon = AnonymousLimiter(s.anon_burst, s.anon_refill)
-    if not lim.allow(request.client.host if request.client else "-"):
+    if not lim.allow(getattr(request.state, "client_ip", None) or "-"):
         raise errors.Throttled("too many requests from this address", retry_after=10, next_step="Retry later.")
 
 

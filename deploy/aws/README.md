@@ -123,11 +123,34 @@ replication.
    deploy/aws/deploy.sh verify primary
    ```
 
+## The load balancer
+
+The control plane is served through an AWS Application Load Balancer:
+- **Created by:** the AWS Load Balancer Controller, from the chart's Ingress.
+- **Where it runs:** across every zone, in front of the API's three replicas, with health checks on
+  `/healthz`.
+
+**To turn it on**, once:
+1. Run `terraform apply` in `terraform/staging`. This creates the controller's IAM role in both
+   regions.
+2. Deploy, or run the staging workflow.
+
+`deploy.sh` then installs the controller in `kube-system` and creates the load balancer. It also
+sets `CP_PUBLIC_URL` to the load balancer's address, so emailed links and the console's own links
+use it. `deploy/aws/deploy.sh url` prints that address.
+
+| | |
+|---|---|
+| **HTTPS** | It needs a domain you own. Get an ACM certificate for it in each region and set `certificate_arn` (Terraform variable). Then `terraform apply`, deploy, and point a CNAME at the load balancer. The load balancer then serves HTTPS with TLS 1.2+ and redirects HTTP. Without a certificate it serves **plain HTTP** on its own `…elb.amazonaws.com` address: fine for testing, not for real users. |
+| **Who can reach it** | `public_ingress_cidrs` (default: everyone). Narrow it to your own addresses while staging is on plain HTTP. |
+| **Client addresses** | The API believes `X-Forwarded-For` only from inside the VPC (`CP_TRUSTED_PROXY_CIDRS`). Per-address rate limits and the private-network check therefore see the real client, not the load balancer, and a client can't spoof its own address (`control_plane/clientip.py`). |
+| **Before it exists** | Until the role exists, deploys skip the load balancer. The console is then reachable through `deploy.sh proxy` or `console-service` as before; both still work afterwards. |
+
 ## Operate it
 
 | | |
 |---|---|
-| Console and API | `deploy/aws/deploy.sh proxy` (the region that writes), then http://localhost:8080/console. The operator token is `CP_ADMIN_TOKEN` in the `cp-staging/control-plane` secret. |
+| Console and API | The load balancer's address (`deploy/aws/deploy.sh url`), or `deploy/aws/deploy.sh proxy` (the region that writes), then http://localhost:8080/console. The operator token is `CP_ADMIN_TOKEN` in the `cp-staging/control-plane` secret. |
 | Live demo | [`docs/demo-script.md`](../../docs/demo-script.md): what to show and say, step by step. `deploy.sh demo` runs the guided tour, pausing before each chapter for the presenter to narrate; it never prints the operator token. `deploy.sh tokens` shows the last tour's console tokens again. `deploy.sh console-service install` keeps the console reachable on the machine's port 8080 (a systemd service). |
 | Availability and drills | `deploy/aws/deploy.sh report`. The workflow also writes it to the run summary daily. |
 | Canary | A CronJob runs `k8s/canary.py` every 5 minutes. It signs up, creates a project, connects, deletes it and offboards the tenant. `kubectl get jobs -n cp` shows failures. |

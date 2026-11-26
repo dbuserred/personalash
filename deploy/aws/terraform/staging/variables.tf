@@ -83,3 +83,15 @@ variable "deletion_protection" {
   type        = bool
   default     = false
 }
+
+variable "public_ingress_cidrs" {
+  description = "Who may reach the control plane's load balancer. Narrow it to your own addresses while staging serves plain HTTP."
+  type        = list(string)
+  default     = ["0.0.0.0/0"]
+}
+
+variable "certificate_arn" {
+  description = "An ACM certificate for the load balancer (needs a domain you own). Empty: HTTP only, on the load balancer's own address."
+  type        = string
+  default     = ""
+}

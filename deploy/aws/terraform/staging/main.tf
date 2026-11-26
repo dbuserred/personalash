@@ -216,6 +216,10 @@ locals {
     namespace   = "cp"
     secret_name = aws_secretsmanager_secret.control_plane.name
     image_repo  = aws_ecr_repository.control_plane.name
+    ingress = {
+      cidrs           = var.public_ingress_cidrs
+      certificate_arn = var.certificate_arn
+    }
     regions = {
       primary = {
         region        = var.primary_region
@@ -224,6 +228,9 @@ locals {
         kms_key_arn   = module.primary.kms_key_arn
         engine_bucket = module.primary.engine_backup_bucket
         engine_role   = module.primary.engine_role_arn
+        lb_role       = module.primary.lb_controller_role_arn
+        vpc_id        = module.primary.vpc_id
+        vpc_cidr      = var.primary_cidr
       }
       recovery = {
         region        = var.recovery_region
@@ -232,6 +239,9 @@ locals {
         kms_key_arn   = module.recovery.kms_key_arn
         engine_bucket = module.recovery.engine_backup_bucket
         engine_role   = module.recovery.engine_role_arn
+        lb_role       = module.recovery.lb_controller_role_arn
+        vpc_id        = module.recovery.vpc_id
+        vpc_cidr      = var.recovery_cidr
       }
     }
   }
