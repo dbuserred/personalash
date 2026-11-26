@@ -148,6 +148,11 @@ def ask(project_id: str, body: AskIn, request: Request, db: DB, ctx: CTX):
                 system=SYSTEM, tools=_anthropic_tools(), messages=messages)
         except anthropic.RateLimitError:
             raise errors.Throttled("the AI service is busy", retry_after=30, next_step="Try again shortly.") from None
+        except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as exc:
+            log.warning("assistant: the AI service rejected the API key (%s, request id %s)", exc.status_code,
+                        getattr(exc, "request_id", None))
+            raise errors.Unavailable("the AI service rejected this server's API key", retry_after=60,
+                                     next_step="An operator sets a valid key: deploy.sh assistant-key.") from None
         except anthropic.APIStatusError as exc:
             log.warning("assistant: the AI service answered %s (request id %s)", exc.status_code,
                         getattr(exc, "request_id", None))
