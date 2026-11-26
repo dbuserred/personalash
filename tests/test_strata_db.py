@@ -159,3 +159,23 @@ def test_a_runaway_analytics_query_is_stopped(sc, project, sapp, monkeypatch):
     r = sc.post(f"/strata/v1/projects/{project['pid']}/analytics/{sid}/query", headers=project["h"],
                 json={"query": "select count(*) from range(10000000000) a, range(1000) b"})
     assert r.status_code == 422 and "longer than" in r.json()["error"]["message"]
+
+
+@needs_pg
+def test_a_free_branch_cant_outlive_the_plans_seven_days(sc, project, sapp):
+    """Staging: the dashboard offered "Never" and up to 720 hours on Free; the plan keeps a
+    branch 7 days at most, whatever expiry is asked for."""
+    from datetime import datetime
+
+    from control_plane import clock
+
+    p = project
+    main = next(b for b in resources(sc, p, "branch") if b["name"] == "main")
+    r = sc.post(f"/v1/projects/{p['pid']}/resources", headers=p["h"],
+                json={"service": "mercury", "kind": "branch", "name": "long", "parent_id": main["parent_id"],
+                      "spec": {"from_branch": main["id"], "ttl_s": 30 * 86400}})
+    assert r.status_code == 202, r.text
+    run(sapp, 10)
+    br = next(b for b in resources(sc, p, "branch") if b["name"] == "long")
+    left = (datetime.fromisoformat(br["expires_at"]).replace(tzinfo=None) - clock.now().replace(tzinfo=None)).total_seconds()
+    assert 6.9 * 86400 < left <= 7 * 86400, left

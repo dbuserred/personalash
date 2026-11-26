@@ -2698,18 +2698,20 @@
     const listHost = h('div', { class: 'br-list' }, loading('Loading branches…'));
     const progress = h('div', { class: 'op-host' });
     const name = h('input', { type: 'text', id: 'br-name', maxlength: '60', autocomplete: 'off', spellcheck: 'false', placeholder: 'dev' });
-    const slug = h('code', { text: '…' });
-    name.addEventListener('input', function () { slug.textContent = branchSlug(name.value) || '…'; });
+    const slug = h('code', { text: 'dev' });
+    name.addEventListener('input', function () { slug.textContent = branchSlug(name.value) || 'dev'; });
     const from = h('select', { id: 'br-from' }, h('option', { value: '', text: 'main (primary)' }));
-    const ttl = h('input', { type: 'number', id: 'br-ttl', min: '1', max: '720', step: '1', placeholder: 'Never', inputmode: 'numeric' });
+    // The Free plan deletes a branch after 7 days at most (plans.py branch_max_ttl_s); paid plans can keep one.
+    const freePlan = (ctx.project && ctx.project.plan || ctx.org.plan) !== 'pro' && ctx.org.plan !== 'pro';
+    const ttl = h('input', { type: 'number', id: 'br-ttl', min: '1', max: freePlan ? '168' : '720', step: '1', placeholder: freePlan ? '168 (7 days)' : 'Never', inputmode: 'numeric' });
     const err = h('div', { class: 'form-error' });
     const btn = h('button', { class: 'btn btn-primary', type: 'submit', 'data-busy': 'Creating…' }, icon('plus'), h('span', { text: 'Create branch' }));
     const form = h('form', { class: 'card', novalidate: true },
       h('h2', { text: 'Create a branch' }),
       h('div', { class: 'form-grid' },
-        h('div', { class: 'field' }, h('label', { for: 'br-name', text: 'Name' }), name, h('div', { class: 'hint' }, 'Named ', slug, '.')),
+        h('div', { class: 'field' }, h('label', { for: 'br-name', text: 'Name' }), name, h('div', { class: 'hint' }, 'Lowercase letters, digits and hyphens. It will be named ', slug, '.')),
         h('div', { class: 'field' }, h('label', { for: 'br-from', text: 'Copy from' }), from, h('div', { class: 'hint', text: 'Schema and data at this moment.' })),
-        h('div', { class: 'field' }, h('label', { for: 'br-ttl', text: 'Expires after (hours)' }), ttl, h('div', { class: 'hint', text: 'Optional. Deleted automatically.' }))),
+        h('div', { class: 'field' }, h('label', { for: 'br-ttl', text: 'Expires after (hours)' }), ttl, h('div', { class: 'hint', text: freePlan ? 'Deleted automatically, after 7 days at most on the Free plan.' : 'Optional. Deleted automatically.' }))),
       err, h('div', { class: 'row' }, btn));
     let tree = null, timer = null;
 
@@ -2794,13 +2796,14 @@
       if (!tree || !tree.db) { mount(err, errorBox({ message: "Your database isn't ready yet", next_step: 'Wait a moment and try again.' })); return; }
       if (tree.branches.some(function (b) { return b.name === n; })) { mount(err, errorBox({ message: 'A branch named ' + n + ' already exists', next_step: 'Choose another name.' })); name.focus(); return; }
       const hours = ttl.value.trim() ? Number(ttl.value) : 0;
-      if (ttl.value.trim() && (!(hours > 0) || hours > 720)) { mount(err, errorBox({ message: 'Expiry must be between 1 and 720 hours', next_step: 'Or leave it empty to keep the branch.' })); ttl.focus(); return; }
+      const maxHours = freePlan ? 168 : 720;
+      if (ttl.value.trim() && (!(hours > 0) || hours > maxHours)) { mount(err, errorBox({ message: 'Expiry must be between 1 and ' + maxHours + ' hours', next_step: freePlan ? 'The Free plan keeps a branch 7 days at most.' : 'Or leave it empty to keep the branch.' })); ttl.focus(); return; }
       const src = tree.byId[from.value] || tree.main;
       busy(btn, async function () {
         const spec = { from_branch: src.id };
         if (hours) spec.ttl_s = Math.round(hours * 3600);
         const r = await cp(ctx.orgId, projPath(ctx, '/resources'), { method: 'POST', body: { service: 'mercury', kind: 'branch', name: n, parent_id: tree.db.id, spec: spec } });
-        name.value = ''; ttl.value = ''; slug.textContent = '…';
+        name.value = ''; ttl.value = ''; slug.textContent = 'dev';
         const h1 = h('div'), h2 = h('div'), h3 = h('div');
         mount(progress, h1, h2, h3);
         load();
