@@ -62,7 +62,10 @@
     folder: '<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
     file: '<path d="M6 3.5h8.5L19 8v12.5H6z"/><path d="M14 3.5V8h5"/>',
     mail: '<rect x="3.5" y="5.5" width="17" height="13" rx="2"/><path d="m4 7 8 6 8-6"/>',
-    globe: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.5 2.6 3.5 5.4 3.5 8.5s-1 5.9-3.5 8.5c-2.5-2.6-3.5-5.4-3.5-8.5s1-5.9 3.5-8.5z"/>'
+    globe: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.5 2.6 3.5 5.4 3.5 8.5s-1 5.9-3.5 8.5c-2.5-2.6-3.5-5.4-3.5-8.5s1-5.9 3.5-8.5z"/>',
+    sparkle: '<path d="M11 3.5 12.8 9 18.5 11l-5.7 2-1.8 5.5L9.2 13 3.5 11l5.7-2z"/><path d="M18.5 3.5v4M16.5 5.5h4M18 16.5v3M16.5 18h3"/>',
+    agent: '<rect x="4.5" y="7.5" width="15" height="12" rx="3"/><path d="M12 7.5v-3M9.5 12.5v1.5M14.5 12.5v1.5M2.5 12.5v3M21.5 12.5v3"/><circle cx="12" cy="3.8" r=".6"/>',
+    send: '<path d="M4 12h15M13 6l6 6-6 6"/>'
   };
   function icon(name, cls) {
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -300,7 +303,7 @@
   function clearAll() {
     setSession(null);
     try { Object.keys(sessionStorage).forEach(function (k) { if (k.indexOf('strata.') === 0) sessionStorage.removeItem(k); }); } catch (e) { /* ignore */ }
-    keyCache.clear(); projCache.clear();
+    keyCache.clear(); projCache.clear(); aiConvos.clear();
   }
   function signedOut(msg) {
     clearAll();
@@ -486,7 +489,7 @@
   }
 
   // ---------------------------------------------------------------- app chrome
-  function topbar(me, org, crumbs) {
+  function topbar(me, org, crumbs, extra) {
     const orgs = (me && me.organizations) || [];
     const left = [logo()];
     if (orgs.length) {
@@ -516,7 +519,7 @@
     ], true);
     return h('header', { class: 'topbar' },
       h('div', { class: 'topbar-left' }, left),
-      h('div', { class: 'topbar-right' }, h('a', { class: 'btn btn-ghost btn-sm hide-sm', href: '/docs', target: '_blank', rel: 'noopener', text: 'Docs' }), acctMenu));
+      h('div', { class: 'topbar-right' }, extra || null, h('a', { class: 'btn btn-ghost btn-sm hide-sm', href: '/docs', target: '_blank', rel: 'noopener', text: 'Docs' }), acctMenu));
   }
   async function signOut() {
     closeMenus();
@@ -923,7 +926,7 @@
   // ---------------------------------------------------------------- project shell
   const TABS = [
     ['overview', 'Overview', 'home'], ['tables', 'Table editor', 'table'], ['sql', 'SQL editor', 'sql'],
-    ['auth', 'Authentication', 'users'], ['storage', 'Storage', 'storage'], ['docs', 'API docs', 'docs'], ['settings', 'Settings', 'settings']
+    ['auth', 'Authentication', 'users'], ['storage', 'Storage', 'storage'], ['docs', 'API docs', 'docs'], ['agents', 'AI agents', 'agent'], ['settings', 'Settings', 'settings']
   ];
   const TAB_FN = {};
   const USABLE = ['ready', 'suspended', 'suspending', 'resuming', 'updating', 'scaling', 'degraded', 'unavailable'];
@@ -971,13 +974,16 @@
     const content = h('section', { class: 'content' });
     const projCrumb = h('span', { class: 'crumb-project' }, h('span', { class: 'crumb-name', text: p.name }), badgeHost);
     const menuBtn = h('button', { class: 'btn btn-sm side-toggle', type: 'button', 'aria-label': 'Project menu', onclick: function () { document.body.classList.toggle('side-open'); } }, icon('menu'), h('span', { class: 'side-toggle-label', text: 'Menu' }));
+    const ai = assistantDrawer(ctx);
     const root = h('div', { class: 'app' },
-      topbar(ctx.me, ctx.org, [projCrumb]),
+      topbar(ctx.me, ctx.org, [projCrumb], ai.button),
       h('div', { class: 'project-layout' },
         h('aside', { class: 'sidebar' }, h('div', { class: 'side-head' }, h('div', { class: 'side-title ellipsis', text: p.name }), h('div', { class: 'mono small muted ellipsis', text: p.id })), nav),
-        h('div', { class: 'main-col' }, h('div', { class: 'mobile-tabbar' }, menuBtn, h('span', { class: 'mobile-tab-name' })), content)));
+        h('div', { class: 'main-col' }, h('div', { class: 'mobile-tabbar' }, menuBtn, h('span', { class: 'mobile-tab-name' })), content)),
+      ai.scrim, ai.el);
+    ai.root = root;
     mount(app, root);
-    shell = { key: ctx.orgId + '/' + ctx.pid, root: root, content: content, links: links, ctx: ctx, badgeHost: badgeHost, base: base, tabName: root.querySelector('.mobile-tab-name') };
+    shell = { key: ctx.orgId + '/' + ctx.pid, root: root, content: content, links: links, ctx: ctx, badgeHost: badgeHost, base: base, tabName: root.querySelector('.mobile-tab-name'), ai: ai };
     ctx.base = base;
     ctx.setState = function (state) { ctx.project.state = state; mount(badgeHost, stateBadge(state)); };
   }
@@ -1054,6 +1060,293 @@
       await sleep(1200);
     }
   }
+
+  // ---------------------------------------------------------------- AI assistant drawer
+  // Model text is rendered by md() below as DOM nodes (textContent only), never as HTML.
+  function mdInline(text) {
+    const out = [];
+    const re = /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__)/g;
+    let last = 0, m;
+    while ((m = re.exec(text))) {
+      if (m.index > last) out.push(text.slice(last, m.index));
+      const t = m[0];
+      if (t.charAt(0) === '`') out.push(h('code', { text: t.slice(1, -1) }));
+      else out.push(h('strong', { text: t.slice(2, -2) }));
+      last = m.index + t.length;
+    }
+    if (last < text.length) out.push(text.slice(last));
+    return out;
+  }
+  function md(text) {
+    const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+    const out = [];
+    let para = [], list = null;
+    function flushPara() { if (para.length) { out.push(h('p', null, mdInline(para.join(' ')))); para = []; } }
+    function flushList() { if (list) { out.push(list); list = null; } }
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const fence = line.match(/^\s*```\s*([\w+-]*)\s*$/);
+      if (fence) {
+        flushPara(); flushList();
+        const code = [];
+        for (i++; i < lines.length && !/^\s*```\s*$/.test(lines[i]); i++) code.push(lines[i]);
+        out.push(codeBlock(code.join('\n'), fence[1] === 'sql' ? 'SQL' : 'Code'));
+        continue;
+      }
+      const bullet = line.match(/^\s*(?:[-*+]|(\d+)[.)])\s+(.*)$/);
+      if (bullet) {
+        flushPara();
+        const tag = bullet[1] ? 'ol' : 'ul';
+        if (!list || list.tagName.toLowerCase() !== tag) { flushList(); list = h(tag); }
+        list.appendChild(h('li', null, mdInline(bullet[2])));
+        continue;
+      }
+      const head = line.match(/^\s*#{1,6}\s+(.*)$/);
+      if (head) { flushPara(); flushList(); out.push(h('p', { class: 'ai-h' }, mdInline(head[1]))); continue; }
+      if (!line.trim()) { flushPara(); flushList(); continue; }
+      if (list && /^\s{2,}\S/.test(line)) { add(list.lastChild, [' ', mdInline(line.trim())]); continue; }
+      flushList();
+      para.push(line.trim());
+    }
+    flushPara(); flushList();
+    return out;
+  }
+  function fmtK(n) {
+    n = Number(n) || 0;
+    if (n < 1000) return String(n);
+    return (n < 10000 ? (n / 1000).toFixed(1).replace(/\.0$/, '') : String(Math.round(n / 1000))) + 'k';
+  }
+
+  const AI_STARTERS = [
+    "Which tables don't have row-level security?",
+    'Write a query for the 10 newest rows in my largest table',
+    'Create a table for todos where each user sees only their own'
+  ];
+  const aiConvos = new Map();
+  let aiStatusP = null;
+  function aiStatus() {
+    if (!aiStatusP) aiStatusP = request('/strata/v1/assistant').catch(function (e) { aiStatusP = null; throw e; });
+    return aiStatusP;
+  }
+  function aiConvo(pid) {
+    if (!aiConvos.has(pid)) {
+      const saved = session.json('strata.ai.' + pid);
+      const ok = saved && Array.isArray(saved.items) && Array.isArray(saved.messages);
+      aiConvos.set(pid, { items: ok ? saved.items : [], messages: ok ? saved.messages : [], pending: false });
+    }
+    return aiConvos.get(pid);
+  }
+  function aiSave(pid) {
+    const c = aiConvos.get(pid);
+    if (c) session.set('strata.ai.' + pid, JSON.stringify({ items: c.items, messages: c.messages }));
+  }
+  const wideAi = function () { return window.matchMedia('(min-width: 1101px)').matches; };
+
+  function assistantDrawer(ctx) {
+    const pid = ctx.pid;
+    const ai = { root: null, isOpen: false, drawn: false };
+    const button = h('button', { class: 'btn btn-sm ai-btn', type: 'button', 'aria-expanded': 'false', 'aria-controls': 'ai-drawer', title: 'Ask the AI assistant about this project' },
+      icon('sparkle'), h('span', { class: 'ai-btn-label', text: 'Ask AI' }));
+    const transcript = h('div', { class: 'ai-transcript', 'aria-live': 'polite' });
+    const ta = h('textarea', { class: 'ai-input', rows: '2', placeholder: 'Ask about your schema, data or SQL…', 'aria-label': 'Message the assistant' });
+    const send = h('button', { class: 'btn btn-primary btn-sm ai-send', type: 'button', 'aria-label': 'Send' }, icon('send'), h('span', { text: 'Send' }));
+    const composer = h('div', { class: 'ai-composer' }, ta, h('div', { class: 'ai-composer-bar' },
+      h('span', { class: 'tiny-hint muted hide-sm' }, h('kbd', { text: 'Enter' }), ' to send · ', h('kbd', { text: 'Shift' }), ' + ', h('kbd', { text: 'Enter' }), ' for a new line'),
+      h('span', { class: 'grow' }), send));
+    const newBtn = h('button', { class: 'btn btn-ghost btn-sm', type: 'button', title: 'Start a new conversation' }, icon('plus'), h('span', { text: 'New conversation' }));
+    const closeBtn = h('button', { class: 'btn btn-ghost btn-sm icon-btn', type: 'button', 'aria-label': 'Close assistant' }, icon('x'));
+    const model = h('span', { class: 'ai-model muted' });
+    const el = h('aside', { class: 'ai-drawer', id: 'ai-drawer', role: 'dialog', 'aria-label': 'AI assistant', 'aria-hidden': 'true' },
+      h('div', { class: 'ai-head' }, h('div', { class: 'ai-title' }, h('span', { class: 'ai-mark' }, icon('sparkle')), h('div', { class: 'grow', style: { minWidth: '0' } }, h('strong', { text: 'Assistant' }), model)), newBtn, closeBtn),
+      transcript, composer);
+    const scrim = h('div', { class: 'ai-scrim', onclick: close });
+
+    function open() {
+      if (!ai.root) return;
+      ai.isOpen = true;
+      ai.root.classList.add('ai-open');
+      el.setAttribute('aria-hidden', 'false');
+      button.setAttribute('aria-expanded', 'true');
+      document.body.classList.remove('side-open');
+      if (!ai.drawn) { ai.drawn = true; draw(); }
+      setTimeout(function () { if (!ta.disabled && composer.isConnected && !composer.hidden) ta.focus(); }, 30);
+    }
+    function close() {
+      if (!ai.root) return;
+      ai.isOpen = false;
+      ai.root.classList.remove('ai-open');
+      el.setAttribute('aria-hidden', 'true');
+      button.setAttribute('aria-expanded', 'false');
+    }
+    button.addEventListener('click', function () { if (ai.isOpen) close(); else open(); });
+    closeBtn.addEventListener('click', function () { close(); button.focus(); });
+    newBtn.addEventListener('click', function () {
+      const c = aiConvo(pid);
+      if (c.pending) return;
+      c.items = []; c.messages = [];
+      aiSave(pid);
+      draw();
+      ta.focus();
+    });
+    ta.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); ask(ta.value); }
+    });
+    send.addEventListener('click', function () { ask(ta.value); });
+
+    function setBusy(on) {
+      ta.disabled = on; send.disabled = on; newBtn.disabled = on;
+    }
+    function scrollDown() { transcript.scrollTop = transcript.scrollHeight; }
+
+    async function draw() {
+      const c = aiConvo(pid);
+      let st;
+      try { st = await aiStatus(); }
+      catch (e) { mount(transcript, errorBox(e, "We couldn't check the assistant")); composer.hidden = true; return; }
+      model.textContent = st.model || '';
+      if (!st.enabled) {
+        composer.hidden = true; newBtn.hidden = true;
+        mount(transcript, h('div', { class: 'ai-empty' },
+          h('div', { class: 'big-icon' }, icon('sparkle')),
+          h('h3', { text: "The assistant isn't set up on this server" }),
+          h('p', { class: 'small muted' }, 'It needs an Anthropic API key. An operator adds one by running ', h('code', { text: 'deploy/aws/deploy.sh assistant-key' }), ', and the assistant appears here for every project.'),
+          h('p', { class: 'small muted' }, 'Meanwhile you can connect your own AI tools to this project from ', h('a', { href: ctx.base + '/agents', text: 'AI agents' }), '.')));
+        return;
+      }
+      composer.hidden = false; newBtn.hidden = false;
+      setBusy(c.pending);
+      if (!c.items.length && !c.pending) {
+        mount(transcript, h('div', { class: 'ai-empty' },
+          h('div', { class: 'big-icon' }, icon('sparkle')),
+          h('h3', { text: 'Ask about ' + ctx.project.name }),
+          h('p', { class: 'small muted', text: 'The assistant looks at your schema and data with read-only tools before it answers. It never changes anything itself: changes come back as SQL for you to review and run.' }),
+          h('div', { class: 'ai-starters' }, AI_STARTERS.map(function (q) {
+            return h('button', { class: 'ai-starter', type: 'button', onclick: function () { ask(q); } }, icon('sparkle'), h('span', { text: q }));
+          }))));
+        return;
+      }
+      mount(transcript, c.items.map(function (it, i) { return drawItem(it, i); }),
+        c.pending ? h('div', { class: 'ai-msg bot' }, h('div', { class: 'ai-thinking' }, h('span', { class: 'spinner' }), h('span', { text: 'Thinking…' }))) : null);
+      scrollDown();
+    }
+
+    function drawItem(it) {
+      if (it.role === 'user') return h('div', { class: 'ai-msg user' }, h('div', { class: 'ai-bubble', text: it.text }));
+      if (it.role === 'error') {
+        return h('div', { class: 'ai-msg bot' }, h('div', { class: 'notice danger small', role: 'alert' }, h('strong', { text: it.message }), it.next_step ? h('span', { text: it.next_step }) : null));
+      }
+      const looked = (it.steps || []).filter(function (s) { return s.tool !== 'propose_sql'; });
+      const steps = looked.length ? h('details', { class: 'ai-steps' },
+        h('summary', null, h('span', { text: 'Looked at: ' }), looked.map(function (s, i) {
+          return [i ? ', ' : '', h('span', { class: 'mono' + (s.ok ? '' : ' danger-text'), text: s.tool + (s.ok ? '' : ' ✕') })];
+        })),
+        h('ul', null, looked.map(function (s) {
+          const inp = s.input && Object.keys(s.input).length ? JSON.stringify(s.input) : '';
+          return h('li', null, h('span', { class: 'mono', text: s.tool }), s.ok ? null : h('span', { class: 'badge danger plain tiny', text: 'failed' }),
+            inp ? h('code', { class: 'ai-step-input', text: inp.length > 400 ? inp.slice(0, 400) + '…' : inp }) : null);
+        }))) : null;
+      const u = it.usage || {};
+      const usage = it.usage ? h('div', { class: 'ai-usage', title: 'Tokens used for this answer' },
+        fmtK(u.input_tokens) + ' in · ' + fmtK(u.output_tokens) + ' out' + (u.cache_read_input_tokens ? ' · ' + fmtK(u.cache_read_input_tokens) + ' cached' : '')) : null;
+      return h('div', { class: 'ai-msg bot' }, steps,
+        it.reply ? h('div', { class: 'ai-md' }, md(it.reply)) : null,
+        (it.proposals || []).map(function (p) { return proposalCard(p); }),
+        usage);
+    }
+
+    function proposalCard(p) {
+      const result = h('div', { class: 'ai-run-result' });
+      const badge = h('span', { class: 'badge plain ' + (p.ran ? 'ok' : ''), text: p.ran ? 'Ran' : 'Not run' });
+      const run = h('button', { class: 'btn btn-sm', type: 'button', 'data-busy': 'Running…' }, icon('play'), h('span', { text: 'Run' }));
+      run.addEventListener('click', async function () {
+        const ok = await confirmBox({ title: 'Run this SQL?', confirmText: 'Run SQL', message: h('div', { class: 'stack' },
+          h('p', { class: 'small', text: 'It runs on your database as the owner, so row-level security does not apply. Review it before you run it.' }),
+          h('div', { class: 'code' }, h('pre', null, h('code', { text: p.sql })))) });
+        if (!ok) return;
+        busy(run, async function () {
+          result.replaceChildren();
+          try {
+            const r = await query(ctx, p.sql);
+            mount(result, runResult(r));
+            p.ran = true; aiSave(pid);
+            badge.className = 'badge plain ok'; badge.textContent = 'Ran';
+            toast('SQL ran: ' + (r && r.command ? r.command : 'OK'));
+            if (/\b(create|alter|drop|comment)\b/i.test(p.sql)) { ctx.tablesCache = null; if (ctx.reloadTables) ctx.reloadTables(); }
+          } catch (e) {
+            if (e instanceof Halt) throw e;
+            mount(result, h('div', { class: 'notice danger', role: 'alert' }, h('strong', { text: 'Error' }), h('pre', { class: 'err-pre', text: e.message }),
+              e.details && e.details.pg_code ? h('div', { class: 'small muted', text: 'SQLSTATE ' + e.details.pg_code }) : null));
+          }
+        });
+      });
+      return h('div', { class: 'ai-proposal' },
+        h('div', { class: 'ai-proposal-head' }, h('strong', { class: 'grow', text: p.title || 'Proposed SQL' }), badge),
+        h('div', { class: 'code' }, h('pre', null, h('code', { text: p.sql }))),
+        h('div', { class: 'ai-proposal-actions' },
+          copyBtn(p.sql, 'SQL'),
+          h('button', { class: 'btn btn-sm', type: 'button', onclick: function () { openInEditor(p.sql); } }, icon('sql'), h('span', { text: 'Open in SQL editor' })),
+          run),
+        result);
+    }
+    function runResult(r) {
+      r = r || {};
+      if (r.columns && r.columns.length) {
+        const rows = (r.rows || []).slice(0, 20);
+        return h('div', null, h('div', { class: 'small muted mt-s', text: (r.rows || []).length + ' row' + ((r.rows || []).length === 1 ? '' : 's') + ((r.rows || []).length > 20 ? ', first 20 shown' : '') }),
+          h('div', { class: 'grid-wrap ai-grid' }, h('table', { class: 'grid compact' },
+            h('thead', null, h('tr', null, r.columns.map(function (c) { return h('th', { scope: 'col' }, h('span', { class: 'th-name', text: c })); }))),
+            h('tbody', null, rows.map(function (row) {
+              return h('tr', null, row.map(function (v) { const s = cellText(v); return h('td', null, s === null ? h('span', { class: 'null', text: 'NULL' }) : h('span', { class: 'cell', text: s.length > 200 ? s.slice(0, 200) + '…' : s })); }));
+            })))));
+      }
+      return h('div', { class: 'notice ok small mt-s' }, h('strong', { text: 'Success' }),
+        h('span', { text: (r.command || 'Statement') + (typeof r.rowcount === 'number' && r.rowcount >= 0 ? ' · ' + r.rowcount + ' row' + (r.rowcount === 1 ? '' : 's') + ' affected' : '') }));
+    }
+    function openInEditor(sql) {
+      local.set('strata.sql.' + pid, sql);
+      if (!wideAi()) close();
+      const target = ctx.base + '/sql';
+      go(target, location.pathname === target);
+      toast('SQL loaded into the editor. Review it, then run it.');
+    }
+
+    async function ask(text) {
+      const prompt = String(text || '').trim();
+      const c = aiConvo(pid);
+      if (!prompt || c.pending) return;
+      c.pending = true;
+      c.items.push({ role: 'user', text: prompt });
+      ta.value = '';
+      draw();
+      try {
+        const r = await cp(ctx.orgId, '/strata/v1/projects/' + enc(pid) + '/assistant', { method: 'POST', body: { prompt: prompt, messages: c.messages } });
+        c.messages = Array.isArray(r.messages) ? r.messages : c.messages;
+        c.items.push({ role: 'assistant', reply: r.reply || '', proposals: r.proposals || [], steps: r.steps || [], usage: r.usage || null });
+      } catch (e) {
+        if (e instanceof Halt) { c.pending = false; return; }
+        let message = errText(e), next = e.next_step;
+        if (e.status === 429) next = next || 'Try again in a few minutes.';
+        if (e.status === 403 || e.status === 404) { message = 'Only project editors can use the assistant'; next = errText(e); }
+        if (e.status === 503 && e.code === 'unavailable' && /set up/i.test(e.message)) { aiStatusP = null; }
+        c.items.push({ role: 'error', message: message, next_step: next || null });
+      } finally {
+        c.pending = false;
+        aiSave(pid);
+      }
+      if (el.isConnected) {
+        draw();
+        if (ai.isOpen && !ta.disabled) ta.focus();
+      }
+    }
+
+    ai.el = el; ai.button = button; ai.scrim = scrim; ai.open = open; ai.close = close;
+    return ai;
+  }
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape' || !shell || !shell.ai || !shell.ai.isOpen || document.querySelector('.overlay')) return;
+    if (document.querySelector('.menu.open')) return;
+    shell.ai.close(); shell.ai.button.focus();
+  });
 
   // ---------------------------------------------------------------- tab: overview
   function secretField(value, label, opts) {
@@ -1169,6 +1462,7 @@
     mount(el, h('div', { class: 'split-pane' },
       h('div', { class: 'pane-left' }, h('div', { class: 'pane-title' }, h('span', { text: 'Tables' }), h('button', { class: 'btn btn-ghost btn-xs', type: 'button', title: 'Refresh tables', 'aria-label': 'Refresh tables', onclick: function () { loadTables(state.current && state.current.name); } }, icon('refresh'))), newBtn, listHost),
       main));
+    ctx.reloadTables = function () { if (el.isConnected) loadTables(state.current && state.current.name); };
 
     async function loadTables(select) {
       mount(listHost, loading());
@@ -1987,6 +2281,139 @@
       h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'API docs' }), h('p', { class: 'muted' }, 'Generated from this project\'s tables. The full platform reference lives at ', h('a', { href: '/docs', target: '_blank', rel: 'noopener', text: '/docs' }), '.'))),
       h('div', { class: 'docs-layout' }, toc, h('div', { class: 'docs-body' }, intro, tableSecs, authSec, storageSec)));
     if (location.hash === '#auth') { const t = document.getElementById('doc-auth'); if (t) t.scrollIntoView(); }
+  };
+
+  // ---------------------------------------------------------------- tab: AI agents (MCP)
+  const AGENT_TOOLS = [
+    ['list_tables', 'Tables in the public schema, with their columns, row-level security and policies.'],
+    ['execute_sql', 'Run one read-only SQL statement (SELECT, EXPLAIN, SHOW) and get up to 200 rows.'],
+    ['list_migrations', 'The migrations applied to this project, oldest first.'],
+    ['get_advisors', 'Security and performance findings, such as tables without RLS, each with a suggested fix.'],
+    ['get_logs', 'Recent API request, connection and operation logs, newest first.'],
+    ['get_project_info', 'The project name, region, state, API URL and anon key.'],
+    ['list_storage_buckets', 'Storage buckets, whether each is public, and how many files it holds.'],
+    ['generate_typescript_types', 'TypeScript types for your tables, for a typed client.'],
+    ['apply_migration', 'Apply a schema or data change in one transaction, recorded as a named migration.', true]
+  ];
+  const AGENT_STATE = { active: ['ok', 'Active'], revoked: ['danger', 'Revoked'], expired: ['warn', 'Expired'] };
+  function accessBadge(mode) {
+    return mode === 'read_write' ? h('span', { class: 'badge plain warn', text: 'Read-write' }) : h('span', { class: 'badge plain info', text: 'Read-only' });
+  }
+  function agentSnippets(name, url, token) {
+    const server = 'strata-' + (slugify(name) || 'project');
+    const json = JSON.stringify({ mcpServers: { [server]: { type: 'http', url: url, headers: { Authorization: 'Bearer ' + token } } } }, null, 2);
+    return [
+      ['Claude Code', 'claude mcp add --transport http ' + server + ' ' + url + ' --header "Authorization: Bearer ' + token + '"'],
+      ['Claude Desktop / Cursor', json],
+      ['curl', 'curl -s ' + url + ' \\\n  -H "Authorization: Bearer ' + token + '" \\\n  -H \'Content-Type: application/json\' \\\n  -d \'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\'']
+    ];
+  }
+  function snippetTabs(pairs) {
+    const bar = h('div', { class: 'seg', role: 'tablist' });
+    const pane = h('div');
+    function show(i) {
+      Array.prototype.forEach.call(bar.children, function (b, j) { b.classList.toggle('active', i === j); b.setAttribute('aria-selected', i === j ? 'true' : 'false'); });
+      mount(pane, codeBlock(pairs[i][1], pairs[i][0] + ' config'));
+    }
+    pairs.forEach(function (p, i) { bar.appendChild(h('button', { type: 'button', role: 'tab', text: p[0], onclick: function () { show(i); } })); });
+    show(0);
+    return h('div', { class: 'code-tabs' }, h('div', { class: 'seg-scroll' }, bar), pane);
+  }
+
+  TAB_FN.agents = async function (ctx, el) {
+    const path = '/strata/v1/projects/' + enc(ctx.pid) + '/agents';
+    const listHost = h('div', null, loading('Loading agent tokens…'));
+    const revealHost = h('div');
+    const err = h('div', { class: 'form-error' });
+    const name = h('input', { type: 'text', id: 'ag-name', maxlength: '80', autocomplete: 'off', placeholder: 'e.g. Claude Code on my laptop' });
+    const modeOpt = function (value, title, desc, checked) {
+      return h('label', { class: 'choice' }, h('input', { type: 'radio', name: 'ag-mode', value: value, checked: checked }),
+        h('span', null, h('span', { class: 'choice-title', text: title }), h('span', { class: 'choice-desc', text: desc })));
+    };
+    const modes = h('div', { class: 'choices', role: 'radiogroup', 'aria-label': 'Access' },
+      modeOpt('read_only', 'Read-only', 'Inspect the schema, run read-only SQL, read logs and advisors, generate TypeScript types.', true),
+      modeOpt('read_write', 'Read-write', 'Everything above, and apply recorded migrations that change the schema or data.', false));
+    const expiry = h('select', { id: 'ag-exp' }, [7, 30, 90, 365].map(function (d) { return h('option', { value: String(d), selected: d === 30, text: d === 365 ? '1 year' : d + ' days' }); }));
+    const btn = h('button', { class: 'btn btn-primary', type: 'submit', 'data-busy': 'Creating…' }, icon('plus'), h('span', { text: 'Create agent token' }));
+    const form = h('form', { class: 'card', novalidate: true },
+      h('h2', { text: 'Create agent token' }),
+      h('div', { class: 'field' }, h('label', { for: 'ag-name', text: 'Name' }), name, h('div', { class: 'hint', text: 'Which agent or machine will use it, so you can tell tokens apart later.' })),
+      h('div', { class: 'field' }, h('label', { text: 'Access' }), modes),
+      h('div', { class: 'field ag-exp' }, h('label', { for: 'ag-exp', text: 'Expires after' }), expiry),
+      err,
+      h('div', { class: 'row' }, btn));
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      const n = name.value.trim();
+      if (!n) { mount(err, errorBox({ message: 'Enter a name for the agent', next_step: 'For example "Claude Code on my laptop".' })); name.focus(); return; }
+      const mode = (form.querySelector('input[name="ag-mode"]:checked') || {}).value || 'read_only';
+      busy(btn, async function () {
+        const r = await cp(ctx.orgId, path, { method: 'POST', body: { name: n, mode: mode, expires_in_days: Number(expiry.value) } });
+        if (!el.isConnected) return;
+        name.value = '';
+        mount(revealHost, reveal(r));
+        revealHost.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        toast('Agent token created');
+        loadList();
+      }, err);
+    });
+
+    function reveal(r) {
+      const box = h('div', { class: 'card ag-reveal' },
+        h('div', { class: 'row between' }, h('h2', { text: 'Token for ' + r.name }), h('div', { class: 'row' }, accessBadge(r.mode))),
+        h('div', { class: 'notice warn' }, h('strong', { text: "Copy this token now. It won't be shown again." }),
+          h('span', { class: 'small', text: 'Anyone with it can use this project with ' + (r.mode === 'read_write' ? 'read-write' : 'read-only') + ' access until it expires or you revoke it. Store it like a password.' })),
+        h('div', { class: 'field mt' }, h('label', { text: 'Agent token' }), secretField(r.token, 'Agent token')),
+        h('div', { class: 'field' }, h('label', { text: 'MCP server URL' }), secretField(r.mcp_url, 'MCP URL')),
+        h('div', { class: 'code-label', text: 'Connect your client' }),
+        snippetTabs(agentSnippets(ctx.project.name, r.mcp_url, r.token)),
+        h('div', { class: 'row mt' }, h('button', { class: 'btn btn-sm', type: 'button', text: "Done, I've saved it", onclick: function () { revealHost.replaceChildren(); } })));
+      return box;
+    }
+
+    async function loadList() {
+      let data;
+      try { data = await cp(ctx.orgId, path); }
+      catch (e) { if (e instanceof Halt) throw e; if (el.isConnected) mount(listHost, errorBox(e, "We couldn't load the agent tokens")); return; }
+      if (!el.isConnected) return;
+      const items = (data && data.items) || [];
+      if (!items.length) { mount(listHost, h('p', { class: 'muted small pad', text: 'No agent tokens yet. Create one above to connect an agent.' })); return; }
+      mount(listHost, h('div', { class: 'grid-wrap' }, h('table', { class: 'grid compact ag-table' },
+        h('thead', null, h('tr', null, ['Name', 'Access', 'State', 'Created', 'Expires', 'Last used', 'Calls', ''].map(function (c) { return h('th', { scope: 'col' }, h('span', { class: 'th-name', text: c })); }))),
+        h('tbody', null, items.map(function (t) {
+          const st = AGENT_STATE[t.state] || ['', cap(t.state)];
+          const revoke = t.state === 'active' ? h('button', { class: 'btn btn-xs', type: 'button', 'data-busy': 'Revoking…' }, icon('x'), h('span', { text: 'Revoke' })) : null;
+          if (revoke) revoke.addEventListener('click', async function () {
+            const ok = await confirmBox({ title: 'Revoke ' + t.name + '?', danger: true, confirmText: 'Revoke token',
+              message: 'The agent\'s next call is refused and its delegated access ends. This cannot be undone: create a new token to reconnect it.' });
+            if (!ok) return;
+            busy(revoke, async function () { await cp(ctx.orgId, path + '/' + enc(t.id), { method: 'DELETE' }); toast('Token ' + t.name + ' revoked'); loadList(); });
+          });
+          return h('tr', { class: t.state === 'active' ? '' : 'dim' },
+            h('td', null, h('span', { class: 'cell strong', text: t.name })),
+            h('td', null, accessBadge(t.mode)),
+            h('td', null, h('span', { class: 'badge ' + st[0], text: st[1] })),
+            h('td', null, h('span', { class: 'cell nowrap', text: fmtDate(t.created_at) })),
+            h('td', null, h('span', { class: 'cell nowrap', text: fmtDate(t.expires_at) })),
+            h('td', null, h('span', { class: 'cell nowrap', text: fmtAgo(t.last_used_at) })),
+            h('td', null, h('span', { class: 'cell', text: String(t.calls || 0) })),
+            h('td', null, revoke));
+        })))));
+    }
+
+    mount(el,
+      h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'AI agents' }),
+        h('p', { class: 'muted', text: 'Connect Claude Code, Claude Desktop, Cursor or any MCP client to this project. Each token is a separate agent identity with delegated, revocable access, and every call it makes is audited.' }))),
+      revealHost,
+      form,
+      h('div', { class: 'card' }, h('div', { class: 'row between' }, h('h2', { text: 'Agent tokens' }),
+        h('button', { class: 'btn btn-ghost btn-xs', type: 'button', title: 'Refresh', 'aria-label': 'Refresh agent tokens', onclick: function () { loadList(); } }, icon('refresh'))), listHost),
+      h('div', { class: 'card' }, h('h2', { text: 'Tools an agent gets' }),
+        h('p', { class: 'small muted', text: 'The MCP server offers these tools. Read-only tokens can look but not change anything; SQL runs in a read-only transaction.' }),
+        h('ul', { class: 'ag-tools' }, AGENT_TOOLS.map(function (t) {
+          return h('li', null, h('div', { class: 'row' }, h('code', { text: t[0] }), t[2] ? h('span', { class: 'badge plain warn', text: 'Read-write only' }) : null), h('div', { class: 'small muted', text: t[1] }));
+        }))));
+    await loadList();
   };
 
   // ---------------------------------------------------------------- tab: settings
