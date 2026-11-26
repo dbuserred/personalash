@@ -88,7 +88,7 @@ if a[:1] == ["config"] and "current-context" in a:
 files = {}
 for i, x in enumerate(a):  # what kubectl would read from files (process substitutions)
     src = a[i + 1] if x == "--patch-file" and i + 1 < len(a) else (x.split("=", 2)[-1] if x.startswith("--from-file=") else None)
-    if src and os.path.exists(src):
+    if src and os.path.isfile(src) or (src and src.startswith("/dev/fd/")):
         files[x.split("=")[1] if x.startswith("--from-file=") else "patch"] = open(src).read()
 log(stdin=stdin[:4000], files=files)
 if "cp-topology" in joined and a[0] == "get":
