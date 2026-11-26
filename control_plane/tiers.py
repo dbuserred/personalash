@@ -51,6 +51,11 @@ STORES: dict[str, StoreTier] = {
     # Strata (control_plane/strata): its accounts and project keys are ownership and access too
     "strata_accounts": _t0("strata"), "strata_sessions": _t0("strata"), "strata_email_tokens": _t0("strata"),
     "strata_memberships": _t0("strata"), "strata_project_keys": _t0("strata"), "strata_agent_tokens": _t0("strata"),
+    # Two-factor sign-in and the settings that decide who may sign in how: access, so Tier 0. A
+    # challenge lost in a failover only means signing in again; a used one must stay used.
+    "strata_mfa_factors": _t0("strata"), "strata_recovery_codes": _t0("strata"),
+    "strata_mfa_challenges": _t0("strata"), "strata_org_settings": _t0("strata"),
+    "strata_auth_settings": _t0("strata"),
     # Tier 1: shipped asynchronously, at most 1 minute behind
     "audit_events": StoreTier(1, "audit", "asynchronous shipping", "test_tier1_shipping_within_rpo", "id", 60),
     "alerts": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo", "updated_at", 60),

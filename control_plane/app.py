@@ -363,6 +363,10 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     from .strata import ec as strata_ec
 
     app.include_router(strata_ec.router)
+    from .strata import endusers as strata_endusers
+
+    app.include_router(strata_endusers.manage)
+    app.include_router(strata_endusers.router)
     app.include_router(strata_dataplane.router)
     app.include_router(strata_site.router)
     return app

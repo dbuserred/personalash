@@ -68,6 +68,9 @@ def create_agent_token(project_id: str, body: AgentTokenIn, request: Request, db
         raise errors.Forbidden("only a person can create an agent token", next_step="Sign in to the dashboard.")
     proj = _project_for(db, ctx, project_id, EDITOR, "credentials.reveal")
     require_production_scope(db, ctx, proj, "credentials.reveal")  # an agent reaches main's data (TM-AI-2)
+    from .accounts import require_member_mfa
+
+    require_member_mfa(db, proj.tenant_id, ctx.principal_id)  # an org's two-factor rule (TM-ACCOUNTS-11)
     agent = Principal(tenant_id=proj.tenant_id, kind="agent", name=f"{body.name} ({proj.name})", auth_source="token")
     db.add(agent)
     db.flush()
@@ -216,6 +219,11 @@ def _agent(db, ref: str, authorization: str | None) -> tuple[StrataAgentToken, P
     level, _ = effective_level(db, pctx, proj.tenant_id, proj.workspace_id, proj.id)
     if level < EDITOR:
         raise errors.Unauthorized("the person who delegated to this agent can no longer edit the project")
+    from .accounts import require_member_mfa
+
+    # The organization may have required two-factor sign-in since the token was made: an agent
+    # acts only for a person who meets it (TM-ACCOUNTS-11).
+    require_member_mfa(db, proj.tenant_id, person.id)
     return t, proj
 
 
