@@ -82,6 +82,17 @@ shipped. Each row is a threat the design closes, with a test in `tests/test_stra
 | TM-EC-5 | Medium | **One tenant ties up the API process.** A huge result, a query that never ends, a host that never answers, or many queries at once. | Results capped like Postgres's (rows, 4 MB in all, 64 KB a value, `truncated`), read in batches and abandoned at the cap. A 15 s logon timeout, a 10 s TCP timeout, a 30 s request timeout Teradata enforces, and a 40 s deadline that cancels the request from here. At most 2 queries at once per project and 16 per API process; beyond that, 429. |
 | TM-EC-6 | Low | **Data in the logs.** SQL literals and Teradata's error messages (a syntax error quotes the text around it) would put row data in the project's logs. | Each query's log entry keeps its SQL redacted (literals and numbers replaced, comments dropped, 200 characters) and its SHA-256; a database error is logged as its code only. |
 
+### The assistant's persistent state (designed in)
+
+A threat-model pass over the assistant keeping conversations, approvals and memories in the
+control plane, done before it shipped. Each row has a test in
+`tests/test_strata_assistant_memory.py` (against a fake Anthropic client).
+
+| ID | Severity | Threat | Mitigation |
+|---|---|---|---|
+| TM-AI-8 | High | **Approval bypass.** A change runs without the person's say-so: the model calls a writing tool directly, sends a write through `execute_sql`, another editor (or an agent acting for the person) approves it, an environment-bound identity approves a production change, or the approval is for different SQL than the person saw. | Writing tools (`apply_migration`, `teradata_execute_statement`) are never run by the loop: each is recorded `awaiting_approval`. `execute_sql` runs in a READ ONLY transaction; a statement it refuses (SQLSTATE 25006) becomes a proposal, so nothing ran. Only the conversation's owner (their account), not a delegated agent, and still an editor with production scope (TM-AI-2), can decide; anyone else gets 404 or 403. The decision carries the SHA-256 of the input it approves, and the stored input (immutable) is what runs. Proposals expire after 14 days. |
+| TM-AI-9 | High | **Replay of an approved action.** A replayed or double-clicked approval, two devices resuming at once, a crash in the middle of a change, a failover that forgets a state change, or the model reusing an earlier tool_use id would run a change twice, or a half-applied one again. | Each tool call is a row keyed by the API's tool_use id (unique per conversation), recorded before it runs. Every transition (`awaiting_approval` → `approved` → `running` → `done`) is a conditional `UPDATE`, so a second approval is 409 and an approved change runs once. A call found `running` after a crash is reported to the model as interrupted and never re-run; a reused id is answered with an error. The tool-call table is recovery Tier 0 (synchronous), so a failover can't roll an executed change back to `approved`. |
+
 ## Open, accepted or documented
 
 - **Pending sign-up race.** If an attacker signs up with someone's address first, and that person

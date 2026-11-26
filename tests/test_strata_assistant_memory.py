@@ -51,6 +51,15 @@ def editor_identity(sc, p, name="teammate"):
     return {"Authorization": f"Bearer {r.json()['token']}"}
 
 
+def another_device(sc, email="dev@example.com", password="correct horse"):
+    """Sign in again (a new session, a new organization token): another device, or days later."""
+    r = sc.post("/strata/v1/signin", json={"email": email, "password": password})
+    assert r.status_code == 200, r.text
+    s = {"Authorization": f"Bearer {r.json()['session']}"}
+    oid = sc.get("/strata/v1/me", headers=s).json()["organizations"][0]["id"]
+    return {"Authorization": f"Bearer {sc.post(f'/strata/v1/orgs/{oid}/token', headers=s).json()['token']}"}
+
+
 def prefix(req) -> str:
     """The stable prefix's bytes: tools, then system."""
     return json.dumps({"tools": req["tools"], "system": req["system"]}, sort_keys=True)
@@ -230,3 +239,173 @@ def test_deleting_the_project_deletes_its_conversations(sc, project, sapp):
     with sapp.state.platform.sessions() as db:
         assert db.get(StrataAiConversation, cid) is None
         assert not db.scalars(select(StrataAiTurn).where(StrataAiTurn.conversation_id == cid)).all()
+
+
+# ---- 2. checkpoints and approval ----------------------------------------------------------------------
+
+def decide(sc, p, cid, action, decision="approve", headers=None, status=200, **extra):
+    body = {"decision": decision, **extra}
+    if decision == "approve" and "input_sha256" not in extra:
+        body["input_sha256"] = action["input_sha256"]
+    r = sc.post(f"/strata/v1/projects/{p['pid']}/assistant/conversations/{cid}/actions/{action['id']}/decision",
+                json=body, headers=headers or p["h"])
+    assert r.status_code == status, r.text
+    return r.json()
+
+
+MIGRATION = {"name": "create_todos", "query": "create table todos (id int primary key); "
+                                              "alter table todos enable row level security"}
+
+
+def migration_call(id_="toolu_m1"):
+    return Resp([{"type": "text", "text": "I'll create the table."},
+                 {"type": "tool_use", "id": id_, "name": "apply_migration", "input": MIGRATION}], "tool_use")
+
+
+def tables(sc, p):
+    return [t["name"] for t in sc.get(f"{p['base']}/pg/v1/tables", headers=p["service"]).json()["tables"]]
+
+
+@needs_pg
+def test_a_change_waits_for_approval_and_runs_once_when_approved_days_later(sc, project, sapp):
+    from control_plane import clock
+
+    p = project
+    fake = Fake(migration_call(), text("Done: todos exists, with row-level security."))
+    sapp.state.platform.assistant_client = fake
+    out = ask(sc, p, "make me a todos table")
+    cid = out["conversation_id"]
+    assert out["state"] == "awaiting_approval" and out["reply"] == "I'll create the table."
+    [act] = out["actions"]
+    assert act["tool"] == "apply_migration" and act["detail"] == MIGRATION["query"] and act["state"] == "awaiting_approval"
+    assert "todos" not in tables(sc, p) and len(fake.requests) == 1   # nothing ran, the model wasn't called again
+    # Another question can't run past it.
+    ask(sc, p, "something else", cid, status=409)
+    # Days later, from another device: the conversation shows what waits.
+    clock.advance(3 * 86400)
+    p = {**p, "h": another_device(sc)}
+    conv = sc.get(f"/strata/v1/projects/{p['pid']}/assistant/conversations/{cid}", headers=p["h"]).json()
+    assert conv["state"] == "awaiting_approval"
+    assert [a["state"] for a in conv["items"][-1]["actions"]] == ["awaiting_approval"]
+    lst = sc.get(f"/strata/v1/projects/{p['pid']}/assistant/conversations", headers=p["h"]).json()["items"]
+    assert lst[0]["state"] == "awaiting_approval"
+    # Approving exactly what was shown runs it and resumes from the saved state.
+    done = decide(sc, p, cid, act)
+    assert done["resumed"] and done["state"] == "idle" and done["reply"] == "Done: todos exists, with row-level security."
+    assert "todos" in tables(sc, p)
+    resumed = fake.requests[1]["messages"]
+    assert resumed[:len(fake.requests[0]["messages"])] == fake.requests[0]["messages"]  # the same history, appended to
+    assert resumed[-1]["content"][0]["tool_use_id"] == "toolu_m1" and "applied" in resumed[-1]["content"][0]["content"]
+    # Approving again (a replayed request, another tab) is refused and runs nothing.
+    decide(sc, p, cid, act, status=409)
+    from control_plane.models import AuditEvent
+
+    with sapp.state.platform.sessions() as db:
+        runs = db.scalars(select(AuditEvent).where(AuditEvent.action == "assistant.apply_migration")).all()
+        assert len(runs) == 1 and runs[0].details["sql_sha256"]
+        assert db.scalars(select(AuditEvent).where(AuditEvent.action == "assistant.action.approve")).all()
+    migs = sql(sc, p, "select name, applied_by from strata.migrations")["rows"]
+    assert migs == [["create_todos", "assistant"]]
+
+
+@needs_pg
+def test_an_approval_must_match_what_was_shown_and_come_from_the_owner(sc, project, sapp):
+    p = project
+    sapp.state.platform.assistant_client = Fake(migration_call(), text("ok"))
+    out = ask(sc, p, "make me a todos table")
+    cid, act = out["conversation_id"], out["actions"][0]
+    decide(sc, p, cid, act, input_sha256="0" * 64, status=409)        # not what the person saw
+    other = editor_identity(sc, p)
+    decide(sc, p, cid, act, headers=other, status=404)                # a teammate can't approve it
+    assert "todos" not in tables(sc, p)
+    # Rejected: never runs, and the model is told.
+    res = decide(sc, p, cid, act, "reject", reason="not now")
+    assert res["state"] == "idle" and "todos" not in tables(sc, p)
+    decide(sc, p, cid, act, status=409)                               # decided is decided
+
+
+@needs_pg
+def test_an_old_proposal_expires(sc, project, sapp):
+    from control_plane import clock
+
+    p = project
+    sapp.state.platform.assistant_client = Fake(migration_call(), text("ok"))
+    out = ask(sc, p, "make me a todos table")
+    clock.advance(15 * 86400)
+    p = {**p, "h": another_device(sc)}
+    decide(sc, p, out["conversation_id"], out["actions"][0], status=409)
+    decide(sc, p, out["conversation_id"], out["actions"][0], "reject")
+    assert "todos" not in tables(sc, p)
+
+
+@needs_pg
+def test_a_crash_mid_change_is_detected_and_not_run_again(sc, project, sapp, monkeypatch):
+    """The server dies while an approved migration runs (no cleanup at all). The next question
+    finds the call still "running": the model is told it was interrupted, and it isn't re-run."""
+    from control_plane import clock
+    from control_plane.strata import assistant as A
+    from control_plane.strata import tools as T
+
+    p = project
+    fake = Fake(migration_call())
+    sapp.state.platform.assistant_client = fake
+    out = ask(sc, p, "make me a todos table")
+    cid, act = out["conversation_id"], out["actions"][0]
+
+    class Crash(Exception):  # not a ControlPlaneError: nothing handles it, like a kill
+        pass
+
+    calls = []
+    real = T.apply_migration
+
+    def dies(*a, **kw):
+        calls.append(1)
+        raise Crash()
+
+    monkeypatch.setattr(T, "apply_migration", dies)
+    monkeypatch.setattr(A, "_release", lambda db, conv: None)   # a killed process cleans nothing up
+    with pytest.raises(Crash):
+        decide(sc, p, cid, act)
+    monkeypatch.undo()
+    monkeypatch.setattr(T, "apply_migration", lambda *a, **kw: calls.append(2) or real(*a, **kw))
+    # Until the dead process's lease runs out, the conversation is busy.
+    ask(sc, p, "did it work?", cid, status=409)
+    clock.advance(16 * 60)
+    fake.then(text("It was interrupted; let me check the schema first."))
+    res = ask(sc, p, "did it work?", cid)
+    assert calls == [1] and res["state"] == "idle"                   # never run a second time
+    results = fake.requests[-1]["messages"][-2]["content"]
+    assert results[0]["tool_use_id"] == "toolu_m1" and results[0]["is_error"] and "interrupted" in results[0]["content"]
+    conv = sc.get(f"/strata/v1/projects/{p['pid']}/assistant/conversations/{cid}", headers=p["h"]).json()
+    assert conv["items"][1]["actions"][0]["state"] == "interrupted"
+
+
+@needs_pg
+def test_reads_run_at_once_and_a_write_through_execute_sql_waits(sc, project, sapp):
+    p = project
+    sql(sc, p, "create table notes (id int primary key, body text); insert into notes values (1, 'a')")
+    fake = Fake(Resp([{"type": "tool_use", "id": "r1", "name": "execute_sql", "input": {"query": "select count(*) from notes"}},
+                      {"type": "tool_use", "id": "w1", "name": "execute_sql",
+                       "input": {"query": "insert into notes values (2, 'b')"}}], "tool_use"),
+                text("Added."))
+    sapp.state.platform.assistant_client = fake
+    out = ask(sc, p, "add a note")
+    assert out["state"] == "awaiting_approval" and [a["detail"] for a in out["actions"]] == ["insert into notes values (2, 'b')"]
+    assert sql(sc, p, "select count(*) from notes")["rows"] == [[1]]
+    decide(sc, p, out["conversation_id"], out["actions"][0])
+    assert sql(sc, p, "select count(*) from notes")["rows"] == [[2]]
+    results = fake.requests[1]["messages"][-1]["content"]
+    assert [r["tool_use_id"] for r in results] == ["r1", "w1"] and not any(r.get("is_error") for r in results)
+    assert '"rows": [[1]]' in results[0]["content"]
+
+
+@needs_pg
+def test_an_environment_bound_identity_cant_approve(sc, project, sapp):
+    from tests.test_threat_model_dataplane import _service_identity
+
+    p = project
+    sapp.state.platform.assistant_client = Fake(migration_call())
+    out = ask(sc, p, "make me a todos table")
+    h, _ = _service_identity(sc, sapp, p)
+    decide(sc, p, out["conversation_id"], out["actions"][0], headers=h, status=403)
+    assert "todos" not in tables(sc, p)

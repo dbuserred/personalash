@@ -1063,3 +1063,31 @@ class StrataAiTurn(Base):
 @event.listens_for(StrataAiTurn, "before_update")
 def _turns_are_append_only(mapper, connection, target):  # noqa: ARG001
     raise RuntimeError("strata_ai_turns is append-only: a conversation's earlier turns are never edited")
+
+
+class StrataAiToolCall(TimestampMixin, Base):
+    """One tool call the assistant made, keyed by the API's stable tool_use id and recorded before
+    it runs. `kind`: read (runs at once) or write (a change: it waits in awaiting_approval until
+    the conversation's owner approves or rejects it). `state`: running | done | failed |
+    interrupted (a crash left it running: reported, never re-run) | awaiting_approval | approved
+    | rejected | expired. Every transition is a conditional update, so an approved change runs at
+    most once. `proposal` is what the person is shown; `input_sha256` binds the approval to it."""
+    __tablename__ = "strata_ai_tool_calls"
+    __table_args__ = (UniqueConstraint("conversation_id", "tool_use_id", name="uq_strata_ai_tool_call"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("atc"))
+    conversation_id: Mapped[str] = mapped_column(String(32), index=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32))
+    tool_use_id: Mapped[str] = mapped_column(String(64))
+    turn_seq: Mapped[int] = mapped_column(Integer)
+    name: Mapped[str] = mapped_column(String(64))
+    input: Mapped[dict] = mapped_column(JSON, default=dict)
+    input_sha256: Mapped[str] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(16), default="read")
+    state: Mapped[str] = mapped_column(String(24))
+    proposal: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    decided_by: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)

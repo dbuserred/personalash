@@ -514,7 +514,7 @@ def test_syntax_help_and_resources_work_without_a_connection(sc, sapp, project, 
 # ---- the assistant ----------------------------------------------------------------------------------------
 
 @needs_pg
-def test_the_assistant_gets_read_only_teradata_tools_once_attached(sc, sapp, project, fake):
+def test_the_assistant_gets_teradata_tools_once_attached_and_statements_wait_for_approval(sc, sapp, project, fake):
     p = project
     fake_claude = FakeClaude(Resp([{"type": "text", "text": "hi"}], "end_turn"))
     sapp.state.platform.assistant_client = fake_claude
@@ -531,12 +531,22 @@ def test_the_assistant_gets_read_only_teradata_tools_once_attached(sc, sapp, pro
     r = sc.post(f"/strata/v1/projects/{p['pid']}/assistant", json={"prompt": "what version?"}, headers=p["h"])
     assert r.status_code == 200, r.text
     names = {t["name"] for t in fake_claude.requests[0]["tools"]}
-    assert {"teradata_execute_query", "teradata_get_syntax_help"} <= names and "teradata_execute_statement" not in names
+    assert {"teradata_execute_query", "teradata_get_syntax_help", "teradata_execute_statement"} <= names
+    assert "approval" in next(t for t in fake_claude.requests[0]["tools"]
+                              if t["name"] == "teradata_execute_statement")["description"]
     assert "Teradata Vantage" in fake_claude.requests[0]["system"][0]["text"]
-    steps = r.json()["steps"]
-    assert [s["ok"] for s in steps] == [True, False, True]
+    out = r.json()
+    assert [s["tool"] for s in out["steps"]] == ["teradata_execute_query", "teradata_execute_statement",
+                                                 "teradata_get_syntax_help"]
+    # The statement waits for the person: it hasn't reached Teradata.
+    assert out["state"] == "awaiting_approval" and [a["detail"] for a in out["actions"]] == ["DROP TABLE sales"]
+    assert not any(q[0] == "DROP TABLE sales" for q in fake.requests)
+    r = sc.post(f"/strata/v1/projects/{p['pid']}/assistant/conversations/{out['conversation_id']}/actions/"
+                f"{out['actions'][0]['id']}/decision", json={"decision": "reject"}, headers=p["h"])
+    assert r.status_code == 200 and r.json()["reply"] == "Your system runs 20.00.", r.text
     assert not any(q[0] == "DROP TABLE sales" for q in fake.requests)
     results = fake_claude.requests[1]["messages"][-1]["content"]
+    assert results[1]["is_error"] and "rejected" in results[1]["content"]
     assert results[2]["content"] == TD.read_topic("index")
 
 

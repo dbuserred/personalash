@@ -335,13 +335,14 @@ charges once and is ready. Vector search runs on pgvector either way and never n
   `"mode": "statement"`).
 - **MCP and the assistant:** once EC is enabled, the project's MCP server lists
   `teradata_get_syntax_help` and the resources `teradata://syntax/{topic}`; once a system is
-  attached, the other tools too. The assistant gets the read-only ones.
+  attached, the other tools too. The assistant gets them all, but its statements wait for the
+  person's approval (see the assistant, below).
 
-| Tool | Read-only token, assistant | Read-write token |
-|---|---|---|
-| `teradata_get_syntax_help` (no connection needed), `teradata_list_databases`, `teradata_list_tables`, `teradata_describe_table`, `teradata_explain_query` | yes | yes |
-| `teradata_execute_query`: one read-only statement, up to 200 rows | yes | yes |
-| `teradata_execute_statement`: one DDL/DML statement or `CALL`, committed, with any result sets | no | yes |
+| Tool | Read-only token | Read-write token | Assistant |
+|---|---|---|---|
+| `teradata_get_syntax_help` (no connection needed), `teradata_list_databases`, `teradata_list_tables`, `teradata_describe_table`, `teradata_explain_query` | yes | yes | yes |
+| `teradata_execute_query`: one read-only statement, up to 200 rows | yes | yes | yes |
+| `teradata_execute_statement`: one DDL/DML statement or `CALL`, committed, with any result sets | no | yes | after approval |
 
 **Read-only** means: one statement; a `SELECT`, `SEL`, `WITH`, `HELP`, `SHOW` or `EXPLAIN` (with
 `LOCKING ... FOR ACCESS` allowed in front); none of the writing keywords (`INSERT`, `DELETE`,
@@ -404,8 +405,17 @@ A wrong password shows Teradata's error 8017; correct it with **Change connectio
 - **Model:** the one `CP_STRATA_ASSISTANT_MODEL` names (the server's default otherwise).
 - **How it answers:** it looks before it answers, using read-only tools: tables, SQL in a
   read-only transaction, advisors and logs.
-- **Changes:** it never changes anything itself. A change comes back as a SQL proposal, which
-  the person copies, opens in the SQL editor, or runs after confirming.
+- **Changes wait for approval:** a migration (`apply_migration`), a SQL statement that writes
+  (`execute_sql` whose READ ONLY transaction refused it, so nothing ran) or a Teradata statement
+  pauses the conversation in *awaiting approval*, with the exact SQL shown. **Approve and run**
+  runs exactly that (bound by its SHA-256), once, as the owner, and the assistant carries on from
+  where it stopped; **Reject** tells it no. The decision can come days later (proposals expire
+  after 14 days), from any device, and only from the person who asked. Every tool call is
+  recorded under the API's tool_use id before it runs, so after a crash a call left running is
+  reported to the model as interrupted and never re-run; an approved change runs at most once.
+  `POST .../assistant/conversations/{id}/actions/{action_id}/decision` with
+  `{"decision": "approve" | "reject", "input_sha256": ...}`. The assistant can still draft SQL
+  for the person to run themselves (`propose_sql`).
 - **API:** `POST /strata/v1/projects/{id}/assistant`, for editors.
 - **Request settings:**
   - server-side refusal fallbacks are on;

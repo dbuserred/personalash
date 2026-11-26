@@ -150,7 +150,7 @@ class FakeClaude:
 @needs_pg
 def test_the_assistant_reads_the_schema_and_proposes_sql_without_running_it(sc, project, sapp):
     p = project
-    sql(sc, p, "create table notes (id int primary key, body text)")
+    sql(sc, p, "create table notes (id int primary key, body text); insert into notes values (1, 'keep me')")
     fake = FakeClaude(
         Resp([{"type": "tool_use", "id": "t1", "name": "list_tables", "input": {}}], "tool_use"),
         Resp([{"type": "text", "text": "Here's a policy."},
@@ -163,14 +163,17 @@ def test_the_assistant_reads_the_schema_and_proposes_sql_without_running_it(sc, 
     r = sc.post(f"/strata/v1/projects/{p['pid']}/assistant", json={"prompt": "secure my notes table"}, headers=p["h"])
     assert r.status_code == 200, r.text
     out = r.json()
-    assert out["reply"] == "Run the proposed SQL to turn on row-level security."
+    # The write didn't run: the conversation waits for the person to approve or reject it.
+    assert out["state"] == "awaiting_approval" and out["reply"] == "Here's a policy."
+    assert [(a["tool"], a["detail"], a["state"]) for a in out["actions"]] == [
+        ("execute_sql", "delete from notes", "awaiting_approval")]
     assert out["proposals"] == [{"title": "Enable RLS on notes", "sql": "alter table notes enable row level security;"}]
     assert [s["tool"] for s in out["steps"]] == ["list_tables", "execute_sql", "propose_sql"]
-    assert out["steps"][1]["ok"] is False                       # the write was refused (read-only)
-    # Nothing was changed: RLS still off, the table still there.
+    # Nothing was changed: RLS still off, the row still there.
     tables = sc.get(f"{p['base']}/pg/v1/tables", headers=p["service"]).json()["tables"]
     assert tables[0]["rls_enabled"] is False
-    # The request to Claude: the default model, refusal fallbacks on, read-only tools plus propose_sql.
+    assert sql(sc, p, "select count(*) from notes")["rows"] == [[1]]
+    # The request to Claude: the default model, refusal fallbacks on, the tools plus propose_sql.
     req = fake.requests[0]
     assert req["model"] == "claude-opus-5-5" and req["fallbacks"] == "default"
     assert "server-side-fallback-2026-07-01" in req["betas"] and req["output_config"] == {"effort": "medium"}
@@ -178,10 +181,18 @@ def test_the_assistant_reads_the_schema_and_proposes_sql_without_running_it(sc, 
     assert "thinking-binding-controls-2026-08-01" in req["betas"]
     assert req["thinking"] == {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
     names = {t["name"] for t in req["tools"]}
-    assert "propose_sql" in names and "apply_migration" not in names
-    # Tool results went back in one user message, matched to their tool_use ids.
+    assert {"propose_sql", "apply_migration"} <= names
+    # Rejecting it resumes the conversation: tool results go back in one user message, matched to
+    # their tool_use ids, the rejected write as an error.
+    act = out["actions"][0]
+    r = sc.post(f"/strata/v1/projects/{p['pid']}/assistant/conversations/{out['conversation_id']}/actions/"
+                f"{act['id']}/decision", json={"decision": "reject"}, headers=p["h"])
+    assert r.status_code == 200, r.text
+    assert r.json()["reply"] == "Run the proposed SQL to turn on row-level security." and r.json()["state"] == "idle"
     second = fake.requests[2]["messages"]
     assert [b["tool_use_id"] for b in second[-1]["content"]] == ["t2", "t3"] and second[-1]["content"][0]["is_error"]
+    assert "rejected" in second[-1]["content"][0]["content"]
+    assert sql(sc, p, "select count(*) from notes")["rows"] == [[1]]
     # The conversation is kept on the server: the next question names it, and the history goes
     # to the model as it was, with the new question appended.
     fake.responses.append(Resp([{"type": "text", "text": "You're welcome."}], "end_turn"))

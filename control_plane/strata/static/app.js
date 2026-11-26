@@ -1307,11 +1307,14 @@
         titleEl.textContent = c.title || 'Assistant';
       }
       setBusy(c.pending);
+      const waiting = c.state === 'awaiting_approval' && !c.pending;
+      if (waiting) { ta.disabled = true; send.disabled = true; }
+      ta.placeholder = waiting ? 'Approve or reject the proposed change to continue…' : 'Ask about your schema, data or SQL…';
       if (!c.items.length && !c.pending) {
         mount(transcript, h('div', { class: 'ai-empty' },
           h('div', { class: 'big-icon' }, icon('sparkle')),
           h('h3', { text: 'Ask about ' + ctx.project.name }),
-          h('p', { class: 'small muted', text: 'The assistant looks at your schema and data with read-only tools before it answers. It never changes anything itself: changes come back as SQL for you to review and run.' }),
+          h('p', { class: 'small muted', text: 'The assistant looks at your schema and data before it answers. It never changes anything on its own: a change it proposes waits here until you approve it.' }),
           h('p', { class: 'small muted', text: 'Conversations are saved to your account: find them again under the clock icon, on any device.' }),
           h('div', { class: 'ai-starters' }, AI_STARTERS.map(function (q) {
             return h('button', { class: 'ai-starter', type: 'button', onclick: function () { ask(q); } }, icon('sparkle'), h('span', { text: q }));
@@ -1382,6 +1385,7 @@
         fmtK(u.input_tokens) + ' in · ' + fmtK(u.output_tokens) + ' out' + (u.cache_read_input_tokens ? ' · ' + fmtK(u.cache_read_input_tokens) + ' cached' : '')) : null;
       return h('div', { class: 'ai-msg bot' }, steps,
         it.reply ? h('div', { class: 'ai-md' }, md(it.reply)) : null,
+        (it.actions || []).map(function (a) { return actionCard(a); }),
         (it.proposals || []).map(function (p) { return proposalCard(p); }),
         usage);
     }
@@ -1442,6 +1446,62 @@
       toast('SQL loaded into the editor. Review it, then run it.');
     }
 
+    // The conversation as the server has it now (answers, and the state of proposed changes).
+    async function refresh(c) {
+      if (!c.id) return false;
+      try { apply(c, await cp(ctx.orgId, api + '/conversations/' + enc(c.id))); c.loaded = true; return true; }
+      catch (e) { if (e instanceof Halt) throw e; return false; }
+    }
+
+    const ACTION_STATE = { awaiting_approval: ['Waiting for you', 'warn'], approved: ['Approved', 'info'], running: ['Running', 'info'],
+      done: ['Done', 'ok'], failed: ['Failed', 'danger'], rejected: ['Rejected', ''], expired: ['Expired', ''], interrupted: ['Interrupted', 'danger'] };
+    function actionCard(a) {
+      const st = ACTION_STATE[a.state] || [a.state, ''];
+      const head = h('div', { class: 'ai-proposal-head' }, icon(a.kind === 'memory' ? 'file' : 'bolt'), h('strong', { class: 'grow', text: a.title || 'Proposed change' }),
+        h('span', { class: 'badge plain ' + st[1], text: st[0] }));
+      const body = h('div', { class: 'code' }, h('pre', null, h('code', { text: a.detail || '' })));
+      let actions = null;
+      if (a.state === 'awaiting_approval') {
+        const approve = h('button', { class: 'btn btn-primary btn-sm', type: 'button', 'data-busy': 'Running…' }, icon('check'), h('span', { text: a.kind === 'memory' ? 'Save it' : 'Approve and run' }));
+        const reject = h('button', { class: 'btn btn-sm', type: 'button', 'data-busy': 'Rejecting…' }, icon('x'), h('span', { text: a.kind === 'memory' ? "Don't save" : 'Reject' }));
+        approve.addEventListener('click', async function () {
+          if (a.kind !== 'memory') {
+            const ok = await confirmBox({ title: 'Run this change?', confirmText: 'Approve and run', message: h('div', { class: 'stack' },
+              h('p', { class: 'small', text: a.tool === 'teradata_execute_statement' ? 'It runs on your Teradata system and is committed.' : 'It runs on your database as the owner, so row-level security does not apply. Review it before you approve it.' }),
+              h('div', { class: 'code' }, h('pre', null, h('code', { text: a.detail || '' })))) });
+            if (!ok) return;
+          }
+          decideAction(a, 'approve');
+        });
+        reject.addEventListener('click', function () { decideAction(a, 'reject'); });
+        actions = h('div', { class: 'ai-proposal-actions' }, approve, reject);
+      }
+      const outcome = a.outcome && a.state !== 'awaiting_approval' ? h('details', { class: 'ai-steps' }, h('summary', null, h('span', { text: 'Result' })),
+        h('pre', { class: 'err-pre small', text: a.outcome })) : null;
+      return h('div', { class: 'ai-proposal ai-action' + (a.state === 'awaiting_approval' ? ' waiting' : '') }, head, body,
+        a.state === 'awaiting_approval' ? h('p', { class: 'small muted', text: (a.kind === 'memory' ? 'The assistant wants to remember this. ' : 'Nothing has run yet. ') + 'You can decide now or later, from any device.' }) : null,
+        actions, outcome);
+    }
+    async function decideAction(a, decision) {
+      const c = aiConvo(pid);
+      if (c.pending) return;
+      c.pending = true;
+      draw();
+      let err = null;
+      try {
+        await cp(ctx.orgId, api + '/conversations/' + enc(c.id) + '/actions/' + enc(a.id) + '/decision',
+          { method: 'POST', body: { decision: decision, input_sha256: decision === 'approve' ? a.input_sha256 : undefined } });
+        toast(decision === 'approve' ? (a.kind === 'memory' ? 'Saved to memory' : 'Change approved') : (a.kind === 'memory' ? 'Not saved' : 'Change rejected'));
+      } catch (e) {
+        if (e instanceof Halt) { c.pending = false; return; }
+        err = e;
+      }
+      c.pending = false;
+      await refresh(c);
+      if (err) failed(c, err);
+      if (el.isConnected) draw();
+    }
+
     function failed(c, e) {
       let message = errText(e), next = e.next_step;
       if (e.status === 429) next = next || 'Try again in a few minutes.';
@@ -1461,7 +1521,7 @@
       try {
         const r = await cp(ctx.orgId, api, { method: 'POST', body: { prompt: prompt, conversation_id: c.id || undefined } });
         c.id = r.conversation_id || c.id; c.title = r.title || c.title; c.state = r.state;
-        c.items.push({ role: 'assistant', reply: r.reply || '', proposals: r.proposals || [], steps: r.steps || [], usage: r.usage || null });
+        if (!(await refresh(c))) c.items.push({ role: 'assistant', reply: r.reply || '', proposals: r.proposals || [], steps: r.steps || [], actions: r.actions || [], usage: r.usage || null });
       } catch (e) {
         if (e instanceof Halt) { c.pending = false; return; }
         failed(c, e);

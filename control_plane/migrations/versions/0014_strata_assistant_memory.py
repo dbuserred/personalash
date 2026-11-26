@@ -1,4 +1,4 @@
-"""strata assistant memory: server-side conversations with append-only turns
+"""strata assistant memory: server-side conversations with append-only turns, and tool calls with approvals
 
 Revision ID: 0014
 Revises: 0013
@@ -56,8 +56,39 @@ def upgrade() -> None:
         batch_op.create_index(batch_op.f('ix_strata_ai_turns_created_at'), ['created_at'], unique=False)
         batch_op.create_index(batch_op.f('ix_strata_ai_turns_tenant_id'), ['tenant_id'], unique=False)
 
+    op.create_table('strata_ai_tool_calls',
+    sa.Column('id', sa.String(length=32), nullable=False),
+    sa.Column('conversation_id', sa.String(length=32), nullable=False),
+    sa.Column('tenant_id', sa.String(length=32), nullable=False),
+    sa.Column('project_id', sa.String(length=32), nullable=False),
+    sa.Column('tool_use_id', sa.String(length=64), nullable=False),
+    sa.Column('turn_seq', sa.Integer(), nullable=False),
+    sa.Column('name', sa.String(length=64), nullable=False),
+    sa.Column('input', sa.JSON(), nullable=False),
+    sa.Column('input_sha256', sa.String(length=64), nullable=False),
+    sa.Column('kind', sa.String(length=16), nullable=False),
+    sa.Column('state', sa.String(length=24), nullable=False),
+    sa.Column('proposal', sa.JSON(), nullable=True),
+    sa.Column('result', sa.JSON(), nullable=True),
+    sa.Column('decided_by', sa.String(length=40), nullable=True),
+    sa.Column('decided_at', sa.DateTime(timezone=True), nullable=True),
+    sa.Column('started_at', sa.DateTime(timezone=True), nullable=True),
+    sa.Column('finished_at', sa.DateTime(timezone=True), nullable=True),
+    sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
+    sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False),
+    sa.PrimaryKeyConstraint('id'),
+    sa.UniqueConstraint('conversation_id', 'tool_use_id', name='uq_strata_ai_tool_call')
+    )
+    with op.batch_alter_table('strata_ai_tool_calls', schema=None) as batch_op:
+        batch_op.create_index(batch_op.f('ix_strata_ai_tool_calls_conversation_id'), ['conversation_id'], unique=False)
+        batch_op.create_index(batch_op.f('ix_strata_ai_tool_calls_tenant_id'), ['tenant_id'], unique=False)
+
 
 def downgrade() -> None:
+    with op.batch_alter_table('strata_ai_tool_calls', schema=None) as batch_op:
+        batch_op.drop_index(batch_op.f('ix_strata_ai_tool_calls_tenant_id'))
+        batch_op.drop_index(batch_op.f('ix_strata_ai_tool_calls_conversation_id'))
+    op.drop_table('strata_ai_tool_calls')
     with op.batch_alter_table('strata_ai_turns', schema=None) as batch_op:
         batch_op.drop_index(batch_op.f('ix_strata_ai_turns_tenant_id'))
         batch_op.drop_index(batch_op.f('ix_strata_ai_turns_created_at'))
