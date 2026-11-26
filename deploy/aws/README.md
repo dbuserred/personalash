@@ -173,6 +173,7 @@ confirmation before changing anything.
 | Alerts | Prometheus and Alertmanager run in each region (`cp-monitoring`); see [`../monitoring`](../monitoring/README.md). Every alert links its runbook in [`docs/runbooks`](../../docs/runbooks/README.md). To send alerts to Slack or a webhook (PagerDuty, Opsgenie), add the repository secrets `ALERT_SLACK_WEBHOOK_URL` or `ALERT_WEBHOOK_URL`. |
 | The control plane's store | `deploy/aws/deploy.sh sql primary` (psql inside an API pod, with its credentials) |
 | Recovery drills | Console → Platform → Run, or `POST /v1/platform/drills`. Each runs in its own process. |
+| Strata's sample datasets | `deploy/aws/deploy.sh datasets [--image <tag>]` builds the shared catalog (NYC taxi 2024, TPC-H and TPC-DS at scale 1, as Iceberg tables in the `datasets` bucket from `terraform/staging/datasets.tf`). It builds once in the region that writes, with the write role, then mirrors the current snapshot read-only onto each region's volume, with the read role. It takes about 30 minutes the first time. A repeat run skips datasets that are up to date. See [docs/strata.md](../../docs/strata.md#sample-datasets-and-getting-started). |
 | Strata's AI assistant | `deploy/aws/deploy.sh assistant-key` asks for an Anthropic API key (input hidden), stores it in each region and restarts the API pods; `assistant-key remove` turns it off. See [docs/strata.md](../../docs/strata.md). |
 | Kubeconfig | `terraform output kubeconfig_commands` |
 
@@ -316,7 +317,7 @@ images are deleted along with everything else.
 |---|---|
 | `terraform/bootstrap` | State bucket, GitHub OIDC provider, deploy role |
 | `terraform/modules/region` | One region: VPC, EKS, EFS, KMS, engine backup bucket and role, RDS store |
-| `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM |
+| `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, and the sample datasets bucket and its roles (`datasets.tf`) |
 | `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy |
 | `values-staging*.yaml`, `values-rehearsal.yaml` | Chart values for staging, its standby, and the CI rehearsal |
-| `k8s/` | Tour Job, canary, and the test tenant's Vault |
+| `k8s/` | Tour Job, canary, the test tenant's Vault, and the sample datasets' build and sync Jobs |

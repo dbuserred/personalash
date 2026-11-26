@@ -62,6 +62,11 @@ STORES: dict[str, StoreTier] = {
     "rollouts": StoreTier(1, "change", "asynchronous shipping", "test_tier1_shipping_within_rpo", "updated_at", 60),
     "cell_configs": StoreTier(1, "change", "asynchronous shipping", "test_tier1_shipping_within_rpo", "updated_at", 60),
     "templates": StoreTier(1, "projects", "asynchronous shipping", "test_tier1_shipping_within_rpo", "updated_at", 60),
+    # Dashboards: definitions plus each widget's latest result, which a refresh recomputes.
+    "strata_dashboards": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                   "updated_at", 60),
+    "strata_widgets": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                "updated_at", 60),
     "notification_channels": StoreTier(1, "observability", "asynchronous shipping",
                                        "test_tier1_shipping_within_rpo", "updated_at", 60),
     "alert_rules": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo",

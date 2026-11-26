@@ -13,6 +13,8 @@ thread, CPU-time, file-size and wall-clock limits, and a process-wide cap on run
 Imports copy rows from Postgres as CSV next to the session, load them into a fresh in-memory
 database (where no tenant-defined macro exists), and only then ATTACH the session, with external
 access off and locked, to copy the table in (TM-SANDBOX-2). The CSV is removed afterwards.
+A query that names a shared sample dataset (tpch, tpcds, nyc_taxi) can also read exactly that
+dataset's data files, read-only, and nothing else (TM-SANDBOX-7, control_plane/strata/datasets.py).
 """
 from __future__ import annotations
 
@@ -54,10 +56,13 @@ _FREES_SPACE = re.compile(r"^\s*(drop\s+(table|view|macro|schema|index|sequence)
 #   python -I -c RUNNER <db file name> <mode> <threads> <memory> <row limit> <file size cap>
 # SQL / import spec on stdin. Modes:
 #   query   - tenant SQL on the session, with external access off and the configuration locked first.
+#             stdin is {"sql": ..., "datasets": {dataset: {table: [data files]}}}: the sample datasets the
+#             SQL names, readable (exact paths only, through allowed_paths) and nothing else.
 #   import  - load the staged CSV into a fresh in-memory database (no tenant objects exist there, so
 #             nothing the tenant defined can run while files are reachable), then ATTACH the session,
 #             turn external access off, lock the configuration, and only then copy the table in.
 #   compact - give back space a stopped or failed statement left at the end of the file.
+#   read    - like query, on a read-only connection and without the checkpoint (dashboards).
 # Every file the process writes (session, WAL, spill) is capped by RLIMIT_FSIZE; SIGXFSZ is ignored so
 # a write past the cap fails (EFBIG) and DuckDB rolls the statement back instead of the process dying.
 RUNNER = r"""
@@ -74,6 +79,26 @@ config = {"threads": threads, "memory_limit": memory, "autoinstall_known_extensi
 def lock(con):
     con.execute("SET enable_external_access = false")
     con.execute("SET lock_configuration = true")
+def lit(v):
+    return "'" + v.replace("'", "''") + "'"
+# allowed_paths lets DuckDB write the paths it names too (COPY ... (USE_TMP_FILE false)): statements
+# that write or attach files are refused before any tenant SQL runs, wrapped or not (TM-SANDBOX-7).
+import re
+WRITES = {"COPY", "COPY_DATABASE", "EXPORT", "ATTACH", "DETACH", "LOAD", "EXTENSION"}
+WRAPPED = re.compile(r"\b(copy|export|attach|detach|load|install)\b", re.IGNORECASE)
+def vet(con, sql):
+    for st in con.extract_statements(sql):
+        kind = st.type.name
+        if kind in WRITES or (kind in ("PREPARE", "EXPLAIN") and WRAPPED.search(st.query)):
+            raise duckdb.PermissionException("Permission Error: " + kind + " is turned off in analytics sessions")
+def mount(con, datasets):
+    # The shared sample datasets (control_plane/strata/datasets.py): an in-memory catalog per dataset,
+    # each table a view over exactly its snapshot's data files, the only files allowed_paths names.
+    for ds, tables in datasets.items():
+        con.execute('ATTACH \':memory:\' AS "' + ds + '"')
+        for t, files in tables.items():
+            con.execute('CREATE VIEW "' + ds + '".main."' + t + '" AS SELECT * FROM system.main.read_parquet(['
+                        + ", ".join(lit(f) for f in files) + "])")
 def out(obj):
     sys.stdout.write(json.dumps(obj, default=str)); sys.stdout.flush()
 from decimal import Decimal
@@ -82,7 +107,8 @@ def cell(v):
     if isinstance(v, Decimal) or (type(v) is int and abs(v) > 2 ** 53 - 1):
         return str(v)
     return v
-con = duckdb.connect(":memory:" if mode == "import" else db, config=config)
+# read: a dashboard widget's query, on a read-only connection (nothing it runs can change the session).
+con = duckdb.connect(":memory:" if mode == "import" else db, read_only=mode == "read", config=config)
 try:
     if mode == "import":
         spec = json.loads(sys.stdin.read())
@@ -105,8 +131,14 @@ try:
         con.execute("CHECKPOINT")
         out({})
     else:
+        spec = json.loads(sys.stdin.read())
+        sql, datasets = spec["sql"], spec.get("datasets") or {}
+        files = sorted({f for tables in datasets.values() for fs in tables.values() for f in fs})
+        if files:
+            con.execute("SET allowed_paths = [" + ", ".join(lit(f) for f in files) + "]")
         lock(con)
-        sql = sys.stdin.read()
+        mount(con, datasets)
+        vet(con, sql)
         cur = con.execute(sql)
         if cur.description:
             rows = cur.fetchmany(row_limit + 1)
@@ -115,7 +147,8 @@ try:
                  "truncated": len(rows) > row_limit})
         else:
             out({"columns": [], "rows": [], "truncated": False})
-        con.execute("CHECKPOINT")
+        if mode != "read":
+            con.execute("CHECKPOINT")
 except duckdb.Error as e:
     out({"error": str(e).splitlines()[0][:500]})
 finally:
@@ -190,8 +223,8 @@ def public_error(msg: str, cap: int) -> str:
     if "File too large" in msg or "max_temp_directory_size" in msg or "temporary directory" in msg.lower():
         return f"the statement would take the session past its size limit ({_human(cap)}) and was rolled back"
     if "Cannot access" in msg or "disabled by configuration" in msg or msg.startswith("Permission Error"):
-        return ("the session can only use its own tables: files, the network, extensions and other "
-                "databases are turned off")
+        return ("the session can only use its own tables and the read-only sample datasets (tpch, tpcds, "
+                "nyc_taxi): files, the network, extensions, other databases and writing files are turned off")
     return _PATHISH.sub(lambda m: m.group(1) + "…" + m.group(1), msg)
 
 
@@ -223,21 +256,23 @@ def _room(size: int, cap: int, frees_space: bool) -> int:
     return size + 64 * 1024 ** 2
 
 
-def _run(path: Path, mode: str, stdin: str, cap: int = DEFAULT_SESSION_BYTES, listing: bool = False) -> dict:
+def _run(path: Path, mode: str, stdin: str, cap: int = DEFAULT_SESSION_BYTES, listing: bool = False,
+         datasets: dict | None = None) -> dict:
     lock = path.with_name(path.name + ".lock")
     import fcntl
 
     with open(lock, "w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)  # one process at a time opens a DuckDB file
         size = _size(path)
-        fsize = _room(size, cap, mode == "query" and (listing or bool(_FREES_SPACE.match(stdin))))
+        fsize = _room(size, cap, mode == "read" or (mode == "query" and (listing or bool(_FREES_SPACE.match(stdin)))))
         runners = _RUNNERS
         if not runners.acquire(timeout=RUNNER_WAIT_S):
             raise errors.CapacityExhausted("analytics is at capacity right now", retry_after=5,
                                            next_step="Retry in a few seconds.")
         try:
+            payload = json.dumps({"sql": stdin, "datasets": datasets or {}}) if mode in ("query", "read") else stdin
             try:
-                p = _spawn(path, mode, stdin, fsize, QUERY_TIMEOUT_S)
+                p = _spawn(path, mode, payload, fsize, QUERY_TIMEOUT_S)
             except subprocess.TimeoutExpired:
                 if _size(path) > size:
                     _compact(path, fsize)
@@ -272,7 +307,10 @@ def query(project_id: str, session_id: str, body: QueryIn, request: Request, db:
     import time
 
     t0 = time.perf_counter()
-    out = _run(path, "query", body.query, max_session_bytes(request, db, proj))
+    from .datasets import views_for
+
+    out = _run(path, "query", body.query, max_session_bytes(request, db, proj),
+               datasets=views_for(request.app.state.platform.settings, body.query))
     audit(db, ctx, "analytics.query", tenant_id=proj.tenant_id, project_id=proj.id, resource_id=res.id, result="ok")
     db.commit()
     return {**out, "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1)}

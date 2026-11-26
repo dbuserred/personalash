@@ -14,6 +14,11 @@ output "cluster_name" {
   value = module.eks.cluster_name
 }
 
+output "oidc_provider_arn" {
+  description = "The cluster's IAM OIDC provider, for roles its service accounts assume (IRSA)."
+  value       = module.eks.oidc_provider_arn
+}
+
 output "kms_key_arn" {
   value = aws_kms_key.this.arn
 }

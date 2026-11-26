@@ -220,6 +220,14 @@ locals {
       cidrs           = var.public_ingress_cidrs
       certificate_arn = var.certificate_arn
     }
+    # Strata's shared sample datasets (datasets.tf): `deploy.sh datasets` builds and mirrors them.
+    datasets = {
+      bucket     = aws_s3_bucket.datasets.bucket
+      region     = var.primary_region
+      warehouse  = "s3://${aws_s3_bucket.datasets.bucket}/${local.datasets_prefix}"
+      read_role  = module.datasets_read_irsa.iam_role_arn
+      write_role = module.datasets_write_irsa.iam_role_arn
+    }
     regions = {
       primary = {
         region        = var.primary_region
