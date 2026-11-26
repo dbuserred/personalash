@@ -18,6 +18,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8", "pyyaml>=6"]  # pyyaml: the alerting tests and deploy/monitoring/tests/generate.py
 postgres = ["psycopg[binary]>=3.1"]
+# Strata's shared sample datasets: `python -m control_plane datasets build|sync` (control_plane/datasets_build.py).
+datasets = ["pyiceberg[pyarrow,sql-sqlite]==0.12.0", "pyarrow==26.0.1"]
 
 [project.scripts]
 cpctl = "control_plane.cli:main"

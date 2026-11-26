@@ -147,6 +147,16 @@
   .link-card p { margin: 0; }
   .link-icon { width: 34px; height: 34px; border-radius: 8px; background: var(--accent-soft); color: var(--accent-text); display: grid; place-items: center; flex: none; }
   .link-icon .ic { width: 18px; height: 18px; }
+  .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; margin-top: 10px; }
+  .gallery-item { display: flex; flex-direction: column; gap: 6px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 12px 14px; min-width: 0; }
+  .gallery-item h3 { margin: 0; font-size: 14px; }
+  .gallery-item p { margin: 0; flex: 1; }
+  .gallery-item .row { gap: 6px; }
+  .gallery-tag { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--accent-text); }
+  .samples-intro { margin-bottom: 10px; }
+  .samples-intro ul { margin: 6px 0; padding-left: 18px; }
+  .samples-card summary { cursor: pointer; font-weight: 600; }
+  .try-it .gallery { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
 
   /* ---------- code tabs */
   .seg { display: inline-flex; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 2px; margin-bottom: 8px; }

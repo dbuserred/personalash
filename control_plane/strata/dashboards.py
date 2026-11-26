@@ -129,7 +129,10 @@ def _analytics_runner(platform, db, proj: Project, session_id: str | None, *, wa
     def run(query: str) -> dict:
         if not path.exists():
             raise errors.Unavailable("the session's file isn't there", retry_after=2)
-        return A._run(path, "read", query, cap)
+        from .datasets import views_for
+
+        # A widget may chart the shared sample datasets too (read-only, exact files: TM-SANDBOX-7).
+        return A._run(path, "read", query, cap, datasets=views_for(platform.settings, query))
     return run
 
 

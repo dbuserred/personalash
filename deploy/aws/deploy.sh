@@ -27,6 +27,8 @@
 #   deploy/aws/deploy.sh retry-operation <op_…>        retry a failed operation from the step that failed
 #   deploy/aws/deploy.sh assistant-key [both|remove]    set Strata's AI assistant key (asked for, hidden)
 #   deploy/aws/deploy.sh url       [primary|recovery]   the public address (the load balancer; default: the writer)
+#   deploy/aws/deploy.sh datasets  [--image <tag>]      build Strata's shared sample datasets (Iceberg, S3) once in
+#                                                       the region that writes, then mirror them in both regions
 #
 # The tour, tokens, operator-token, report and console-service always use the region that writes.
 #
@@ -1219,6 +1221,55 @@ reseed_standby() {
   seed_standby "$(resolve_image "$WRITER" "$image")" --replace
 }
 
+# ---- Strata's shared sample datasets (docs/strata.md, "Sample datasets and getting started") -------
+
+datasets_job() {  # datasets_job <build|sync> <image> <service account> <role arn> <warehouse> <bucket region>
+  local kind=$1 status=""
+  kubectl create serviceaccount "$3" -n "$NS" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  kubectl annotate serviceaccount "$3" -n "$NS" --overwrite "eks.amazonaws.com/role-arn=$4" >/dev/null
+  kubectl delete job -n "$NS" "datasets-$kind" --ignore-not-found >/dev/null
+  sed "s#__IMAGE__#$2#; s#__WAREHOUSE__#$5#; s#__REGION__#$6#" "$HERE/k8s/datasets-$kind-job.yaml" | kubectl apply -n "$NS" -f -
+  # A full build (TPC-H and TPC-DS at scale 1, a year of taxi trips) takes about half an hour.
+  for _ in $(seq 1440); do
+    status="$(kubectl get job -n "$NS" "datasets-$kind" -o jsonpath='{.status.conditions[?(@.status=="True")].type}' 2>/dev/null || true)"
+    case "$status" in *Complete*|*Failed*) break ;; esac
+    sleep 5
+  done
+  kubectl logs -n "$NS" "job/datasets-$kind" --tail=-1 || true
+  case "$status" in
+    *Complete*) log "datasets $kind: done" ;;
+    *) die "datasets $kind failed (${status:-timed out}); see kubectl describe job -n $NS datasets-$kind" ;;
+  esac
+}
+
+datasets() {
+  load_config
+  load_topology lenient
+  local warehouse bucket_region read_role write_role slot img
+  warehouse="$(cfg "c.get('datasets', {}).get('warehouse', '')")"
+  [ -n "$warehouse" ] || die "the deploy config has no datasets bucket: run terraform apply in deploy/aws/terraform/staging"
+  bucket_region="$(cfg "c['datasets']['region']")"
+  read_role="$(cfg "c['datasets']['read_role']")"
+  write_role="$(cfg "c['datasets']['write_role']")"
+  # 1. Build once, where the control plane writes. The write role is assumable only by this Job's
+  #    service account, which exists only while the Job runs.
+  use_cluster "$WRITER"
+  if [ -n "$image" ]; then img="$(resolve_image "$WRITER" "$image")"
+  else img="$(kubectl get deploy -n "$NS" cp-control-plane-api -o jsonpath='{.spec.template.spec.containers[0].image}')"; fi
+  log "datasets: building $warehouse in the $WRITER region ($(region_of "$WRITER")) with $img"
+  datasets_job build "$img" datasets-builder "$write_role" "$warehouse" "$bucket_region"
+  kubectl delete serviceaccount -n "$NS" datasets-builder --ignore-not-found >/dev/null
+  # 2. Mirror the current snapshot onto each region's shared volume, read-only (the API pods read it).
+  for slot in "$WRITER" "$STANDBY"; do
+    use_cluster "$slot"
+    if [ -n "$image" ]; then img="$(resolve_image "$slot" "$image")"
+    else img="$(kubectl get deploy -n "$NS" cp-control-plane-api -o jsonpath='{.spec.template.spec.containers[0].image}')"; fi
+    log "datasets: mirroring into the $slot region ($(region_of "$slot"))"
+    datasets_job sync "$img" datasets-sync "$read_role" "$warehouse" "$bucket_region"
+  done
+  log "datasets: ready. Analytics sessions in both regions see the new snapshot on their next query."
+}
+
 proxy() {
   if [ -n "${1:-}" ]; then
     load_config
@@ -1263,5 +1314,6 @@ case "$cmd" in
   assistant-key) assistant_key "${arg:-both}" ;;
   url) load_config; load_topology lenient; use_cluster "${arg:-$WRITER}"; u="$(public_url)"
        [ -n "$u" ] && echo "$u" || die "no load balancer address yet (deploy, after terraform apply)" ;;
-  *) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  datasets) datasets ;;
+  *) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

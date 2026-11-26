@@ -1,0 +1,36 @@
+# Strata's shared sample datasets: copy the catalog's current snapshot from S3 to this region's
+# shared volume (the API pods' /data), read-only, manifest last. Analytics sessions read only this
+# copy, so the API pods never hold S3 credentials. deploy.sh datasets runs it in each region as
+# `datasets-sync` (read-only, the catalog prefix only) and fills in the image, warehouse and region.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: datasets-sync
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 3600
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels: {cp-datasets: sync}
+    spec:
+      restartPolicy: Never
+      serviceAccountName: datasets-sync
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, fsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: sync
+          image: __IMAGE__
+          imagePullPolicy: IfNotPresent
+          args: ["datasets", "sync", "--from", "__WAREHOUSE__", "--to", "/data/datasets"]
+          env:
+            - {name: AWS_REGION, value: "__REGION__"}  # the bucket's region (the recovery region reads it cross-region)
+            - {name: PYTHONUNBUFFERED, value: "1"}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 1Gi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: cp-control-plane-data}

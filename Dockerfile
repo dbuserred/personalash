@@ -3,7 +3,7 @@ FROM python:3.13-slim-trixie AS build
 WORKDIR /src
 COPY pyproject.toml README.md LICENSE ./
 COPY control_plane ./control_plane
-RUN pip wheel --no-cache-dir --wheel-dir /wheels '.[postgres]'
+RUN pip wheel --no-cache-dir --wheel-dir /wheels '.[postgres,datasets]'
 
 FROM python:3.13-slim-trixie
 # pg_dump / pg_restore for Mercury backups and sealing (a client at least as new as the server).
@@ -19,6 +19,13 @@ COPY --from=build /wheels /wheels
 # never uses them, and their vendored libraries (urllib3, msgpack) were most of the image's CVEs.
 RUN pip install --no-cache-dir /wheels/* && rm -rf /wheels \
     && python -m pip uninstall -y -q setuptools pip 2>/dev/null; python -c "import control_plane.app"
+# DuckDB's tpch (dbgen) and tpcds (dsdgen) extensions for `datasets build`, installed now so nothing is
+# downloaded at run time. Only the dataset generator loads them: analytics sessions load no extension
+# (autoload and autoinstall off, external access off and locked; docs/strata.md).
+ENV CP_DUCKDB_EXTENSION_DIR=/opt/duckdb/extensions
+RUN python -c "import duckdb, os; c = duckdb.connect(config={'extension_directory': os.environ['CP_DUCKDB_EXTENSION_DIR']}); \
+[c.install_extension(e) for e in ('tpch', 'tpcds')]; [c.load_extension(e) for e in ('tpch', 'tpcds')]" \
+    && python -c "import pyiceberg.catalog.sql, pyarrow.fs"
 USER 10001
 ENV CP_DATA_DIR=/data PYTHONUNBUFFERED=1 CP_HOST=0.0.0.0 CP_PORT=8080
 EXPOSE 8080
