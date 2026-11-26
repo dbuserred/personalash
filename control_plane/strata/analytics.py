@@ -9,16 +9,20 @@ parked when idle and expired by the control plane. Strata adds two things:
 Tenant SQL never runs inside the control plane's process (the engine's rule). Each query runs in a
 separate Python process that opens only that session's file, turns off DuckDB's access to
 anything outside it (files, network, extensions, ATTACH) and locks that setting, under memory,
-thread, CPU-time and wall-clock limits. Imports are trusted code: rows are copied from Postgres
-as CSV into the session's own directory, loaded, and the file removed.
+thread, CPU-time, file-size and wall-clock limits, and a process-wide cap on runners at once.
+Imports copy rows from Postgres as CSV next to the session, load them into a fresh in-memory
+database (where no tenant-defined macro exists), and only then ATTACH the session, with external
+access off and locked, to copy the table in (TM-SANDBOX-2). The CSV is removed afterwards.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 from fastapi import APIRouter, Request
@@ -31,21 +35,45 @@ from ..models import Resource
 router = APIRouter(prefix="/strata/v1", tags=["strata"])
 
 QUERY_TIMEOUT_S = 30
+COMPACT_TIMEOUT_S = 30
 MEMORY = "512MB"
 THREADS = 2
 ROW_LIMIT = 1000
 IMPORT_ROWS = 1_000_000
+DEFAULT_SESSION_BYTES = 1024 ** 3  # when the plan declares no max_session_bytes
+# Runner processes across every tenant at once (each may take RLIMIT_AS of memory): beyond this a
+# request waits RUNNER_WAIT_S for a slot, then is refused as retryable.
+MAX_RUNNERS = max(4, 2 * (os.cpu_count() or 2))
+RUNNER_WAIT_S = 10.0
+_RUNNERS = threading.BoundedSemaphore(MAX_RUNNERS)
+# Statements that only give space back still run on a session that is over its cap.
+_FREES_SPACE = re.compile(r"^\s*(drop\s+(table|view|macro|schema|index|sequence)\b[^;]*|checkpoint|force\s+checkpoint)\s*;?\s*$",
+                          re.IGNORECASE)
 
-# Runs in a separate process: python -I -c RUNNER <db file> <mode> ; SQL / import spec on stdin.
+# Runs in a separate process, in the session's directory:
+#   python -I -c RUNNER <db file name> <mode> <threads> <memory> <row limit> <file size cap>
+# SQL / import spec on stdin. Modes:
+#   query   - tenant SQL on the session, with external access off and the configuration locked first.
+#   import  - load the staged CSV into a fresh in-memory database (no tenant objects exist there, so
+#             nothing the tenant defined can run while files are reachable), then ATTACH the session,
+#             turn external access off, lock the configuration, and only then copy the table in.
+#   compact - give back space a stopped or failed statement left at the end of the file.
+# Every file the process writes (session, WAL, spill) is capped by RLIMIT_FSIZE; SIGXFSZ is ignored so
+# a write past the cap fails (EFBIG) and DuckDB rolls the statement back instead of the process dying.
 RUNNER = r"""
-import json, resource, sys
-mode = sys.argv[2]
+import json, resource, signal, sys
+db, mode, threads, memory, row_limit, cap = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5]), int(sys.argv[6])
 resource.setrlimit(resource.RLIMIT_AS, (2 * 1024 ** 3, 2 * 1024 ** 3))
 resource.setrlimit(resource.RLIMIT_CPU, (60, 60))
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (cap, cap))
 import duckdb
-con = duckdb.connect(sys.argv[1], config={"threads": int(sys.argv[3]), "memory_limit": sys.argv[4],
-                                          "autoinstall_known_extensions": False,
-                                          "autoload_known_extensions": False})
+config = {"threads": threads, "memory_limit": memory, "autoinstall_known_extensions": False,
+          "autoload_known_extensions": False, "temp_directory": db + ".tmp",
+          "max_temp_directory_size": str(cap) + "B"}
+def lock(con):
+    con.execute("SET enable_external_access = false")
+    con.execute("SET lock_configuration = true")
 def out(obj):
     sys.stdout.write(json.dumps(obj, default=str)); sys.stdout.flush()
 from decimal import Decimal
@@ -54,27 +82,37 @@ def cell(v):
     if isinstance(v, Decimal) or (type(v) is int and abs(v) > 2 ** 53 - 1):
         return str(v)
     return v
+con = duckdb.connect(":memory:" if mode == "import" else db, config=config)
 try:
     if mode == "import":
         spec = json.loads(sys.stdin.read())
         # numeric(p,s) columns stay DECIMAL(p,s) instead of being guessed as DOUBLE (which drops
         # trailing zeros and, past 15 digits, precision).
         types = ", ".join("'" + k.replace("'", "''") + "': '" + v + "'" for k, v in spec.get("types", {}).items())
-        con.execute(f'CREATE OR REPLACE TABLE "{spec["table"]}" AS SELECT * FROM read_csv(?, header=true, '
-                    f'auto_detect=true, sample_size=-1' + (f', types={{{types}}}' if types else '') + ')', [spec["csv"]])
-        n = con.execute(f'SELECT count(*) FROM "{spec["table"]}"').fetchone()[0]
-        con.execute("CHECKPOINT")
+        n = con.execute('CREATE TABLE memory.main._cp_import AS SELECT * FROM system.main.read_csv(?, header=true, '
+                        'auto_detect=true, sample_size=-1' + (f', types={{{types}}}' if types else '') + ')',
+                        [spec["csv"]]).fetchone()[0]
+        con.execute("ATTACH '" + db.replace("'", "''") + "' AS session")
+        lock(con)
+        con.execute(f'CREATE OR REPLACE TABLE session.main."{spec["table"]}" AS SELECT * FROM memory.main._cp_import')
+        con.execute("CHECKPOINT session")
         out({"table": spec["table"], "rows": n})
+    elif mode == "compact":
+        lock(con)
+        # A checkpoint that writes something truncates free blocks at the end of the file.
+        con.execute("CREATE OR REPLACE TABLE main._cp_compact (a INTEGER)")
+        con.execute("DROP TABLE main._cp_compact")
+        con.execute("CHECKPOINT")
+        out({})
     else:
-        con.execute("SET enable_external_access = false")
-        con.execute("SET lock_configuration = true")
+        lock(con)
         sql = sys.stdin.read()
         cur = con.execute(sql)
         if cur.description:
-            rows = cur.fetchmany(int(sys.argv[5]) + 1)
+            rows = cur.fetchmany(row_limit + 1)
             out({"columns": [d[0] for d in cur.description], "types": [str(d[1]) for d in cur.description],
-                 "rows": [[cell(v) for v in r] for r in rows[:int(sys.argv[5])]],
-                 "truncated": len(rows) > int(sys.argv[5])})
+                 "rows": [[cell(v) for v in r] for r in rows[:row_limit]],
+                 "truncated": len(rows) > row_limit})
         else:
             out({"columns": [], "rows": [], "truncated": False})
         con.execute("CHECKPOINT")
@@ -120,27 +158,99 @@ def _path(adapter, res: Resource) -> Path:
     return adapter.root / res.tenant_id / f"{res.id}.duckdb"
 
 
-def _run(path: Path, mode: str, stdin: str) -> dict:
+def max_session_bytes(request: Request, db, proj) -> int:
+    """The plan's cap on one session's file (TM-SANDBOX-3), declared by the analytics adapter."""
+    from ..metering import project_plan
+
+    limits = request.app.state.platform.registry.get("analytics").manifest.limits
+    return int(limits.get(project_plan(db, proj).name, {}).get("max_session_bytes") or DEFAULT_SESSION_BYTES)
+
+
+def _size(path: Path) -> int:
+    return sum(p.stat().st_size for p in (path, path.with_name(path.name + ".wal")) if p.exists())
+
+
+def _human(n: int) -> str:
+    for unit, f in (("GiB", 1024 ** 3), ("MiB", 1024 ** 2), ("KiB", 1024)):
+        if n >= f:
+            return f"{n / f:.1f} {unit}"
+    return f"{n} bytes"
+
+
+_PATHISH = re.compile(r"""(["'])/[^"']*\1""")
+
+
+def public_error(msg: str, cap: int) -> str:
+    """DuckDB's error text without host paths, the data directory layout or tenant ids in it."""
+    if "File too large" in msg or "max_temp_directory_size" in msg or "temporary directory" in msg.lower():
+        return f"the statement would take the session past its size limit ({_human(cap)}) and was rolled back"
+    if "Cannot access" in msg or "disabled by configuration" in msg or msg.startswith("Permission Error"):
+        return ("the session can only use its own tables: files, the network, extensions and other "
+                "databases are turned off")
+    return _PATHISH.sub(lambda m: m.group(1) + "…" + m.group(1), msg)
+
+
+def _spawn(path: Path, mode: str, stdin: str, fsize: int, timeout: float):
+    return subprocess.run([sys.executable, "-I", "-c", RUNNER, path.name, mode, str(THREADS), MEMORY,
+                           str(ROW_LIMIT), str(fsize)], input=stdin, capture_output=True, text=True,
+                          timeout=timeout, env={"PATH": os.environ.get("PATH", ""), "HOME": "/nonexistent"},
+                          cwd=str(path.parent))
+
+
+def _compact(path: Path, fsize: int) -> None:
+    """Give back the space a stopped or failed statement left at the end of the file."""
+    try:
+        _spawn(path, "compact", "", fsize, COMPACT_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _room(size: int, cap: int, frees_space: bool) -> int:
+    """The file size cap for the runner: the plan's cap, or a full session refused (TM-SANDBOX-3).
+    Statements that only give space back still run on a full session, with room for their checkpoint."""
+    if size < cap:
+        return cap
+    if not frees_space:
+        raise errors.InvalidRequest(
+            f"the session is full: it holds {_human(size)} and its plan allows {_human(cap)}",
+            scope="analytics.session", limit="max_session_bytes", used=size, max=cap,
+            next_step="Drop tables you no longer need (DROP TABLE gives the space back), or start another session.")
+    return size + 64 * 1024 ** 2
+
+
+def _run(path: Path, mode: str, stdin: str, cap: int = DEFAULT_SESSION_BYTES, listing: bool = False) -> dict:
     lock = path.with_name(path.name + ".lock")
     import fcntl
 
     with open(lock, "w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)  # one process at a time opens a DuckDB file
+        size = _size(path)
+        fsize = _room(size, cap, mode == "query" and (listing or bool(_FREES_SPACE.match(stdin))))
+        runners = _RUNNERS
+        if not runners.acquire(timeout=RUNNER_WAIT_S):
+            raise errors.CapacityExhausted("analytics is at capacity right now", retry_after=5,
+                                           next_step="Retry in a few seconds.")
         try:
-            p = subprocess.run([sys.executable, "-I", "-c", RUNNER, str(path), mode, str(THREADS), MEMORY,
-                                str(ROW_LIMIT)], input=stdin, capture_output=True, text=True,
-                               timeout=QUERY_TIMEOUT_S, env={"PATH": os.environ.get("PATH", ""), "HOME": "/nonexistent"},
-                               cwd=str(path.parent))
-        except subprocess.TimeoutExpired:
-            raise errors.InvalidRequest(f"the query took longer than {QUERY_TIMEOUT_S} s and was stopped",
-                                        next_step="Narrow it, or aggregate.") from None
-    try:
-        out = json.loads(p.stdout)
-    except (json.JSONDecodeError, ValueError):
+            try:
+                p = _spawn(path, mode, stdin, fsize, QUERY_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                if _size(path) > size:
+                    _compact(path, fsize)
+                raise errors.InvalidRequest(f"the query took longer than {QUERY_TIMEOUT_S} s and was stopped",
+                                            next_step="Narrow it, or aggregate.") from None
+            try:
+                out = json.loads(p.stdout)
+            except (json.JSONDecodeError, ValueError):
+                out = None
+            if (out is None or "error" in out) and _size(path) > size:
+                _compact(path, fsize)
+        finally:
+            runners.release()
+    if out is None:
         raise errors.InvalidRequest("the query stopped without a result (it may have run out of memory)",
-                                    next_step="Narrow it, or aggregate.") from None
+                                    next_step="Narrow it, or aggregate.")
     if "error" in out:
-        raise errors.InvalidRequest(out["error"])
+        raise errors.InvalidRequest(public_error(out["error"], cap))
     return out
 
 
@@ -157,7 +267,7 @@ def query(project_id: str, session_id: str, body: QueryIn, request: Request, db:
     import time
 
     t0 = time.perf_counter()
-    out = _run(path, "query", body.query)
+    out = _run(path, "query", body.query, max_session_bytes(request, db, proj))
     audit(db, ctx, "analytics.query", tenant_id=proj.tenant_id, project_id=proj.id, resource_id=res.id, result="ok")
     db.commit()
     return {**out, "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1)}
@@ -189,10 +299,13 @@ def import_table(project_id: str, session_id: str, body: ImportIn, request: Requ
     from .dataplane import _columns, _q, project_db
 
     proj, res, path = _session(request, db, ctx, project_id, session_id, EDITOR)
+    cap = max_session_bytes(request, db, proj)
+    _room(_size(path), cap, False)  # a full session is refused before anything is copied out of Postgres
     pdb = project_db(request, db, proj.id, body.branch)
     from .tools import _run_owner
 
-    fd, csv_path = tempfile.mkstemp(prefix="import-", suffix=".csv", dir=str(path.parent))
+    # Staged next to the session under its name, so deleting the session removes a leftover one.
+    fd, csv_path = tempfile.mkstemp(prefix=path.name + ".import-", suffix=".csv", dir=str(path.parent))
     types: dict[str, str] = {}
     try:
         with os.fdopen(fd, "wb") as f:
@@ -206,7 +319,7 @@ def import_table(project_id: str, session_id: str, body: ImportIn, request: Requ
 
             _run_owner(pdb, go)
         name = body.as_name or body.table
-        out = _run(path, "import", json.dumps({"table": name, "csv": csv_path, "types": types}))
+        out = _run(path, "import", json.dumps({"table": name, "csv": csv_path, "types": types}), cap)
     finally:
         Path(csv_path).unlink(missing_ok=True)
     audit(db, ctx, "analytics.import", tenant_id=proj.tenant_id, project_id=proj.id, resource_id=res.id,
@@ -219,7 +332,9 @@ def import_table(project_id: str, session_id: str, body: ImportIn, request: Requ
 def session_tables(project_id: str, session_id: str, request: Request, db: DB, ctx: CTX):
     from ..authz import VIEWER
 
-    _, _, path = _session(request, db, ctx, project_id, session_id, VIEWER)
-    out = _run(path, "query", "SELECT table_name, estimated_size AS rows, column_count FROM duckdb_tables() "
-                              "WHERE table_name <> '_control_plane' ORDER BY table_name")
+    proj, _, path = _session(request, db, ctx, project_id, session_id, VIEWER)
+    # DuckDB's own duckdb_tables(), fully qualified: a tenant macro of that name can't stand in for it.
+    out = _run(path, "query", "SELECT table_name, estimated_size AS rows, column_count FROM system.main.duckdb_tables() "
+                              "WHERE table_name <> '_control_plane' ORDER BY table_name",
+               max_session_bytes(request, db, proj), listing=True)
     return {"tables": [dict(zip(out["columns"], r)) for r in out["rows"]]}
