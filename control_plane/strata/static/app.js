@@ -76,6 +76,8 @@
     bell: '<path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2h-15zM10 20.5a2 2 0 0 0 4 0"/>',
     ops: '<path d="M3.5 12h4l2.5-6 4 12 2.5-6h4"/>',
     github: '<path d="M9 19c-4.3 1.4-4.3-2.5-6-3M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/>',
+    terminal: '<rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="m7 9.5 3 2.5-3 2.5M12.5 15H17"/>',
+    cloud: '<path d="M7 18.5h10.5a4 4 0 0 0 .6-7.95A6 6 0 0 0 6.6 9.1 4.75 4.75 0 0 0 7 18.5z"/>',
     grid: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="4" rx="1.5"/><rect x="13.5" y="10.5" width="7" height="10" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/>'
   };
   function icon(name, cls) {
@@ -425,6 +427,7 @@
   // ---------------------------------------------------------------- router
   let gen = 0;
   let shell = null; // the mounted project shell, reused across tab switches
+  function dropShell() { if (shell && shell.term) shell.term.dispose(); shell = null; }
   const app = document.getElementById('app');
 
   function go(path, replace) {
@@ -471,12 +474,12 @@
       try { await r[1].apply(null, args.concat([my])); }
       catch (e) {
         if (e instanceof Halt || my !== gen) return;
-        shell = null;
+        dropShell();
         mount(app, pageError(e));
       }
       return;
     }
-    shell = null;
+    dropShell();
     mount(app, h('div', { class: 'center-page' }, h('div', { class: 'card narrow' },
       logo(), h('h1', { class: 'mt', text: 'Page not found' }),
       h('p', { class: 'muted', text: "There's nothing at this address in the dashboard." }),
@@ -559,7 +562,7 @@
   function stateBadge(state) { return h('span', { class: 'badge ' + (STATE_KIND[state] || ''), text: STATE_LABEL[state] || cap(state || 'unknown') }); }
 
   function appPage(me, org, crumbs, body) {
-    shell = null;
+    dropShell();
     mount(app, h('div', { class: 'app' }, topbar(me, org, crumbs), h('main', { class: 'page' }, body)));
   }
 
@@ -591,7 +594,7 @@
 
   // ---------------------------------------------------------------- auth pages
   function authLayout(card) {
-    shell = null;
+    dropShell();
     const side = h('aside', { class: 'auth-side' },
       logo('/'),
       h('div', { class: 'auth-pitch' },
@@ -1406,7 +1409,7 @@
   // [key, label, icon]; an entry without an icon is a section heading.
   const TABS = [
     ['overview', 'Overview', 'home'], ['engines', 'Engines', 'engine'], ['analytics', 'Analytics', 'chart'], ['dashboards', 'Dashboards', 'grid'], ['agents', 'AI agents', 'agent'],
-    ['tables', 'Table editor', 'table'], ['sql', 'SQL editor', 'sql'], ['teradata', 'Teradata SQL', 'sql'], ['branches', 'Branches', 'branch'], ['backups', 'Backups', 'backup'],
+    ['tables', 'Table editor', 'table'], ['sql', 'SQL editor', 'sql'], ['terminal', 'Terminal', 'terminal'], ['teradata', 'Teradata SQL', 'sql'], ['branches', 'Branches', 'branch'], ['backups', 'Backups', 'backup'],
     ['auth', 'Authentication', 'users'], ['storage', 'Storage', 'storage'], ['docs', 'API docs', 'docs'],
     ['-obs', 'Observability'], ['logs', 'Logs', 'list'], ['reports', 'Reports', 'gauge'], ['alerts', 'Alerts', 'bell'], ['operations', 'Operations', 'ops'],
     ['-end', ''], ['settings', 'Settings', 'settings']
@@ -1420,7 +1423,7 @@
     if (!TAB_FN[tab]) { go('/dashboard/org/' + enc(orgId) + '/project/' + enc(pid), true); return; }
     const key = orgId + '/' + pid;
     if (shell && shell.key === key && shell.root.isConnected) { showTab(tab, my); return; }
-    shell = null;
+    dropShell();
     const r = await requireOrg(orgId);
     if (!alive(my)) return;
     const ctx = { orgId: orgId, pid: pid, org: r.org, me: r.me };
@@ -1459,15 +1462,17 @@
     const projCrumb = h('span', { class: 'crumb-project' }, h('span', { class: 'crumb-name', text: p.name }), badgeHost);
     const menuBtn = h('button', { class: 'btn btn-sm side-toggle', type: 'button', 'aria-label': 'Project menu', onclick: function () { document.body.classList.toggle('side-open'); } }, icon('menu'), h('span', { class: 'side-toggle-label', text: 'Menu' }));
     const ai = assistantDrawer(ctx);
-    const root = h('div', { class: 'app' },
-      topbar(ctx.me, ctx.org, [projCrumb], ai.button),
+    const root = h('div', { class: 'app' });
+    const panel = termPanel(root);
+    mount(root,
+      topbar(ctx.me, ctx.org, [projCrumb], [panel.button, ai.button]),
       h('div', { class: 'project-layout' },
         h('aside', { class: 'sidebar' }, h('div', { class: 'side-head' }, h('div', { class: 'side-title ellipsis', text: p.name }), h('div', { class: 'mono small muted ellipsis', text: p.id })), nav),
-        h('div', { class: 'main-col' }, h('div', { class: 'mobile-tabbar' }, menuBtn, h('span', { class: 'mobile-tab-name' })), content)),
+        h('div', { class: 'main-col' }, h('div', { class: 'mobile-tabbar' }, menuBtn, h('span', { class: 'mobile-tab-name' })), content, panel.el)),
       ai.scrim, ai.el);
     ai.root = root;
     mount(app, root);
-    shell = { key: ctx.orgId + '/' + ctx.pid, root: root, content: content, links: links, ctx: ctx, badgeHost: badgeHost, base: base, tabName: root.querySelector('.mobile-tab-name'), ai: ai };
+    shell = { key: ctx.orgId + '/' + ctx.pid, root: root, content: content, links: links, ctx: ctx, badgeHost: badgeHost, base: base, tabName: root.querySelector('.mobile-tab-name'), ai: ai, panel: panel, term: null };
     ctx.base = base;
     ctx.setState = function (state) { ctx.project.state = state; mount(badgeHost, stateBadge(state)); };
   }
@@ -1476,6 +1481,7 @@
     const t = TABS.find(function (x) { return x[0] === tab; });
     Object.keys(shell.links).forEach(function (k) { shell.links[k].classList.toggle('active', k === tab); if (k === tab) shell.links[k].setAttribute('aria-current', 'page'); else shell.links[k].removeAttribute('aria-current'); });
     shell.tabName.textContent = t[1];
+    shell.tab = tab;
     document.body.classList.remove('side-open');
     setTitle(t[1] + ' · ' + shell.ctx.project.name);
     const el = h('div', { class: 'tab tab-' + tab });
@@ -5572,6 +5578,499 @@
     if (location.hash === '#github' && !host.dataset.seen) { host.dataset.seen = '1'; host.scrollIntoView({ block: 'start' }); }
   }
 
+  // ---------------------------------------------------------------- terminal
+  // A line-based terminal: output lines are DOM text (textContent via h()), never HTML; the input is
+  // a real <input>, so copy, paste, IME and phone keyboards work as everywhere else. Commands run on
+  // the server (/strata/v1/projects/{id}/terminal), over a WebSocket authenticated in its first
+  // message, or one POST per command where a WebSocket can't connect.
+  const TERM_THEMES = ['auto', 'light', 'dark'];
+  const TERM_FILE_MAX = 5 * 1024 * 1024;
+  function termNeedsFile(line) {
+    const w = line.trim().split(/\s+/);
+    return (w[0] === 'storage' && w[1] === 'put') || (w[0] === 'run' && w[1] === '--file') || (w[0] === 'aws' && w[1] === 's3' && w[2] === 'put-object');
+  }
+  function b64ToBlob(b64, type) {
+    const bin = atob(b64); const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: type || 'application/octet-stream' });
+  }
+  function fileToB64(file) {
+    return new Promise(function (resolve, reject) {
+      const r = new FileReader();
+      r.onload = function () { const s = String(r.result || ''); resolve(s.slice(s.indexOf(',') + 1)); };
+      r.onerror = function () { reject(new Error('The file could not be read')); };
+      r.readAsDataURL(file);
+    });
+  }
+
+  function makeTerminal(ctx) {
+    const T = { ws: null, mode: 'connecting', ready: false, running: null, seq: 0, hist: [], hpos: -1, draft: '', token: null, sqlBuf: null, queue: [], state: { branch: null, expanded: false }, prompt: '$ ', pending: {} };
+    const out = h('div', { class: 'term-out', role: 'log', 'aria-live': 'polite', 'aria-label': 'Terminal output', tabindex: '0' });
+    const promptEl = h('span', { class: 'term-prompt', text: '$ ' });
+    const input = h('input', { class: 'term-input', type: 'text', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', 'aria-label': 'Terminal command', enterkeyhint: 'send' });
+    const inRow = h('div', { class: 'term-in' }, promptEl, input);
+    const dot = h('span', { class: 'term-dot', title: 'Connecting' });
+    const status = h('span', { class: 'term-status small', text: 'Connecting…' });
+    const themeBtn = h('button', { class: 'btn btn-ghost btn-xs', type: 'button', title: 'Theme' });
+    const clearBtn = h('button', { class: 'btn btn-ghost btn-xs', type: 'button', title: 'Clear (Ctrl+L)', text: 'Clear' });
+    const stopBtn = h('button', { class: 'btn btn-ghost btn-xs', type: 'button', title: 'Stop the running command (Ctrl+C)', text: 'Stop', disabled: true });
+    const reconnectBtn = h('button', { class: 'btn btn-xs', type: 'button', text: 'Reconnect', hidden: true });
+    const closeBtn = h('button', { class: 'btn btn-ghost btn-xs icon-btn term-close', type: 'button', 'aria-label': 'Close the terminal panel', hidden: true }, icon('x'));
+    const fileInput = h('input', { type: 'file', hidden: true, 'aria-hidden': 'true', tabindex: '-1' });
+    const bar = h('div', { class: 'term-bar' }, dot, h('strong', { class: 'term-title', text: 'Terminal' }), status, h('span', { class: 'grow' }), reconnectBtn, stopBtn, clearBtn, themeBtn, closeBtn);
+    const el = h('div', { class: 'term', 'data-term-theme': local.get('strata.term.theme') || 'auto' }, bar, out, inRow, fileInput);
+
+    function setTheme(t) { el.dataset.termTheme = t; local.set('strata.term.theme', t); themeBtn.textContent = 'Theme: ' + t; }
+    setTheme(TERM_THEMES.indexOf(el.dataset.termTheme) >= 0 ? el.dataset.termTheme : 'auto');
+    themeBtn.addEventListener('click', function () { setTheme(TERM_THEMES[(TERM_THEMES.indexOf(el.dataset.termTheme) + 1) % TERM_THEMES.length]); input.focus(); });
+    clearBtn.addEventListener('click', function () { out.replaceChildren(); input.focus(); });
+    stopBtn.addEventListener('click', function () { cancel(); input.focus(); });
+    reconnectBtn.addEventListener('click', function () { connect(); });
+    out.addEventListener('mouseup', function () { if (!String(window.getSelection() || '')) input.focus(); });
+
+    function setStatus(kind, text) { dot.className = 'term-dot ' + kind; dot.title = text; status.textContent = text; }
+    function nearBottom() { return out.scrollHeight - out.scrollTop - out.clientHeight < 40; }
+    function line(text, style) {
+      const stick = nearBottom();
+      const pre = h('pre', { class: 'term-line' + (style ? ' t-' + style : ''), text: text });
+      out.appendChild(pre);
+      while (out.childElementCount > 5000) out.firstChild.remove();
+      if (stick) out.scrollTop = out.scrollHeight;
+      return pre;
+    }
+    function echo(text) { line(promptEl.textContent + text, 'cmd'); }
+    function setPrompt(p) { T.prompt = p || T.prompt; promptEl.textContent = T.sqlBuf !== null ? (T.sqlBuf ? '   -> ' : 'sql> ') : T.prompt; }
+
+    function onEvent(ev) {
+      if (ev.type === 'out') line(ev.text, ev.style);
+      else if (ev.type === 'clear') out.replaceChildren();
+      else if (ev.type === 'download') {
+        const blob = b64ToBlob(ev.b64, ev.content_type);
+        const url = URL.createObjectURL(blob);
+        const a = h('a', { href: url, download: String(ev.name || 'download').replace(/[\\/]/g, '_') });
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 30000);
+      } else if (ev.type === 'link') {
+        // A sign-in link is a credential: shown as a link to click (a new tab, no referrer), never as text.
+        if (!/^https:\/\//.test(ev.url || '')) return;
+        const stick = nearBottom();
+        out.appendChild(h('div', { class: 'term-line t-ok' }, h('a', { href: ev.url, target: '_blank', rel: 'noopener noreferrer', text: ev.text || 'Open' }, ), ' ', icon('ext')));
+        if (stick) out.scrollTop = out.scrollHeight;
+      } else if (ev.type === 'edit') editScript(ev.name, ev.body);
+      else if (ev.type === 'close') { if (T.panel) T.panel.close(); }
+    }
+    function finished(ev) {
+      if (ev.prompt) T.prompt = ev.prompt;
+      if (ev.cancelled) line('^C', 'dim');
+      T.running = null; stopBtn.disabled = true; input.disabled = false;
+      setPrompt();
+      if (T.queue.length) { const next = T.queue.shift(); setTimeout(function () { submit(next); }, 0); }
+      else if (el.isConnected) input.focus();
+    }
+
+    async function connect() {
+      reconnectBtn.hidden = true;
+      if (T.ws) { try { T.ws.close(); } catch (e) { /* closing */ } }
+      T.ready = false; T.mode = 'connecting'; setStatus('wait', 'Connecting…');
+      let tok;
+      try { tok = await orgToken(ctx.orgId); } catch (e) { if (e instanceof Halt) return; setStatus('bad', errText(e)); reconnectBtn.hidden = false; return; }
+      let opened = false;
+      let ws;
+      try { ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/strata/v1/projects/' + enc(ctx.pid) + '/terminal'); }
+      catch (e) { fallback(); return; }
+      T.ws = ws;
+      ws.onopen = function () { opened = true; T.token = tok.token; ws.send(JSON.stringify({ type: 'auth', token: tok.token })); };
+      ws.onmessage = function (m) {
+        let ev; try { ev = JSON.parse(m.data); } catch (e) { return; }
+        if (ev.type === 'ready') {
+          T.ready = true; T.mode = 'ws'; setStatus('ok', 'Connected');
+          mergeHistory(ev.history || []);
+          if (!out.childElementCount) line('Strata terminal for ' + (ev.project || ctx.project.name) + '. Type help to see the commands. Not a shell: commands run on the server through the project\'s API, as you.', 'dim');
+          setPrompt(ev.prompt);
+          input.disabled = false;
+          if (T.queue.length) submit(T.queue.shift());
+        } else if (ev.type === 'done') finished(ev);
+        else if (ev.type === 'completions') { const p = T.pending[ev.id]; delete T.pending[ev.id]; if (p) p(ev); }
+        else if (ev.type === 'error') line('Terminal: ' + ev.message, 'err');
+        else onEvent(ev);
+      };
+      ws.onclose = function (e) {
+        if (T.ws !== ws) return;
+        T.ws = null; T.ready = false;
+        if (!opened || (e.code === 1006 && !T.everReady)) { fallback(); return; }
+        if (T.running) finished({ ok: false });
+        setStatus('bad', e.code === 4408 ? 'Closed after 15 idle minutes' : 'Disconnected');
+        reconnectBtn.hidden = false; T.mode = 'closed';
+      };
+      ws.addEventListener('message', function once() { T.everReady = true; ws.removeEventListener('message', once); });
+    }
+    function fallback() {
+      // No WebSocket (a proxy that doesn't pass upgrades): one POST per command. Ctrl+C only stops waiting.
+      T.mode = 'post'; T.ready = true; setStatus('warn', 'Connected (without a live connection: Ctrl+C stops waiting only)');
+      input.disabled = false;
+      if (!out.childElementCount) line('Strata terminal for ' + ctx.project.name + '. Type help to see the commands.', 'dim');
+      cp(ctx.orgId, '/strata/v1/projects/' + enc(ctx.pid) + '/terminal/history').then(function (r) { mergeHistory(r.items || []); }, function () { /* optional */ });
+      setPrompt(ctx.project.name + '$ ');
+      if (T.queue.length) submit(T.queue.shift());
+    }
+    function mergeHistory(items) { T.hist = items.slice(-500); T.hpos = -1; }
+
+    async function send(line, file) {
+      const id = ++T.seq;
+      T.running = id; stopBtn.disabled = false;
+      if (T.mode === 'ws' && T.ws && T.ws.readyState === 1) {
+        try {
+          const tok = await orgToken(ctx.orgId);
+          if (tok.token !== T.token) { T.token = tok.token; T.ws.send(JSON.stringify({ type: 'auth', token: tok.token })); }
+        } catch (e) { if (!(e instanceof Halt)) line(errText(e), 'err'); finished({ ok: false }); return; }
+        T.ws.send(JSON.stringify({ type: 'exec', id: id, line: line, file: file || undefined }));
+        return;
+      }
+      if (T.mode !== 'post') { line('Not connected. Reconnect, then try again.', 'err'); finished({ ok: false }); return; }
+      try {
+        const r = await cp(ctx.orgId, '/strata/v1/projects/' + enc(ctx.pid) + '/terminal/exec', { method: 'POST', body: { line: line, file: file || undefined, state: T.state } });
+        if (T.running !== id) return; // stopped with Ctrl+C
+        (r.events || []).forEach(onEvent);
+        T.state = r.state || T.state;
+        finished({ ok: r.ok, prompt: r.prompt });
+      } catch (e) {
+        if (e instanceof Halt || T.running !== id) return;
+        line('error: ' + errText(e), 'err'); if (e.next_step) line(e.next_step, 'dim');
+        finished({ ok: false });
+      }
+    }
+    function cancel() {
+      if (!T.running) return;
+      T.queue = [];
+      if (T.mode === 'ws' && T.ws && T.ws.readyState === 1) T.ws.send(JSON.stringify({ type: 'cancel', id: T.running }));
+      else finished({ ok: false, cancelled: true });
+    }
+    function pickFile() {
+      return new Promise(function (resolve) {
+        fileInput.value = '';
+        let done = false;
+        fileInput.onchange = function () { done = true; resolve(fileInput.files && fileInput.files[0] || null); };
+        window.addEventListener('focus', function f() { window.removeEventListener('focus', f); setTimeout(function () { if (!done) resolve(null); }, 600); });
+        fileInput.click();
+      });
+    }
+
+    async function submit(text) {
+      if (T.running || !T.ready) { T.queue.push(text); return; }
+      const raw = String(text);
+      // sql alone: multi-line mode, ended by a line ending with ";" (\q leaves it).
+      if (T.sqlBuf !== null) {
+        echo(raw);
+        if (raw.trim() === '\\q') { T.sqlBuf = null; setPrompt(); return; }
+        T.sqlBuf += (T.sqlBuf ? '\n' : '') + raw;
+        if (!/;\s*$/.test(raw) && raw.trim() !== '\\x') { setPrompt(); return; }
+        const sqlText = T.sqlBuf; T.sqlBuf = null; setPrompt();
+        addHistory('sql ' + sqlText.replace(/\n/g, ' '));
+        return send('sql ' + sqlText);
+      }
+      echo(raw);
+      const trimmed = raw.trim();
+      if (!trimmed) return;
+      addHistory(raw);
+      if (trimmed === 'clear') { out.replaceChildren(); return; }
+      if (trimmed === 'sql') { T.sqlBuf = ''; line('Multi-line SQL: end a statement with ;  (\\q to leave, \\x for expanded display)', 'dim'); setPrompt(); return; }
+      let file = null;
+      if (termNeedsFile(trimmed)) {
+        const f = await pickFile();
+        if (!f) { line('No file chosen.', 'dim'); return; }
+        if (f.size > TERM_FILE_MAX) { line('error: files up to 5 MB in the terminal', 'err'); return; }
+        file = { name: f.name, type: f.type || 'application/octet-stream', b64: await fileToB64(f) };
+        line('Uploading ' + f.name + ' (' + fmtBytes(f.size) + ')…', 'dim');
+      }
+      input.disabled = T.mode !== 'ws';
+      return send(raw, file);
+    }
+    function addHistory(cmd) {
+      if (!cmd.trim()) return;
+      if (cmd.charAt(0) !== ' ' && T.hist[T.hist.length - 1] !== cmd) T.hist.push(cmd);
+      if (T.hist.length > 500) T.hist.shift();
+      T.hpos = -1;
+    }
+
+    const LOCAL_COMMANDS = ['help', 'whoami', 'project', 'branch', 'sql', 'tables', 'describe', 'rest', 'auth', 'storage', 'logs', 'ops', 'analytics', 'teradata', 'dashboards', 'ai', 'keys', 'aws', 'script', 'run', 'var', 'env', 'echo', 'sleep', 'history', 'clear'];
+    function commonPrefix(items) {
+      if (!items.length) return '';
+      let p = items[0];
+      items.forEach(function (s) { while (s.indexOf(p) !== 0) p = p.slice(0, -1); });
+      return p;
+    }
+    async function complete() {
+      const v = input.value.slice(0, input.selectionStart || input.value.length);
+      let r;
+      if (!/\s/.test(v)) r = { start: 0, items: LOCAL_COMMANDS.filter(function (c) { return c.indexOf(v) === 0; }) };
+      else if (T.mode === 'ws' && T.ws && T.ws.readyState === 1) {
+        const id = ++T.seq;
+        r = await new Promise(function (resolve) {
+          T.pending[id] = resolve;
+          T.ws.send(JSON.stringify({ type: 'complete', id: id, line: v }));
+          setTimeout(function () { if (T.pending[id]) { delete T.pending[id]; resolve({ start: 0, items: [] }); } }, 3000);
+        });
+      } else {
+        try { r = await cp(ctx.orgId, '/strata/v1/projects/' + enc(ctx.pid) + '/terminal/complete', { method: 'POST', body: { line: v, state: T.state } }); }
+        catch (e) { r = { start: 0, items: [] }; }
+      }
+      const items = r.items || [];
+      if (!items.length) return;
+      const word = v.slice(r.start);
+      const pre = items.length === 1 ? items[0] + ' ' : commonPrefix(items);
+      if (pre.length > word.length) {
+        input.value = v.slice(0, r.start) + pre + input.value.slice(v.length);
+        const pos = r.start + pre.length; input.setSelectionRange(pos, pos);
+      } else if (items.length > 1) {
+        echo(input.value); line(items.join('   '), 'dim');
+      }
+    }
+
+    input.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); const v = input.value; input.value = ''; submit(v); return; }
+      if (e.key === 'Tab') { e.preventDefault(); complete(); return; }
+      if (e.ctrlKey && (e.key === 'c' || e.key === 'C') && !e.shiftKey) {
+        if (input.selectionStart !== input.selectionEnd) return; // copying the selection
+        e.preventDefault();
+        if (T.running) cancel();
+        else { echo(input.value + '^C'); input.value = ''; if (T.sqlBuf !== null) { T.sqlBuf = null; setPrompt(); } }
+        return;
+      }
+      if (e.ctrlKey && (e.key === 'l' || e.key === 'L')) { e.preventDefault(); out.replaceChildren(); return; }
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        if (!T.hist.length) return;
+        e.preventDefault();
+        if (T.hpos === -1) { if (e.key === 'ArrowDown') return; T.draft = input.value; T.hpos = T.hist.length; }
+        T.hpos += e.key === 'ArrowUp' ? -1 : 1;
+        if (T.hpos < 0) T.hpos = 0;
+        if (T.hpos >= T.hist.length) { T.hpos = -1; input.value = T.draft; return; }
+        input.value = T.hist[T.hpos];
+        setTimeout(function () { input.setSelectionRange(input.value.length, input.value.length); }, 0);
+      }
+    });
+    input.addEventListener('paste', function (e) {
+      const text = (e.clipboardData || window.clipboardData).getData('text');
+      if (!/\n/.test(text)) return;
+      // Several lines pasted: run them one after another, like a terminal does.
+      e.preventDefault();
+      const lines = (input.value + text).replace(/\r\n?/g, '\n').split('\n');
+      input.value = lines.pop();
+      lines.forEach(function (l) { submit(l); });
+    });
+    // Ctrl+C with output selected copies it (the browser's own copy); elsewhere in the panel it stops the command.
+    el.addEventListener('keydown', function (e) {
+      if (e.target === input) return;
+      if (e.ctrlKey && (e.key === 'c' || e.key === 'C') && !String(window.getSelection() || '') && T.running) { e.preventDefault(); cancel(); }
+    });
+
+    async function editScript(name, body) {
+      const ta = h('textarea', { class: 'mono term-editor', rows: '14', spellcheck: 'false', 'aria-label': 'Script' });
+      ta.value = body || '# One command per line. # starts a comment.\n# set +e keeps going after an error; ${NAME} is a script variable.\n';
+      const err = h('div', { class: 'form-error' });
+      const save = h('button', { class: 'btn btn-primary', type: 'button', 'data-busy': 'Saving…' }, icon('check'), h('span', { text: 'Save' }));
+      const cancelB = h('button', { class: 'btn', type: 'button', text: 'Cancel' });
+      const m = modal({ title: 'Script ' + name, wide: true, body: h('div', { class: 'stack' }, h('p', { class: 'small muted' }, 'Run it with ', h('code', { text: 'run ' + name }), '. Up to 64 KB.'), ta, err), foot: [cancelB, save], onClose: function () { input.focus(); } });
+      cancelB.addEventListener('click', function () { m.close(); });
+      save.addEventListener('click', function () {
+        busy(save, async function () {
+          await cp(ctx.orgId, '/strata/v1/projects/' + enc(ctx.pid) + '/terminal/scripts/' + enc(name), { method: 'PUT', body: { body: ta.value } });
+          line('Saved script ' + name + '.', 'ok');
+          m.close();
+        }, err);
+      });
+    }
+
+    T.el = el; T.input = input; T.closeBtn = closeBtn;
+    T.focus = function () { if (!T.started) { T.started = true; input.disabled = true; connect(); } setTimeout(function () { if (!input.disabled) input.focus(); }, 0); };
+    T.dispose = function () { if (T.ws) { const w = T.ws; T.ws = null; try { w.close(); } catch (e) { /* closing */ } } };
+    T.run = function (cmd) { T.focus(); submit(cmd); };
+    return T;
+  }
+  function shellTerminal() {
+    if (!shell.term) shell.term = makeTerminal(shell.ctx);
+    return shell.term;
+  }
+  function termPanel(root) {
+    const p = { open: false, el: h('div', { class: 'term-panel', hidden: true, role: 'region', 'aria-label': 'Terminal panel' }) };
+    const grip = h('div', { class: 'term-grip', role: 'separator', 'aria-orientation': 'horizontal', 'aria-label': 'Resize the terminal panel', tabindex: '0' });
+    p.el.appendChild(grip);
+    const saved = Number(local.get('strata.term.h')) || 0;
+    function setH(px) { px = Math.max(160, Math.min(px, window.innerHeight - 120)); root.style.setProperty('--term-h', px + 'px'); local.set('strata.term.h', String(Math.round(px))); }
+    if (saved) setH(saved);
+    grip.addEventListener('pointerdown', function (e) {
+      e.preventDefault(); grip.setPointerCapture(e.pointerId);
+      function move(ev) { setH(window.innerHeight - ev.clientY); }
+      function up() { grip.removeEventListener('pointermove', move); grip.removeEventListener('pointerup', up); }
+      grip.addEventListener('pointermove', move); grip.addEventListener('pointerup', up);
+    });
+    grip.addEventListener('keydown', function (e) {
+      const cur = p.el.getBoundingClientRect().height;
+      if (e.key === 'ArrowUp') { e.preventDefault(); setH(cur + 40); } else if (e.key === 'ArrowDown') { e.preventDefault(); setH(cur - 40); }
+    });
+    p.show = function () {
+      if (!shell) return;
+      const t = shellTerminal();
+      if (shell.tab === 'terminal') { t.focus(); return; }
+      p.open = true; p.el.hidden = false; root.classList.add('term-open');
+      if (t.el.parentNode !== p.el) p.el.appendChild(t.el);
+      t.closeBtn.hidden = false; t.panel = p;
+      p.button.setAttribute('aria-expanded', 'true');
+      t.focus();
+    };
+    p.close = function () {
+      p.open = false; p.el.hidden = true; root.classList.remove('term-open');
+      p.button.setAttribute('aria-expanded', 'false');
+    };
+    p.toggle = function () { if (p.open) p.close(); else p.show(); };
+    p.button = h('button', { class: 'btn btn-sm term-btn hide-sm', type: 'button', title: 'Terminal (Ctrl+`)', 'aria-expanded': 'false', onclick: function () { p.toggle(); } }, icon('terminal'), h('span', { class: 'term-btn-label', text: 'Terminal' }));
+    return p;
+  }
+  document.addEventListener('keydown', function (e) {
+    if (e.ctrlKey && (e.key === '`' || e.code === 'Backquote') && shell && shell.panel) { e.preventDefault(); shell.panel.toggle(); }
+  });
+
+  TAB_FN.terminal = async function (ctx, el) {
+    const t = shellTerminal();
+    if (shell.panel && shell.panel.open) shell.panel.close();
+    t.closeBtn.hidden = true; t.panel = null;
+    mount(el,
+      h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Terminal' }),
+        h('p', { class: 'muted' }, 'Commands for your project: SQL, the REST API, branches, storage, logs, AWS and more, as you, with your permissions. Type ', h('code', { text: 'help' }), '. Open it on any page with ', h('kbd', { text: 'Ctrl' }), ' + ', h('kbd', { text: '`' }), '.'))),
+      h('div', { class: 'term-page' }, t.el));
+    t.focus();
+  };
+
+  // ---------------------------------------------------------------- settings: AWS integration
+  const AWS_STATUS = { verified: ['ok', 'Verified'], pending: ['warn', 'Not verified yet'], error: ['danger', 'Verification failed'] };
+  async function awsCard(ctx, host) {
+    const path = '/strata/v1/projects/' + enc(ctx.pid) + '/aws';
+    const title = function () { return h('h2', { class: 'row' }, icon('cloud', 'h-ic'), h('span', { text: 'Integrations · AWS' })); };
+    let st;
+    try { st = await cp(ctx.orgId, path); }
+    catch (e) { if (e instanceof Halt) throw e; if (host.isConnected) mount(host, title(), errorBox(e, "We couldn't load the AWS integration")); return; }
+    if (!host.isConnected) return;
+    const owner = ctx.org.role === 'owner';
+    const c = st.connection;
+    const reload = function () { mount(host, title(), loading()); awsCard(ctx, host); };
+    const head = h('div', { class: 'row between' }, title(), c ? ghBadge(AWS_STATUS, c.status) : null);
+    const intro = h('p', { class: 'small muted', text: 'Connect your own AWS account: Strata assumes a role you create in it, for 15 minutes at a time, with an external ID only this project has. No AWS keys are stored. Then use aws commands in the terminal, link S3 buckets and import files into tables.' });
+    if (!st.configured) {
+      mount(host, head, intro, h('div', { class: 'notice' }, h('strong', { text: "AWS isn't set up on this server" }), h('p', { class: 'small', text: 'An operator sets CP_AWS_TRUST_PRINCIPAL_ARN first (deploy/aws/README.md).' })));
+      return;
+    }
+    const err = h('div', { class: 'form-error' });
+    const parts = [head, intro];
+    if (!owner) parts.push(h('p', { class: 'small muted', text: 'Only organization owners can connect, change or disconnect the AWS account.' }));
+    const regionSel = function (id, value) {
+      return h('select', { id: id, disabled: !owner }, (st.regions || []).map(function (r) { return h('option', { value: r, text: r, selected: r === value }); }));
+    };
+    const preset = h('select', { id: 'aws-preset', disabled: !owner },
+      h('option', { value: 'readonly', text: 'Read-only (AWS ReadOnlyAccess)' }), h('option', { value: 'poweruser', text: 'Power user (AWS PowerUserAccess)' }), h('option', { value: 'custom', text: 'Custom policy (JSON)' }));
+    preset.value = (c && c.preset) || 'readonly';
+    const custom = h('textarea', { id: 'aws-custom', class: 'mono', rows: '6', spellcheck: 'false', disabled: !owner, placeholder: '{"Version": "2012-10-17", "Statement": [...]}' });
+    custom.value = (c && c.custom_policy) || '';
+    const customField = h('div', { class: 'field', hidden: preset.value !== 'custom' }, h('label', { for: 'aws-custom', text: 'Permissions policy' }), custom);
+    preset.addEventListener('change', function () { customField.hidden = preset.value !== 'custom'; });
+    const region = regionSel('aws-region', (c && c.default_region) || 'us-east-1');
+    const setupBtn = h('button', { class: 'btn' + (c ? '' : ' btn-primary'), type: 'button', disabled: !owner, 'data-busy': 'Saving…' }, icon('check'), h('span', { text: c ? 'Update the template' : 'Start connecting' }));
+    setupBtn.addEventListener('click', function () {
+      busy(setupBtn, async function () {
+        await cp(ctx.orgId, path + ':setup', { method: 'POST', body: { preset: preset.value, custom_policy: preset.value === 'custom' ? custom.value : null, default_region: region.value } });
+        toast(c ? 'Template updated: create or update the stack with it' : 'Now create the role in your AWS account');
+        reload();
+      }, err);
+    });
+    const step = function (n, label, body) { return h('div', { class: 'aws-step' }, h('div', { class: 'aws-step-n', text: String(n) }), h('div', { class: 'aws-step-body' }, h('h3', { text: label }), body)); };
+    parts.push(step(1, 'Choose what Strata may do', h('div', null,
+      h('div', { class: 'form-grid' }, h('div', { class: 'field' }, h('label', { for: 'aws-preset', text: 'Permissions for the role' }), preset), h('div', { class: 'field' }, h('label', { for: 'aws-region', text: 'Default region' }), region)),
+      customField, h('div', { class: 'row' }, setupBtn))));
+    if (c) {
+      const dl = h('button', { class: 'btn btn-primary', type: 'button', disabled: !owner, 'data-busy': 'Downloading…' }, icon('download'), h('span', { text: 'Download the CloudFormation template' }));
+      dl.addEventListener('click', function () {
+        busy(dl, async function () {
+          const t = await orgToken(ctx.orgId);
+          const res = await request(c.template_path, { token: t.token, raw: true });
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          const a = h('a', { href: url, download: 'strata-aws-' + ctx.pid + '.json' });
+          document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(function () { URL.revokeObjectURL(url); }, 30000);
+        }, err);
+      });
+      const cfn = /^https:\/\//.test(c.cloudformation_url || '') ? h('a', { class: 'btn', href: c.cloudformation_url, target: '_blank', rel: 'noopener noreferrer' }, icon('ext'), h('span', { text: 'Open CloudFormation' })) : null;
+      parts.push(step(2, 'Create the role in your AWS account', h('div', null,
+        h('p', { class: 'small' }, 'In CloudFormation choose ', h('strong', { text: 'Create stack' }), ', ', h('strong', { text: 'Upload a template file' }), ', pick the downloaded template and create the stack (tick the IAM acknowledgement). It makes a role named ', h('code', { text: (c.role_name_prefix || 'StrataAccess-') + '…' }), ' that trusts only Strata, only with this project\'s external ID.'),
+        h('div', { class: 'row wrap' }, dl, cfn),
+        h('div', { class: 'kv-list mt-s' },
+          h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: 'External ID' }), h('div', { class: 'kv-v' }, h('code', { class: 'mono', text: c.external_id }), copyBtn(c.external_id, 'External ID', 'btn-xs'))),
+          h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: "Strata's role" }), h('div', { class: 'kv-v' }, h('code', { class: 'mono small', text: st.principal || '' })))),
+        h('details', { class: 'small mt-s' }, h('summary', { text: 'Or create the role yourself: the trust policy' }), codeBlock(JSON.stringify(c.trust_policy, null, 2), 'Trust policy')))));
+      const arn = h('input', { type: 'text', id: 'aws-arn', value: c.role_arn || '', placeholder: 'arn:aws:iam::123456789012:role/StrataAccess-…', autocomplete: 'off', spellcheck: 'false', disabled: !owner });
+      const widen = h('input', { type: 'checkbox', id: 'aws-widen', checked: !!c.widened, disabled: !owner });
+      const sp = h('textarea', { id: 'aws-sp', class: 'mono', rows: '4', spellcheck: 'false', disabled: !owner, placeholder: 'Optional: a session policy (JSON) that narrows what the role may do from Strata' });
+      sp.value = c.session_policy || '';
+      const connectBtn = h('button', { class: 'btn btn-primary', type: 'button', id: 'aws-connect', disabled: !owner, 'data-busy': 'Verifying…' }, icon('check'), h('span', { text: c.role_arn ? 'Save and verify' : 'Connect' }));
+      connectBtn.addEventListener('click', function () {
+        if (!arn.value.trim()) { mount(err, errorBox({ message: 'Paste the role ARN', next_step: 'The CloudFormation stack shows it under Outputs, RoleArn.' })); return; }
+        busy(connectBtn, async function () {
+          await cp(ctx.orgId, path, { method: 'PUT', body: { role_arn: arn.value.trim(), session_policy: sp.value, widened: widen.checked } });
+          toast('AWS account connected and verified');
+          reload();
+        }, err);
+      });
+      parts.push(step(3, 'Paste the role ARN', h('div', null,
+        h('div', { class: 'field' }, h('label', { for: 'aws-arn', text: 'Role ARN (the stack\'s RoleArn output)' }), arn),
+        h('div', { class: 'field' }, h('label', { class: 'check', for: 'aws-widen' }, widen, h('span', { text: 'Allow any operation the role permits' })),
+          h('div', { class: 'hint', text: 'Off: the terminal\'s aws command offers a read-mostly list (describe, list, get; S3 objects; Lambda invoke). On: any operation the role allows, for every editor. Audited either way.' })),
+        h('details', { class: 'small mb' }, h('summary', { text: 'Session policy (optional): it can only narrow what the role may do' }), sp),
+        h('div', { class: 'row wrap' }, connectBtn))));
+      if (c.status === 'error' && c.status_detail) parts.splice(2, 0, h('div', { class: 'notice warn' }, h('strong', { text: 'The last verification failed' }), h('p', { class: 'small', text: c.status_detail })));
+      if (c.status === 'verified') {
+        const verify = h('button', { class: 'btn btn-sm', type: 'button', 'data-busy': 'Verifying…' }, icon('refresh'), h('span', { text: 'Verify again' }));
+        verify.addEventListener('click', function () { busy(verify, async function () { await cp(ctx.orgId, path + ':verify', { method: 'POST' }); toast('Verified'); reload(); }, err); });
+        const consoleHost = h('span');
+        const consoleBtn = h('button', { class: 'btn btn-sm', type: 'button', disabled: !owner, 'data-busy': 'Signing in…' }, icon('ext'), h('span', { text: 'Open in AWS console' }));
+        consoleBtn.addEventListener('click', function () {
+          busy(consoleBtn, async function () {
+            const r = await cp(ctx.orgId, path + '/console', { method: 'POST', body: { page: 'home' } });
+            if (!/^https:\/\//.test(r.url || '')) throw new ApiError(500, { error: { message: 'No sign-in link came back' } });
+            // The link is a credential for 15 minutes: offered as a link (new tab, no referrer), never stored.
+            mount(consoleHost, h('a', { class: 'btn btn-sm btn-primary', href: r.url, target: '_blank', rel: 'noopener noreferrer', onclick: function () { setTimeout(function () { consoleHost.replaceChildren(); }, 0); } }, icon('ext'), h('span', { text: 'Open the AWS console (15 min)' })));
+          }, err);
+        });
+        parts.push(h('div', { class: 'notice ok' }, h('strong', { text: 'Connected to AWS account ' + (c.account_id || '') }),
+          h('p', { class: 'small' }, 'Try it in the terminal: ', h('code', { text: 'aws sts get-caller-identity' }), '. Verified ' + fmtAgo(c.verified_at) + '.'),
+          h('div', { class: 'row wrap' }, verify, consoleBtn, consoleHost)));
+        // Linked resources
+        const res = st.resources || [];
+        const linkIn = h('input', { type: 'text', id: 'aws-link', placeholder: 'arn:aws:s3:::my-bucket', autocomplete: 'off', spellcheck: 'false' });
+        const linkBtn = h('button', { class: 'btn', type: 'button', 'data-busy': 'Linking…' }, icon('link'), h('span', { text: 'Link' }));
+        linkBtn.addEventListener('click', function () {
+          if (!linkIn.value.trim()) return;
+          busy(linkBtn, async function () { await cp(ctx.orgId, path + '/resources', { method: 'POST', body: { arn: linkIn.value.trim() } }); toast('Linked'); reload(); }, err);
+        });
+        parts.push(h('h3', { class: 'mt', text: 'Linked resources' }),
+          h('p', { class: 'small muted' }, 'S3 buckets, Secrets Manager secrets, Lambda functions and RDS instances, by ARN. A linked bucket works with ', h('code', { text: 'storage ls s3://bucket/' }), ' and ', h('code', { text: 'sql import s3://bucket/file.csv into table' }), '.'),
+          res.length ? h('ul', { class: 'aws-res' }, res.map(function (r) {
+            const un = h('button', { class: 'btn btn-ghost btn-xs', type: 'button', 'aria-label': 'Unlink ' + r.name, 'data-busy': '…' }, icon('x'));
+            un.addEventListener('click', function () { busy(un, async function () { await cp(ctx.orgId, path + '/resources/' + enc(r.id), { method: 'DELETE' }); reload(); }, err); });
+            return h('li', null, h('span', { class: 'badge plain', text: r.kind }), h('code', { class: 'ellipsis small', text: r.arn }), r.region ? h('span', { class: 'small muted', text: r.region }) : null, un);
+          })) : h('p', { class: 'small muted', text: 'Nothing linked yet.' }),
+          h('div', { class: 'row wrap' }, h('div', { class: 'grow', style: { minWidth: '220px' } }, linkIn), linkBtn));
+      }
+      const disc = h('button', { class: 'btn btn-ghost danger-text', type: 'button', disabled: !owner, 'data-busy': 'Disconnecting…' }, icon('x'), h('span', { text: 'Disconnect' }));
+      disc.addEventListener('click', async function () {
+        const ok = await confirmBox({ title: 'Disconnect AWS?', danger: true, confirmText: 'Disconnect', message: 'Strata stops assuming the role, and linked resources are removed from the project. The role stays in your AWS account: delete the CloudFormation stack to remove it. Connecting again makes a new external ID.' });
+        if (!ok) return;
+        busy(disc, async function () { await cp(ctx.orgId, path, { method: 'DELETE' }); toast('AWS disconnected'); reload(); }, err);
+      });
+      parts.push(h('div', { class: 'row mt' }, disc));
+    }
+    parts.push(err);
+    mount(host, parts);
+    if (location.hash === '#aws' && !host.dataset.seen) { host.dataset.seen = '1'; host.scrollIntoView({ block: 'start' }); }
+  }
+
   // ---------------------------------------------------------------- tab: settings
   TAB_FN.settings = async function (ctx, el, my) {
     mount(el, loading());
@@ -5624,6 +6123,8 @@
     });
     const ghHost = h('div', { class: 'card', id: 'github' }, h('h2', { text: 'Integrations · GitHub' }), loading());
     githubCard(ctx, ghHost);
+    const awsHost = h('div', { class: 'card', id: 'aws' }, h('h2', { text: 'Integrations · AWS' }), loading());
+    awsCard(ctx, awsHost);
     const info = [['Name', p.name], ['Project ID', p.id], ['Organization', ctx.org.name], ['Region', p.region || ctx.org.region], ['Plan', (p.plan || ctx.org.plan) === 'pro' ? 'Pro (pay as you go)' : 'Free'], ['Created', fmtDate(p.created_at, true)], ['Status', null]];
     mount(el,
       h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Settings' }), h('p', { class: 'muted', text: 'Project details, integrations, API keys and lifecycle.' }))),
@@ -5631,7 +6132,7 @@
         return h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: r[0] }), h('div', { class: 'kv-v' }, r[1] === null ? stateBadge(p.state) : h('span', { class: r[0] === 'Project ID' ? 'mono' : '', text: r[1] }),
           r[0] === 'Project ID' ? copyBtn(p.id, 'Project ID', 'btn-xs') : null));
       })), p.state_reason ? h('p', { class: 'small muted mt-s', text: cap(p.state_reason) }) : null),
-      ghHost,
+      ghHost, awsHost,
       h('div', { class: 'card' }, h('h2', { text: 'API keys' }),
         h('p', { class: 'small muted' }, 'Key generation ', h('strong', { text: String(api.generation || 1) }), '. Rotate the keys if the service_role key may have leaked.'),
         keysHost, h('div', { class: 'row' }, rotateBtn)),

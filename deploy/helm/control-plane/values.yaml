@@ -18,6 +18,11 @@ api:
     limits: {memory: 1Gi}
   pdb:
     minAvailable: 2           # voluntary disruptions (drains, upgrades) never take more than one at a time
+  # Strata's AWS integration: with an IAM role ARN here, the API pods get a service account of
+  # their own (<release>-control-plane-api) annotated for IRSA, so only they (not the controller)
+  # hold that identity. Its role may only assume customers' StrataAccess-* roles.
+  serviceAccount:
+    roleArn: ""
   autoscaling:
     enabled: false
     minReplicas: 3
