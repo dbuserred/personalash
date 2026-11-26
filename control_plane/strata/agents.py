@@ -241,14 +241,14 @@ async def _handle(request: Request, db, t: StrataAgentToken, proj: Project, msg:
 
     def run():
         from ..authz import Ctx, audit
-        from .dataplane import project_db
+        from .dataplane import project_db_waiting
 
         actor = Ctx(principal_id=t.agent_id, kind="agent", tenant_id=t.tenant_id, person_id=t.person_id,
                     agent_id=t.agent_id, delegation_id=t.delegation_id, via="strata-mcp", client="mcp",
                     request_id=getattr(request.state, "request_id", ""))
         t.last_used_at, t.calls = clock.now(), (t.calls or 0) + 1
         try:
-            pdb = project_db(request, db, proj.id)
+            pdb = project_db_waiting(request, db, proj.id)  # a waking database is waited for, not an error
             result = call_tool(request, db, pdb, proj, name, args, mode=t.mode, actor=f"agent:{t.name}")
             audit(db, actor, f"mcp.{name}", tenant_id=proj.tenant_id, project_id=proj.id, result="ok",
                   delegation_id=t.delegation_id, person_id=t.person_id)

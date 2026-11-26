@@ -120,13 +120,27 @@ def api_keys(proj: Project, secret: str, generation: int) -> dict:
             "service_role": tokens.sign({**base, "role": "service_role"}, secret)}
 
 
-def _main_endpoint(db, proj: Project) -> Resource:
-    ep = db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.service == "mercury",
-                                           Resource.kind == "endpoint", Resource.name == "main-rw",
-                                           Resource.deleted_at.is_(None))).first()
+def _main_endpoint(db, proj: Project, branch: str | None = None) -> Resource:
+    """The read-write endpoint of the project's `main` branch, or of another branch by name
+    (branches made in the dashboard, or by a restore)."""
+    q = select(Resource).where(Resource.project_id == proj.id, Resource.service == "mercury",
+                               Resource.kind == "endpoint", Resource.deleted_at.is_(None))
+    if branch in (None, "", "main"):
+        ep = db.scalars(q.where(Resource.name == "main-rw")).first()
+    else:
+        br = db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.service == "mercury",
+                                               Resource.kind == "branch", Resource.name == branch,
+                                               Resource.deleted_at.is_(None))).first()
+        if br is None:
+            raise errors.NotFound(f"branch {branch[:63]!r} not found")
+        ep = next((e for e in db.scalars(q.where(Resource.parent_id == br.id))
+                   if e.spec.get("mode", "read_write") == "read_write"), None)
+        if ep is None:
+            raise errors.Conflict(f"branch {branch!r} has no read-write endpoint",
+                                  next_step="Add one from the Branches page.")
     if ep is None or ep.state in ("creating", "failed", "deleting"):
-        raise errors.Unavailable("the project's database isn't ready yet", retry_after=5,
-                                 next_step="Wait for the project to finish setting up.")
+        raise errors.Unavailable("the database isn't ready yet", retry_after=5,
+                                 next_step="Wait for it to finish setting up.")
     return ep
 
 
@@ -148,7 +162,24 @@ def _wake(request: Request, db, ep: Resource) -> None:
                                  next_step="Retry in a couple of seconds.")
 
 
-def project_db(request: Request, db, ref: str) -> ProjectDB:
+_sleep = time.sleep  # tests replace it to run the controller while a client waits
+
+
+def project_db_waiting(request: Request, db, ref: str, branch: str | None = None, wait_s: float = 30) -> ProjectDB:
+    """project_db for clients that can't retry (MCP agents, the assistant): while the database
+    wakes from scale-to-zero, wait for it instead of answering 503."""
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            return project_db(request, db, ref, branch)
+        except errors.Unavailable as exc:
+            if exc.retry_after is None or time.monotonic() + exc.retry_after > deadline:
+                raise
+            db.rollback()
+            _sleep(min(exc.retry_after, 2))
+
+
+def project_db(request: Request, db, ref: str, branch: str | None = None) -> ProjectDB:
     from ..crypto import read_secret
     from ..keys import require_key
 
@@ -162,10 +193,11 @@ def project_db(request: Request, db, ref: str) -> ProjectDB:
         raise errors.Unavailable(f"the project is {proj.state}", retry_after=5,
                                  next_step="Wait for it to be ready, or resume it from the dashboard.")
     require_key(db, proj.tenant_id)  # CMP-02: no data served while the tenant's key is unavailable
-    ep = _main_endpoint(db, proj)
+    ep = _main_endpoint(db, proj, branch)
     _wake(request, db, ep)
     cache = _cache(request)
-    hit = cache.get(proj.id)
+    ckey = (proj.id, branch or "main")
+    hit = cache.get(ckey)
     if hit and hit[0] > time.monotonic():
         return hit[1]
     branch = db.get(Resource, ep.parent_id)
@@ -189,7 +221,7 @@ def project_db(request: Request, db, ref: str) -> ProjectDB:
     if key not in request.app.state.strata_ready:
         bootstrap(backend, ep.outputs["database"], owner, ep.outputs["user"])
         request.app.state.strata_ready.add(key)
-    cache[proj.id] = (time.monotonic() + 60, pdb)
+    cache[ckey] = (time.monotonic() + 60, pdb)
     return pdb
 
 
@@ -979,16 +1011,19 @@ def delete_object(ref: str, bucket: str, path: str, request: Request, db: DB, ap
 # ---- for the dashboard: /pg/v1 (service key) ------------------------------------------------------------
 
 @router.get("/pg/v1/tables")
-def pg_tables(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
-    pdb = project_db(request, db, ref)
+def pg_tables(ref: str, request: Request, db: DB, branch: str | None = None, apikey: Key = None,
+              authorization: Auth = None):
+    pdb = project_db(request, db, ref, branch)
     _service(pdb, apikey, authorization)
     return _run(pdb, _owner(pdb), lambda conn: {"tables": _tables(conn)})
 
 
 @router.post("/pg/v1/query")
-async def pg_query(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
-    """Run SQL as the project's owner (the SQL editor). Returns the last statement's rows."""
-    pdb = project_db(request, db, ref)
+async def pg_query(ref: str, request: Request, db: DB, branch: str | None = None, apikey: Key = None,
+                   authorization: Auth = None):
+    """Run SQL as the project's owner (the SQL editor), on `main` or another branch (?branch=).
+    Returns the last statement's rows."""
+    pdb = project_db(request, db, ref, branch)
     _service(pdb, apikey, authorization)
     body = await _body_json(request)
     sql_ = body.get("query") if isinstance(body, dict) else None
@@ -1084,7 +1119,8 @@ def rotate_api_keys(project_id: str, request: Request, db: DB, ctx: CTX):
     audit(db, ctx, "resource.rotate_credentials", tenant_id=proj.tenant_id, project_id=proj.id, result="ok",
           what="api-keys")
     db.commit()
-    _cache(request).pop(proj.id, None)
+    for k in [k for k in _cache(request) if k[0] == proj.id]:
+        _cache(request).pop(k, None)
     keys = api_keys(proj, value, row.generation)
     return {"url": _url(request, proj), "anon_key": keys["anon"], "service_role_key": keys["service_role"],
             "generation": row.generation}

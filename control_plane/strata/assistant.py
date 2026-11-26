@@ -16,6 +16,7 @@ back with the new turn appended.
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from collections import deque
@@ -28,6 +29,7 @@ from ..api.deps import CTX, DB
 from .agents import READ_TOOLS, call_tool
 
 router = APIRouter(prefix="/strata/v1", tags=["strata"])
+log = logging.getLogger("control_plane.strata.assistant")
 
 MAX_ROUNDS = 8            # model calls per question
 MAX_HISTORY_BYTES = 400_000
@@ -121,14 +123,14 @@ def ask(project_id: str, body: AskIn, request: Request, db: DB, ctx: CTX):
     """One question to the assistant. Editors only: it reads the project's data."""
     from ..api.projects import _project_for
     from ..authz import EDITOR, audit
-    from .dataplane import project_db
+    from .dataplane import project_db_waiting
 
     proj = _project_for(db, ctx, project_id, EDITOR, "project.read")
     client = _client(request)
     if not _limiter.take(proj.id):
         raise errors.Throttled("the assistant has answered a lot for this project in the last hour", retry_after=600,
                                next_step="Try again in a few minutes.")
-    pdb = project_db(request, db, proj.id)
+    pdb = project_db_waiting(request, db, proj.id)
     model = request.app.state.platform.settings.strata_assistant_model
     messages = _valid_history(body.messages) + [{"role": "user", "content": body.prompt}]
     steps, proposals, reply, usage = [], [], "", {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0}
@@ -145,9 +147,22 @@ def ask(project_id: str, body: AskIn, request: Request, db: DB, ctx: CTX):
         except anthropic.RateLimitError:
             raise errors.Throttled("the AI service is busy", retry_after=30, next_step="Try again shortly.") from None
         except anthropic.APIStatusError as exc:
+            log.warning("assistant: the AI service answered %s (request id %s)", exc.status_code,
+                        getattr(exc, "request_id", None))
             raise errors.Unavailable(f"the AI service answered {exc.status_code}", retry_after=10) from None
-        except anthropic.APIConnectionError:
-            raise errors.Unavailable("the AI service can't be reached", retry_after=10) from None
+        except anthropic.APITimeoutError:
+            log.warning("assistant: the AI service timed out")
+            raise errors.Unavailable("the AI service took too long to answer", retry_after=10,
+                                     next_step="Try again, or ask a narrower question.") from None
+        except anthropic.APIConnectionError as exc:
+            # The operator needs the real cause (DNS, TLS, egress); the person sees a plain message.
+            cause, chain = exc, []
+            while cause is not None and len(chain) < 5:
+                chain.append(f"{type(cause).__name__}: {cause}"[:300])
+                cause = cause.__cause__ or cause.__context__
+            log.warning("assistant: the AI service can't be reached: %s", " <- ".join(chain))
+            raise errors.Unavailable("the AI service can't be reached", retry_after=10,
+                                     next_step="An operator can see why in the control plane's logs.") from None
         u = getattr(resp, "usage", None)
         for k in usage:
             usage[k] += int(getattr(u, k, 0) or 0)
