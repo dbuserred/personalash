@@ -146,6 +146,14 @@ jobs:
             helm template cp deploy/helm/control-plane -f "deploy/helm/control-plane/$v" \
               --set-string secrets.values.CP_MASTER_KEY=x > "/tmp/render-$v"
           done
+      - name: Free disk space
+        # The image now carries pyarrow/pyiceberg (sample datasets) and the Teradata driver; kind's
+        # nodes hold a copy of it plus every engine and monitoring image. The runner's preinstalled
+        # toolchains we never use take ~20 GB.
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /usr/local/.ghcup
+          df -h /
       - name: Build the image
         run: docker build -t control-plane:ci .
       - uses: helm/kind-action@v1
@@ -154,7 +162,11 @@ jobs:
           config: deploy/ci/kind.yaml
           wait: 180s
       - name: Load the image
-        run: kind load docker-image control-plane:ci --name cp
+        run: |
+          kind load docker-image control-plane:ci --name cp
+          # kind's nodes have their own copy now; drop the host's and the build cache.
+          docker image rm control-plane:ci && docker builder prune -af >/dev/null
+          df -h /
       - name: Rolling upgrade and zone loss under load
         run: bash deploy/ci/ha02.sh
       - name: Diagnostics
@@ -367,6 +379,14 @@ jobs:
       - uses: azure/setup-helm@v4
         with:
           version: v3.16.3
+      - name: Free disk space
+        # The image now carries pyarrow/pyiceberg (sample datasets) and the Teradata driver; kind's
+        # nodes hold a copy of it plus every engine and monitoring image. The runner's preinstalled
+        # toolchains we never use take ~20 GB.
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /usr/local/.ghcup
+          df -h /
       - name: Build the image
         run: docker build -t control-plane:ci .
       - uses: helm/kind-action@v1
@@ -375,7 +395,11 @@ jobs:
           config: deploy/ci/kind.yaml
           wait: 180s
       - name: Load the image
-        run: kind load docker-image control-plane:ci --name cp
+        run: |
+          kind load docker-image control-plane:ci --name cp
+          # kind's nodes have their own copy now; drop the host's and the build cache.
+          docker image rm control-plane:ci && docker builder prune -af >/dev/null
+          df -h /
       - name: Deploy (as staging does)
         run: bash deploy/aws/deploy.sh rehearsal
       - name: Verify (as staging does)
