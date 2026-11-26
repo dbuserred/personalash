@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import (JSON, BigInteger, Boolean, Float, ForeignKey, Index, Integer, String, Text,
+from sqlalchemy import (JSON, BigInteger, Boolean, Float, ForeignKey, Index, Integer, String, Text, event,
                         UniqueConstraint)
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -1179,3 +1179,120 @@ class StrataGithubDelivery(Base):
     project_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     outcome: Mapped[str] = mapped_column(String(200))
     received_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, index=True)
+
+
+class StrataAiConversation(TimestampMixin, Base):
+    """A conversation with a project's AI assistant (strata/assistant.py). It belongs to one
+    person (`owner_id`: their Strata account, or the principal for a non-account caller) on one
+    project, so it resumes on any device and survives deploys. Its messages are the append-only
+    StrataAiTurn rows; what changes is here: the title, and `state` (idle | running |
+    awaiting_approval) with the lease a running question holds."""
+    __tablename__ = "strata_ai_conversations"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("aic"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    owner_id: Mapped[str] = mapped_column(String(40), index=True)
+    principal_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    title: Mapped[str] = mapped_column(String(200), default="")
+    state: Mapped[str] = mapped_column(String(24), default="idle")
+    lease_until: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    turns: Mapped[int] = mapped_column(Integer, default=0)  # the next turn's seq
+    last_turn_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True, index=True)
+    # Episodic summaries: the turns summarized so far, and when the next try may run (backoff).
+    summarized_seq: Mapped[int] = mapped_column(Integer, default=0)
+    summary_after: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StrataAiTurn(Base):
+    """One message of a conversation, exactly as the Messages API returned or received it
+    (`content`, dumped by wire name). Append-only: never updated, so thinking blocks stay bound
+    to an unchanged history and compaction blocks go back as they came. `meta` is what the
+    dashboard shows for it (a prompt, or an answer with its steps), written with the row."""
+    __tablename__ = "strata_ai_turns"
+    __table_args__ = (UniqueConstraint("conversation_id", "seq", name="uq_strata_ai_turn_seq"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("ait"))
+    conversation_id: Mapped[str] = mapped_column(String(32), index=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32))
+    seq: Mapped[int] = mapped_column(Integer)
+    role: Mapped[str] = mapped_column(String(16))  # user | assistant | system
+    content: Mapped[object] = mapped_column(JSON)
+    meta: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, index=True)
+
+
+@event.listens_for(StrataAiTurn, "before_update")
+def _turns_are_append_only(mapper, connection, target):  # noqa: ARG001
+    raise RuntimeError("strata_ai_turns is append-only: a conversation's earlier turns are never edited")
+
+
+class StrataAiToolCall(TimestampMixin, Base):
+    """One tool call the assistant made, keyed by the API's stable tool_use id and recorded before
+    it runs. `kind`: read (runs at once) or write (a change: it waits in awaiting_approval until
+    the conversation's owner approves or rejects it). `state`: running | done | failed |
+    interrupted (a crash left it running: reported, never re-run) | awaiting_approval | approved
+    | rejected | expired. Every transition is a conditional update, so an approved change runs at
+    most once. `proposal` is what the person is shown; `input_sha256` binds the approval to it."""
+    __tablename__ = "strata_ai_tool_calls"
+    __table_args__ = (UniqueConstraint("conversation_id", "tool_use_id", name="uq_strata_ai_tool_call"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("atc"))
+    conversation_id: Mapped[str] = mapped_column(String(32), index=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32))
+    tool_use_id: Mapped[str] = mapped_column(String(64))
+    turn_seq: Mapped[int] = mapped_column(Integer)
+    name: Mapped[str] = mapped_column(String(64))
+    input: Mapped[dict] = mapped_column(JSON, default=dict)
+    input_sha256: Mapped[str] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(16), default="read")
+    state: Mapped[str] = mapped_column(String(24))
+    proposal: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    decided_by: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StrataAiMemory(TimestampMixin, Base):
+    """One file of the assistant's long-term memory (strata/memory.py), in the control plane, not
+    the tenant's database. `scope` "project" is shared by the project's editors (`owner_id` "");
+    "me" belongs to one person on the project (`owner_id`: their account). Provenance: who wrote
+    it and where (conversation, turn, tool call), and who last changed it and how (`*_source`:
+    assistant | person). `last_used_at` drives retention."""
+    __tablename__ = "strata_ai_memories"
+    __table_args__ = (UniqueConstraint("project_id", "scope", "owner_id", "name", name="uq_strata_ai_memory"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("aim"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    scope: Mapped[str] = mapped_column(String(16))
+    owner_id: Mapped[str] = mapped_column(String(40), default="")
+    name: Mapped[str] = mapped_column(String(100))
+    content: Mapped[str] = mapped_column(Text, default="")
+    source: Mapped[str] = mapped_column(String(16), default="assistant")
+    created_by: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    created_conversation: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_turn: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_call: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    updated_by: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    updated_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    updated_conversation: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    updated_turn: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True, index=True)
+
+
+class StrataAiEvent(Base):
+    """A short structured record of what happened in a conversation (created, changed, decided,
+    learned), extracted once it went idle (strata/assistant.py summarize_idle). Private to the
+    conversation's owner on the project; recalled into their new conversations. `terms`: the
+    keywords retrieval scores it by."""
+    __tablename__ = "strata_ai_events"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("aie"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    owner_id: Mapped[str] = mapped_column(String(40), index=True)
+    conversation_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    kind: Mapped[str] = mapped_column(String(16))  # created | changed | decided | learned
+    text: Mapped[str] = mapped_column(String(300))
+    terms: Mapped[list] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, index=True)

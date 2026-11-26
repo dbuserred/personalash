@@ -58,6 +58,9 @@ STORES: dict[str, StoreTier] = {
     "strata_auth_settings": _t0("strata"),
     # A GitHub user linked to an account is a way to sign in to it.
     "strata_github_identities": _t0("strata"),
+    # The assistant's tool calls carry approvals and whether an approved change already ran: a
+    # failover must never forget either, or a change could run without approval, or twice.
+    "strata_ai_tool_calls": _t0("strata"),
     # Tier 1: shipped asynchronously, at most 1 minute behind
     "audit_events": StoreTier(1, "audit", "asynchronous shipping", "test_tier1_shipping_within_rpo", "id", 60),
     "alerts": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo", "updated_at", 60),
@@ -89,6 +92,18 @@ STORES: dict[str, StoreTier] = {
                                     "updated_at", 60),
     "strata_github_deliveries": StoreTier(1, "strata", "asynchronous shipping",
                                           "test_tier1_shipping_within_rpo", "received_at", 60),
+    # The assistant's conversations (strata/assistant.py): the conversation rows change (title,
+    # state); their turns are append-only, so shipping orders them by when they were written.
+    "strata_ai_conversations": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                         "updated_at", 60),
+    "strata_ai_turns": StoreTier(1, "strata", "asynchronous shipping (append-only)",
+                                 "test_tier1_shipping_within_rpo", "created_at", 60),
+    # The assistant's long-term memory (strata/memory.py): notes the person can see and edit.
+    "strata_ai_memories": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                    "updated_at", 60),
+    # Episodic records extracted from idle conversations (append-only).
+    "strata_ai_events": StoreTier(1, "strata", "asynchronous shipping (append-only)",
+                                  "test_tier1_shipping_within_rpo", "created_at", 60),
     "notification_channels": StoreTier(1, "observability", "asynchronous shipping",
                                        "test_tier1_shipping_within_rpo", "updated_at", 60),
     "alert_rules": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo",

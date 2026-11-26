@@ -1631,22 +1631,25 @@
     if (!aiStatusP) aiStatusP = request('/strata/v1/assistant').catch(function (e) { aiStatusP = null; throw e; });
     return aiStatusP;
   }
+  // Conversations are kept on the server (they resume on any device); this browser only
+  // remembers which one was open, per project.
   function aiConvo(pid) {
     if (!aiConvos.has(pid)) {
-      const saved = session.json('strata.ai.' + pid);
-      const ok = saved && Array.isArray(saved.items) && Array.isArray(saved.messages);
-      aiConvos.set(pid, { items: ok ? saved.items : [], messages: ok ? saved.messages : [], pending: false });
+      const id = local.get('strata.ai.current.' + pid);
+      aiConvos.set(pid, { id: id || null, items: [], loaded: !id, pending: false, view: 'chat' });
     }
     return aiConvos.get(pid);
   }
   function aiSave(pid) {
     const c = aiConvos.get(pid);
-    if (c) session.set('strata.ai.' + pid, JSON.stringify({ items: c.items, messages: c.messages }));
+    if (!c) return;
+    if (c.id) local.set('strata.ai.current.' + pid, c.id); else local.del('strata.ai.current.' + pid);
   }
   const wideAi = function () { return window.matchMedia('(min-width: 1101px)').matches; };
 
   function assistantDrawer(ctx) {
     const pid = ctx.pid;
+    const api = '/strata/v1/projects/' + enc(pid) + '/assistant';
     const ai = { root: null, isOpen: false, drawn: false };
     const button = h('button', { class: 'btn btn-sm ai-btn', type: 'button', 'aria-expanded': 'false', 'aria-controls': 'ai-drawer', title: 'Ask the AI assistant about this project' },
       icon('sparkle'), h('span', { class: 'ai-btn-label', text: 'Ask AI' }));
@@ -1656,11 +1659,13 @@
     const composer = h('div', { class: 'ai-composer' }, ta, h('div', { class: 'ai-composer-bar' },
       h('span', { class: 'tiny-hint muted hide-sm' }, h('kbd', { text: 'Enter' }), ' to send · ', h('kbd', { text: 'Shift' }), ' + ', h('kbd', { text: 'Enter' }), ' for a new line'),
       h('span', { class: 'grow' }), send));
-    const newBtn = h('button', { class: 'btn btn-ghost btn-sm', type: 'button', title: 'Start a new conversation' }, icon('plus'), h('span', { text: 'New conversation' }));
+    const historyBtn = h('button', { class: 'btn btn-ghost btn-sm icon-btn', type: 'button', title: 'Past conversations', 'aria-label': 'Past conversations', 'aria-pressed': 'false' }, icon('clock'));
+    const newBtn = h('button', { class: 'btn btn-ghost btn-sm', type: 'button', title: 'Start a new conversation' }, icon('plus'), h('span', { class: 'ai-new-label', text: 'New' }));
     const closeBtn = h('button', { class: 'btn btn-ghost btn-sm icon-btn', type: 'button', 'aria-label': 'Close assistant' }, icon('x'));
     const model = h('span', { class: 'ai-model muted' });
+    const titleEl = h('strong', { class: 'ellipsis', text: 'Assistant' });
     const el = h('aside', { class: 'ai-drawer', id: 'ai-drawer', role: 'dialog', 'aria-label': 'AI assistant', 'aria-hidden': 'true' },
-      h('div', { class: 'ai-head' }, h('div', { class: 'ai-title' }, h('span', { class: 'ai-mark' }, icon('sparkle')), h('div', { class: 'grow', style: { minWidth: '0' } }, h('strong', { text: 'Assistant' }), model)), newBtn, closeBtn),
+      h('div', { class: 'ai-head' }, h('div', { class: 'ai-title' }, h('span', { class: 'ai-mark' }, icon('sparkle')), h('div', { class: 'grow', style: { minWidth: '0' } }, titleEl, model)), historyBtn, newBtn, closeBtn),
       transcript, composer);
     const scrim = h('div', { class: 'ai-scrim', onclick: close });
 
@@ -1683,13 +1688,20 @@
     }
     button.addEventListener('click', function () { if (ai.isOpen) close(); else open(); });
     closeBtn.addEventListener('click', function () { close(); button.focus(); });
-    newBtn.addEventListener('click', function () {
+    function startNew() {
       const c = aiConvo(pid);
       if (c.pending) return;
-      c.items = []; c.messages = [];
+      c.id = null; c.items = []; c.loaded = true; c.view = 'chat'; c.title = '';
       aiSave(pid);
       draw();
       ta.focus();
+    }
+    newBtn.addEventListener('click', startNew);
+    historyBtn.addEventListener('click', function () {
+      const c = aiConvo(pid);
+      if (c.pending) return;
+      c.view = c.view === 'history' ? 'chat' : 'history';
+      draw();
     });
     ta.addEventListener('keydown', function (e) {
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); ask(ta.value); }
@@ -1697,9 +1709,27 @@
     send.addEventListener('click', function () { ask(ta.value); });
 
     function setBusy(on) {
-      ta.disabled = on; send.disabled = on; newBtn.disabled = on;
+      ta.disabled = on; send.disabled = on; newBtn.disabled = on; historyBtn.disabled = on;
     }
     function scrollDown() { transcript.scrollTop = transcript.scrollHeight; }
+
+    // The open conversation, from the server (another device may have added to it).
+    async function load(c) {
+      if (c.loaded || !c.id) { c.loaded = true; return; }
+      try {
+        const r = await cp(ctx.orgId, api + '/conversations/' + enc(c.id));
+        apply(c, r);
+      } catch (e) {
+        if (e instanceof Halt) throw e;
+        if (e.status === 404) { c.id = null; c.items = []; aiSave(pid); }
+        else throw e;
+      }
+      c.loaded = true;
+    }
+    function apply(c, r) {
+      c.id = r.id; c.items = r.items || []; c.title = r.title || ''; c.state = r.state;
+      aiSave(pid);
+    }
 
     async function draw() {
       const c = aiConvo(pid);
@@ -1708,7 +1738,7 @@
       catch (e) { mount(transcript, errorBox(e, "We couldn't check the assistant")); composer.hidden = true; return; }
       model.textContent = st.model || '';
       if (!st.enabled) {
-        composer.hidden = true; newBtn.hidden = true;
+        composer.hidden = true; newBtn.hidden = true; historyBtn.hidden = true;
         mount(transcript, h('div', { class: 'ai-empty' },
           h('div', { class: 'big-icon' }, icon('sparkle')),
           h('h3', { text: "The assistant isn't set up on this server" }),
@@ -1716,13 +1746,27 @@
           h('p', { class: 'small muted' }, 'Meanwhile you can connect your own AI tools to this project from ', h('a', { href: ctx.base + '/agents', text: 'AI agents' }), '.')));
         return;
       }
-      composer.hidden = false; newBtn.hidden = false;
+      composer.hidden = false; newBtn.hidden = false; historyBtn.hidden = false;
+      historyBtn.setAttribute('aria-pressed', c.view === 'history' ? 'true' : 'false');
+      historyBtn.classList.toggle('active', c.view === 'history');
+      if (c.view === 'history') { composer.hidden = true; titleEl.textContent = 'Conversations'; return drawHistory(); }
+      titleEl.textContent = c.title || 'Assistant';
+      if (!c.loaded) {
+        mount(transcript, loading('Loading the conversation…'));
+        try { await load(c); }
+        catch (e) { mount(transcript, errorBox(e, "We couldn't load this conversation")); return; }
+        titleEl.textContent = c.title || 'Assistant';
+      }
       setBusy(c.pending);
+      const waiting = c.state === 'awaiting_approval' && !c.pending;
+      if (waiting) { ta.disabled = true; send.disabled = true; }
+      ta.placeholder = waiting ? 'Approve or reject the proposed change to continue…' : 'Ask about your schema, data or SQL…';
       if (!c.items.length && !c.pending) {
         mount(transcript, h('div', { class: 'ai-empty' },
           h('div', { class: 'big-icon' }, icon('sparkle')),
           h('h3', { text: 'Ask about ' + ctx.project.name }),
-          h('p', { class: 'small muted', text: 'The assistant looks at your schema and data with read-only tools before it answers. It never changes anything itself: changes come back as SQL for you to review and run.' }),
+          h('p', { class: 'small muted', text: 'The assistant looks at your schema and data before it answers. It never changes anything on its own: a change it proposes waits here until you approve it.' }),
+          h('p', { class: 'small muted', text: 'Conversations are saved to your account: find them again under the clock icon, on any device.' }),
           h('div', { class: 'ai-starters' }, AI_STARTERS.map(function (q) {
             return h('button', { class: 'ai-starter', type: 'button', onclick: function () { ask(q); } }, icon('sparkle'), h('span', { text: q }));
           }))));
@@ -1733,12 +1777,51 @@
       scrollDown();
     }
 
+    async function drawHistory() {
+      mount(transcript, loading('Loading conversations…'));
+      let r;
+      try { r = await cp(ctx.orgId, api + '/conversations'); }
+      catch (e) { if (e instanceof Halt) throw e; mount(transcript, errorBox(e, "We couldn't list your conversations")); return; }
+      const c = aiConvo(pid);
+      if (c.view !== 'history') return;
+      const items = r.items || [];
+      if (!items.length) {
+        mount(transcript, h('div', { class: 'ai-empty' }, h('div', { class: 'big-icon' }, icon('clock')),
+          h('h3', { text: 'No conversations yet' }),
+          h('p', { class: 'small muted', text: 'Your conversations with the assistant about this project are saved here.' }),
+          h('button', { class: 'btn btn-sm', type: 'button', onclick: startNew }, icon('plus'), h('span', { text: 'Start one' }))));
+        return;
+      }
+      mount(transcript, h('ul', { class: 'ai-history', 'aria-label': 'Past conversations' }, items.map(function (it) {
+        const del = h('button', { class: 'btn btn-ghost btn-xs icon-btn', type: 'button', 'aria-label': 'Delete conversation ' + it.title, title: 'Delete' }, icon('trash'));
+        del.addEventListener('click', async function (e) {
+          e.stopPropagation();
+          const ok = await confirmBox({ title: 'Delete this conversation?', danger: true, confirmText: 'Delete', message: 'It is removed from your account on every device. Memories the assistant saved stay until you delete them in Settings.' });
+          if (!ok) return;
+          busy(del, async function () {
+            await cp(ctx.orgId, api + '/conversations/' + enc(it.id), { method: 'DELETE' });
+            if (c.id === it.id) { c.id = null; c.items = []; c.title = ''; aiSave(pid); }
+            drawHistory();
+          });
+        });
+        const openBtn = h('button', { class: 'ai-history-open', type: 'button', 'aria-current': c.id === it.id ? 'true' : null },
+          h('span', { class: 'ai-history-title ellipsis', text: it.title }),
+          h('span', { class: 'ai-history-meta muted' }, h('span', { text: fmtAgo(it.updated_at) }),
+            it.state === 'awaiting_approval' ? h('span', { class: 'badge plain warn tiny', text: 'Waiting for you' }) : null));
+        openBtn.addEventListener('click', function () {
+          c.id = it.id; c.loaded = false; c.items = []; c.view = 'chat'; c.title = it.title;
+          aiSave(pid); draw();
+        });
+        return h('li', { class: 'ai-history-item' }, openBtn, del);
+      })));
+    }
+
     function drawItem(it) {
       if (it.role === 'user') return h('div', { class: 'ai-msg user' }, h('div', { class: 'ai-bubble', text: it.text }));
       if (it.role === 'error') {
         return h('div', { class: 'ai-msg bot' }, h('div', { class: 'notice danger small', role: 'alert' }, h('strong', { text: it.message }), it.next_step ? h('span', { text: it.next_step }) : null));
       }
-      const looked = (it.steps || []).filter(function (s) { return s.tool !== 'propose_sql'; });
+      const looked = (it.steps || []).filter(function (s) { return s.tool !== 'propose_sql' && !s.action; });
       const steps = looked.length ? h('details', { class: 'ai-steps' },
         h('summary', null, h('span', { text: 'Looked at: ' }), looked.map(function (s, i) {
           return [i ? ', ' : '', h('span', { class: 'mono' + (s.ok ? '' : ' danger-text'), text: s.tool + (s.ok ? '' : ' ✕') })];
@@ -1753,6 +1836,7 @@
         fmtK(u.input_tokens) + ' in · ' + fmtK(u.output_tokens) + ' out' + (u.cache_read_input_tokens ? ' · ' + fmtK(u.cache_read_input_tokens) + ' cached' : '')) : null;
       return h('div', { class: 'ai-msg bot' }, steps,
         it.reply ? h('div', { class: 'ai-md' }, md(it.reply)) : null,
+        (it.actions || []).map(function (a) { return actionCard(a); }),
         (it.proposals || []).map(function (p) { return proposalCard(p); }),
         usage);
     }
@@ -1771,7 +1855,7 @@
           try {
             const r = await query(ctx, p.sql);
             mount(result, runResult(r));
-            p.ran = true; aiSave(pid);
+            p.ran = true;
             badge.className = 'badge plain ok'; badge.textContent = 'Ran';
             toast('SQL ran: ' + (r && r.command ? r.command : 'OK'));
             if (/\b(create|alter|drop|comment)\b/i.test(p.sql)) { ctx.tablesCache = null; if (ctx.reloadTables) ctx.reloadTables(); }
@@ -1813,6 +1897,70 @@
       toast('SQL loaded into the editor. Review it, then run it.');
     }
 
+    // The conversation as the server has it now (answers, and the state of proposed changes).
+    async function refresh(c) {
+      if (!c.id) return false;
+      try { apply(c, await cp(ctx.orgId, api + '/conversations/' + enc(c.id))); c.loaded = true; return true; }
+      catch (e) { if (e instanceof Halt) throw e; return false; }
+    }
+
+    const ACTION_STATE = { awaiting_approval: ['Waiting for you', 'warn'], approved: ['Approved', 'info'], running: ['Running', 'info'],
+      done: ['Done', 'ok'], failed: ['Failed', 'danger'], rejected: ['Rejected', ''], expired: ['Expired', ''], interrupted: ['Interrupted', 'danger'] };
+    function actionCard(a) {
+      const st = ACTION_STATE[a.state] || [a.state, ''];
+      const head = h('div', { class: 'ai-proposal-head' }, icon(a.kind === 'memory' ? 'file' : 'bolt'), h('strong', { class: 'grow', text: a.title || 'Proposed change' }),
+        h('span', { class: 'badge plain ' + st[1], text: st[0] }));
+      const body = h('div', { class: 'code' }, h('pre', null, h('code', { text: a.detail || '' })));
+      let actions = null;
+      if (a.state === 'awaiting_approval') {
+        const approve = h('button', { class: 'btn btn-primary btn-sm', type: 'button', 'data-busy': 'Running…' }, icon('check'), h('span', { text: a.kind === 'memory' ? 'Save it' : 'Approve and run' }));
+        const reject = h('button', { class: 'btn btn-sm', type: 'button', 'data-busy': 'Rejecting…' }, icon('x'), h('span', { text: a.kind === 'memory' ? "Don't save" : 'Reject' }));
+        approve.addEventListener('click', async function () {
+          if (a.kind !== 'memory') {
+            const ok = await confirmBox({ title: 'Run this change?', confirmText: 'Approve and run', message: h('div', { class: 'stack' },
+              h('p', { class: 'small', text: a.tool === 'teradata_execute_statement' ? 'It runs on your Teradata system and is committed.' : 'It runs on your database as the owner, so row-level security does not apply. Review it before you approve it.' }),
+              h('div', { class: 'code' }, h('pre', null, h('code', { text: a.detail || '' })))) });
+            if (!ok) return;
+          }
+          decideAction(a, 'approve');
+        });
+        reject.addEventListener('click', function () { decideAction(a, 'reject'); });
+        actions = h('div', { class: 'ai-proposal-actions' }, approve, reject);
+      }
+      const outcome = a.outcome && a.state !== 'awaiting_approval' ? h('details', { class: 'ai-steps' }, h('summary', null, h('span', { text: 'Result' })),
+        h('pre', { class: 'err-pre small', text: a.outcome })) : null;
+      return h('div', { class: 'ai-proposal ai-action' + (a.state === 'awaiting_approval' ? ' waiting' : '') }, head, body,
+        a.state === 'awaiting_approval' ? h('p', { class: 'small muted', text: (a.kind === 'memory' ? 'The assistant wants to remember this. ' : 'Nothing has run yet. ') + 'You can decide now or later, from any device.' }) : null,
+        actions, outcome);
+    }
+    async function decideAction(a, decision) {
+      const c = aiConvo(pid);
+      if (c.pending) return;
+      c.pending = true;
+      draw();
+      let err = null;
+      try {
+        await cp(ctx.orgId, api + '/conversations/' + enc(c.id) + '/actions/' + enc(a.id) + '/decision',
+          { method: 'POST', body: { decision: decision, input_sha256: decision === 'approve' ? a.input_sha256 : undefined } });
+        toast(decision === 'approve' ? (a.kind === 'memory' ? 'Saved to memory' : 'Change approved') : (a.kind === 'memory' ? 'Not saved' : 'Change rejected'));
+      } catch (e) {
+        if (e instanceof Halt) { c.pending = false; return; }
+        err = e;
+      }
+      c.pending = false;
+      await refresh(c);
+      if (err) failed(c, err);
+      if (el.isConnected) draw();
+    }
+
+    function failed(c, e) {
+      let message = errText(e), next = e.next_step;
+      if (e.status === 429) next = next || 'Try again in a few minutes.';
+      if (e.status === 403 || e.status === 404) { message = 'Only project editors can use the assistant'; next = errText(e); }
+      if (e.status === 503 && e.code === 'unavailable' && /set up/i.test(e.message)) { aiStatusP = null; }
+      c.items.push({ role: 'error', message: message, next_step: next || null });
+    }
+
     async function ask(text) {
       const prompt = String(text || '').trim();
       const c = aiConvo(pid);
@@ -1822,16 +1970,12 @@
       ta.value = '';
       draw();
       try {
-        const r = await cp(ctx.orgId, '/strata/v1/projects/' + enc(pid) + '/assistant', { method: 'POST', body: { prompt: prompt, messages: c.messages } });
-        c.messages = Array.isArray(r.messages) ? r.messages : c.messages;
-        c.items.push({ role: 'assistant', reply: r.reply || '', proposals: r.proposals || [], steps: r.steps || [], usage: r.usage || null });
+        const r = await cp(ctx.orgId, api, { method: 'POST', body: { prompt: prompt, conversation_id: c.id || undefined } });
+        c.id = r.conversation_id || c.id; c.title = r.title || c.title; c.state = r.state;
+        if (!(await refresh(c))) c.items.push({ role: 'assistant', reply: r.reply || '', proposals: r.proposals || [], steps: r.steps || [], actions: r.actions || [], usage: r.usage || null });
       } catch (e) {
         if (e instanceof Halt) { c.pending = false; return; }
-        let message = errText(e), next = e.next_step;
-        if (e.status === 429) next = next || 'Try again in a few minutes.';
-        if (e.status === 403 || e.status === 404) { message = 'Only project editors can use the assistant'; next = errText(e); }
-        if (e.status === 503 && e.code === 'unavailable' && /set up/i.test(e.message)) { aiStatusP = null; }
-        c.items.push({ role: 'error', message: message, next_step: next || null });
+        failed(c, e);
       } finally {
         c.pending = false;
         aiSave(pid);
@@ -5572,6 +5716,110 @@
     if (location.hash === '#github' && !host.dataset.seen) { host.dataset.seen = '1'; host.scrollIntoView({ block: 'start' }); }
   }
 
+  // ---------------------------------------------------------------- settings: the assistant's memory
+  function memoryCard(ctx) {
+    const api = '/strata/v1/projects/' + enc(ctx.pid) + '/assistant';
+    const host = h('div', null, loading('Loading memories…'));
+    const exportBtn = h('button', { class: 'btn btn-sm', type: 'button', 'data-busy': 'Exporting…' }, icon('download'), h('span', { text: 'Export' }));
+    exportBtn.addEventListener('click', function () {
+      busy(exportBtn, async function () {
+        const data = await cp(ctx.orgId, api + '/export');
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+        const a = h('a', { href: URL.createObjectURL(blob), download: 'assistant-memory-' + ctx.pid + '.json' });
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+      });
+    });
+    function provenance(m) {
+      const p = m.provenance || {};
+      const how = p.updated_source === 'person' ? 'Edited by hand' : (p.source === 'person' ? 'Written by hand' : 'Saved by the assistant');
+      return how + ' · ' + fmtAgo(m.updated_at) + (p.conversation_id ? ' · from a conversation' : '');
+    }
+    function row(m, reload) {
+      const edit = h('button', { class: 'btn btn-ghost btn-xs', type: 'button', 'aria-label': 'Edit ' + m.path }, icon('edit'), h('span', { text: 'Edit' }));
+      const del = h('button', { class: 'btn btn-ghost btn-xs', type: 'button', 'aria-label': 'Delete ' + m.path }, icon('trash'), h('span', { text: 'Delete' }));
+      edit.addEventListener('click', function () {
+        const ta = h('textarea', { rows: '8', class: 'mono small', 'aria-label': 'Memory text', maxlength: '4000' });
+        ta.value = m.content;
+        const err = h('div');
+        const save = h('button', { class: 'btn btn-primary', type: 'button', text: 'Save', 'data-busy': 'Saving…' });
+        const cancel = h('button', { class: 'btn', type: 'button', text: 'Cancel' });
+        const md_ = modal({ title: 'Edit ' + m.path, wide: true, body: h('div', { class: 'stack' },
+          h('p', { class: 'small muted', text: 'The assistant reads this in later conversations. Never put keys, passwords or connection strings here: they are refused.' }), ta, err), foot: [cancel, save] });
+        cancel.addEventListener('click', function () { md_.close(); });
+        save.addEventListener('click', function () {
+          busy(save, async function () {
+            await cp(ctx.orgId, api + '/memory/' + enc(m.id), { method: 'PUT', body: { content: ta.value } });
+            md_.close(); toast('Memory saved'); reload();
+          }, err);
+        });
+      });
+      del.addEventListener('click', async function () {
+        const ok = await confirmBox({ title: 'Delete this memory?', danger: true, confirmText: 'Delete', message: 'The assistant forgets ' + m.path + '. This cannot be undone.' });
+        if (!ok) return;
+        busy(del, async function () { await cp(ctx.orgId, api + '/memory/' + enc(m.id), { method: 'DELETE' }); toast('Memory deleted'); reload(); });
+      });
+      return h('li', { class: 'mem-item' },
+        h('div', { class: 'mem-head' }, h('code', { class: 'mem-path', text: m.path }), h('span', { class: 'grow' }), edit, del),
+        h('pre', { class: 'mem-text', text: m.content.length > 600 ? m.content.slice(0, 600) + '…' : m.content }),
+        h('div', { class: 'tiny-hint muted', text: provenance(m) }));
+    }
+    function section(title, hint, items, scope, reload) {
+      const clear = items.length ? h('button', { class: 'btn btn-ghost btn-xs', type: 'button' }, icon('trash'), h('span', { text: scope === 'me' ? 'Forget all of mine' : 'Clear all' })) : null;
+      if (clear) clear.addEventListener('click', async function () {
+        const ok = await confirmBox({ title: scope === 'me' ? 'Forget everything about you?' : "Clear the project's memory?", danger: true, confirmText: 'Delete all',
+          message: scope === 'me' ? 'Every private memory the assistant keeps for you on this project is deleted.' : 'Every shared memory on this project is deleted, for everyone.' });
+        if (!ok) return;
+        busy(clear, async function () { await cp(ctx.orgId, api + '/memory?scope=' + scope, { method: 'DELETE' }); toast('Deleted'); reload(); });
+      });
+      return h('div', { class: 'mem-section' },
+        h('div', { class: 'row' }, h('h3', { class: 'grow', text: title }), clear),
+        h('p', { class: 'small muted', text: hint }),
+        items.length ? h('ul', { class: 'mem-list' }, items.map(function (m) { return row(m, reload); }))
+          : h('p', { class: 'small muted empty-note', text: 'Nothing yet.' }));
+    }
+    function eventsSection(items, reload) {
+      const clear = items.length ? h('button', { class: 'btn btn-ghost btn-xs', type: 'button' }, icon('trash'), h('span', { text: 'Forget these' })) : null;
+      if (clear) clear.addEventListener('click', async function () {
+        const ok = await confirmBox({ title: 'Forget what it noted from your conversations?', danger: true, confirmText: 'Delete all',
+          message: 'The short records the assistant keeps of what you created, changed and decided are deleted. Your conversations and notes stay.' });
+        if (!ok) return;
+        busy(clear, async function () { await cp(ctx.orgId, api + '/events', { method: 'DELETE' }); toast('Deleted'); reload(); });
+      });
+      return h('div', { class: 'mem-section' },
+        h('div', { class: 'row' }, h('h3', { class: 'grow', text: 'From your conversations' }), clear),
+        h('p', { class: 'small muted', text: 'After a conversation goes quiet, the assistant writes down in a line or two what was created, changed or decided, so a new conversation can pick up from there. Only you get these.' }),
+        items.length ? h('ul', { class: 'mem-list' }, items.map(function (e) {
+          const del = h('button', { class: 'btn btn-ghost btn-xs icon-btn', type: 'button', 'aria-label': 'Delete this record', title: 'Delete' }, icon('trash'));
+          del.addEventListener('click', function () {
+            busy(del, async function () { await cp(ctx.orgId, api + '/events?event_id=' + enc(e.id), { method: 'DELETE' }); reload(); });
+          });
+          return h('li', { class: 'mem-item mem-event' }, h('span', { class: 'badge plain', text: e.kind }),
+            h('span', { class: 'grow mem-event-text', text: e.text }), h('span', { class: 'tiny-hint muted nowrap', text: fmtDate(e.created_at) }), del);
+        })) : h('p', { class: 'small muted empty-note', text: 'Nothing yet.' }));
+    }
+    async function load() {
+      let r;
+      try { r = await cp(ctx.orgId, api + '/memory'); }
+      catch (e) {
+        if (e instanceof Halt) throw e;
+        mount(host, e.status === 403 ? h('p', { class: 'small muted', text: 'Only project editors with access to production can see the assistant\'s memory.' }) : errorBox(e, "We couldn't load the assistant's memory"));
+        exportBtn.hidden = true;
+        return;
+      }
+      if (!host.isConnected && host.parentNode) return;
+      mount(host,
+        section('Shared with this project', 'Notes every editor\'s assistant reads: what tables are for, decisions, conventions.', r.project || [], 'project', load),
+        section('Only you', 'Your preferences. Other people on the project never see these.', r.me || [], 'me', load),
+        eventsSection(r.events || [], load));
+    }
+    load();
+    return h('div', { class: 'card' },
+      h('div', { class: 'row' }, h('h2', { class: 'grow', text: 'Assistant memory' }), exportBtn),
+      h('p', { class: 'small muted', text: 'What the AI assistant remembers between conversations. It saves notes when you tell it something worth keeping; a note it wants to save after reading your data waits for you to confirm it. Memories never hold passwords or keys, and ones unused for 180 days are deleted.' }),
+      host);
+  }
+
   // ---------------------------------------------------------------- tab: settings
   TAB_FN.settings = async function (ctx, el, my) {
     mount(el, loading());
@@ -5617,7 +5865,7 @@
       busy(delBtn, async function () {
         await cp(ctx.orgId, '/v1/projects/' + enc(ctx.pid), { method: 'DELETE' });
         keyCache.delete(ctx.pid); projCache.delete(ctx.pid);
-        local.del('strata.sql.' + ctx.pid);
+        local.del('strata.sql.' + ctx.pid); local.del('strata.ai.current.' + ctx.pid);
         toast('Project ' + p.name + ' is being deleted');
         go('/dashboard/org/' + enc(ctx.orgId));
       });
@@ -5626,7 +5874,7 @@
     githubCard(ctx, ghHost);
     const info = [['Name', p.name], ['Project ID', p.id], ['Organization', ctx.org.name], ['Region', p.region || ctx.org.region], ['Plan', (p.plan || ctx.org.plan) === 'pro' ? 'Pro (pay as you go)' : 'Free'], ['Created', fmtDate(p.created_at, true)], ['Status', null]];
     mount(el,
-      h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Settings' }), h('p', { class: 'muted', text: 'Project details, integrations, API keys and lifecycle.' }))),
+      h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Settings' }), h('p', { class: 'muted', text: 'Project details, integrations, API keys, the assistant\'s memory and lifecycle.' }))),
       h('div', { class: 'card' }, h('h2', { text: 'General' }), h('div', { class: 'kv-list' }, info.map(function (r) {
         return h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: r[0] }), h('div', { class: 'kv-v' }, r[1] === null ? stateBadge(p.state) : h('span', { class: r[0] === 'Project ID' ? 'mono' : '', text: r[1] }),
           r[0] === 'Project ID' ? copyBtn(p.id, 'Project ID', 'btn-xs') : null));
@@ -5635,6 +5883,7 @@
       h('div', { class: 'card' }, h('h2', { text: 'API keys' }),
         h('p', { class: 'small muted' }, 'Key generation ', h('strong', { text: String(api.generation || 1) }), '. Rotate the keys if the service_role key may have leaked.'),
         keysHost, h('div', { class: 'row' }, rotateBtn)),
+      memoryCard(ctx),
       h('div', { class: 'card' }, h('h2', { text: 'Pause project' }),
         h('p', { class: 'small', text: p.state === 'suspended'
           ? 'This project is paused. It wakes automatically on the next request to its API, or open the Table editor to wake it now.'

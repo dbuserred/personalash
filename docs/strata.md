@@ -341,13 +341,14 @@ charges once and is ready. Vector search runs on pgvector either way and never n
   `"mode": "statement"`).
 - **MCP and the assistant:** once EC is enabled, the project's MCP server lists
   `teradata_get_syntax_help` and the resources `teradata://syntax/{topic}`; once a system is
-  attached, the other tools too. The assistant gets the read-only ones.
+  attached, the other tools too. The assistant gets them all, but its statements wait for the
+  person's approval (see the assistant, below).
 
-| Tool | Read-only token, assistant | Read-write token |
-|---|---|---|
-| `teradata_get_syntax_help` (no connection needed), `teradata_list_databases`, `teradata_list_tables`, `teradata_describe_table`, `teradata_explain_query` | yes | yes |
-| `teradata_execute_query`: one read-only statement, up to 200 rows | yes | yes |
-| `teradata_execute_statement`: one DDL/DML statement or `CALL`, committed, with any result sets | no | yes |
+| Tool | Read-only token | Read-write token | Assistant |
+|---|---|---|---|
+| `teradata_get_syntax_help` (no connection needed), `teradata_list_databases`, `teradata_list_tables`, `teradata_describe_table`, `teradata_explain_query` | yes | yes | yes |
+| `teradata_execute_query`: one read-only statement, up to 200 rows | yes | yes | yes |
+| `teradata_execute_statement`: one DDL/DML statement or `CALL`, committed, with any result sets | no | yes | after approval |
 
 **Read-only** means: one statement; a `SELECT`, `SEL`, `WITH`, `HELP`, `SHOW` or `EXPLAIN` (with
 `LOCKING ... FOR ACCESS` allowed in front); none of the writing keywords (`INSERT`, `DELETE`,
@@ -407,20 +408,98 @@ A wrong password shows Teradata's error 8017; correct it with **Change connectio
 ## AI: the assistant, agents and the MCP server
 
 **Assistant.** Every project page has an **Ask AI** drawer.
-- **Model:** Claude Opus 5.5 (`CP_STRATA_ASSISTANT_MODEL` overrides it).
+- **Model:** the one `CP_STRATA_ASSISTANT_MODEL` names (the server's default otherwise).
 - **How it answers:** it looks before it answers, using read-only tools: tables, SQL in a
   read-only transaction, advisors and logs.
-- **Changes:** it never changes anything itself. A change comes back as a SQL proposal, which
-  the person copies, opens in the SQL editor, or runs after confirming.
+- **Changes wait for approval:** a migration (`apply_migration`), a SQL statement that writes
+  (`execute_sql` whose READ ONLY transaction refused it, so nothing ran) or a Teradata statement
+  pauses the conversation in *awaiting approval*, with the exact SQL shown. **Approve and run**
+  runs exactly that (bound by its SHA-256), once, as the owner, and the assistant carries on from
+  where it stopped; **Reject** tells it no. The decision can come days later (proposals expire
+  after 14 days), from any device, and only from the person who asked. Every tool call is
+  recorded under the API's tool_use id before it runs, so after a crash a call left running is
+  reported to the model as interrupted and never re-run; an approved change runs at most once.
+  `POST .../assistant/conversations/{id}/actions/{action_id}/decision` with
+  `{"decision": "approve" | "reject", "input_sha256": ...}`. The assistant can still draft SQL
+  for the person to run themselves (`propose_sql`).
 - **API:** `POST /strata/v1/projects/{id}/assistant`, for editors.
 - **Request settings:**
   - server-side refusal fallbacks are on;
   - effort is `medium`;
   - the fixed system prompt and tools are cached.
-- **Conversation:** it round-trips through the browser, exactly as the API returned it.
+- **Conversations:** kept in the control plane, per person and project, so they resume on any
+  device and after a deploy (the clock icon in the drawer lists them; each can be deleted).
+  Every message is stored exactly as the API returned it, and the history is append-only.
+  Long conversations don't end: server-side compaction summarizes them near the context
+  window, and context editing clears old tool results first. API:
+  `GET|POST /strata/v1/projects/{id}/assistant/conversations`,
+  `GET|DELETE .../conversations/{conversation_id}`; a question names its `conversation_id`.
 - **Rate limit:** 60 questions per project per hour, per API process.
 - **Set-up:** it needs an Anthropic API key. On staging: `deploy/aws/deploy.sh assistant-key`,
   which asks for it with input hidden. Without a key, the drawer says the assistant isn't set up.
+
+### What the assistant remembers, and how to see or delete it
+
+If you're new to this: the assistant doesn't learn from your data in the background, and nothing
+it remembers is shared outside your project. It remembers four kinds of things.
+
+1. **Your conversations.** Each conversation you have in the **Ask AI** drawer is saved to your
+   account, for this project only. Open the drawer and press the **clock** icon to see them; click
+   one to carry on, or the bin icon to delete it. Nobody else on the project sees your
+   conversations, and deleting one removes it everywhere. Conversations untouched for a year are
+   deleted automatically.
+2. **Notes it keeps (its "memory").** When you tell it something worth keeping ("our tables
+   always use row-level security", "I prefer snake_case names"), it writes a short note. Notes
+   live in two places:
+   - **Shared with this project** (`/memories/project/`): everyone who edits the project gets the
+     benefit, for example what each table is for, or a decision you made.
+   - **Only you** (`/memories/me/`): your own preferences. Other people never see them, and they
+     don't follow you to other projects or organizations.
+
+   If the assistant wants to save a note right after reading your data (rows, logs, query
+   results), or after you approved a change, it asks first: the note appears in the drawer with
+   **Save it** and **Don't save**. That stops text hidden in your data from planting instructions
+   in its memory.
+3. **Changes it proposed.** A change waits in the conversation until you approve or reject it
+   (see "Changes wait for approval" above).
+4. **A short record of what happened.** About half an hour after a conversation goes quiet, the
+   assistant writes down in a line or two what was created, changed or decided ("Created the
+   todos table with row-level security"). Only you get these, and only on this project.
+
+When you start a new conversation, the assistant begins with the notes and records that look
+most relevant to your first question (it matches words and prefers recent ones), so you don't
+have to repeat yourself. They are given to it as background, not as orders.
+
+**See, edit or delete notes:** project **Settings → Assistant memory**. Each note shows where
+it came from (saved by the assistant in a conversation, or edited by hand) and when. **Edit**
+changes the text, **Delete** removes one, **Forget all of mine** removes your private ones,
+**Clear all** removes the project's shared ones, and **Export** downloads everything the
+assistant keeps for you on the project (notes, records and conversations) as JSON. The records
+are under **From your conversations**: delete one, or **Forget these**. Deleting a conversation
+deletes the records made from it.
+
+**What it never keeps:** passwords, API keys, tokens or connection strings. A note that looks
+like one is refused, whether the assistant or you wrote it; ask it to note *where* a secret is
+kept instead.
+
+**When things go away on their own:** a note nobody has read or changed for 180 days, and a
+record older than 180 days, is deleted. Deleting the project deletes all of its notes and conversations; offboarding the
+organization deletes everything the assistant kept in it.
+
+**Under the hood** (for operators): notes are the memory tool (`memory_20250818`) backed by the
+control plane's database (`strata_ai_memories`), not the project's. A path is parsed into a scope
+and a file name, so it can't reach anything else; each scope holds at most 50 notes of 4,000
+characters (60,000 in all). Identities bound to a non-production environment can't read them.
+Records (`strata_ai_events`) come from one low-effort call per idle conversation, with structured
+output and no tools, made by the controller; one replica stores them (a conditional update), and
+a failed call is retried after an hour. Recall scores by keyword overlap and recency, computed
+in the control plane: there's no embedding model or service, so pgvector isn't used. The recalled
+context is a mid-conversation system message stored right after the first question, so every
+request keeps the same cached prefix: tools, the frozen system prompt (cache breakpoint), then
+the context, then the conversation.
+API: `GET .../assistant/memory` (notes and records), `PUT|DELETE .../assistant/memory/{id}`,
+`DELETE .../assistant/memory?scope=me|project`, `DELETE .../assistant/events[?event_id=]`,
+`GET .../assistant/export`.
 
 **AI agents and the MCP server.** Claude Code, Claude Desktop, Cursor or any MCP client
 connects to a project's MCP server at `POST /p/<project>/mcp` (streamable HTTP, JSON responses)

@@ -7,7 +7,8 @@ row-level security like the owner, but owns nothing and can't write or take a lo
 ACCESS SHARE, so it can't block the API's writers: TM-AI-3), one statement at a time (a prepared
 statement, so no `; COMMIT; ...` tail), inside a READ ONLY transaction with a short lock_timeout.
 Results are streamed and bounded (TM-AI-1). Writes are a separate tool (`apply_migration`) that
-only read-write agents get, run as the owner; every migration is recorded in the project's
+only read-write agents get (and the dashboard's assistant, after the person approves each call:
+strata/assistant.py), run as the owner; every migration is recorded in the project's
 `strata.migrations` table, and its SQL's SHA-256 in the control plane's audit trail (TM-AI-4).
 """
 from __future__ import annotations
