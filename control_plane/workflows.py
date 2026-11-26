@@ -702,6 +702,9 @@ def _offboard_projects(w: W):
             tear_down(w, root)
         proj.state, proj.deleted_at, proj.uniq_key = TERMINAL, clock.now(), None
         deleted.append(proj.id)
+    from .strata.assistant import purge_tenant as purge_assistant
+
+    purge_assistant(w.db, t.id)  # Strata: the assistant's conversations in the organization
     return {"deleted_projects": deleted}
 
 
