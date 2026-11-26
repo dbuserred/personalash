@@ -240,6 +240,49 @@ jobs:
         if: always()
         run: docker compose -f demo/compose.yaml --profile tour down -v || true
 
+  security:
+    # Known vulnerabilities (CVEs) in what we ship: the Python packages the image installs
+    # (pip-audit, against PyPI's and OSV's advisories) and the image's OS packages (Trivy). Our
+    # image fails the job on a critical vulnerability that has a fix; the third-party images we
+    # deploy (engine, monitoring) are reported, since the fix there is a version bump.
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TRIVY: aquasec/trivy:0.58.1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Python dependencies (pip-audit)
+        run: |
+          python -m venv /tmp/audit
+          /tmp/audit/bin/pip install -q '.[postgres]' pip-audit
+          /tmp/audit/bin/pip-audit --skip-editable --desc on
+      - name: Build the image
+        run: docker build -t control-plane:ci .
+      - name: Our image (Trivy; fails on a fixable critical)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$TRIVY" image --quiet \
+            --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed control-plane:ci
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$TRIVY" image --quiet \
+            --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1 control-plane:ci
+      - name: Images we deploy (Trivy; report only, but each must exist)
+        run: |
+          missing=0
+          engine="$(sed -n 's/^ENGINE_IMAGE="\${ENGINE_IMAGE:-\(.*\)}".*/\1/p' deploy/aws/deploy.sh)"
+          monitoring="$(grep -rhoE 'image: [^ {]+' deploy/monitoring deploy/aws/k8s 2>/dev/null \
+            | awk '{print $2}' | grep -v '__' | sort -u)"
+          for img in $engine $monitoring; do
+            echo "::group::$img"
+            if ! docker run --rm "$TRIVY" image --quiet --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed "$img"; then
+              echo "::error::could not pull or scan $img (does the tag exist?)"; missing=1
+            fi
+            echo "::endgroup::"
+          done
+          exit $missing
+
   image-arm64:
     # Apple-silicon Macs run the image as linux/arm64: build it for that platform and import
     # every dependency with native code (cryptography, psycopg, DuckDB) under emulation.
@@ -301,14 +344,14 @@ jobs:
       - name: Alert rules (promtool) and Alertmanager config (amtool)
         run: |
           python3 deploy/monitoring/tests/generate.py /w/deploy/monitoring/rules > /tmp/rules_test.yaml
-          docker run --rm -v "$PWD:/w" -v /tmp:/t --entrypoint promtool prom/prometheus:v2.55.1 \
+          docker run --rm -v "$PWD:/w" -v /tmp:/t --entrypoint promtool prom/prometheus:v3.15.1 \
             check rules /w/deploy/monitoring/rules/control-plane.yaml /w/deploy/monitoring/rules/engine.yaml
-          docker run --rm -v "$PWD:/w" -v /tmp:/t --entrypoint promtool prom/prometheus:v2.55.1 \
+          docker run --rm -v "$PWD:/w" -v /tmp:/t --entrypoint promtool prom/prometheus:v3.15.1 \
             test rules /t/rules_test.yaml
           for hook in "" "https://hooks.slack.com/services/T0/B0/x"; do
             ALERT_SLACK_WEBHOOK_URL="$hook" ALERT_WEBHOOK_URL="${hook:+https://alerts.example/hook}" \
               bash -c 'source <(sed -n "/^alertmanager_config()/,/^}$/p" deploy/aws/deploy.sh); alertmanager_config' > /tmp/alertmanager.yml
-            docker run --rm -v /tmp:/t --entrypoint amtool prom/alertmanager:v0.27.0 check-config /t/alertmanager.yml
+            docker run --rm -v /tmp:/t --entrypoint amtool prom/alertmanager:v0.34.2 check-config /t/alertmanager.yml
           done
 
   staging-rehearsal:

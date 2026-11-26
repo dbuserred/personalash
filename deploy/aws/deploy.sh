@@ -39,7 +39,7 @@ CHART="$ROOT/deploy/helm/control-plane"
 ENV_NAME="${CP_ENV:-staging}"
 CONFIG_REGION="${CP_CONFIG_REGION:-us-east-1}"   # where to read the deploy config from (it is in both)
 CNPG_CHART_VERSION="${CNPG_CHART_VERSION:-0.23.0}"
-ENGINE_IMAGE="${ENGINE_IMAGE:-ghcr.io/cloudnative-pg/postgresql:17.5}"  # not newer than the image's pg_dump
+ENGINE_IMAGE="${ENGINE_IMAGE:-ghcr.io/cloudnative-pg/postgresql:17.12-system-trixie}"  # major 17: not newer than the image's pg_dump; "system" has barman-cloud for backups, and pgvector
 NS=cp
 
 log() { printf '\033[1m==> %s\033[0m\n' "$*"; }

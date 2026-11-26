@@ -30,9 +30,13 @@ MANIFEST = Manifest(
     },
     isolation_tiers=("shared-workload", "dedicated"),
     readiness_target_s=5, resume_target_s=2,
-    limits={"free": {"concurrent_sessions": 2, "max_session_ttl_s": 4 * 3600},
-            "payg": {"concurrent_sessions": 20, "max_session_ttl_s": 7 * 24 * 3600},
-            "committed": {"concurrent_sessions": 200, "max_session_ttl_s": 30 * 24 * 3600}},
+    # max_session_bytes caps one session's file on the shared volume (TM-SANDBOX-3): queries and
+    # imports run under RLIMIT_FSIZE at this size, and a session at it is refused new work.
+    limits={"free": {"concurrent_sessions": 2, "max_session_ttl_s": 4 * 3600, "max_session_bytes": 1024 ** 3},
+            "payg": {"concurrent_sessions": 20, "max_session_ttl_s": 7 * 24 * 3600,
+                     "max_session_bytes": 10 * 1024 ** 3},
+            "committed": {"concurrent_sessions": 200, "max_session_ttl_s": 30 * 24 * 3600,
+                          "max_session_bytes": 50 * 1024 ** 3}},
     meters={"analytics.cu_s": "Session compute, CU-seconds while active",
             "storage.byte_hour": "Session file storage, byte-hours"},
     triggers=(Trigger("schedule:300", "warm_pool_maintenance"),),
@@ -95,8 +99,10 @@ class AnalyticsAdapter(Adapter):
         res = req.resource
         path = self.path_for(res)
         if req.action == "delete":
-            for p in (path, path.with_name(path.name + ".wal"), self._sealed_path(path)):
+            for p in (path, path.with_name(path.name + ".wal"), self._sealed_path(path),
+                      path.with_name(path.name + ".lock"), *path.parent.glob(path.name + ".import-*")):
                 p.unlink(missing_ok=True)
+            shutil.rmtree(path.with_name(path.name + ".tmp"), ignore_errors=True)  # DuckDB's spill directory
             try:
                 path.parent.rmdir()
             except OSError:

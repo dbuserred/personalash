@@ -822,7 +822,7 @@ def whoami(ctx: CTX):
             "client": ctx.client, "via": ctx.via}
 
 
-RESERVED_TOKEN_NAMES = frozenset({"sso", "git", "signup", "invite", "session"})
+RESERVED_TOKEN_NAMES = frozenset({"sso", "git", "signup", "invite", "session", "strata"})
 
 
 class TokenIn(BaseModel):

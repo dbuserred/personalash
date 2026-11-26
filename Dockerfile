@@ -7,12 +7,18 @@ RUN pip wheel --no-cache-dir --wheel-dir /wheels '.[postgres]'
 
 FROM python:3.13-slim-trixie
 # pg_dump / pg_restore for Mercury backups and sealing (a client at least as new as the server).
-RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-client \
+# Debian's security updates are applied on every build, so a fixed CVE in the base image's
+# packages doesn't wait for the next base-image release.
+RUN apt-get update -qq && apt-get upgrade -y -qq \
+    && apt-get install -y -qq --no-install-recommends postgresql-client \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10001 --create-home --shell /usr/sbin/nologin cp \
     && mkdir -p /data && chown cp /data
 COPY --from=build /wheels /wheels
-RUN pip install --no-cache-dir /wheels/* && rm -rf /wheels
+# pip (and the setuptools some base images carry) only installs the wheels; the running service
+# never uses them, and their vendored libraries (urllib3, msgpack) were most of the image's CVEs.
+RUN pip install --no-cache-dir /wheels/* && rm -rf /wheels \
+    && python -m pip uninstall -y -q setuptools pip 2>/dev/null; python -c "import control_plane.app"
 USER 10001
 ENV CP_DATA_DIR=/data PYTHONUNBUFFERED=1 CP_HOST=0.0.0.0 CP_PORT=8080
 EXPOSE 8080

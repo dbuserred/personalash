@@ -8,11 +8,11 @@ projects, the Mercury engine and the secret store), so it doubles as an end-to-e
 | | Where |
 |---|---|
 | Website | `/` |
-| Dashboard | `/dashboard` (sign up, organizations, projects, table editor, SQL editor, auth, storage, API docs) |
+| Dashboard | `/dashboard` (sign up, organizations, projects, engines, analytics, AI agents, table editor, SQL editor, auth, storage, API docs, logs, reports, alerts, operations) |
 | Account API | `/strata/v1` |
 | Each project's API | `/p/<project id>/rest/v1`, `/auth/v1`, `/storage/v1` |
 | Code | [`control_plane/strata/`](../control_plane/strata) |
-| Tests | [`tests/test_strata.py`](../tests/test_strata.py) |
+| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability) |
 
 ## The journey
 
@@ -33,6 +33,7 @@ projects, the Mercury engine and the secret store), so it doubles as an end-to-e
    - **Authentication:** list, add and delete the app's end users.
    - **Storage:** buckets and files.
    - **API docs:** generated from the project's own tables.
+   - **Logs, reports, alerts and operations:** see Observability below.
    - **Settings:** rotate keys, pause or delete the project.
 
 ## How a project's API works
@@ -161,7 +162,8 @@ Vector.
 
 The SQL editor's **Vector search** snippet, also reached from **Try it in the SQL editor** on the
 engine card, makes a small table, an HNSW index and a `match_documents` function you can call over
-REST. Real embeddings come from an embedding model; use its dimension count in `vector(n)`.
+REST. It is safe to run again: it creates only what is missing and adds the sample rows once.
+Real embeddings come from an embedding model; use its dimension count in `vector(n)`.
 
 Without a real Postgres behind Mercury (the in-memory development mode), Vector search stays
 simulated.
@@ -204,26 +206,97 @@ claude mcp add --transport http strata-myapp https://<host>/p/<project>/mcp \
   --header "Authorization: Bearer sat_..."
 ```
 
+## Observability: logs, reports, alerts, operations
+
+The dashboard's **Observability** pages read the control plane's own project logs (OBS-02),
+metric series (OBS-03), alert rules and alerts (OBS-04) and operations, through `/v1` with the
+organization's token. Anyone who can see the project reads them; editors and owners change alert
+rules; organization owners manage delivery channels and act on alerts.
+
+- **What is recorded:** every request to `/p/<project>/rest/v1`, `/auth/v1`, `/storage/v1`,
+  `/pg/v1` and `/mcp`, and the dashboard's assistant and analytics calls. Each becomes a log entry
+  (service `strata-<source>`) with the time, source (`rest`, `auth`, `storage`, `sql`, `mcp`,
+  `assistant`, `analytics`), method, path, status, latency, role (`anon`, `authenticated`,
+  `service_role`, `agent`, `dashboard`), the MCP tool, and on failure the error's message.
+- **Never recorded:** query strings, headers (so no API keys, JWTs or `Authorization`), request
+  and response bodies (so no passwords or rows). Messages are redacted again like every other log.
+- **Series:** `strata.requests` and `strata.<source>`, per project and minute: count, 5xx errors
+  and a latency histogram (p50, p95, p99 within the published tolerance). 4xx answers are in the
+  logs (level `warn`); 5xx are level `error`.
+- **Cost to a request:** none it waits for. The request appends to a bounded in-memory buffer
+  (10,000 entries; the oldest are dropped, and counted, when it is full). The buffer is written in
+  one transaction by the controller's pass, the API process's flush loop, or after a response once
+  it holds 200 entries or is 2 seconds old. A failed write is logged and dropped.
+- **Retention:** the plan's log retention, for logs and series alike: 1 day on Free, 7 days on
+  Pro.
+- **Pages:**
+  - **Logs:** the latest 200 entries, filtered by source, status class, text and time range (15
+    minutes to 7 days), with auto-refresh. A row opens its details.
+  - **Reports:** requests per minute or hour, error rate, p50 and p95 latency, per source, over
+    1 hour to 7 days; and each branch's database size and open connections, measured now
+    (`GET /strata/v1/projects/{id}/database`).
+  - **Alerts:** rules on the error rate (%) or p95 latency (ms) over a window of 1 to 1,440
+    minutes, request volume, database size (MB), and the control plane's other project metrics. A
+    rule is evaluated on each controller pass, raises an alert when it starts breaching and
+    resolves it when it recovers. Alerts are delivered to the organization's email and webhook
+    channels (webhooks signed with HMAC-SHA256), retried with backoff; the history shows each
+    alert's events and deliveries, with Acknowledge and Resolve.
+  - **Operations:** every operation in the project, newest first, filtered by state and type
+    (`GET /v1/projects/{id}/operations?state=failed&type=backup.create`). Each opens to its steps
+    and timeline, with Retry for a failed one and Cancel while one runs.
+
+**Exact numbers in results.** The SQL editor (`/pg/v1/query`), MCP `execute_sql` and analytics
+queries return `numeric`/`DECIMAL` values as their exact text (`"806663.00"`), and integers beyond
+2^53 as text, because a browser's numbers would drop trailing zeros or digits. Each result also
+names its columns' types, and the grids right-align numeric columns. Importing a table into
+analytics keeps `numeric(p,s)` columns as `DECIMAL(p,s)`. The REST API is unchanged: JSON numbers,
+as PostgREST returns them.
+
 ## Security notes
+
+The full threat model, with every finding and its fix, is in
+[`threat-model.md`](threat-model.md).
 
 - **Credentials:**
   - Account passwords and end users' passwords are hashed with scrypt.
   - Sessions, confirmation links and refresh tokens are stored only as SHA-256.
-  - The organization's onboarding token is revoked; the dashboard uses one-hour tokens.
-- **Sign-up and sign-in:**
-  - Sign-up replies the same way whether or not the address has an account, and an existing
-    account's password can't be replaced that way.
-  - Ten wrong passwords in a row lock sign-in for 15 minutes.
-  - Sign-up, sign-in and confirmation are rate-limited per client IP address, like the control
-    plane's sign-up. Confirmation emails are limited to 5 per account per hour.
+  - The organization's onboarding token is revoked; the dashboard uses one-hour tokens, which
+    sign-out revokes.
+- **Sign-up and sign-in (accounts):**
+  - Sign-up always answers 202 with the same body: account or not, confirmed or not, over the
+    5-links-per-hour limit or not. Delivery details appear only in show-links mode
+    (`CP_STRATA_SHOW_LINKS`), which is for demos and private networks.
+  - A repeat sign-up of an unconfirmed address never changes its password while a link is
+    outstanding.
+  - Emailed links are built from `CP_PUBLIC_URL` only. With a mail relay and no public URL,
+    nothing is sent and an error is logged.
+  - Ten wrong passwords in a row pause sign-in for 15 minutes. Paused, unknown and
+    wrong-password sign-ins all answer the same 401.
+  - Opening a confirmation link while signed in asks before switching accounts.
+- **End users (each project's auth):**
+  - Sign-up and token requests are rate-limited per address. Ten failed passwords for an email
+    in 15 minutes lock it for 15 minutes.
+  - Refresh tokens work once and expire after 30 days. Reusing one signs the user out everywhere.
+    Key rotation invalidates them.
+  - Logout and deleting a user end access at once, access tokens included.
 - **Requests:**
   - REST queries are built from catalog-checked identifiers and bound parameters.
   - SQL runs only with the service key, as the project's own roles, under a 15-second statement
-    timeout. Those roles can't create roles or reach other projects' databases.
+    timeout and a 20-second wall-clock deadline that `SET` can't lift.
+  - Results are capped at 4 MB in total and 64 KB per value.
+  - Those roles can't create roles, reach other projects' databases, or run the platform's own
+    functions.
+  - Agents' read-only SQL runs as a read-only role, which can't lock tables or read password hashes.
+  - Identities bound to a non-production environment can't use the keys, the assistant, agent
+    tokens or analytics, which all reach production.
+- **Analytics:** each query runs in a separate process with file and network access off. Imports
+  load into an empty database before the session is attached. Sessions have per-plan size caps.
 - **Files:** downloads are served with `nosniff`, a restrictive CSP, and `attachment` for anything
-  but images.
+  but images. Bucket names are validated, and the storage quota counts every file in the project.
 - **Pages:** the website and dashboard are served with a strict CSP (no third-party scripts) and
   `frame-ancestors 'none'`.
+- **Logs:** keys, JWTs, passwords and bodies are never recorded. Postgres errors that would echo
+  a value are logged as their SQLSTATE.
 
 ## Run it
 

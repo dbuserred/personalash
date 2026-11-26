@@ -23,6 +23,8 @@ _REDACTIONS = [
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
      "[REDACTED_PRIVATE_KEY]"),
     (re.compile(r"\b(AKIA|ASIA)[A-Z0-9]{16}\b"), "[REDACTED_AWS_KEY]"),
+    # JWTs (Strata API keys, end users' access tokens): header.claims.signature, base64url (TM-SANDBOX-5)
+    (re.compile(r"eyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]*"), "[REDACTED_JWT]"),
     # SQL that sets a password: ALTER ROLE x PASSWORD 'secret' (database logs, OBS-02)
     (re.compile(r"(?i)(password\s+)'(?:[^']|'')*'"), r"\1'[REDACTED]'"),
 ]

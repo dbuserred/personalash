@@ -118,8 +118,10 @@ def test_the_dashboards_vector_snippet_runs_as_written(sc, project, sapp):
     snippet = json.loads(m.group(1))
     p = project
     enable_vector(sc, sapp, p)
-    r = sc.post(f"{p['base']}/pg/v1/query", json={"query": snippet}, headers=p["service"])
-    assert r.status_code == 200, r.text
-    assert [row[1] for row in r.json()["rows"]] == ["cats purr", "kittens play"]
+    for _ in range(2):  # run twice, as people do: nothing "already exists", no rows are duplicated
+        r = sc.post(f"{p['base']}/pg/v1/query", json={"query": snippet}, headers=p["service"])
+        assert r.status_code == 200, r.text
+        assert [row[1] for row in r.json()["rows"]] == ["cats purr", "kittens play"]
+    assert sql(sc, p, "select count(*) from public.documents")["rows"] == [[3]]
     r = sc.post(f"{p['base']}/rest/v1/rpc/match_documents", json={"query": [0, 0, 1], "k": 1}, headers=p["anon"])
     assert r.status_code == 200 and r.json()[0]["content"] == "cars drive", r.text

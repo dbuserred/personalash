@@ -28,7 +28,7 @@ from .. import clock, errors
 from ..api.deps import CTX, DB
 from ..crypto import sha256
 from ..models import Delegation, Principal, Project, StrataAgentToken
-from . import tools as T
+from . import obs, tools as T
 
 manage = APIRouter(prefix="/strata/v1", tags=["strata"])
 mcp_router = APIRouter(tags=["strata mcp"])
@@ -59,9 +59,12 @@ def create_agent_token(project_id: str, body: AgentTokenIn, request: Request, db
     from ..api.projects import _project_for
     from ..authz import EDITOR, audit
 
+    from .dataplane import require_production_scope
+
     if ctx.kind != "user" or ctx.is_delegated:
         raise errors.Forbidden("only a person can create an agent token", next_step="Sign in to the dashboard.")
     proj = _project_for(db, ctx, project_id, EDITOR, "credentials.reveal")
+    require_production_scope(db, ctx, proj, "credentials.reveal")  # an agent reaches main's data (TM-AI-2)
     agent = Principal(tenant_id=proj.tenant_id, kind="agent", name=f"{body.name} ({proj.name})", auth_source="token")
     db.add(agent)
     db.flush()
@@ -96,8 +99,10 @@ def revoke_agent_token(project_id: str, token_id: str, db: DB, ctx: CTX):
     """Revoke the token and its delegation; the agent's next call is refused."""
     from ..api.projects import _project_for
     from ..authz import EDITOR, audit
+    from .dataplane import require_production_scope
 
     proj = _project_for(db, ctx, project_id, EDITOR, "credentials.reveal")
+    require_production_scope(db, ctx, proj, "credentials.reveal")
     t = db.get(StrataAgentToken, token_id)
     if t is None or t.project_id != proj.id:
         raise errors.NotFound("agent token not found")
@@ -146,8 +151,10 @@ def tool_specs(mode: str) -> list[dict]:
             for n, d, p, r in specs]
 
 
-def call_tool(request: Request, db, pdb, proj: Project, name: str, args: dict, *, mode: str, actor: str) -> dict:
-    """Run one tool. Shared by the MCP server and the dashboard assistant."""
+def call_tool(request: Request, db, pdb, proj: Project, name: str, args: dict, *, mode: str, actor: str,
+              environment_id: str | None = None) -> dict:
+    """Run one tool. Shared by the MCP server and the dashboard assistant. `environment_id`: the
+    caller is bound to that environment, and logs are limited to it."""
     if name == "list_tables":
         return T.list_tables(pdb)
     if name == "execute_sql":
@@ -157,7 +164,7 @@ def call_tool(request: Request, db, pdb, proj: Project, name: str, args: dict, *
     if name == "get_advisors":
         return T.get_advisors(pdb)
     if name == "get_logs":
-        return T.get_logs(db, proj.id, int(args.get("limit") or 50), args.get("level"))
+        return T.get_logs(db, proj.id, int(args.get("limit") or 50), args.get("level"), environment_id=environment_id)
     if name == "get_project_info":
         from .dataplane import _url, api_keys, project_secret
 
@@ -210,8 +217,10 @@ async def mcp(ref: str, request: Request, authorization: Annotated[str | None, H
         try:
             t, proj = await run_in_threadpool(_agent, db, ref, authorization)
         except errors.ControlPlaneError as exc:
+            obs.note(error=exc.message)
             return JSONResponse({"error": "invalid_token", "error_description": exc.message}, status_code=401,
                                 headers={"WWW-Authenticate": "Bearer"})
+        obs.note(role="agent")
         if isinstance(msg, list):
             return JSONResponse([await _handle(request, db, t, proj, m) for m in msg])
         if not isinstance(msg, dict) or "id" not in msg:
@@ -238,6 +247,7 @@ async def _handle(request: Request, db, t: StrataAgentToken, proj: Project, msg:
     name, args = params.get("name"), dict(params.get("arguments") or {})
     if name not in {s["name"] for s in tool_specs(t.mode)}:
         return _rpc(id_, error={"code": -32602, "message": f"unknown tool {name}"})
+    obs.note(tool=str(name)[:64])
 
     def run():
         from ..authz import Ctx, audit
@@ -247,18 +257,24 @@ async def _handle(request: Request, db, t: StrataAgentToken, proj: Project, msg:
                     agent_id=t.agent_id, delegation_id=t.delegation_id, via="strata-mcp", client="mcp",
                     request_id=getattr(request.state, "request_id", ""))
         t.last_used_at, t.calls = clock.now(), (t.calls or 0) + 1
+        # A migration's SQL is kept in the control plane's audit (hash and excerpt): the project's
+        # own strata.migrations is the tenant's to edit (TM-AI-4).
+        what = T.sql_digest(str(args.get("query") or "")) if name == "apply_migration" else {}
         try:
             pdb = project_db_waiting(request, db, proj.id)  # a waking database is waited for, not an error
             result = call_tool(request, db, pdb, proj, name, args, mode=t.mode, actor=f"agent:{t.name}")
             audit(db, actor, f"mcp.{name}", tenant_id=proj.tenant_id, project_id=proj.id, result="ok",
-                  delegation_id=t.delegation_id, person_id=t.person_id)
+                  delegation_id=t.delegation_id, person_id=t.person_id, **what)
             db.commit()
-            return {"content": [{"type": "text", "text": T.clip(result)}], "structuredContent": result,
-                    "isError": False}
+            return {"content": [{"type": "text", "text": T.clip(result)}],
+                    "structuredContent": T.clip_structured(result), "isError": False}
         except errors.ControlPlaneError as exc:
+            obs.note(error=exc.message)  # answered 200 with isError: the log entry still says why
             db.rollback()
+            if exc.details.get("partial"):
+                what["partial"] = True
             audit(db, actor, f"mcp.{name}", tenant_id=proj.tenant_id, project_id=proj.id, result="error",
-                  delegation_id=t.delegation_id, reason=exc.message[:300])
+                  delegation_id=t.delegation_id, reason=exc.message[:300], **what)
             db.commit()
             return {"content": [{"type": "text", "text": f"Error: {exc.message}"
                                  + (f" ({exc.next_step})" if exc.next_step else "")}], "isError": True}

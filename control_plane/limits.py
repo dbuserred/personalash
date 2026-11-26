@@ -2,6 +2,7 @@
 workspace, project and entity scope, each shown with current use and headroom (LIM-01, LIM-02)."""
 from __future__ import annotations
 
+import re
 import threading
 
 from sqlalchemy import func, select
@@ -48,6 +49,15 @@ class RateLimiter:
 
 ANONYMOUS_PATHS = ("/v1/signup", "/v1/oauth/token", "/v1/auth/", "/strata/v1/signup", "/strata/v1/signin",
                    "/strata/v1/verify")
+# A Strata project's end-user sign-up and token endpoints (TM-DATAPLANE-4): the project ID is in
+# the path, so they can't be a prefix above. The data plane limits them itself (dataplane.
+# _anon_limit, with the same burst and refill); the request middleware can use this too.
+END_USER_AUTH = re.compile(r"^/p/[^/]+/auth/v1/(signup|token)$")
+
+
+def is_anonymous_post(path: str) -> bool:
+    """A POST that carries no credential yet, limited per client address."""
+    return path.startswith(ANONYMOUS_PATHS) or bool(END_USER_AUTH.match(path))
 
 
 class AnonymousLimiter:
