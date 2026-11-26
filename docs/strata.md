@@ -254,24 +254,49 @@ as PostgREST returns them.
 
 ## Security notes
 
+The full threat model, with every finding and its fix, is in
+[`threat-model.md`](threat-model.md).
+
 - **Credentials:**
   - Account passwords and end users' passwords are hashed with scrypt.
   - Sessions, confirmation links and refresh tokens are stored only as SHA-256.
-  - The organization's onboarding token is revoked; the dashboard uses one-hour tokens.
-- **Sign-up and sign-in:**
-  - Sign-up replies the same way whether or not the address has an account, and an existing
-    account's password can't be replaced that way.
-  - Ten wrong passwords in a row lock sign-in for 15 minutes.
-  - Sign-up, sign-in and confirmation are rate-limited per client IP address, like the control
-    plane's sign-up. Confirmation emails are limited to 5 per account per hour.
+  - The organization's onboarding token is revoked; the dashboard uses one-hour tokens, which
+    sign-out revokes.
+- **Sign-up and sign-in (accounts):**
+  - Sign-up always answers 202 with the same body: account or not, confirmed or not, over the
+    5-links-per-hour limit or not. Delivery details appear only in show-links mode
+    (`CP_STRATA_SHOW_LINKS`), which is for demos and private networks.
+  - A repeat sign-up of an unconfirmed address never changes its password while a link is
+    outstanding.
+  - Emailed links are built from `CP_PUBLIC_URL` only. With a mail relay and no public URL,
+    nothing is sent and an error is logged.
+  - Ten wrong passwords in a row pause sign-in for 15 minutes. Paused, unknown and
+    wrong-password sign-ins all answer the same 401.
+  - Opening a confirmation link while signed in asks before switching accounts.
+- **End users (each project's auth):**
+  - Sign-up and token requests are rate-limited per address. Ten failed passwords for an email
+    in 15 minutes lock it for 15 minutes.
+  - Refresh tokens work once and expire after 30 days. Reusing one signs the user out everywhere.
+    Key rotation invalidates them.
+  - Logout and deleting a user end access at once, access tokens included.
 - **Requests:**
   - REST queries are built from catalog-checked identifiers and bound parameters.
   - SQL runs only with the service key, as the project's own roles, under a 15-second statement
-    timeout. Those roles can't create roles or reach other projects' databases.
+    timeout and a 20-second wall-clock deadline that `SET` can't lift.
+  - Results are capped at 4 MB in total and 64 KB per value.
+  - Those roles can't create roles, reach other projects' databases, or run the platform's own
+    functions.
+  - Agents' read-only SQL runs as a read-only role, which can't lock tables or read password hashes.
+  - Identities bound to a non-production environment can't use the keys, the assistant, agent
+    tokens or analytics, which all reach production.
+- **Analytics:** each query runs in a separate process with file and network access off. Imports
+  load into an empty database before the session is attached. Sessions have per-plan size caps.
 - **Files:** downloads are served with `nosniff`, a restrictive CSP, and `attachment` for anything
-  but images.
+  but images. Bucket names are validated, and the storage quota counts every file in the project.
 - **Pages:** the website and dashboard are served with a strict CSP (no third-party scripts) and
   `frame-ancestors 'none'`.
+- **Logs:** keys, JWTs, passwords and bodies are never recorded. Postgres errors that would echo
+  a value are logged as their SQLSTATE.
 
 ## Run it
 
