@@ -85,6 +85,16 @@ def sql_digest(query: str) -> dict:
     return {"sql_sha256": hashlib.sha256(q.encode()).hexdigest(), "sql_excerpt": q[:200], "sql_bytes": len(q)}
 
 
+def do_block(query: str) -> str:
+    """`query` as one DO block that EXECUTEs it, under a dollar-quote tag the text doesn't contain:
+    inside it, Postgres refuses transaction control, so the SQL can't commit part of itself
+    (TM-AI-4). Used by apply_migration and the GitHub integration's migrations."""
+    tag = "m"
+    while f"${tag}$" in query:
+        tag = "m_" + secrets.token_hex(6)
+    return f"DO $do_{tag}$ BEGIN EXECUTE ${tag}${query}${tag}$; END $do_{tag}$"
+
+
 class PartialMigration(errors.Conflict):
     """The migration's SQL ended the transaction it was given: statements before that may be
     committed, outside the migration's single transaction."""
@@ -104,10 +114,7 @@ def apply_migration(pdb: ProjectDB, name: str, query: str, applied_by: str) -> d
         raise errors.InvalidRequest("name the migration in snake_case, e.g. create_todos")
     if not isinstance(query, str) or not query.strip():
         raise errors.InvalidRequest("query is empty")
-    tag = "m"
-    while f"${tag}$" in query:
-        tag = "m_" + secrets.token_hex(6)
-    wrapped = f"DO $do_{tag}$ BEGIN EXECUTE ${tag}${query}${tag}$; END $do_{tag}$"
+    wrapped = do_block(query)
 
     def record(conn, version, by):
         conn.execute("INSERT INTO strata.migrations (version, name, statements, applied_by) VALUES (%s, %s, %s, %s)",

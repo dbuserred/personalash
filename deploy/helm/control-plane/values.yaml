@@ -49,12 +49,24 @@ config:
   # CP_RECOVERY_REGION: us-west-2
   # CP_PRIVATE_NETWORKS: 10.0.0.0/8
   # CP_SMTP_HOST: smtp.internal
+  # Strata's GitHub integration (docs/strata.md, "GitHub integration"); its secrets are below.
+  # CP_GITHUB_APP_ID: "123456"
+  # CP_GITHUB_APP_SLUG: strata-yourcompany
+  # CP_GITHUB_CLIENT_ID: Iv23li...
+  # GitHub Enterprise Server only:
+  # CP_GITHUB_OAUTH_URL: https://ghe.example.com
+  # CP_GITHUB_API_URL: https://ghe.example.com/api/v3
 
 # Credentials. Point at an existing Secret (recommended) or let the chart create one.
 secrets:
   existingSecret: ""
   # keys used: CP_ADMIN_TOKEN, CP_MASTER_KEY, CP_DATABASE_URL, and optionally CP_MERCURY_ADMIN_URL,
-  # CP_REPLICA_URL, CP_DIRECTORY_URL, CP_GITHUB_CLIENT_SECRET
+  # CP_REPLICA_URL, CP_DIRECTORY_URL, CP_GITHUB_CLIENT_SECRET, and for Strata's GitHub integration
+  # CP_GITHUB_APP_PRIVATE_KEY (the App's .pem) and CP_GITHUB_WEBHOOK_SECRET. For example:
+  #   CP_GITHUB_APP_PRIVATE_KEY: |
+  #     -----BEGIN RSA PRIVATE KEY-----
+  #     (never commit a real key)
+  #   CP_GITHUB_WEBHOOK_SECRET: "<openssl rand -hex 32>"
   values: {}
 
 # Backup artifacts, sealed data and analytics sessions. Every pod must see the same files, so the

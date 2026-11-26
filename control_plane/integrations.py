@@ -1,5 +1,5 @@
 """Chat and ticketing integrations for alerts (OBS-04): Slack, Microsoft Teams, ServiceNow,
-Freshservice and Jira Service Management.
+Freshservice, Jira Service Management and GitHub Issues.
 
 Each integration is a notification channel kind with a provider here. A provider
   * `configure`s a channel: checks what the owner entered, splits it into settings that are safe to
@@ -15,7 +15,9 @@ the alert's correlation id before a create where its API allows, so a retried cr
 second ticket.
 
 Hosts are fixed per provider: hooks.slack.com, slack.com, Teams' Workflows and Office hosts, and
-<name>.service-now.com, <name>.freshservice.com, <name>.atlassian.net. Every call still goes
+<name>.service-now.com, <name>.freshservice.com, <name>.atlassian.net, and for GitHub Issues the
+operator's CP_GITHUB_API_URL (api.github.com, or a GitHub Enterprise host: operator configuration,
+never the tenant's). Every call still goes
 through control_plane/outbound.py, which refuses non-public addresses and redirects (SR-30..34).
 Adding PagerDuty, Opsgenie or Zendesk is one more Provider subclass in PROVIDERS.
 """
@@ -225,6 +227,7 @@ class Delivery:
     correlation_id: str
     link: AlertLink | None = None
     note: str | None = None
+    github_api: str = "https://api.github.com"  # the operator's CP_GITHUB_API_URL (GitHub Issues)
     # outputs
     status: int | None = None
     new_link: dict | None = None    # external_id, external_key, url, data
@@ -620,8 +623,85 @@ class Jira(TicketProvider):
         self._call(d, "POST", self._api(d, path), "Jira", body={"transition": {"id": str(pick["id"])}})
 
 
+GITHUB_REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
+
+
+class GitHubIssues(TicketProvider):
+    """An issue per alert in one repository, with a fine-grained personal access token that has
+    Issues: read and write on that repository only. The host is the platform's configured GitHub
+    API (api.github.com, or GitHub Enterprise): tenants name only the repository, which is checked
+    and URL-encoded into the path. GitHub drops labels a token may not set, so the alert's
+    correlation id is also in the issue's body."""
+    kind, label = "github_issues", "GitHub Issues"
+
+    def configure(self, config, secrets):
+        repo = (config.get("repository") or "").strip().strip("/")
+        if repo.startswith("https://"):
+            repo = "/".join(urlsplit(repo).path.strip("/").split("/")[:2])
+        if not GITHUB_REPO.fullmatch(repo) or ".." in repo:
+            raise _invalid("give the repository as owner/name", "Like acme/ops.")
+        token = (secrets.get("token") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_]{20,255}", token):
+            raise _invalid("GitHub Issues needs a token",
+                           "A fine-grained personal access token with Issues: read and write on this repository.")
+        out = {"repository": repo}
+        labels = [str(x).strip()[:50] for x in (config.get("labels") or []) if str(x).strip()][:5]
+        if labels:
+            out["labels"] = labels
+        return out, {"token": token}, f"GitHub {repo}"
+
+    def auth(self, d):
+        return f"Bearer {d.secrets['token']}"
+
+    def _api(self, d, path):
+        owner, name = d.config["repository"].split("/")
+        return f"{d.github_api.rstrip('/')}/repos/{quote(owner, safe='')}/{quote(name, safe='')}{path}"
+
+    def _call(self, d, method, url, what, **kw):
+        r = http(method, url, headers={"Authorization": self.auth(d), "Accept": "application/vnd.github+json",
+                                       "X-GitHub-Api-Version": "2022-11-28"}, **kw)
+        d.status = r.status_code
+        d.calls.append((method, urlsplit(url).path))
+        return expect(r, what)
+
+    def _link(self, issue):
+        n = str(issue["number"])
+        url = str(issue.get("html_url") or "")
+        return {"external_id": n, "external_key": f"#{n}", "data": {},
+                "url": url if url.startswith("https://") else None}
+
+    def find(self, d):
+        q = urlencode({"labels": d.correlation_id, "state": "all", "per_page": "1"})
+        r = self._call(d, "GET", self._api(d, f"/issues?{q}"), "GitHub")
+        try:
+            rows = r.json()
+        except ValueError:
+            rows = []
+        hit = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else None
+        return self._link(hit) if hit and hit.get("number") else None
+
+    def open(self, d):
+        f = d.facts
+        body = {"title": _headline(f, "raised")[:250],
+                "body": (_plain(f, "raised") + f"\n\nStrata correlation id: {d.correlation_id}")[:60_000],
+                "labels": ["strata", f"strata-{f['severity']}", d.correlation_id, *d.config.get("labels", [])]}
+        issue = _json(self._call(d, "POST", self._api(d, "/issues"), "GitHub", body=body))
+        if not issue.get("number"):
+            raise IntegrationError("GitHub did not return the issue", d.status)
+        return self._link(issue)
+
+    def note(self, d, link, text):
+        self._call(d, "POST", self._api(d, f"/issues/{int(link.external_id)}/comments"), "GitHub",
+                   body={"body": text[:60_000]})
+
+    def resolve(self, d, link):
+        self.note(d, link, f"Resolved in Strata: the alert cleared at {_when(d.facts['resolved_at'] or clock.now())}.")
+        self._call(d, "PATCH", self._api(d, f"/issues/{int(link.external_id)}"), "GitHub",
+                   body={"state": "closed", "state_reason": "completed"})
+
+
 PROVIDERS: dict[str, Provider] = {p.kind: p for p in (SlackWebhook(), SlackBot(), Teams(), ServiceNow(),
-                                                       Freshservice(), Jira())}
+                                                       Freshservice(), Jira(), GitHubIssues())}
 TICKETING = frozenset(k for k, p in PROVIDERS.items() if p.ticketing)
 
 
@@ -669,7 +749,8 @@ def deliver(db: Session, settings, vault, channel: NotificationChannel, alert: A
         note = f"Alert {n.event} in Strata" + (f": {last['note']}" if last and last.get("note") else ".")
         note = note[:2000]
     d = Delivery(event=n.event, facts=facts(db, settings, alert), config=dict(channel.config or {}), secrets=secrets,
-                 correlation_id=correlation_id(alert), link=link, note=note)
+                 correlation_id=correlation_id(alert), link=link, note=note,
+                 github_api=getattr(settings, "github_api_url", None) or "https://api.github.com")
     try:
         p.deliver(d)
     finally:
