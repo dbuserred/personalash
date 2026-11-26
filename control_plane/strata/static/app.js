@@ -1103,6 +1103,22 @@
         out.push(codeBlock(code.join('\n'), fence[1] === 'sql' ? 'SQL' : 'Code'));
         continue;
       }
+      if (/^\s*\|.*\|\s*$/.test(line)) {
+        // A markdown table: consecutive |-delimited lines; the |---| separator row is dropped.
+        flushPara(); flushList();
+        const rows = [];
+        for (; i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i]); i++) {
+          const cells = lines[i].trim().slice(1, -1).split('|').map(function (c) { return c.trim(); });
+          if (cells.every(function (c) { return /^:?-{2,}:?$/.test(c); })) continue;
+          rows.push(cells);
+        }
+        i--;
+        const head = rows.shift() || [];
+        out.push(h('div', { class: 'ai-table' }, h('table', null,
+          h('thead', null, h('tr', null, head.map(function (c) { return h('th', null, mdInline(c)); }))),
+          h('tbody', null, rows.map(function (r) { return h('tr', null, r.map(function (c) { return h('td', null, mdInline(c)); })); })))));
+        continue;
+      }
       const bullet = line.match(/^\s*(?:[-*+]|(\d+)[.)])\s+(.*)$/);
       if (bullet) {
         flushPara();
