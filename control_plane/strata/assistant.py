@@ -59,6 +59,7 @@ PROPOSE = ("propose_sql", "Propose SQL that changes the project, for the person 
            {"title": {"type": "string", "description": "What the SQL does, in a few words."},
             "sql": {"type": "string", "description": "The SQL to run."}}, ["title", "sql"])
 ASSISTANT_TOOLS = [t for t in READ_TOOLS if t[0] != "get_project_info"] + [PROPOSE]
+ASSISTANT_NAMES = frozenset(t[0] for t in ASSISTANT_TOOLS)  # what the model may call, nothing else
 
 
 def _anthropic_tools() -> list[dict]:
@@ -138,7 +139,11 @@ def ask(project_id: str, body: AskIn, request: Request, db: DB, ctx: CTX):
     from ..authz import EDITOR, audit
     from .dataplane import project_db_waiting
 
+    from .dataplane import require_production_scope
+
     proj = _project_for(db, ctx, project_id, EDITOR, "project.read")
+    # The assistant's tools read the project's main branch: production's data (TM-AI-2).
+    require_production_scope(db, ctx, proj, "project.read")
     client = _client(request)
     if not _limiter.take(proj.id):
         raise errors.Throttled("the assistant has answered a lot for this project in the last hour", retry_after=600,
@@ -214,13 +219,15 @@ def ask(project_id: str, body: AskIn, request: Request, db: DB, ctx: CTX):
                 continue
             args = b.input if isinstance(b.input, dict) else {}
             try:
+                if b.name not in ASSISTANT_NAMES:
+                    raise errors.NotFound(f"unknown tool {b.name}")
                 if b.name == "propose_sql":
                     sql, title = str(args.get("sql") or ""), str(args.get("title") or "Proposed change")
                     proposals.append({"title": title[:200], "sql": sql})
                     out, ok = {"proposed": True, "note": "Shown to the person to review and run."}, True
                 else:
                     out, ok = call_tool(request, db, pdb, proj, b.name, args, mode="read_only",
-                                        actor="assistant"), True
+                                        actor="assistant", environment_id=ctx.environment_id), True
             except errors.ControlPlaneError as exc:
                 out, ok = {"error": exc.message}, False
             steps.append({"tool": b.name, "input": args, "ok": ok})

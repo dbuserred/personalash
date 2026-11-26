@@ -127,6 +127,11 @@ def _session(request: Request, db, ctx, project_id: str, session_id: str, level:
     from ..api.projects import _project_for
 
     proj = _project_for(db, ctx, project_id, level, "project.read")
+    from .dataplane import require_production_scope
+
+    # Imports read the project's Postgres (main by default): an identity bound to a
+    # non-production environment is refused, like the keys and the assistant (TM-AI-2).
+    require_production_scope(db, ctx, proj, "project.read")
     res = db.get(Resource, session_id)
     if res is None or res.project_id != proj.id or res.service != "analytics" or res.kind != "session" \
             or res.deleted_at is not None:

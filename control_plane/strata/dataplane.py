@@ -48,7 +48,16 @@ manage = APIRouter(prefix="/strata/v1", tags=["strata"])
 KEY_TTL_S = 10 * 365 * 86400
 ACCESS_TTL_S = 3600
 STATEMENT_TIMEOUT = "15s"
+# A wall-clock limit on one request's SQL, enforced from here by cancelling the query: unlike
+# statement_timeout (per statement, and the session can SET it away), the SQL can't lift it
+# (TM-DATAPLANE-6). Above statement_timeout, which normally fires first.
+DEADLINE_S = 20.0
 MAX_ROWS = 1000
+MAX_RESULT_BYTES = 4 * 1024 ** 2   # of row data one SQL result may hold in this process (TM-AI-1)
+MAX_CELL_BYTES = 64 * 1024         # a longer value is cut, and the result says so
+REFRESH_TTL_S = 30 * 86400         # a refresh token not used within 30 days stops working
+SIGN_IN_FAILURES = 10              # failed passwords for one email ...
+SIGN_IN_WINDOW = "15 minutes"      # ... within this long lock it for as long again
 MAX_OBJECT_BYTES = 50 * 1024 ** 2
 STORAGE_QUOTA = {"free": 1024 ** 3, "payg": 100 * 1024 ** 3, "committed": 1024 ** 4}
 IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
@@ -64,6 +73,7 @@ class ProjectDB:
                  data_dir: Path):
         self.project, self.dsn, self.owner, self.endpoint = project, dsn, owner, endpoint
         self.anon, self.authenticated = f"{owner}_anon", f"{owner}_authenticated"
+        self.readonly = f"{owner}_readonly"  # what the read-only AI tools run as (TM-AI-3)
         self.secret, self.plan, self.files = secret, plan, data_dir / "strata" / project.id
 
     def connect(self, role: str, claims: dict):
@@ -73,13 +83,193 @@ class ProjectDB:
         conn = psycopg.connect(self.dsn, autocommit=False, connect_timeout=10)
         try:
             conn.execute(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'")
-            db_role = {"service_role": self.owner, "authenticated": self.authenticated, "anon": self.anon}[role]
+            db_role = self.db_role(role)
+            if role == "authenticated":
+                # The user must still exist and not have signed out since the token was issued:
+                # an access token doesn't outlive a deletion or a logout (TM-DATAPLANE-7).
+                conn.execute(f'SET LOCAL ROLE "{self.owner}"')
+                row = conn.execute("SELECT floor(extract(epoch FROM signed_out_at)) FROM auth.users WHERE id = %s",
+                                   (str(claims.get("sub") or "00000000-0000-0000-0000-000000000000"),)).fetchone()
+                if row is None or (row[0] is not None and int(claims.get("iat") or 0) < int(row[0])):
+                    raise errors.Unauthorized("this session has ended", next_step="Sign in again.")
             conn.execute(f'SET LOCAL ROLE "{db_role}"')
             conn.execute("SELECT set_config('request.jwt.claims', %s, true)", (json.dumps(claims),))
         except Exception:
             conn.close()
             raise
         return conn
+
+    def db_role(self, role: str) -> str:
+        return {"service_role": self.owner, "authenticated": self.authenticated, "anon": self.anon,
+                "readonly": self.readonly}[role]
+
+
+class _Watchdog:
+    """One thread for every request's deadline (a timer thread per request would be churn)."""
+
+    def __init__(self):
+        import threading
+
+        self.cv = threading.Condition()
+        self.heap: list = []
+        self.seq = 0
+        self.thread = None
+
+    def add(self, at: float, fire) -> list:
+        import heapq
+        import threading
+
+        entry = [at, 0, fire]
+        with self.cv:
+            self.seq += 1
+            entry[1] = self.seq
+            heapq.heappush(self.heap, entry)
+            if self.thread is None or not self.thread.is_alive():
+                self.thread = threading.Thread(target=self._loop, name="strata-deadlines", daemon=True)
+                self.thread.start()
+            self.cv.notify()
+        return entry
+
+    @staticmethod
+    def cancel(entry: list) -> None:
+        entry[2] = None  # left in the heap; skipped when its time comes
+
+    def _loop(self):
+        import heapq
+
+        while True:
+            with self.cv:
+                while not self.heap or self.heap[0][0] > time.monotonic():
+                    self.cv.wait(None if not self.heap else self.heap[0][0] - time.monotonic())
+                fire = heapq.heappop(self.heap)[2]
+            if fire is not None:
+                try:
+                    fire()
+                except Exception:  # noqa: BLE001 - the query may have finished, or the connection closed
+                    pass
+
+
+_watchdog = _Watchdog()
+
+
+class deadline:
+    """Cancel whatever `conn` is running once DEADLINE_S have passed: a wall-clock limit on the
+    whole request's SQL that the SQL can't lift with SET (or a function's SET clause), unlike
+    statement_timeout (TM-DATAPLANE-6)."""
+
+    def __init__(self, conn, seconds: float | None = None):
+        self.conn, self.seconds = conn, DEADLINE_S if seconds is None else seconds
+
+    def __enter__(self):
+        self.entry = _watchdog.add(time.monotonic() + self.seconds, lambda: self.conn.cancel_safe(timeout=5))
+        return self
+
+    def __exit__(self, *exc):
+        _watchdog.cancel(self.entry)
+        return False
+
+
+def stream_result(conn, query: str, *, single: bool, max_rows: int, stop_early: bool = False) -> dict:
+    """Run `query` and keep the last statement's rows, bounded: rows arrive one at a time
+    (libpq single-row mode), so this process never holds more than one row beyond what it keeps;
+    it keeps at most `max_rows` rows and MAX_RESULT_BYTES of values, and cuts any value longer than
+    MAX_CELL_BYTES (TM-AI-1). `single`: one statement only (the extended protocol refuses a
+    `; COMMIT; ...` tail). `stop_early`: once the budget is spent, cancel the rest (read-only
+    callers, which have nothing to lose); otherwise the remaining rows are read and dropped, so
+    earlier statements in the same request still commit."""
+    import psycopg
+    from psycopg import pq
+    from psycopg.adapt import Transformer
+    from psycopg.generators import fetch, send
+
+    S = pq.ExecStatus
+    pgconn = conn.pgconn
+    enc = conn.info.encoding
+    tx = Transformer(conn)
+    last: dict[str, Any] | None = None
+    cur: dict[str, Any] | None = None
+    error, budget_cancel, copy = None, False, False
+
+    def start(res) -> dict:
+        cols = [(res.fname(i).decode(enc, "replace"), res.ftype(i), res.fformat(i)) for i in range(res.nfields)]
+        reg = conn.adapters.types
+        return {"columns": [c[0] for c in cols], "types": [getattr(reg.get(c[1]), "name", None) for c in cols],
+                "loaders": [tx.get_loader(c[1], c[2]) for c in cols], "rows": [], "bytes": 0,
+                "truncated": False, "cells_truncated": False}
+
+    try:
+        with conn.lock:
+            if single:
+                pgconn.send_query_params(query.encode(enc), None)
+            else:
+                pgconn.send_query(query.encode(enc))
+            pgconn.set_single_row_mode()
+            conn.wait(send(pgconn))
+            while True:
+                res = conn.wait(fetch(pgconn))
+                if res is None:
+                    break
+                st = res.status
+                if st == S.SINGLE_TUPLE:
+                    if cur is None:
+                        cur = start(res)
+                    if len(cur["rows"]) >= max_rows or cur["bytes"] >= MAX_RESULT_BYTES:
+                        cur["truncated"] = True
+                        if stop_early and not budget_cancel:
+                            budget_cancel = True
+                            conn.cancel_safe(timeout=5)
+                    else:
+                        row = []
+                        for i, loader in enumerate(cur["loaders"]):
+                            val = res.get_value(0, i)
+                            if val is None:
+                                row.append(None)
+                                continue
+                            n = len(val)
+                            if n > MAX_CELL_BYTES:
+                                raw = bytes(val[:MAX_CELL_BYTES])
+                                row.append(raw.decode(enc, "ignore") if res.fformat(i) == 0 else "\\x" + raw.hex())
+                                cur["cells_truncated"] = cur["truncated"] = True
+                                n = MAX_CELL_BYTES
+                            else:
+                                row.append(_cell(loader.load(val)))
+                            cur["bytes"] += n
+                        cur["rows"].append(row)
+                elif st in (S.TUPLES_OK, S.COMMAND_OK, S.EMPTY_QUERY):
+                    if st == S.TUPLES_OK and cur is None:
+                        cur = start(res)  # a statement that returned no rows still has columns
+                    stmt = cur or {}
+                    stmt["command"] = (res.command_status or b"").decode(enc, "replace") or None
+                    stmt["rowcount"] = res.command_tuples if res.command_tuples is not None else -1
+                    last, cur = stmt, None
+                elif st == S.FATAL_ERROR:
+                    err = psycopg.errors.error_from_result(res, encoding=enc)
+                    if budget_cancel and getattr(err, "sqlstate", None) == "57014" and cur is not None:
+                        cur["command"], cur["rowcount"] = "SELECT", len(cur["rows"])
+                        last, cur = cur, None  # we stopped it: what was kept is the (truncated) answer
+                    else:
+                        error = error or err
+                elif st in (S.COPY_IN, S.COPY_OUT, S.COPY_BOTH):
+                    copy = True
+                    break
+                else:
+                    error = error or psycopg.errors.InternalError(f"unexpected result {S(st).name}")
+    except BaseException:
+        if pgconn.transaction_status == pq.TransactionStatus.ACTIVE:
+            conn.close()  # mid-result: the connection can't be used again
+        raise
+    if copy:
+        conn.close()  # the server rolls the transaction back
+        raise errors.InvalidRequest("COPY to or from the client isn't supported here",
+                                    next_step="Use INSERT, or the table editor's import.")
+    if error is not None:
+        raise error
+    last = last or {"command": None, "rowcount": -1}
+    out: dict[str, Any] = {"command": last.get("command"), "rowcount": last.get("rowcount", -1)}
+    if "columns" in last:
+        out.update(columns=last["columns"], types=last["types"], rows=last["rows"], truncated=last["truncated"],
+                   cells_truncated=last["cells_truncated"])
+    return out
 
 
 def _engine(request: Request):
@@ -229,14 +419,17 @@ def project_db(request: Request, db, ref: str, branch: str | None = None) -> Pro
 def bootstrap(backend, database: str, owner: str, login: str) -> None:
     """Prepare a project database once: the anon and authenticated roles, and the auth and
     storage schemas. Idempotent."""
-    anon, authn = f"{owner}_anon", f"{owner}_authenticated"
-    for role in (anon, authn):
+    anon, authn, ro = f"{owner}_anon", f"{owner}_authenticated", f"{owner}_readonly"
+    for role in (anon, authn, ro):
         backend._run(f"""DO $$ BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN
+            IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = '{role}') THEN
               CREATE ROLE "{role}" NOLOGIN NOINHERIT;
             END IF; END $$""")
         backend._run(f'GRANT "{role}" TO "{login}"')
-    backend._run(BOOTSTRAP_SQL.format(owner=owner, anon=anon, authn=authn), dbname=database)
+    # The read-only tools' role reads every row, like the owner, but can't write, lock beyond
+    # ACCESS SHARE, or own anything (TM-AI-3). Set on every bootstrap, so existing projects get it.
+    backend._run(f'ALTER ROLE "{ro}" NOLOGIN NOINHERIT BYPASSRLS')
+    backend._run(BOOTSTRAP_SQL.format(owner=owner, anon=anon, authn=authn, ro=ro), dbname=database)
 
 
 BOOTSTRAP_SQL = r"""
@@ -287,12 +480,49 @@ ALTER TABLE storage.buckets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
 GRANT SELECT, INSERT, UPDATE, DELETE ON storage.buckets, storage.objects TO "{anon}", "{authn}";
 
+-- Columns and tables added after a project was first set up (checked first, so an existing
+-- table isn't locked on every bootstrap).
+DO $do$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'auth.users'::pg_catalog.regclass
+                 AND attname = 'signed_out_at' AND NOT attisdropped) THEN
+    ALTER TABLE auth.users ADD COLUMN signed_out_at timestamptz;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'auth.refresh_tokens'::pg_catalog.regclass
+                 AND attname = 'generation' AND NOT attisdropped) THEN
+    ALTER TABLE auth.refresh_tokens ADD COLUMN generation int;
+  END IF;
+END $do$;
+CREATE TABLE IF NOT EXISTS auth.sign_in_attempts (
+  email text PRIMARY KEY,
+  failures int NOT NULL DEFAULT 0,
+  first_failure_at timestamptz NOT NULL DEFAULT now(),
+  locked_until timestamptz
+);
+CREATE INDEX IF NOT EXISTS refresh_tokens_user_id ON auth.refresh_tokens (user_id);
+
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO "{anon}", "{authn}";
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO "{anon}", "{authn}";
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO "{anon}", "{authn}";
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "{anon}", "{authn}";
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO "{anon}", "{authn}";
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO "{anon}", "{authn}";
+
+-- The read-only tools' role: USAGE and SELECT on the project's schemas, now and later; not
+-- password hashes, refresh tokens or sign-in counters.
+DO $do$ DECLARE s name; BEGIN
+  FOR s IN SELECT n.nspname FROM pg_catalog.pg_namespace n
+           WHERE n.nspname = 'public' OR n.nspowner = (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = current_user)
+  LOOP
+    EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO %I', s, '{ro}');
+    EXECUTE pg_catalog.format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', s, '{ro}');
+    EXECUTE pg_catalog.format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I', s, '{ro}');
+  END LOOP;
+END $do$;
+REVOKE ALL ON auth.users, auth.refresh_tokens, auth.sign_in_attempts FROM "{ro}";
+GRANT SELECT (id, email, raw_user_meta_data, created_at, last_sign_in_at, signed_out_at) ON auth.users TO "{ro}";
+ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO "{ro}";
+ALTER DEFAULT PRIVILEGES GRANT SELECT ON SEQUENCES TO "{ro}";
+ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO "{ro}";
 RESET ROLE;
 """
 
@@ -365,7 +595,7 @@ def _run(pdb: ProjectDB, who: Caller, fn):
     except psycopg.OperationalError as exc:
         raise errors.Unavailable("the project's database can't be reached", retry_after=2) from exc
     try:
-        with conn:
+        with deadline(conn), conn:
             return fn(conn)
     except psycopg.Error as exc:
         raise _pg_error(exc) from None
@@ -703,8 +933,8 @@ def _session(pdb: ProjectDB, conn, user: dict) -> dict:
                           "sub": str(user["id"]), "email": user["email"], "iat": now, "exp": now + ACCESS_TTL_S},
                          pdb.secret)
     refresh = secrets.token_urlsafe(32)
-    conn.execute("INSERT INTO auth.refresh_tokens (token_hash, user_id) VALUES (%s, %s)",
-                 (hashlib.sha256(refresh.encode()).hexdigest(), user["id"]))
+    conn.execute("INSERT INTO auth.refresh_tokens (token_hash, user_id, generation) VALUES (%s, %s, %s)",
+                 (hashlib.sha256(refresh.encode()).hexdigest(), user["id"], pdb.generation))
     return {"access_token": access, "token_type": "bearer", "expires_in": ACCESS_TTL_S, "expires_at": now + ACCESS_TTL_S,
             "refresh_token": refresh, "user": _user_view(user)}
 
@@ -724,8 +954,23 @@ def _fetch_user(conn, where: str, arg) -> dict | None:
     return dict(zip([c.name for c in cur.description], row)) if row else None
 
 
+def _anon_limit(request: Request) -> None:
+    """Sign-up and token requests carry no credential to charge, so they draw on a per-address
+    bucket (the same limits as the control plane's own sign-in, SR-13; TM-DATAPLANE-4)."""
+    from ..limits import AnonymousLimiter
+
+    st = request.app.state
+    lim = getattr(st, "strata_anon", None)
+    if lim is None:
+        s = st.platform.settings
+        lim = st.strata_anon = AnonymousLimiter(s.anon_burst, s.anon_refill)
+    if not lim.allow(request.client.host if request.client else "-"):
+        raise errors.Throttled("too many requests from this address", retry_after=10, next_step="Retry later.")
+
+
 @router.post("/auth/v1/signup")
 async def auth_signup(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
+    _anon_limit(request)
     pdb = project_db(request, db, ref)
     caller(pdb, apikey, authorization)
     body = await _body_json(request)
@@ -734,6 +979,9 @@ async def auth_signup(ref: str, request: Request, db: DB, apikey: Key = None, au
 
     def go(conn):
         if _fetch_user(conn, "email = %s", email):
+            # This says the email has an account. A reply that didn't would need a confirmation
+            # email to send instead of a session, which the data plane doesn't have; the per-address
+            # limit above slows harvesting (TM-DATAPLANE-4).
             raise errors.Conflict("a user with this email already exists", next_step="Sign in instead.")
         conn.execute("INSERT INTO auth.users (email, encrypted_password, raw_user_meta_data, last_sign_in_at) "
                      "VALUES (%s, %s, %s, now())", (email, tokens.hash_password(password), json.dumps(meta)))
@@ -756,30 +1004,67 @@ def _credentials(body) -> tuple[str, str]:
 @router.post("/auth/v1/token")
 async def auth_token(ref: str, request: Request, db: DB, grant_type: str = "password", apikey: Key = None,
                      authorization: Auth = None):
+    _anon_limit(request)
     pdb = project_db(request, db, ref)
     caller(pdb, apikey, authorization)
     body = await _body_json(request)
+    locked = errors.Throttled("too many failed sign-ins for this email", retry_after=900,
+                              next_step="Wait 15 minutes, then try again.")
 
     def password_grant(conn):
-        email, password = str(body.get("email") or "").strip().lower(), str(body.get("password") or "")
+        # Failed passwords are counted per email, known or not (so the lockout says nothing about
+        # who has an account), in the project's own auth.sign_in_attempts: every API process
+        # shares the count, and a restart doesn't reset it (TM-DATAPLANE-4).
+        email, password = str(body.get("email") or "").strip().lower()[:320], str(body.get("password") or "")
+        row = conn.execute("SELECT locked_until > now() FROM auth.sign_in_attempts WHERE email = %s",
+                           (email,)).fetchone()
+        if row and row[0]:
+            return locked
         user = _fetch_user(conn, "email = %s", email)
         if not tokens.check_password(password, user["encrypted_password"] if user else None):
-            raise errors.Unauthorized("invalid email or password")
+            conn.execute(f"""INSERT INTO auth.sign_in_attempts AS a (email, failures) VALUES (%s, 1)
+                ON CONFLICT (email) DO UPDATE SET
+                  failures = CASE WHEN a.first_failure_at < now() - interval '{SIGN_IN_WINDOW}' THEN 1 ELSE a.failures + 1 END,
+                  first_failure_at = CASE WHEN a.first_failure_at < now() - interval '{SIGN_IN_WINDOW}' THEN now()
+                                          ELSE a.first_failure_at END,
+                  locked_until = CASE WHEN a.first_failure_at >= now() - interval '{SIGN_IN_WINDOW}'
+                                       AND a.failures + 1 >= {SIGN_IN_FAILURES}
+                                      THEN now() + interval '{SIGN_IN_WINDOW}' END""", (email,))
+            conn.execute("DELETE FROM auth.sign_in_attempts WHERE first_failure_at < now() - interval '1 day' "
+                         "AND (locked_until IS NULL OR locked_until < now())")
+            return errors.Unauthorized("invalid email or password")  # committed, then raised
+        conn.execute("DELETE FROM auth.sign_in_attempts WHERE email = %s", (email,))
         conn.execute("UPDATE auth.users SET last_sign_in_at = now() WHERE id = %s", (user["id"],))
         return _session(pdb, conn, user)
 
     def refresh_grant(conn):
+        # A refresh token works once, for REFRESH_TTL_S, and only under the keys it was issued
+        # with (rotating the keys signs everyone out). Tokens from before generations were
+        # recorded count as the first generation. Presenting a spent token again means it was
+        # copied: every session of that user ends (TM-DATAPLANE-7).
         h = hashlib.sha256(str(body.get("refresh_token") or "").encode()).hexdigest()
         row = conn.execute("UPDATE auth.refresh_tokens SET revoked = true WHERE token_hash = %s AND NOT revoked "
-                           "RETURNING user_id", (h,)).fetchone()
+                           "RETURNING user_id, coalesce(generation, 1) = %s, "
+                           f"created_at > now() - interval '{REFRESH_TTL_S} seconds'", (h, pdb.generation)).fetchone()
+        bad = errors.Unauthorized("invalid refresh token", next_step="Sign in again.")
         if row is None:
-            raise errors.Unauthorized("invalid refresh token", next_step="Sign in again.")
-        return _session(pdb, conn, _fetch_user(conn, "id = %s", row[0]))
+            spent = conn.execute("SELECT user_id FROM auth.refresh_tokens WHERE token_hash = %s", (h,)).fetchone()
+            if spent:
+                conn.execute("UPDATE auth.refresh_tokens SET revoked = true WHERE user_id = %s AND NOT revoked",
+                             (spent[0],))
+            return bad  # committed, then raised
+        if not (row[1] and row[2]):
+            return bad
+        user = _fetch_user(conn, "id = %s", row[0])
+        return _session(pdb, conn, user) if user else bad
 
     grants = {"password": password_grant, "refresh_token": refresh_grant}
     if grant_type not in grants or not isinstance(body, dict):
         raise errors.InvalidRequest("grant_type must be password or refresh_token")
-    return _run(pdb, _owner(pdb), grants[grant_type])
+    out = _run(pdb, _owner(pdb), grants[grant_type])
+    if isinstance(out, errors.ControlPlaneError):
+        raise out
+    return out
 
 
 def _signed_in(pdb, apikey, authorization) -> Caller:
@@ -793,9 +1078,17 @@ def _signed_in(pdb, apikey, authorization) -> Caller:
 def auth_user(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
     pdb = project_db(request, db, ref)
     who = _signed_in(pdb, apikey, authorization)
-    user = _run(pdb, _owner(pdb), lambda conn: _fetch_user(conn, "id = %s", who.user_id))
+    def go(conn):
+        user = _fetch_user(conn, "id = %s", who.user_id)
+        ended = conn.execute("SELECT floor(extract(epoch FROM signed_out_at)) FROM auth.users WHERE id = %s",
+                             (who.user_id,)).fetchone()
+        return user, ended[0] if ended else None
+
+    user, ended = _run(pdb, _owner(pdb), go)
     if user is None:
         raise errors.Unauthorized("this user no longer exists")
+    if ended is not None and int(who.claims.get("iat") or 0) < int(ended):
+        raise errors.Unauthorized("this session has ended", next_step="Sign in again.")
     return _user_view(user)
 
 
@@ -803,8 +1096,13 @@ def auth_user(ref: str, request: Request, db: DB, apikey: Key = None, authorizat
 def auth_logout(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
     pdb = project_db(request, db, ref)
     who = _signed_in(pdb, apikey, authorization)
-    _run(pdb, _owner(pdb), lambda conn: conn.execute(
-        "UPDATE auth.refresh_tokens SET revoked = true WHERE user_id = %s", (who.user_id,)))
+    # Every session of the user ends: refresh tokens are revoked, and access tokens issued before
+    # now stop working (connect() checks signed_out_at).
+    def go(conn):
+        conn.execute("UPDATE auth.refresh_tokens SET revoked = true WHERE user_id = %s", (who.user_id,))
+        conn.execute("UPDATE auth.users SET signed_out_at = now() WHERE id = %s", (who.user_id,))
+
+    _run(pdb, _owner(pdb), go)
     return Response(status_code=204)
 
 
@@ -880,7 +1178,12 @@ def _object_name(path: str) -> str:
 
 
 def _blob(pdb: ProjectDB, bucket: str, name: str) -> Path:
-    return pdb.files / bucket / hashlib.sha256(name.encode()).hexdigest()
+    """Where an object's bytes live: always under the project's own directory (TM-DATAPLANE-5)."""
+    f = pdb.files / _bucket_name(bucket) / hashlib.sha256(name.encode()).hexdigest()
+    root = pdb.files.resolve()
+    if not f.resolve().is_relative_to(root):
+        raise errors.InvalidRequest("invalid object path")
+    return f
 
 
 @router.get("/storage/v1/bucket")
@@ -941,6 +1244,7 @@ async def list_objects(ref: str, bucket: str, request: Request, db: DB, apikey: 
 def public_object(ref: str, bucket: str, path: str, request: Request, db: DB):
     """Files in a public bucket, without a key (links in a web page)."""
     obs.note(role="anon")
+    bucket = _bucket_name(bucket)
     pdb = project_db(request, db, ref)
 
     def go(conn):
@@ -966,6 +1270,7 @@ def _file(pdb, bucket, path, row) -> Response:
 @router.get("/storage/v1/object/{bucket}/{path:path}")
 def get_object(ref: str, bucket: str, path: str, request: Request, db: DB, apikey: Key = None,
                authorization: Auth = None):
+    bucket = _bucket_name(bucket)
     pdb = project_db(request, db, ref)
     who = caller(pdb, apikey, authorization)
     row = _run(pdb, who, lambda conn: conn.execute(
@@ -978,6 +1283,7 @@ def get_object(ref: str, bucket: str, path: str, request: Request, db: DB, apike
 @router.put("/storage/v1/object/{bucket}/{path:path}")
 async def put_object(ref: str, bucket: str, path: str, request: Request, db: DB, apikey: Key = None,
                      authorization: Auth = None):
+    bucket = _bucket_name(bucket)
     pdb = project_db(request, db, ref)
     who = caller(pdb, apikey, authorization)
     name = _object_name(path)
@@ -989,7 +1295,13 @@ async def put_object(ref: str, bucket: str, path: str, request: Request, db: DB,
     quota = STORAGE_QUOTA.get(pdb.plan, STORAGE_QUOTA["free"])
 
     def go(conn):
+        # The quota counts every file in the project, not only those the caller's policies show
+        # it, and one upload at a time: as the owner, under a per-project lock held to commit
+        # (TM-DATAPLANE-3). Then back to the caller's role for the insert, under its policies.
+        conn.execute(f'SET LOCAL ROLE "{pdb.owner}"')
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext('strata.storage.quota'))")
         used = conn.execute("SELECT coalesce(sum(size), 0) FROM storage.objects").fetchone()[0]
+        conn.execute(f'SET LOCAL ROLE "{pdb.db_role(who.role)}"')
         if used + len(data) > quota:
             raise errors.QuotaExceeded(f"this project's storage is full ({quota // 1024 ** 3} GB on its plan)",
                                        next_step="Delete files, or upgrade the organization's plan.")
@@ -1011,6 +1323,7 @@ async def put_object(ref: str, bucket: str, path: str, request: Request, db: DB,
 @router.delete("/storage/v1/object/{bucket}/{path:path}")
 def delete_object(ref: str, bucket: str, path: str, request: Request, db: DB, apikey: Key = None,
                   authorization: Auth = None):
+    bucket = _bucket_name(bucket)
     pdb = project_db(request, db, ref)
     who = caller(pdb, apikey, authorization)
     name = _object_name(path)
@@ -1045,20 +1358,9 @@ async def pg_query(ref: str, request: Request, db: DB, branch: str | None = None
         raise errors.InvalidRequest("send {\"query\": \"...\"}")
     started = time.perf_counter()
 
-    def go(conn):
-        cur = conn.execute(sql_)
-        while cur.nextset():  # several statements: the last one's result is shown
-            pass
-        out: dict[str, Any] = {"command": cur.statusmessage, "rowcount": cur.rowcount}
-        if cur.description:
-            rows = cur.fetchmany(MAX_ROWS + 1)
-            out["columns"] = [c.name for c in cur.description]
-            out["types"] = column_types(conn, cur)
-            out["rows"] = [[_cell(v) for v in r] for r in rows[:MAX_ROWS]]
-            out["truncated"] = len(rows) > MAX_ROWS
-        return out
-
-    out = _run(pdb, _owner(pdb), go)
+    # Several statements: the last one's result is shown. Rows are streamed and bounded
+    # (MAX_ROWS, MAX_RESULT_BYTES, MAX_CELL_BYTES), never buffered whole (TM-AI-1).
+    out = _run(pdb, _owner(pdb), lambda conn: stream_result(conn, sql_, single=False, max_rows=MAX_ROWS))
     out["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 1)
     return out
 
@@ -1114,6 +1416,28 @@ def _url(request: Request, proj: Project) -> str:
     return f"{base}/p/{proj.id}"
 
 
+def require_production_scope(db, ctx, proj: Project, action: str) -> None:
+    """Strata's keys, assistant and agents reach the project's `main` branch: its production
+    environment's data. An identity bound to another environment (PRJ-06) is refused them, as
+    it is that environment's endpoint credentials; one bound to production keeps them (TM-AI-2).
+    authz's ENV_ACTIONS let such identities read and reveal within their own environment, which
+    is right for /v1 resources but not for these project-wide entry points."""
+    env_id = getattr(ctx, "environment_id", None)
+    if not env_id:
+        return
+    ep = db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.service == "mercury",
+                                           Resource.kind == "endpoint", Resource.name == "main-rw",
+                                           Resource.deleted_at.is_(None))).first()
+    if ep is not None and ep.environment_id == env_id:
+        return
+    from ..authz import deny
+
+    deny(db, ctx, action, "environment-scope", proj.tenant_id, proj.id, None)
+    raise errors.Forbidden(f"an identity bound to one environment cannot perform '{action}' on the project's "
+                           "production data", scope=env_id, policy="environment-scope",
+                           next_step="Use a project-level identity, or one bound to the production environment.")
+
+
 @manage.get("/projects/{project_id}/api")
 def project_api(project_id: str, request: Request, db: DB, ctx: CTX):
     """The project's API URL and keys. Revealing the keys is an audited editor action."""
@@ -1121,6 +1445,7 @@ def project_api(project_id: str, request: Request, db: DB, ctx: CTX):
     from ..authz import EDITOR, audit
 
     proj = _project_for(db, ctx, project_id, EDITOR, "credentials.reveal")
+    require_production_scope(db, ctx, proj, "credentials.reveal")
     from ..keys import require_key
 
     require_key(db, proj.tenant_id)
@@ -1140,6 +1465,7 @@ def rotate_api_keys(project_id: str, request: Request, db: DB, ctx: CTX):
     from ..crypto import rotate_secret
 
     proj = _project_for(db, ctx, project_id, EDITOR, "resource.rotate_credentials")
+    require_production_scope(db, ctx, proj, "resource.rotate_credentials")
     row, _ = project_secret(db, request.app.state.platform, proj)
     from ..models import Secret
 
