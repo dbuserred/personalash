@@ -146,6 +146,22 @@ use it. `deploy/aws/deploy.sh url` prints that address.
 | **Client addresses** | The API believes `X-Forwarded-For` only from inside the VPC (`CP_TRUSTED_PROXY_CIDRS`). Per-address rate limits and the private-network check therefore see the real client, not the load balancer, and a client can't spoof its own address (`control_plane/clientip.py`). |
 | **Before it exists** | Until the role exists, deploys skip the load balancer. The console is then reachable through `deploy.sh proxy` or `console-service` as before; both still work afterwards. |
 
+## Stop paying for it
+
+[`shutdown.sh`](shutdown.sh) stops the bill. It works on both regions, and asks you to type a
+confirmation before changing anything.
+
+| Command | What it does | What still bills |
+|---|---|---|
+| `deploy/aws/shutdown.sh status` | Lists what's running in each region (nodes, NAT gateways, load balancers, disks, RDS) and a rough monthly cost. Changes nothing. | – |
+| `deploy/aws/shutdown.sh pause` | <ul><li>Deletes the load balancers.</li><li>Scales the node groups to 0.</li><li>Stops the RDS stores.</li></ul> Bring it back with `shutdown.sh resume`, then the staging workflow (about 10 minutes). | **About $215/month.** AWS can't stop EKS control planes or NAT gateways. RDS **starts itself again after 7 days**: pause again then, or destroy. |
+| `deploy/aws/shutdown.sh destroy [--keep-backups]` | <ol><li>Deletes what Kubernetes created in AWS: load balancers, database disks.</li><li>Runs `terraform destroy` on both regions.</li><li>Checks for anything left behind that still bills.</li></ol> Recreate with `terraform apply` and the staging workflow (about 30 minutes). | **About $0–2/month:** the Terraform state bucket, its lock table and the CI role (`terraform/bootstrap`). With `--keep-backups`, also the engine backup buckets. |
+
+- **Order:** run `destroy` from the same machine and Terraform setup you ran `apply` with. Set
+  `TF_VAR_FILE` if you used a var file.
+- **This machine:** the EC2 instance you run it from keeps billing until you stop it in the EC2
+  console. A stopped instance costs only its disk.
+
 ## Operate it
 
 | | |
