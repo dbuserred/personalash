@@ -169,14 +169,16 @@ class deadline:
         return False
 
 
-def stream_result(conn, query: str, *, single: bool, max_rows: int, stop_early: bool = False) -> dict:
+def stream_result(conn, query: str, *, single: bool, max_rows: int, stop_early: bool = False,
+                  max_bytes: int | None = None) -> dict:
     """Run `query` and keep the last statement's rows, bounded: rows arrive one at a time
     (libpq single-row mode), so this process never holds more than one row beyond what it keeps;
     it keeps at most `max_rows` rows and MAX_RESULT_BYTES of values, and cuts any value longer than
     MAX_CELL_BYTES (TM-AI-1). `single`: one statement only (the extended protocol refuses a
     `; COMMIT; ...` tail). `stop_early`: once the budget is spent, cancel the rest (read-only
     callers, which have nothing to lose); otherwise the remaining rows are read and dropped, so
-    earlier statements in the same request still commit."""
+    earlier statements in the same request still commit. `max_bytes`: a smaller byte budget than
+    MAX_RESULT_BYTES (a dashboard widget keeps at most 1 MB)."""
     import psycopg
     from psycopg import pq
     from psycopg.adapt import Transformer
@@ -186,6 +188,7 @@ def stream_result(conn, query: str, *, single: bool, max_rows: int, stop_early: 
     pgconn = conn.pgconn
     enc = conn.info.encoding
     tx = Transformer(conn)
+    budget = MAX_RESULT_BYTES if max_bytes is None else min(max_bytes, MAX_RESULT_BYTES)
     last: dict[str, Any] | None = None
     cur: dict[str, Any] | None = None
     error, budget_cancel, copy = None, False, False
@@ -213,7 +216,7 @@ def stream_result(conn, query: str, *, single: bool, max_rows: int, stop_early: 
                 if st == S.SINGLE_TUPLE:
                     if cur is None:
                         cur = start(res)
-                    if len(cur["rows"]) >= max_rows or cur["bytes"] >= MAX_RESULT_BYTES:
+                    if len(cur["rows"]) >= max_rows or cur["bytes"] >= budget:
                         cur["truncated"] = True
                         if stop_early and not budget_cancel:
                             budget_cancel = True
@@ -370,12 +373,11 @@ def project_db_waiting(request: Request, db, ref: str, branch: str | None = None
             _sleep(min(exc.retry_after, 2))
 
 
-def project_db(request: Request, db, ref: str, branch: str | None = None) -> ProjectDB:
-    from ..crypto import read_secret
+def live_project(db, ref: str) -> Project:
+    """The project, if its data may be served now (not deleted, not being set up, its tenant's key
+    available). A suspended project is fine: the next connection resumes it."""
     from ..keys import require_key
 
-    platform = request.app.state.platform
-    backend = _engine(request)
     proj = db.get(Project, ref)
     if proj is None or proj.deleted_at is not None:
         raise errors.NotFound("project not found")
@@ -384,9 +386,26 @@ def project_db(request: Request, db, ref: str, branch: str | None = None) -> Pro
         raise errors.Unavailable(f"the project is {proj.state}", retry_after=5,
                                  next_step="Wait for it to be ready, or resume it from the dashboard.")
     require_key(db, proj.tenant_id)  # CMP-02: no data served while the tenant's key is unavailable
+    return proj
+
+
+def project_db(request: Request, db, ref: str, branch: str | None = None) -> ProjectDB:
+    backend = _engine(request)
+    proj = live_project(db, ref)
     ep = _main_endpoint(db, proj, branch)
     _wake(request, db, ep)
-    cache = _cache(request)
+    _cache(request)
+    st = request.app.state
+    return reach(st.platform, backend, db, proj, ep, branch, st.strata_cache, st.strata_ready)
+
+
+def reach(platform, backend, db, proj: Project, ep: Resource, branch: str | None, cache: dict,
+          ready: set) -> ProjectDB:
+    """How to reach `ep` (a project's endpoint, already awake): the login, the roles, bootstrapped
+    once per process. Used by the API (after _wake) and by the controller's dashboard refreshes,
+    which never wake a database (strata/dashboards.py)."""
+    from ..crypto import read_secret
+
     ckey = (proj.id, branch or "main")
     hit = cache.get(ckey)
     if hit and hit[0] > time.monotonic():
@@ -409,9 +428,9 @@ def project_db(request: Request, db, ref: str, branch: str | None = None) -> Pro
                     Path(platform.settings.data_dir))
     pdb.generation = row.generation
     key = (ep.outputs["database"], ep.outputs["user"], owner)
-    if key not in request.app.state.strata_ready:
+    if key not in ready:
         bootstrap(backend, ep.outputs["database"], owner, ep.outputs["user"])
-        request.app.state.strata_ready.add(key)
+        ready.add(key)
     cache[ckey] = (time.monotonic() + 60, pdb)
     return pdb
 
@@ -1406,6 +1425,9 @@ def purge(db, platform, proj: Project) -> None:
         if sec is not None and sec.deleted_at is None:
             sec.deleted_at = clock.now()
         db.delete(row)
+    from .dashboards import purge as purge_dashboards
+
+    purge_dashboards(db, proj)
     shutil.rmtree(Path(platform.settings.data_dir) / "strata" / proj.id, ignore_errors=True)
 
 

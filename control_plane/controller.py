@@ -40,6 +40,13 @@ class Controller:
         # _harden_databases); the pass stops once every live branch is done.
         self._hardened: set[str] = set()
         self._harden_pending = True
+        # Scheduled dashboard refreshes (strata/dashboards.py): this replica's lease name, and the
+        # project databases it has reached (never woken: a sleeping one is skipped).
+        import uuid
+
+        self._dash_owner = f"{self.engine.worker_id}:{uuid.uuid4().hex[:8]}"[:64]
+        self._dash_cache: dict = {}
+        self._dash_ready: set = set()
         if not platform.standby:
             self._ensure_schedules()
 
@@ -90,6 +97,7 @@ class Controller:
             n += self.run_schedules()
             n += self.sweep()
             n += self.engine.run_once()
+            n += self.refresh_dashboards()
             self._deliver()
             self._ship()
             from .gateway import sync as sync_gateway
@@ -148,6 +156,18 @@ class Controller:
             except Exception:  # noqa: BLE001
                 db.rollback()
                 log.exception("delivery pass failed")
+
+    def refresh_dashboards(self) -> int:
+        """Strata dashboards whose schedule is due: claimed with a lease (one replica runs each),
+        bounded per pass, never waking a sleeping database. Never fails the pass."""
+        try:
+            from .strata.dashboards import scheduled_pass
+
+            mine = (lambda db, tid: True) if self.cells is None else self._mine
+            return scheduled_pass(self.p, self._dash_owner, mine, self._dash_cache, self._dash_ready)
+        except Exception:  # noqa: BLE001
+            log.exception("dashboard refresh pass failed")
+            return 0
 
     def _ship(self) -> None:
         rep = self.p.replicator

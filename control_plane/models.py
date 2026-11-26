@@ -928,3 +928,51 @@ class StrataAgentToken(TimestampMixin, Base):
     revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     last_used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     calls: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class StrataDashboard(TimestampMixin, Base):
+    """A project's dashboard (strata/dashboards.py): widgets over the project's main Postgres or
+    an analytics session, refreshed on demand or on a schedule by the controller.
+
+    Kept in the control plane, not in the project's database: a branch reset or a restore of
+    main doesn't take the definitions back in time (nor copy them into every branch), the
+    controller finds due dashboards with one indexed query instead of connecting to every
+    (possibly sleeping) database, and the schedule and lease aren't the tenant's SQL to edit."""
+    __tablename__ = "strata_dashboards"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("dsh"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    title: Mapped[str] = mapped_column(String(200))
+    source_kind: Mapped[str] = mapped_column(String(16), default="postgres")  # postgres | analytics
+    source_id: Mapped[str | None] = mapped_column(String(32), nullable=True)  # the analytics session
+    refresh_every_s: Mapped[int] = mapped_column(Integer, default=0)  # 0: off
+    next_refresh_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True, index=True)
+    # A controller replica's claim on a scheduled refresh; another replica skips it until it ends.
+    lease_owner: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    last_refreshed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    last_status: Mapped[str | None] = mapped_column(String(16), nullable=True)  # ok | partial | error | paused
+    last_note: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class StrataWidget(TimestampMixin, Base):
+    """One widget of a dashboard: its SQL, chart and column mapping, and its latest result
+    (bounded: at most 2,000 rows and 1 MB of JSON)."""
+    __tablename__ = "strata_widgets"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("wdg"))
+    dashboard_id: Mapped[str] = mapped_column(String(32), index=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32))
+    title: Mapped[str] = mapped_column(String(200))
+    query: Mapped[str] = mapped_column(Text)
+    chart: Mapped[str] = mapped_column(String(16), default="table")  # number | line | bar | table
+    x: Mapped[str | None] = mapped_column(String(63), nullable=True)
+    y: Mapped[str | None] = mapped_column(String(63), nullable=True)
+    group_by: Mapped[str | None] = mapped_column(String(63), nullable=True)
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    options: Mapped[dict] = mapped_column(JSON, default=dict)  # e.g. {"format": "bytes", "wide": true}
+    result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    refreshed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    duration_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    error: Mapped[str | None] = mapped_column(String(500), nullable=True)

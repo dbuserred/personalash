@@ -74,7 +74,8 @@
     list: '<path d="M9 6.5h11M9 12h11M9 17.5h11M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01"/>',
     gauge: '<path d="M4 19.5h16M6.5 16l3.5-5 3.5 3 4.5-7"/>',
     bell: '<path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2h-15zM10 20.5a2 2 0 0 0 4 0"/>',
-    ops: '<path d="M3.5 12h4l2.5-6 4 12 2.5-6h4"/>'
+    ops: '<path d="M3.5 12h4l2.5-6 4 12 2.5-6h4"/>',
+    grid: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="4" rx="1.5"/><rect x="13.5" y="10.5" width="7" height="10" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/>'
   };
   function icon(name, cls) {
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -953,7 +954,7 @@
   // ---------------------------------------------------------------- project shell
   // [key, label, icon]; an entry without an icon is a section heading.
   const TABS = [
-    ['overview', 'Overview', 'home'], ['engines', 'Engines', 'engine'], ['analytics', 'Analytics', 'chart'], ['agents', 'AI agents', 'agent'],
+    ['overview', 'Overview', 'home'], ['engines', 'Engines', 'engine'], ['analytics', 'Analytics', 'chart'], ['dashboards', 'Dashboards', 'grid'], ['agents', 'AI agents', 'agent'],
     ['tables', 'Table editor', 'table'], ['sql', 'SQL editor', 'sql'], ['branches', 'Branches', 'branch'], ['backups', 'Backups', 'backup'],
     ['auth', 'Authentication', 'users'], ['storage', 'Storage', 'storage'], ['docs', 'API docs', 'docs'],
     ['-obs', 'Observability'], ['logs', 'Logs', 'list'], ['reports', 'Reports', 'gauge'], ['alerts', 'Alerts', 'bell'], ['operations', 'Operations', 'ops'],
@@ -3531,10 +3532,12 @@
   // Data-plane sources as the control plane files them (service strata-<source>, strata/obs.py).
   const OBS_SOURCES = [['rest', 'REST'], ['auth', 'Auth'], ['storage', 'Storage'], ['sql', 'SQL'], ['mcp', 'MCP'], ['assistant', 'Assistant'], ['analytics', 'Analytics']];
   const OBS_SOURCE_NAME = {};
-  OBS_SOURCES.forEach(function (s) { OBS_SOURCE_NAME['strata-' + s[0]] = s[1]; });
+  // Logs also carry dashboard refreshes (background work: not counted as API requests in Reports).
+  const LOG_SOURCES = OBS_SOURCES.concat([['dashboard', 'Dashboards']]);
+  LOG_SOURCES.forEach(function (s) { OBS_SOURCE_NAME['strata-' + s[0]] = s[1]; });
   OBS_SOURCE_NAME['management-api'] = 'Management';
   OBS_SOURCE_NAME.mercury = 'Database';
-  const DATA_SERVICES = OBS_SOURCES.map(function (s) { return 'strata-' + s[0]; }).join(',');
+  const DATA_SERVICES = LOG_SOURCES.map(function (s) { return 'strata-' + s[0]; }).join(',');
   function svgEl(tag, attrs, kids) {
     const e = document.createElementNS('http://www.w3.org/2000/svg', tag);
     Object.keys(attrs || {}).forEach(function (k) { if (attrs[k] != null) e.setAttribute(k, String(attrs[k])); });
@@ -3625,7 +3628,7 @@
     const pref = session.json('strata.logs.' + ctx.pid) || {};
     const source = h('select', { id: 'lg-source', 'aria-label': 'Source' },
       h('option', { value: '', text: 'All API sources' }),
-      OBS_SOURCES.map(function (s) { return h('option', { value: 'strata-' + s[0], text: s[1] }); }),
+      LOG_SOURCES.map(function (s) { return h('option', { value: 'strata-' + s[0], text: s[1] }); }),
       h('option', { value: 'management-api', text: 'Management API' }), h('option', { value: 'mercury', text: 'Database' }));
     const status = h('select', { id: 'lg-status', 'aria-label': 'Status' },
       h('option', { value: '', text: 'Any status' }), h('option', { value: 'info', text: '2xx and 3xx' }), h('option', { value: 'warn', text: '4xx client errors' }), h('option', { value: 'error', text: '5xx server errors' }));
@@ -3811,6 +3814,444 @@
     loadDb();
     await load();
   };
+
+  // ---------------------------------------------------------------- tab: dashboards
+  // Widgets over the project's database (or an analytics session), refreshed on a schedule by the
+  // control plane (strata/dashboards.py). Charts reuse the Reports page's lineChart.
+  const DASH_SCHEDULES = [['off', 'Manual only'], ['5m', 'Every 5 minutes'], ['15m', 'Every 15 minutes'], ['hourly', 'Hourly'], ['daily', 'Daily']];
+  const DASH_CHARTS = [['auto', 'Pick from the result'], ['number', 'Number'], ['line', 'Line (time series)'], ['bar', 'Bar'], ['table', 'Table']];
+  const CHART_NAME = { number: 'Number', line: 'Line', bar: 'Bar', table: 'Table', auto: 'Auto' };
+  const SERIES_CLS = ['s-c1', 's-c2', 's-c3', 's-c4'];
+  function dashPath(ctx, rest) { return '/strata/v1/projects/' + enc(ctx.pid) + '/dashboards' + (rest || ''); }
+  function scheduleName(k) { const s = DASH_SCHEDULES.find(function (x) { return x[0] === k; }); return s ? s[1] : k; }
+  function dashStatus(d) {
+    if (d.refreshing) return h('span', { class: 'badge info', text: 'Refreshing' });
+    if (d.status === 'paused') return h('span', { class: 'badge warn', text: 'Paused' });
+    if (d.status === 'error') return h('span', { class: 'badge danger', text: 'Failed' });
+    if (d.status === 'partial') return h('span', { class: 'badge warn', text: 'Some widgets failed' });
+    if (d.status === 'ok') return h('span', { class: 'badge ok', text: 'Up to date' });
+    return h('span', { class: 'badge', text: 'Not refreshed yet' });
+  }
+  function scheduleSelect(id, value) {
+    const s = h('select', { id: id }, DASH_SCHEDULES.map(function (x) { return h('option', { value: x[0], text: x[1] }); }));
+    s.value = value || 'off';
+    return s;
+  }
+
+  TAB_FN.dashboards = async function (ctx, el) {
+    const id = new URLSearchParams(location.search).get('d');
+    if (id) return dashboardView(ctx, el, id);
+    mount(el, loading('Loading dashboards…'));
+    const r = await cp(ctx.orgId, dashPath(ctx));
+    if (!el.isConnected) return;
+    const items = (r && r.items) || [];
+    const actions = h('div', { class: 'row' },
+      h('button', { class: 'btn', type: 'button', onclick: function () { fromQueryDialog(ctx); } }, icon('sql'), h('span', { text: 'From a query' })),
+      h('button', { class: 'btn btn-primary', type: 'button', onclick: function () { fromTableWizard(ctx); } }, icon('table'), h('span', { text: 'Create from table' })));
+    const head = h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Dashboards' }),
+      h('p', { class: 'muted', text: 'Charts and numbers from your database, refreshed on a schedule. Start from a table and Strata proposes the widgets.' })), items.length ? actions : null);
+    if (!items.length) {
+      mount(el, head, h('div', { class: 'empty' }, h('div', { class: 'big-icon' }, icon('grid')),
+        h('h2', { text: 'No dashboards yet' }),
+        h('p', { class: 'muted', text: 'Pick a table: Strata profiles it and proposes a row count, activity over time, top values and distributions. You review them before anything is saved.' }),
+        h('div', { class: 'row center-row' }, actions)));
+      return;
+    }
+    mount(el, head, h('div', { class: 'dash-list' }, items.map(function (d) {
+      return h('a', { class: 'card dash-item', href: ctx.base + '/dashboards?d=' + enc(d.id) },
+        h('div', { class: 'row between dash-item-head' }, h('h2', { class: 'ellipsis', text: d.title }), dashStatus(d)),
+        h('div', { class: 'small muted' }, d.widget_count + ' widget' + (d.widget_count === 1 ? '' : 's') + ' · ' + scheduleName(d.refresh) + (d.source.kind === 'analytics' ? ' · analytics session' : '')),
+        h('div', { class: 'small muted' }, d.last_refreshed_at ? 'Refreshed ' + fmtAgo(d.last_refreshed_at) : 'Never refreshed'));
+    })));
+  };
+
+  async function pickTables(ctx) {
+    const d = await dp(ctx, '/pg/v1/tables');
+    return ((d && d.tables) || []).map(function (t) { return t.name; }).sort();
+  }
+
+  async function fromTableWizard(ctx) {
+    const errHost = h('div');
+    const table = h('select', { id: 'dw-table' }, h('option', { value: '', text: 'Loading tables…' }));
+    const title = h('input', { type: 'text', id: 'dw-title', placeholder: 'Orders overview', maxlength: '200' });
+    const sched = scheduleSelect('dw-refresh', 'hourly');
+    const aiBox = h('input', { type: 'checkbox', id: 'dw-ai' });
+    const aiField = h('label', { class: 'check small', hidden: true }, aiBox, h('span', { text: 'Also ask the AI assistant for a few more ideas' }));
+    const preview = h('div', { class: 'dw-preview' });
+    const back = h('button', { class: 'btn', type: 'button', text: 'Cancel' });
+    const next = h('button', { class: 'btn btn-primary', type: 'button', 'data-busy': 'Profiling…', text: 'Preview widgets' });
+    const form = h('div', null,
+      h('div', { class: 'dw-grid' },
+        h('div', { class: 'field' }, h('label', { for: 'dw-table', text: 'Table' }), table),
+        h('div', { class: 'field' }, h('label', { for: 'dw-refresh', text: 'Refresh' }), sched)),
+      h('div', { class: 'field' }, h('label', { for: 'dw-title', text: 'Title' }), title, h('div', { class: 'hint', text: 'Leave empty to name it after the table.' })),
+      aiField, errHost, preview);
+    const m = modal({ title: 'Create a dashboard from a table', wide: true, body: form, foot: [back, next] });
+    let proposal = null;
+    back.addEventListener('click', function () { m.close(); });
+    aiStatus().then(function (s) { if (s && s.enabled) aiField.hidden = false; }).catch(function () { /* optional */ });
+    try {
+      const names = await pickTables(ctx);
+      mount(table, names.length ? names.map(function (n) { return h('option', { value: n, text: n }); }) : h('option', { value: '', text: 'No tables yet' }));
+      const last = session.get('strata.table.' + ctx.pid);
+      if (last && names.indexOf(last) >= 0) table.value = last;
+      if (!names.length) mount(errHost, h('div', { class: 'notice' }, h('strong', { text: 'This project has no tables yet' }), h('p', { class: 'small', text: 'Create one in the Table editor or the SQL editor first.' })));
+    } catch (e) { if (e instanceof Halt) return; mount(errHost, errorBox(e, "We couldn't list the tables")); }
+    table.addEventListener('change', function () { proposal = null; mount(preview); next.textContent = 'Preview widgets'; });
+    next.addEventListener('click', function () {
+      busy(next, async function () {
+        if (!table.value) throw new Error('pick a table');
+        if (!proposal) {
+          const r = await cp(ctx.orgId, dashPath(ctx, ':from-table'), { method: 'POST', body: { table: table.value, preview: true, ai: aiBox.checked } });
+          proposal = r;
+          if (!title.value.trim()) title.placeholder = r.title;
+          drawProposal(r);
+          next.dataset.busy = 'Creating…';
+          next.textContent = 'Create dashboard';
+          return;
+        }
+        const keep = proposal.widgets.filter(function (w) { return w._keep !== false; }).map(function (w) { const c = Object.assign({}, w); delete c._keep; return c; });
+        if (!keep.length) throw new Error('keep at least one widget');
+        const d = await cp(ctx.orgId, dashPath(ctx, ':from-table'), { method: 'POST', body: { table: table.value, title: title.value.trim() || proposal.title, refresh: sched.value, widgets: keep } });
+        m.close();
+        toast('Dashboard created');
+        go(ctx.base + '/dashboards?d=' + enc(d.id));
+      }, errHost);
+    });
+    function drawProposal(r) {
+      const p = r.profile;
+      const kinds = { time: 'time', number: 'number', text: 'text', bool: 'boolean', id: 'identifier', other: 'other' };
+      mount(preview,
+        h('div', { class: 'dw-profile' },
+          h('div', { class: 'small muted' }, h('strong', { text: fmtNum(p.rows, 0) + (p.rows_estimated ? ' rows (estimated)' : ' rows') }), ' · ' + p.columns.length + ' columns' + (p.sampled ? ' · column stats from the first ' + fmtNum(p.sampled_rows, 0) + ' rows' : '')),
+          h('div', { class: 'dw-cols' }, p.columns.map(function (c) {
+            return h('span', { class: 'dw-col', title: c.type + (c.distinct != null ? ' · ' + c.distinct + ' distinct' : '') + (c.nulls_pct ? ' · ' + c.nulls_pct + '% empty' : '') },
+              h('span', { class: 'mono', text: c.name }), h('span', { class: 'type-tag', text: kinds[c.kind] || c.kind }));
+          }))),
+        r.ai_note && aiBox.checked ? h('p', { class: 'small muted', text: 'AI suggestions: ' + r.ai_note }) : null,
+        h('div', { class: 'code-label', text: 'Proposed widgets (' + r.widgets.length + ')' }),
+        h('ul', { class: 'dw-list' }, r.widgets.map(function (w) {
+          const cb = h('input', { type: 'checkbox', checked: true, 'aria-label': 'Keep ' + w.title });
+          cb.addEventListener('change', function () { w._keep = cb.checked; });
+          return h('li', null,
+            h('label', { class: 'check dw-row' }, cb, h('span', { class: 'grow ellipsis', text: w.title }),
+              w.options && w.options.ai ? h('span', { class: 'badge accent plain', text: 'AI' }) : null,
+              h('span', { class: 'badge plain', text: CHART_NAME[w.chart] || w.chart })),
+            h('details', { class: 'dw-sql' }, h('summary', { class: 'small muted', text: 'SQL' }), h('pre', { class: 'mono small', text: w.query })));
+        })));
+    }
+  }
+
+  function fromQueryDialog(ctx) {
+    const errHost = h('div');
+    const title = h('input', { type: 'text', id: 'dq-title', maxlength: '200', placeholder: 'Signups per day' });
+    const q = h('textarea', { id: 'dq-sql', rows: '6', class: 'mono', spellcheck: 'false', placeholder: "select date_trunc('day', created_at) as day, count(*) as n\nfrom orders group by 1 order by 1" });
+    const chart = h('select', { id: 'dq-chart' }, DASH_CHARTS.map(function (c) { return h('option', { value: c[0], text: c[1] }); }));
+    const sched = scheduleSelect('dq-refresh', 'off');
+    const cancel = h('button', { class: 'btn', type: 'button', text: 'Cancel' });
+    const ok = h('button', { class: 'btn btn-primary', type: 'button', 'data-busy': 'Creating…', text: 'Create dashboard' });
+    const m = modal({ title: 'Create a dashboard from a query', wide: true, foot: [cancel, ok], body: h('div', null,
+      h('div', { class: 'field' }, h('label', { for: 'dq-title', text: 'Title' }), title),
+      h('div', { class: 'field' }, h('label', { for: 'dq-sql', text: 'SQL' }), q, h('div', { class: 'hint', text: 'One read-only statement. It runs as a read-only role, so it can\'t change anything.' })),
+      h('div', { class: 'dw-grid' }, h('div', { class: 'field' }, h('label', { for: 'dq-chart', text: 'Chart' }), chart), h('div', { class: 'field' }, h('label', { for: 'dq-refresh', text: 'Refresh' }), sched)),
+      errHost) });
+    cancel.addEventListener('click', function () { m.close(); });
+    ok.addEventListener('click', function () {
+      busy(ok, async function () {
+        const d = await cp(ctx.orgId, dashPath(ctx, ':from-query'), { method: 'POST', body: { title: title.value.trim() || 'Untitled', query: q.value, chart: chart.value, refresh: sched.value } });
+        m.close(); toast('Dashboard created');
+        go(ctx.base + '/dashboards?d=' + enc(d.id));
+      }, errHost);
+    });
+  }
+
+  function widgetDialog(ctx, d, w, onSaved) {
+    const errHost = h('div');
+    const cols = (w && w.result && w.result.columns) || [];
+    const title = h('input', { type: 'text', id: 'wd-title', maxlength: '200', value: w ? w.title : '' });
+    const q = h('textarea', { id: 'wd-sql', rows: '7', class: 'mono', spellcheck: 'false' });
+    q.value = w ? w.query : '';
+    const chart = h('select', { id: 'wd-chart' }, DASH_CHARTS.map(function (c) { return h('option', { value: c[0], text: c[1] }); }));
+    chart.value = w ? w.chart : 'auto';
+    function colSel(id, value, none) {
+      const s = h('select', { id: id }, h('option', { value: '', text: none }), cols.map(function (c) { return h('option', { value: c, text: c }); }));
+      if (value && cols.indexOf(value) < 0) s.appendChild(h('option', { value: value, text: value }));
+      s.value = value || '';
+      return s;
+    }
+    const x = colSel('wd-x', w && w.x, 'First column'), y = colSel('wd-y', w && w.y, 'First number'), g = colSel('wd-g', w && w.group_by, 'None');
+    const wide = h('input', { type: 'checkbox', id: 'wd-wide', checked: !!(w && w.options && w.options.wide) });
+    const cancel = h('button', { class: 'btn', type: 'button', text: 'Cancel' });
+    const ok = h('button', { class: 'btn btn-primary', type: 'button', 'data-busy': 'Saving…', text: w ? 'Save and run' : 'Add widget' });
+    const m = modal({ title: w ? 'Edit widget' : 'Add a widget', wide: true, foot: [cancel, ok], body: h('div', null,
+      h('div', { class: 'field' }, h('label', { for: 'wd-title', text: 'Title' }), title),
+      h('div', { class: 'field' }, h('label', { for: 'wd-sql', text: 'SQL' }), q, h('div', { class: 'hint', text: 'One read-only statement; results keep up to 2,000 rows (1 MB).' })),
+      h('div', { class: 'dw-grid' }, h('div', { class: 'field' }, h('label', { for: 'wd-chart', text: 'Chart' }), chart),
+        h('div', { class: 'field' }, h('label', { for: 'wd-x', text: 'X axis / label' }), x)),
+      h('div', { class: 'dw-grid' }, h('div', { class: 'field' }, h('label', { for: 'wd-y', text: 'Value' }), y),
+        h('div', { class: 'field' }, h('label', { for: 'wd-g', text: 'Group by (line)' }), g)),
+      cols.length ? null : h('p', { class: 'small muted', text: 'Column choices appear once the widget has run.' }),
+      h('label', { class: 'check small' }, wide, h('span', { text: 'Full width' })), errHost) });
+    cancel.addEventListener('click', function () { m.close(); });
+    ok.addEventListener('click', function () {
+      busy(ok, async function () {
+        const body = { title: title.value.trim() || 'Untitled', query: q.value, chart: chart.value, x: x.value || null, y: y.value || null, group_by: g.value || null,
+          options: Object.assign({}, (w && w.options) || {}, { wide: wide.checked }) };
+        const out = w ? await cp(ctx.orgId, dashPath(ctx, '/' + enc(d.id) + '/widgets/' + enc(w.id)), { method: 'PATCH', body: body })
+          : await cp(ctx.orgId, dashPath(ctx, '/' + enc(d.id) + '/widgets'), { method: 'POST', body: body });
+        m.close();
+        if (out && out.error) toast('Saved, but the widget failed: ' + out.error, 'error'); else toast(w ? 'Widget saved' : 'Widget added');
+        onSaved();
+      }, errHost);
+    });
+  }
+
+  // ---- drawing widgets
+  function numVal(v) { if (v == null || v === '') return null; const n = typeof v === 'number' ? v : Number(v); return isNaN(n) ? null : n; }
+  function colIndex(res, name, pred) {
+    const cols = res.columns || [];
+    if (name) { const i = cols.indexOf(name); if (i >= 0) return i; }
+    if (pred) { for (let i = 0; i < cols.length; i++) if (pred(i)) return i; }
+    return -1;
+  }
+  function isNumCol(res, i) {
+    const t = String((res.types || [])[i] || '').toLowerCase();
+    if (/^(int|numeric|float|money|tinyint|smallint|integer|bigint|hugeint|double|real|decimal|u?(big|small|tiny)?int)/.test(t)) return true;
+    return (res.rows || []).slice(0, 20).some(function (r) { return typeof r[i] === 'number'; });
+  }
+  function fmtCell(v) {
+    if (typeof v === 'number') return v.toLocaleString(undefined, { maximumFractionDigits: 4 });
+    const n = typeof v === 'string' && /^-?\d+(\.\d+)?$/.test(v) ? Number(v) : null;
+    if (n != null && !isNaN(n) && Math.abs(n) < 1e15) return n.toLocaleString(undefined, { maximumFractionDigits: 4 });
+    return cellText(v);
+  }
+  function fmtBig(v) {
+    const n = numVal(v);
+    if (n == null) return v == null ? '—' : String(v);
+    if (Math.abs(n) >= 1e6) return fmtNum(n);
+    return n.toLocaleString(undefined, { maximumFractionDigits: Math.abs(n) < 100 ? 2 : 0 });
+  }
+  function widgetBody(w) {
+    const res = w.result;
+    if (!res) return w.error ? null : h('div', { class: 'dash-empty small muted', text: 'Not refreshed yet.' });
+    const rows = res.rows || [];
+    const chart = w.chart === 'auto' ? 'table' : w.chart;
+    if (!rows.length && chart !== 'table') return h('div', { class: 'dash-empty small muted', text: 'The query returned no rows.' });
+    if (chart === 'number') {
+      const i = colIndex(res, w.y, function (k) { return isNumCol(res, k); });
+      const v = rows[0][i < 0 ? 0 : i];
+      return h('div', { class: 'dash-number' }, h('span', { class: 'dash-big', title: cellText(v) || '', text: fmtBig(v) }),
+        res.columns.length > 1 ? h('span', { class: 'small muted', text: res.columns[i < 0 ? 0 : i] }) : null);
+    }
+    if (chart === 'line') return lineWidget(w, res);
+    if (chart === 'bar') return barWidget(w, res);
+    return tableWidget(res);
+  }
+  function lineWidget(w, res) {
+    const xi = colIndex(res, w.x, null) >= 0 ? colIndex(res, w.x, null) : 0;
+    const yi = colIndex(res, w.y, function (k) { return k !== xi && isNumCol(res, k); });
+    const gi = w.group_by ? colIndex(res, w.group_by, null) : -1;
+    if (yi < 0) return h('p', { class: 'small muted', text: 'Pick a numeric column for the value.' });
+    const keys = [], byKey = {};
+    const dated = res.rows.every(function (r) { return r[xi] == null || parseDate(r[xi]); });
+    res.rows.forEach(function (r) {
+      const k = dated ? (parseDate(r[xi]) || new Date(0)).getTime() : String(r[xi]);
+      if (!(k in byKey)) { byKey[k] = {}; keys.push(k); }
+      const g = gi >= 0 ? String(r[gi] == null ? '(empty)' : r[gi]) : '';
+      byKey[k][g] = (byKey[k][g] || 0) + (numVal(r[yi]) || 0);
+    });
+    if (dated) keys.sort(function (a, b) { return a - b; });
+    // Series: one per group, the four largest by total; the rest fold into "Other".
+    const totals = {};
+    keys.forEach(function (k) { Object.keys(byKey[k]).forEach(function (g) { totals[g] = (totals[g] || 0) + byKey[k][g]; }); });
+    let groups = Object.keys(totals).sort(function (a, b) { return totals[b] - totals[a]; });
+    const other = groups.length > 4 ? groups.slice(4) : [];
+    groups = groups.slice(0, 4);
+    const series = groups.map(function (g, i) { return { name: g || res.columns[yi], cls: SERIES_CLS[i], values: keys.map(function (k) { return byKey[k][g] == null ? null : byKey[k][g]; }) }; });
+    if (other.length) series.push({ name: 'Other', cls: 's-other', values: keys.map(function (k) { let s = 0, any = false; other.forEach(function (g) { if (byKey[k][g] != null) { s += byKey[k][g]; any = true; } }); return any ? s : null; }) });
+    const times = keys.map(function (k) { return dated ? new Date(k) : k; });
+    const span = dated && keys.length > 1 ? keys[keys.length - 1] - keys[0] : 0;
+    const allMidnight = dated && keys.every(function (k) { const d = new Date(k); return d.getUTCHours() === 0 && d.getUTCMinutes() === 0; });
+    const tick = !dated ? function (t) { return String(t).slice(0, 12); }
+      : allMidnight || span > 3 * 86400000 ? function (t) { return t.toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: allMidnight ? 'UTC' : undefined }); }
+        : function (t) { return t.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }); };
+    const tip = !dated ? function (t) { return String(t); } : function (t) { return allMidnight ? t.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' }) : t.toLocaleString(); };
+    return lineChart({ label: w.title, times: times, tick: tick, tip: tip, legend: series.length > 1, series: series, height: 190 });
+  }
+  function barWidget(w, res) {
+    const xi = colIndex(res, w.x, null) >= 0 ? colIndex(res, w.x, null) : 0;
+    const yi = colIndex(res, w.y, function (k) { return k !== xi && isNumCol(res, k); });
+    if (yi < 0) return h('p', { class: 'small muted', text: 'Pick a numeric column for the value.' });
+    const rows = res.rows.slice(0, 50);
+    if (w.options && w.options.histogram) {
+      return lineChart({ label: w.title, bars: true, times: rows.map(function (r) { return r[xi]; }), height: 190,
+        tick: function (t) { return fmtNum(numVal(t)); }, tip: function (t) { return res.columns[xi] + ' ≥ ' + fmtCell(t); },
+        fmt: function (v) { return fmtNum(v, 0); }, series: [{ name: res.columns[yi], cls: 's-c1', values: rows.map(function (r) { return numVal(r[yi]); }) }] });
+    }
+    const max = Math.max.apply(null, rows.map(function (r) { return numVal(r[yi]) || 0; }).concat([1]));
+    return h('div', { class: 'hbars', role: 'list' }, rows.map(function (r) {
+      const v = numVal(r[yi]) || 0, label = r[xi] == null ? '(empty)' : cellText(r[xi]);
+      return h('div', { class: 'hbar', role: 'listitem', title: label + ': ' + fmtCell(r[yi]) },
+        h('span', { class: 'hbar-label ellipsis', text: label }),
+        h('div', { class: 'share big' }, h('span', { style: { width: Math.max(0.5, 100 * Math.max(0, v) / max).toFixed(1) + '%' } })),
+        h('span', { class: 'hbar-val mono small', text: fmtCell(r[yi]) }));
+    }), res.rows.length > 50 ? h('p', { class: 'small muted', text: 'Showing the first 50 of ' + res.rows.length + '.' }) : null);
+  }
+  function tableWidget(res) {
+    const cols = res.columns || [], rows = (res.rows || []).slice(0, 100);
+    const num = cols.map(function (_, i) { return isNumCol(res, i); });
+    return h('div', null, h('div', { class: 'grid-wrap dash-table' }, h('table', { class: 'grid compact' },
+      h('thead', null, h('tr', null, cols.map(function (c, i) { return h('th', { scope: 'col', class: num[i] ? 'num' : null }, h('span', { class: 'th-name', text: c })); }))),
+      h('tbody', null, rows.map(function (r) { return h('tr', null, r.map(function (v, i) { return h('td', { class: (num[i] ? 'num mono' : '') + (v == null ? ' null' : ''), text: v == null ? 'NULL' : cellText(v) }); })); })))),
+    (res.rows || []).length > 100 || res.truncated ? h('p', { class: 'small muted mt-s', text: 'Showing ' + rows.length + ' of ' + res.rows.length + (res.truncated ? '+ (the result was cut to fit)' : '') + ' rows.' }) : null);
+  }
+
+  async function dashboardView(ctx, el, id) {
+    let d = null, editing = false, timer = null, ticker = null, skew = 0;
+    const listUrl = ctx.base + '/dashboards';
+    const titleEl = h('h1', { class: 'dash-title' });
+    const meta = h('div', { class: 'dash-meta small muted', 'aria-live': 'polite' });
+    const statusHost = h('span');
+    const noteHost = h('div');
+    const grid = h('div', { class: 'dash-grid' });
+    const sched = scheduleSelect('dv-refresh', 'off');
+    sched.setAttribute('aria-label', 'Refresh schedule');
+    const refreshBtn = h('button', { class: 'btn btn-sm', type: 'button', 'data-busy': 'Refreshing…' }, icon('refresh'), h('span', { text: 'Refresh now' }));
+    const editBtn = h('button', { class: 'btn btn-sm', type: 'button' }, icon('edit'), h('span', { text: 'Edit' }));
+    const editBar = h('div', { class: 'dash-editbar', hidden: true });
+    mount(el, loading('Loading dashboard…'));
+
+    function now() { return Date.now() - skew; }
+    function ago(s) { const t = parseDate(s); if (!t) return null; const sec = Math.max(0, Math.round((now() - t.getTime()) / 1000)); return sec < 45 ? 'just now' : sec < 3600 ? Math.round(sec / 60) + ' min ago' : sec < 86400 ? Math.round(sec / 3600) + ' h ago' : fmtDate(s, true); }
+    function inT(s) { const t = parseDate(s); if (!t) return null; const sec = Math.round((t.getTime() - now()) / 1000); return sec <= 30 ? 'any moment' : sec < 3600 ? 'in ' + Math.max(1, Math.round(sec / 60)) + ' min' : sec < 86400 * 2 ? 'in ' + Math.round(sec / 3600) + ' h' : 'in ' + Math.round(sec / 86400) + ' d'; }
+    function drawMeta() {
+      if (!d) return;
+      const parts = [d.last_refreshed_at ? 'Refreshed ' + ago(d.last_refreshed_at) : 'Never refreshed'];
+      if (d.status === 'paused') parts.push('paused while the database sleeps');
+      else if (d.next_refresh_at) parts.push('next ' + inT(d.next_refresh_at));
+      else parts.push('refreshes when you ask');
+      meta.textContent = parts.join(' · ');
+      mount(statusHost, dashStatus(d));
+    }
+    async function load(quiet) {
+      clearTimeout(timer);
+      let r;
+      try { r = await cp(ctx.orgId, dashPath(ctx, '/' + enc(id))); }
+      catch (e) {
+        if (e instanceof Halt) throw e;
+        if (!el.isConnected) return;
+        if (e.status === 404) { mount(el, h('div', { class: 'empty' }, h('h2', { text: 'Dashboard not found' }), h('p', { class: 'muted', text: 'It may have been deleted.' }), h('a', { class: 'btn', href: listUrl, text: 'All dashboards' }))); return; }
+        if (quiet) { schedule(30000); return; }
+        throw e;
+      }
+      if (!el.isConnected) return;
+      const sd = parseDate(r.server_time); if (sd) skew = Date.now() - sd.getTime();
+      d = r;
+      draw();
+    }
+    // Follow the schedule: shortly after the next refresh is due, fetch what the controller stored.
+    function schedule(ms) {
+      clearTimeout(timer);
+      timer = setTimeout(function () { if (el.isConnected) load(true); }, ms);
+    }
+    function plan() {
+      if (!d) return;
+      if (d.refreshing) { schedule(4000); return; }
+      if (!d.next_refresh_at) return;
+      const due = parseDate(d.next_refresh_at).getTime() - now();
+      schedule(Math.max(15000, Math.min(due + 8000, 30 * 60000)));
+    }
+    function draw() {
+      titleEl.textContent = d.title;
+      setTitle(d.title + ' · ' + ctx.project.name);
+      sched.value = d.refresh;
+      drawMeta();
+      mount(noteHost, d.status === 'paused' ? h('div', { class: 'notice warn' }, h('strong', { text: 'Paused while the database sleeps' }),
+        h('p', { class: 'small', text: 'Scheduled refreshes don\'t wake a database that has scaled to zero, so it can stay asleep. They resume when it wakes; Refresh now wakes it.' }))
+        : d.source.kind === 'analytics' ? h('p', { class: 'small muted', text: 'Source: an analytics session (DuckDB). It stops refreshing when the session expires.' }) : null);
+      editBar.hidden = !editing;
+      editBtn.replaceChildren(icon(editing ? 'check' : 'edit'), h('span', { text: editing ? 'Done' : 'Edit' }));
+      const ws = d.widgets || [];
+      mount(grid, ws.map(function (w, i) { return card(w, i, ws); }),
+        editing || !ws.length ? h('button', { class: 'dash-card dash-add', type: 'button', onclick: function () { widgetDialog(ctx, d, null, function () { load(); }); } }, icon('plus'), h('span', { text: 'Add a widget' })) : null);
+      plan();
+    }
+    function card(w, i, ws) {
+      const chart = w.chart === 'auto' ? 'table' : w.chart;
+      const wide = (w.options && w.options.wide) || chart === 'table' && (w.result && (w.result.columns || []).length > 3);
+      const rbtn = h('button', { class: 'btn btn-ghost btn-xs icon-btn', type: 'button', title: 'Refresh this widget', 'aria-label': 'Refresh ' + w.title }, icon('refresh'));
+      rbtn.addEventListener('click', function () {
+        busy(rbtn, async function () {
+          const out = await cp(ctx.orgId, dashPath(ctx, '/' + enc(d.id) + '/widgets/' + enc(w.id) + ':refresh'), { method: 'POST' });
+          const k = d.widgets.findIndex(function (x) { return x.id === w.id; });
+          if (k >= 0) d.widgets[k] = out;
+          draw();
+          if (out.error) toast(out.error, 'error');
+        });
+      });
+      const tools = editing ? [
+        h('button', { class: 'btn btn-ghost btn-xs icon-btn', type: 'button', title: 'Move earlier', 'aria-label': 'Move ' + w.title + ' earlier', disabled: i === 0, onclick: function () { move(i, -1); } }, h('span', { 'aria-hidden': 'true', text: '↑' })),
+        h('button', { class: 'btn btn-ghost btn-xs icon-btn', type: 'button', title: 'Move later', 'aria-label': 'Move ' + w.title + ' later', disabled: i === ws.length - 1, onclick: function () { move(i, 1); } }, h('span', { 'aria-hidden': 'true', text: '↓' })),
+        h('button', { class: 'btn btn-ghost btn-xs icon-btn', type: 'button', title: 'Edit', 'aria-label': 'Edit ' + w.title, onclick: function () { widgetDialog(ctx, d, w, function () { load(); }); } }, icon('edit')),
+        h('button', { class: 'btn btn-ghost btn-xs icon-btn danger-text', type: 'button', title: 'Remove', 'aria-label': 'Remove ' + w.title, onclick: function () { removeWidget(w); } }, icon('trash'))] : [rbtn];
+      return h('section', { class: 'dash-card card-' + chart + (wide ? ' wide' : '') + (w.error ? ' has-error' : ''), 'aria-label': w.title },
+        h('div', { class: 'dash-card-head' }, h('h2', { class: 'ellipsis', title: w.title, text: w.title }), h('div', { class: 'dash-tools' }, tools)),
+        w.error ? h('div', { class: 'notice danger dash-err' }, h('strong', { text: 'This widget failed' }), h('p', { class: 'small mono', text: w.error })) : null,
+        h('div', { class: 'dash-body' }, widgetBody(w)),
+        h('div', { class: 'dash-foot small muted' }, h('span', { text: CHART_NAME[w.chart] || w.chart }),
+          w.refreshed_at ? h('span', { text: (w.duration_ms != null ? fmtMs(w.duration_ms) + ' · ' : '') + ago(w.refreshed_at) }) : null));
+    }
+    async function move(i, delta) {
+      const ids = d.widgets.map(function (w) { return w.id; });
+      const j = i + delta; if (j < 0 || j >= ids.length) return;
+      const t = ids[i]; ids[i] = ids[j]; ids[j] = t;
+      try { d = await cp(ctx.orgId, dashPath(ctx, '/' + enc(d.id)), { method: 'PATCH', body: { order: ids } }); draw(); }
+      catch (e) { if (!(e instanceof Halt)) toast(errText(e), 'error'); }
+    }
+    async function removeWidget(w) {
+      if (!await confirmBox({ title: 'Remove widget', message: 'Remove “' + w.title + '” from this dashboard?', confirmText: 'Remove', danger: true })) return;
+      try { await cp(ctx.orgId, dashPath(ctx, '/' + enc(d.id) + '/widgets/' + enc(w.id)), { method: 'DELETE' }); toast('Widget removed'); await load(); }
+      catch (e) { if (!(e instanceof Halt)) toast(errText(e), 'error'); }
+    }
+    refreshBtn.addEventListener('click', function () {
+      busy(refreshBtn, async function () {
+        d = await cp(ctx.orgId, dashPath(ctx, '/' + enc(id) + ':refresh'), { method: 'POST' });
+        draw();
+        toast(d.status === 'ok' ? 'Dashboard refreshed' : d.note || 'Refreshed with errors', d.status === 'ok' ? 'ok' : 'error');
+      });
+    });
+    editBtn.addEventListener('click', function () { editing = !editing; draw(); });
+    sched.addEventListener('change', async function () {
+      try { d = await cp(ctx.orgId, dashPath(ctx, '/' + enc(id)), { method: 'PATCH', body: { refresh: sched.value } }); draw(); toast('Refresh: ' + scheduleName(d.refresh)); }
+      catch (e) { if (e instanceof Halt) return; toast(errText(e), 'error'); sched.value = d.refresh; }
+    });
+    const renameBtn = h('button', { class: 'btn btn-sm', type: 'button' }, icon('edit'), h('span', { text: 'Rename' }));
+    renameBtn.addEventListener('click', function () {
+      const input = h('input', { type: 'text', id: 'dv-name', maxlength: '200', value: d.title });
+      const errHost = h('div');
+      const ok = h('button', { class: 'btn btn-primary', type: 'button', text: 'Save' });
+      const m = modal({ title: 'Rename dashboard', body: h('div', null, h('div', { class: 'field' }, h('label', { for: 'dv-name', text: 'Title' }), input), errHost),
+        foot: [h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: function () { m.close(); } }), ok] });
+      ok.addEventListener('click', function () { busy(ok, async function () { d = await cp(ctx.orgId, dashPath(ctx, '/' + enc(id)), { method: 'PATCH', body: { title: input.value.trim() } }); m.close(); draw(); }, errHost); });
+    });
+    const delBtn = h('button', { class: 'btn btn-sm btn-danger', type: 'button' }, icon('trash'), h('span', { text: 'Delete dashboard' }));
+    delBtn.addEventListener('click', async function () {
+      if (!await confirmBox({ title: 'Delete dashboard', message: 'Delete “' + d.title + '” and its widgets? Your data isn\'t touched.', confirmText: 'Delete', danger: true })) return;
+      try { await cp(ctx.orgId, dashPath(ctx, '/' + enc(id)), { method: 'DELETE' }); toast('Dashboard deleted'); go(listUrl); }
+      catch (e) { if (!(e instanceof Halt)) toast(errText(e), 'error'); }
+    });
+    mount(editBar, h('span', { class: 'small muted grow', text: 'Edit mode: reorder, edit or remove widgets, or add new ones.' }), renameBtn,
+      h('button', { class: 'btn btn-sm', type: 'button', onclick: function () { widgetDialog(ctx, d, null, function () { load(); }); } }, icon('plus'), h('span', { text: 'Add widget' })), delBtn);
+    await load();
+    if (!el.isConnected || !d) return;
+    mount(el,
+      h('a', { class: 'small back-link', href: listUrl, text: '← All dashboards' }),
+      h('div', { class: 'page-head dash-head' }, h('div', { class: 'dash-head-main' }, h('div', { class: 'row dash-title-row' }, titleEl, statusHost), meta),
+        h('div', { class: 'row dash-actions' }, sched, refreshBtn, editBtn)),
+      editBar, noteHost, grid);
+    // Keep "3 min ago / next in 12 min" current while the page is open.
+    ticker = setInterval(function () { if (!el.isConnected) { clearInterval(ticker); clearTimeout(timer); return; } drawMeta(); }, 30000);
+  }
 
   // ---------------------------------------------------------------- tab: alerts
   // The rule kinds offered first; any other metric the control plane publishes is under "More".
