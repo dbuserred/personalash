@@ -153,7 +153,12 @@ def ask(project_id: str, body: AskIn, request: Request, db: DB, ctx: CTX):
         try:
             resp = client.beta.messages.create(
                 model=model, max_tokens=16000,
-                betas=["server-side-fallback-2026-07-01"], fallbacks="default",
+                betas=["server-side-fallback-2026-07-01", "thinking-binding-controls-2026-08-01"],
+                fallbacks="default",
+                # A thinking block is bound to the conversation that produced it, system prompt and
+                # tools included. When a deploy changes either, an older conversation's thinking no
+                # longer matches: drop it (text and tool calls stay) instead of failing the question.
+                thinking={"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
                 output_config={"effort": "medium"},
                 cache_control={"type": "ephemeral"},
                 system=SYSTEM, tools=_anthropic_tools(), messages=messages)
@@ -189,6 +194,10 @@ def ask(project_id: str, body: AskIn, request: Request, db: DB, ctx: CTX):
             log.warning("assistant: the AI service can't be reached: %s", " <- ".join(chain))
             raise errors.Unavailable("the AI service can't be reached", retry_after=10,
                                      next_step="An operator can see why in the control plane's logs.") from None
+        dropped = [t for t in (getattr(resp, "input_transformations", None) or [])]
+        if dropped:
+            log.info("assistant: %d earlier thinking block(s) no longer matched this conversation and were dropped",
+                     len(dropped))
         u = getattr(resp, "usage", None)
         for k in usage:
             usage[k] += int(getattr(u, k, 0) or 0)
