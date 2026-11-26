@@ -120,8 +120,15 @@ def _valid_history(messages: list[dict]) -> list[dict]:
     return list(messages)
 
 
+def _api_message(exc) -> str:
+    body = getattr(exc, "body", None)
+    msg = body.get("error", {}).get("message") if isinstance(body, dict) else None
+    return SECRET.sub("[redacted]", str(msg or getattr(exc, "message", "") or exc))[:300]
+
+
 def _block(b) -> dict:
-    return b.model_dump(mode="json", exclude_none=True) if hasattr(b, "model_dump") else dict(b)
+    # by_alias: some fields' wire names aren't Python names (a fallback block's "from" is from_).
+    return b.model_dump(mode="json", exclude_none=True, by_alias=True) if hasattr(b, "model_dump") else dict(b)
 
 
 @router.post("/projects/{project_id}/assistant")
@@ -157,9 +164,16 @@ def ask(project_id: str, body: AskIn, request: Request, db: DB, ctx: CTX):
                         getattr(exc, "request_id", None))
             raise errors.Unavailable("the AI service rejected this server's API key", retry_after=60,
                                      next_step="An operator sets a valid key: deploy.sh assistant-key.") from None
+        except anthropic.BadRequestError as exc:
+            # The request itself was refused: the API's message says why (it never quotes the key).
+            detail = _api_message(exc)
+            log.warning("assistant: the AI service refused the request (400, request id %s): %s",
+                        getattr(exc, "request_id", None), detail)
+            raise errors.InvalidRequest(f"the AI service couldn't use this request: {detail}",
+                                        next_step="Start a new conversation and ask again.") from None
         except anthropic.APIStatusError as exc:
-            log.warning("assistant: the AI service answered %s (request id %s)", exc.status_code,
-                        getattr(exc, "request_id", None))
+            log.warning("assistant: the AI service answered %s (request id %s): %s", exc.status_code,
+                        getattr(exc, "request_id", None), _api_message(exc))
             raise errors.Unavailable(f"the AI service answered {exc.status_code}", retry_after=10) from None
         except anthropic.APITimeoutError:
             log.warning("assistant: the AI service timed out")
