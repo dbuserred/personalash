@@ -652,7 +652,10 @@ def _primary_key(conn, table: str) -> list[str]:
 
 
 def _tables(conn) -> list[dict]:
-    rows = conn.execute("""SELECT c.relname, c.relrowsecurity, c.reltuples::bigint,
+    # reltuples is only refreshed by ANALYZE (and is -1 before the first one), so a freshly loaded
+    # table reads 0; n_live_tup follows inserts and deletes as they commit. Take the larger.
+    rows = conn.execute("""SELECT c.relname, c.relrowsecurity,
+          greatest(c.reltuples, coalesce((SELECT s.n_live_tup FROM pg_stat_user_tables s WHERE s.relid = c.oid), 0))::bigint,
           coalesce(json_agg(json_build_object('name', a.attname, 'type', format_type(a.atttypid, a.atttypmod),
             'nullable', NOT a.attnotnull, 'identity', a.attidentity <> '',
             'default', CASE a.attidentity WHEN 'a' THEN 'generated always as identity'
