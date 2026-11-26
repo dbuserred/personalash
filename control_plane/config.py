@@ -87,9 +87,19 @@ class Settings:
     # Git-provider sign-in (TEN-02): a GitHub OAuth app. The URLs point at GitHub by default and
     # can point at GitHub Enterprise.
     github_client_id: str = ""
-    github_client_secret: str = ""
+    github_client_secret: str = field(default="", repr=False)
     github_oauth_url: str = "https://github.com"
     github_api_url: str = "https://api.github.com"
+    # Strata's GitHub integration (control_plane/strata/github): a GitHub App that projects connect a
+    # repository to. The private key and the webhook secret come from the deployment's secret and
+    # are never logged. For one app that does both, CP_GITHUB_CLIENT_ID/SECRET are the app's own
+    # client ID and secret. The URLs above are operator configuration only (GitHub Enterprise);
+    # github_allow_private lets them be a private address (an internal GitHub Enterprise Server).
+    github_app_id: str = ""
+    github_app_slug: str = ""
+    github_app_private_key: str = field(default="", repr=False)
+    github_webhook_secret: str = field(default="", repr=False)
+    github_allow_private: bool = False
     session_token_ttl_s: int = 12 * 3600
     # Encryption in transit (CMP-01): the API serves TLS when given a certificate and key, and
     # every Postgres connection (metadata, replica, directory, Mercury) can be required to use TLS.
@@ -166,6 +176,12 @@ class Settings:
             github_client_secret=e("CP_GITHUB_CLIENT_SECRET", ""),
             github_oauth_url=e("CP_GITHUB_OAUTH_URL", cls.github_oauth_url),
             github_api_url=e("CP_GITHUB_API_URL", cls.github_api_url),
+            github_app_id=e("CP_GITHUB_APP_ID", "").strip(),
+            github_app_slug=e("CP_GITHUB_APP_SLUG", "").strip(),
+            # A PEM in an environment variable often arrives with literal "\n"s.
+            github_app_private_key=e("CP_GITHUB_APP_PRIVATE_KEY", "").replace("\\n", "\n").strip(),
+            github_webhook_secret=e("CP_GITHUB_WEBHOOK_SECRET", "").strip(),
+            github_allow_private=_bool(e("CP_GITHUB_ALLOW_PRIVATE", "0")),
             tls_cert_file=e("CP_TLS_CERT", ""),
             tls_key_file=e("CP_TLS_KEY", ""),
             require_db_tls=_bool(e("CP_REQUIRE_DB_TLS", "0")),

@@ -408,7 +408,9 @@ def reach(platform, backend, db, proj: Project, ep: Resource, branch: str | None
 
     ckey = (proj.id, branch or "main")
     hit = cache.get(ckey)
-    if hit and hit[0] > time.monotonic():
+    # The same endpoint: a branch deleted and made again under its name (a GitHub preview branch
+    # reset for a new push) is another database.
+    if hit and hit[0] > time.monotonic() and getattr(hit[1], "endpoint_id", None) == ep.id:
         return hit[1]
     branch = db.get(Resource, ep.parent_id)
     from ..adapters.mercury import owner_role
@@ -427,6 +429,7 @@ def reach(platform, backend, db, proj: Project, ep: Resource, branch: str | None
     pdb = ProjectDB(proj, dsn, owner, ep, secret, tenant_plan(db.get(Tenant, proj.tenant_id)).name,
                     Path(platform.settings.data_dir))
     pdb.generation = row.generation
+    pdb.endpoint_id = ep.id  # plain: the cached object outlives the session that loaded `ep`
     key = (ep.outputs["database"], ep.outputs["user"], owner)
     if key not in ready:
         bootstrap(backend, ep.outputs["database"], owner, ep.outputs["user"])
@@ -1540,6 +1543,9 @@ def purge(db, platform, proj: Project) -> None:
     from .teradata import remove as remove_teradata
 
     remove_teradata(db, proj.id)  # an attached Teradata system's connection, and its password's secret
+    from .github.sync import purge as purge_github
+
+    purge_github(db, proj.id)  # its GitHub connection, pull requests, runs and deliveries
     shutil.rmtree(Path(platform.settings.data_dir) / "strata" / proj.id, ignore_errors=True)
 
 

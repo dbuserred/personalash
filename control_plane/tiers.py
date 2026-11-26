@@ -56,6 +56,8 @@ STORES: dict[str, StoreTier] = {
     "strata_mfa_factors": _t0("strata"), "strata_recovery_codes": _t0("strata"),
     "strata_mfa_challenges": _t0("strata"), "strata_org_settings": _t0("strata"),
     "strata_auth_settings": _t0("strata"),
+    # A GitHub user linked to an account is a way to sign in to it.
+    "strata_github_identities": _t0("strata"),
     # Tier 1: shipped asynchronously, at most 1 minute behind
     "audit_events": StoreTier(1, "audit", "asynchronous shipping", "test_tier1_shipping_within_rpo", "id", 60),
     "alerts": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo", "updated_at", 60),
@@ -75,6 +77,18 @@ STORES: dict[str, StoreTier] = {
     # The attached Teradata system (its password is in the secret store, by reference).
     "strata_teradata_connections": StoreTier(1, "strata", "asynchronous shipping",
                                              "test_tier1_shipping_within_rpo", "updated_at", 60),
+    # GitHub (strata/github): the repository connection and its pull requests are configuration
+    # (no secrets: installation tokens are minted per call); runs are history the next webhook
+    # recomputes; deliveries dedupe webhooks (a delivery replayed after a failover inside the
+    # shipping window is at worst run again, and every run is idempotent).
+    "strata_github_connections": StoreTier(1, "strata", "asynchronous shipping",
+                                           "test_tier1_shipping_within_rpo", "updated_at", 60),
+    "strata_github_pulls": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                     "updated_at", 60),
+    "strata_github_runs": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                    "updated_at", 60),
+    "strata_github_deliveries": StoreTier(1, "strata", "asynchronous shipping",
+                                          "test_tier1_shipping_within_rpo", "received_at", 60),
     "notification_channels": StoreTier(1, "observability", "asynchronous shipping",
                                        "test_tier1_shipping_within_rpo", "updated_at", 60),
     "alert_rules": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo",
@@ -108,6 +122,8 @@ STORES: dict[str, StoreTier] = {
                               "n/a"),
     "login_states": StoreTier("control", "identity", "local only: a sign-in in flight during failover restarts",
                               "n/a"),
+    "strata_github_states": StoreTier("control", "strata", "local only: a GitHub connect in flight during "
+                                      "failover restarts", "n/a"),
 }
 
 TIER0 = frozenset(t for t, s in STORES.items() if s.tier == 0)

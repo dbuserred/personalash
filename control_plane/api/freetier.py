@@ -646,11 +646,13 @@ def restore_to_point(project_id: str, resource_id: str, body: PointIn, request: 
 
 # ---- alert delivery and rules (OBS-04) ------------------------------------------------------------------------
 
-CHANNEL_KINDS = ("email", "webhook", "slack", "slack_bot", "teams", "servicenow", "freshservice", "jira")
+CHANNEL_KINDS = ("email", "webhook", "slack", "slack_bot", "teams", "servicenow", "freshservice", "jira",
+                 "github_issues")
 
 
 class ChannelIn(BaseModel):
-    kind: Literal["email", "webhook", "slack", "slack_bot", "teams", "servicenow", "freshservice", "jira"]
+    kind: Literal["email", "webhook", "slack", "slack_bot", "teams", "servicenow", "freshservice", "jira",
+                  "github_issues"]
     target: str = Field(default="", description="email and webhook: the address or URL")
     # Integrations (control_plane/integrations.py): non-secret settings, shown back in listings ...
     config: dict[str, Any] = Field(default_factory=dict)

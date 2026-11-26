@@ -324,6 +324,7 @@ python -m control_plane controller   # the controller alone
 | `CP_ANON_BURST` / `CP_ANON_REFILL` | `30` / `1.0` | Per-address limit on anonymous endpoints (sign-up, token exchange, sign-in) |
 | `CP_ALLOW_PRIVATE_WEBHOOKS` | off | Let webhooks, OTLP collectors, OIDC issuers and sign-in redirects use http and private addresses (development only) |
 | `CP_GITHUB_CLIENT_ID` / `CP_GITHUB_CLIENT_SECRET` | (none) | GitHub OAuth app for Git sign-in (`CP_GITHUB_OAUTH_URL` / `CP_GITHUB_API_URL` for GitHub Enterprise) |
+| `CP_GITHUB_APP_ID` / `CP_GITHUB_APP_SLUG` / `CP_GITHUB_APP_PRIVATE_KEY` / `CP_GITHUB_WEBHOOK_SECRET` | (none) | Strata's GitHub integration: the GitHub App projects connect repositories through (the key and webhook secret are secrets); `CP_GITHUB_ALLOW_PRIVATE=1` for a GitHub Enterprise Server on a private network. See docs/strata.md |
 | `CP_TLS_CERT` / `CP_TLS_KEY` | (none) | Serve the API over TLS |
 | `CP_REQUIRE_DB_TLS` | off | Require TLS on every Postgres connection |
 | `CP_PRIVATE_NETWORKS` | (none) | CIDRs whose requests arrive through the private endpoint |

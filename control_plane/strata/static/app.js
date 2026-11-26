@@ -75,6 +75,7 @@
     gauge: '<path d="M4 19.5h16M6.5 16l3.5-5 3.5 3 4.5-7"/>',
     bell: '<path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2h-15zM10 20.5a2 2 0 0 0 4 0"/>',
     ops: '<path d="M3.5 12h4l2.5-6 4 12 2.5-6h4"/>',
+    github: '<path d="M9 19c-4.3 1.4-4.3-2.5-6-3M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/>',
     grid: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="4" rx="1.5"/><rect x="13.5" y="10.5" width="7" height="10" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/>'
   };
   function icon(name, cls) {
@@ -448,6 +449,7 @@
     [/^\/dashboard\/sign-in\/?$/, rSignIn],
     [/^\/dashboard\/sign-up\/?$/, rSignUp],
     [/^\/dashboard\/verify\/?$/, rVerify],
+    [/^\/dashboard\/github\/(callback|setup)\/?$/, rGitHub],
     [/^\/dashboard\/new-org\/?$/, rNewOrg],
     [/^\/dashboard\/account\/security\/?$/, rSecurity],
     [/^\/dashboard\/org\/([^/]+)\/?$/, rOrg],
@@ -656,6 +658,7 @@
       }, err);
     });
     mount(card, h('h1', { text: 'Create your account' }), h('p', { class: 'muted', text: 'Start building on Strata in a couple of minutes.' }), form,
+      githubSignIn('', err),
       h('p', { class: 'auth-alt' }, 'Already have an account? ', h('a', { href: '/dashboard/sign-in', text: 'Sign in' })));
     authLayout(card);
   }
@@ -708,6 +711,7 @@
     const card = h('div', { class: 'auth-card' },
       flash(),
       h('h1', { text: 'Welcome back' }), h('p', { class: 'muted', text: 'Sign in to your Strata account.' }), form,
+      githubSignIn(next, err),
       h('p', { class: 'auth-alt' }, "Don't have an account? ", h('a', { href: '/dashboard/sign-up', text: 'Sign up' })));
     authLayout(card);
   }
@@ -767,6 +771,89 @@
       h('div', { class: 'row mt-s center-row' }, swap),
       h('p', { class: 'auth-alt' }, h('button', { class: 'btn btn-ghost btn-sm', type: 'button', text: 'Back to sign in', onclick: function () { render(); } })));
     setTimeout(function () { code.focus(); }, 0);
+  }
+
+  // Sign in with GitHub: shown only when this server has it set up (GET /strata/v1/github/config).
+  let ghConfig = null;
+  async function githubConfig() {
+    if (ghConfig) return ghConfig;
+    try { ghConfig = await request('/strata/v1/github/config'); } catch (e) { return { signin: false, connect: false }; }
+    return ghConfig;
+  }
+  function safeNext(next) {
+    return next && /^\/dashboard\/[A-Za-z0-9/_\-.?=&%#]*$/.test(next) && next.indexOf('//') < 0 ? next : '';
+  }
+  function githubSignIn(next, err) {
+    const host = h('div', { class: 'gh-signin', hidden: true });
+    githubConfig().then(function (c) {
+      if (!c.signin) return;
+      const btn = h('button', { class: 'btn btn-block', type: 'button', id: 'gh-signin', 'data-busy': 'Opening GitHub…' }, icon('github'), h('span', { text: 'Continue with GitHub' }));
+      btn.addEventListener('click', function () {
+        busy(btn, async function () {
+          const r = await request('/strata/v1/github/signin', { method: 'POST' });
+          if (!/^https?:\/\//.test(r.authorization_url || '')) throw new Error("GitHub sign-in isn't available");
+          if (safeNext(next)) session.set('strata.github.next', next); else session.del('strata.github.next');
+          location.assign(r.authorization_url);
+          await sleep(5000); // leaving the page
+        }, err);
+      });
+      mount(host, h('div', { class: 'or-line', role: 'presentation' }, h('span', { text: 'or' })), btn);
+      host.hidden = false;
+    });
+    return host;
+  }
+
+  // Back from GitHub: a sign-in, or a project connecting its repository (installing the app, then
+  // authorizing it). The code and state go to the server once and are removed from the address bar.
+  async function rGitHub(kind, my) {
+    setTitle('GitHub');
+    const p = new URLSearchParams(location.search);
+    const card = h('div', { class: 'auth-card' }, loading('Finishing with GitHub…'));
+    authLayout(card);
+    const state = p.get('state');
+    const back = h('div', { class: 'row' }, h('a', { class: 'btn btn-primary', href: '/dashboard', text: 'Back to the dashboard' }), S.token ? null : h('a', { class: 'btn', href: '/dashboard/sign-in', text: 'Sign in' }));
+    if (p.get('error') || !state) {
+      mount(card, h('h1', { text: "GitHub didn't finish" }),
+        h('p', { class: 'muted', text: p.get('error') === 'access_denied' ? 'The request was cancelled on GitHub.' : state ? (p.get('error_description') || 'GitHub sent no authorization.') : 'This link is incomplete. Start again from Strata.' }), back);
+      return;
+    }
+    const body = { state: state };
+    ['code', 'installation_id', 'setup_action'].forEach(function (k) { if (p.get(k)) body[k] = p.get(k); });
+    history.replaceState(null, '', '/dashboard/github/' + kind);
+    try {
+      const r = await request('/strata/v1/github/callback', { method: 'POST', body: body, token: S.token || undefined });
+      if (!alive(my)) return;
+      if (r && r.session) {
+        clearAll();
+        setSession(r.session, r.account);
+        const next = safeNext(session.get('strata.github.next'));
+        session.del('strata.github.next');
+        toast('Signed in with GitHub');
+        go(next || '/dashboard', true);
+        return;
+      }
+      if (r && r.mfa_required && r.challenge) {
+        // GitHub was the first factor; the second is the same as after a password.
+        const next = safeNext(session.get('strata.github.next'));
+        session.del('strata.github.next');
+        mfaStep(card, r.challenge, next || '/dashboard');
+        return;
+      }
+      if (r && r.status === 'authorize' && /^https?:\/\//.test(r.authorize_url || '')) {
+        mount(card, loading('Asking GitHub for your authorization…'));
+        location.assign(r.authorize_url);
+        return;
+      }
+      if (r && (r.status === 'connected' || r.status === 'requested')) {
+        toast(r.status === 'connected' ? 'GitHub connected. Choose the repository.' : (r.message || 'Waiting for the installation to be approved'));
+        go('/dashboard/org/' + enc(r.organization_id) + '/project/' + enc(r.project_id) + '/settings#github', true);
+        return;
+      }
+      throw new ApiError(500, { error: { message: 'Unexpected reply from the server' } });
+    } catch (e) {
+      if (e instanceof Halt || !alive(my)) return;
+      mount(card, h('h1', { text: "We couldn't finish with GitHub" }), errorBox(e), back);
+    }
   }
 
   async function rVerify(my) {
@@ -3333,11 +3420,18 @@
         h('div', { class: 'field' }, h('label', { for: 'br-from', text: 'Copy from' }), from, h('div', { class: 'hint', text: 'Schema and data at this moment.' })),
         h('div', { class: 'field' }, h('label', { for: 'br-ttl', text: 'Expires after (hours)' }), ttl, h('div', { class: 'hint', text: freePlan ? 'Deleted automatically, after 7 days at most on the Free plan.' : 'Optional. Deleted automatically.' }))),
       err, h('div', { class: 'row' }, btn));
-    let tree = null, timer = null;
+    let tree = null, timer = null, pulls = {};
 
     async function load() {
       clearTimeout(timer);
       let items;
+      // Preview branches made for GitHub pull requests (pr-<number>) link to their pull request.
+      cp(ctx.orgId, '/strata/v1/projects/' + enc(ctx.pid) + '/github').then(function (g) {
+        const m = {};
+        ((g && g.pulls) || []).forEach(function (p) { m[p.branch] = p; });
+        pulls = m;
+        if (tree && el.isConnected) draw();
+      }, function () { /* the integration is optional */ });
       try { items = await listResources(ctx); }
       catch (e) { if (e instanceof Halt) throw e; if (el.isConnected) mount(listHost, errorBox(e, "We couldn't load your branches")); return; }
       if (!el.isConnected) return;
@@ -3388,13 +3482,18 @@
           });
           actions.push(del);
         }
-        const meta = [fromText, 'Created ' + fmtAgo(br.created_at)];
+        const pr = pulls[br.name];
+        const meta = [pr ? 'Preview of pull request #' + pr.number : fromText, 'Created ' + fmtAgo(br.created_at)];
         if (typeof obs.size_bytes === 'number') meta.push(fmtBytes(obs.size_bytes));
         if (br.expires_at) meta.push('Expires ' + fmtIn(br.expires_at));
         return h('div', { class: 'br-item' + (isMain ? ' main' : ''), id: 'br-' + br.name },
           h('div', { class: 'br-info' },
             h('div', { class: 'br-title' }, icon('branch'), h('strong', { class: 'ellipsis', text: br.name }), isMain ? h('span', { class: 'badge plain accent', text: 'Primary' }) : null, stateBadge(br.state)),
             h('div', { class: 'br-meta small muted', text: meta.join(' · ') }),
+            pr ? h('div', { class: 'br-pr small' }, icon('github', 'inline-ic'),
+              /^https:\/\//.test(pr.url || '') ? h('a', { href: pr.url, target: '_blank', rel: 'noopener noreferrer', text: 'PR #' + pr.number }) : h('span', { text: 'PR #' + pr.number }),
+              pr.title ? h('span', { class: 'ellipsis muted', text: pr.title }) : null,
+              pr.status ? h('span', { class: 'badge plain ' + (GH_STATUS[pr.status] || ['', ''])[0], text: (GH_STATUS[pr.status] || ['', cap(pr.status)])[1] }) : null) : null,
             h('div', { class: 'br-ep small' }, ep
               ? [h('span', { class: 'muted', text: 'Endpoint ' }), h('code', { text: ep.name }), ' ', stateBadge(ep.state)]
               : h('span', { class: 'badge warn plain', text: br.state === 'ready' ? 'No endpoint: add one to run SQL' : 'No endpoint yet' }))),
@@ -4246,7 +4345,7 @@
   const OBS_SOURCES = [['rest', 'REST'], ['auth', 'Auth'], ['storage', 'Storage'], ['sql', 'SQL'], ['mcp', 'MCP'], ['assistant', 'Assistant'], ['analytics', 'Analytics'], ['ec', 'Elastic Compute']];
   const OBS_SOURCE_NAME = {};
   // Logs also carry dashboard refreshes (background work: not counted as API requests in Reports).
-  const LOG_SOURCES = OBS_SOURCES.concat([['dashboard', 'Dashboards']]);
+  const LOG_SOURCES = OBS_SOURCES.concat([['dashboard', 'Dashboards'], ['github', 'GitHub']]);
   LOG_SOURCES.forEach(function (s) { OBS_SOURCE_NAME['strata-' + s[0]] = s[1]; });
   OBS_SOURCE_NAME['management-api'] = 'Management';
   OBS_SOURCE_NAME.mercury = 'Database';
@@ -5102,7 +5201,10 @@
           F('email', 'Account email', 'config', { placeholder: 'bot@example.com', type: 'email' }),
           F('api_token', 'API token', 'secrets', { secret: true }),
           F('project_key', 'Project key', 'config', { placeholder: 'OPS' }),
-          F('issue_type', 'Issue type', 'config', { placeholder: '[System] Incident', hint: 'Its exact name in the project.' })] }
+          F('issue_type', 'Issue type', 'config', { placeholder: '[System] Incident', hint: 'Its exact name in the project.' })] },
+      { kind: 'github_issues', label: 'GitHub Issues', icon: 'github', help: 'Opens an issue in the repository, comments when the alert is acknowledged or assigned, and closes it when the alert resolves. Use a fine-grained personal access token with Issues: read and write on this repository only.',
+        fields: [F('repository', 'Repository', 'config', { placeholder: 'acme/ops' }),
+          F('token', 'Token', 'secrets', { secret: true })] }
     ];
     const KIND_LABEL = { email: 'Email', webhook: 'Webhook', slack: 'Slack', slack_bot: 'Slack', teams: 'Microsoft Teams', servicenow: 'ServiceNow', freshservice: 'Freshservice', jira: 'Jira' };
     const chKind = h('select', { id: 'ch-kind', 'aria-label': 'Channel type' }, CH_KINDS.map(function (k) { return h('option', { value: k.kind, text: k.label }); }));
@@ -5360,6 +5462,116 @@
     await load(true);
   };
 
+  // ---------------------------------------------------------------- settings: GitHub
+  const GH_STATUS = { succeeded: ['ok', 'Succeeded'], failed: ['danger', 'Failed'], running: ['info', 'Running'], queued: ['info', 'Queued'],
+    limited: ['warn', 'Branch limit'], skipped: ['', 'Skipped'], superseded: ['', 'Replaced'] };
+  const GH_CONN = { active: ['ok', 'Connected'], choose_repo: ['warn', 'Choose a repository'], suspended: ['warn', 'Suspended on GitHub'], removed: ['danger', 'Removed on GitHub'] };
+  function ghBadge(map, s) { const b = map[s] || ['', cap(s)]; return h('span', { class: 'badge ' + b[0], text: b[1] }); }
+  function ghRunTitle(r) {
+    if (r.kind === 'push') return 'Push to ' + (r.ref || 'the production branch');
+    return 'Pull request #' + r.pr_number + (r.kind === 'close' ? ' closed' : '');
+  }
+  async function githubCard(ctx, host) {
+    const path = '/strata/v1/projects/' + enc(ctx.pid) + '/github';
+    let st;
+    try { st = await cp(ctx.orgId, path); }
+    catch (e) { if (e instanceof Halt) throw e; if (host.isConnected) mount(host, h('h2', { text: 'Integrations · GitHub' }), errorBox(e, "We couldn't load the GitHub integration")); return; }
+    if (!host.isConnected) return;
+    const owner = ctx.org.role === 'owner';
+    const conn = st.connection;
+    const reload = function () { mount(host, h('h2', { text: 'Integrations · GitHub' }), loading()); githubCard(ctx, host); };
+    const head = h('div', { class: 'row between' }, h('h2', { class: 'row' }, icon('github', 'h-ic'), h('span', { text: 'Integrations · GitHub' })), conn ? ghBadge(GH_CONN, conn.status) : null);
+    const intro = h('p', { class: 'small muted', text: 'Connect a repository: the SQL files in its migrations folder run on your main database when you push to the production branch, and every pull request gets a preview branch of its own.' });
+    if (!st.configured || !st.configured.connect) {
+      mount(host, head, intro, h('div', { class: 'notice' }, h('strong', { text: "GitHub isn't set up on this server" }), h('p', { class: 'small', text: 'An operator configures the platform\'s GitHub App first (docs/strata.md, "GitHub integration").' })));
+      return;
+    }
+    const err = h('div', { class: 'form-error' });
+    function startConnect(btn, which) {
+      busy(btn, async function () {
+        const r = await cp(ctx.orgId, path + ':connect', { method: 'POST' });
+        const url = which === 'authorize' ? r.authorize_url : r.install_url;
+        if (!/^https?:\/\//.test(url || '')) throw new ApiError(500, { error: { message: 'The server returned no GitHub link' } });
+        location.assign(url);
+        await sleep(5000);
+      }, err);
+    }
+    const connectBtn = h('button', { class: 'btn' + (conn && conn.status === 'active' ? '' : ' btn-primary'), type: 'button', id: 'gh-connect', disabled: !owner, 'data-busy': 'Opening GitHub…' }, icon('github'), h('span', { text: conn ? 'Change access on GitHub' : 'Connect GitHub' }));
+    connectBtn.addEventListener('click', function () { startConnect(connectBtn, 'install'); });
+    const authBtn = h('button', { class: 'btn btn-ghost', type: 'button', disabled: !owner, 'data-busy': 'Opening GitHub…', text: 'Already installed? Authorize' });
+    authBtn.addEventListener('click', function () { startConnect(authBtn, 'authorize'); });
+    const parts = [head, intro];
+    if (!owner) parts.push(h('p', { class: 'small muted', text: 'Only organization owners can connect, change or disconnect the repository.' }));
+    if (conn && (conn.status === 'removed' || conn.status === 'suspended')) {
+      parts.push(h('div', { class: 'notice warn' }, h('strong', { text: conn.status === 'removed' ? 'The app no longer has access to this repository' : 'The installation is suspended on GitHub' }),
+        h('p', { class: 'small', text: 'Nothing runs until it is connected again.' })));
+    }
+    if (!conn || conn.status !== 'active' && conn.status !== 'choose_repo') {
+      parts.push(h('div', { class: 'row wrap' }, connectBtn, authBtn), err);
+    } else {
+      const repos = conn.repositories || [];
+      const repo = h('select', { id: 'gh-repo', disabled: !owner },
+        conn.repository_id ? null : h('option', { value: '', text: repos.length ? 'Choose a repository…' : 'No repositories: give the app access on GitHub' }),
+        repos.map(function (r) { return h('option', { value: r.id, text: r.full_name + (r.private ? ' (private)' : ''), selected: r.id === conn.repository_id }); }));
+      const dir = h('input', { type: 'text', id: 'gh-dir', value: conn.directory || 'strata', maxlength: '200', autocomplete: 'off', spellcheck: 'false', disabled: !owner });
+      const branch = h('input', { type: 'text', id: 'gh-branch', value: conn.production_branch || 'main', maxlength: '200', autocomplete: 'off', spellcheck: 'false', disabled: !owner });
+      const forks = h('input', { type: 'checkbox', id: 'gh-forks', checked: !!conn.allow_forks, disabled: !owner });
+      repo.addEventListener('change', function () {
+        const r = repos.find(function (x) { return x.id === repo.value; });
+        if (r && !conn.repository_id) branch.value = r.default_branch || 'main';
+      });
+      const save = h('button', { class: 'btn btn-primary', type: 'submit', disabled: !owner, 'data-busy': 'Saving…' }, icon('check'), h('span', { text: 'Save' }));
+      const form = h('form', { class: 'gh-form', novalidate: true },
+        h('div', { class: 'form-grid' },
+          h('div', { class: 'field' }, h('label', { for: 'gh-repo', text: 'Repository' }), repo, h('div', { class: 'hint', text: conn.authorized_by ? 'Repositories ' + conn.authorized_by + ' gave the app access to.' : 'Repositories the app can reach.' })),
+          h('div', { class: 'field' }, h('label', { for: 'gh-dir', text: 'Directory' }), dir, h('div', { class: 'hint' }, 'Holds ', h('code', { text: 'migrations/' }), ' and ', h('code', { text: 'seed.sql' }), '.')),
+          h('div', { class: 'field' }, h('label', { for: 'gh-branch', text: 'Production branch' }), branch, h('div', { class: 'hint', text: 'Pushes here run migrations on main.' }))),
+        h('div', { class: 'field' }, h('label', { class: 'check', for: 'gh-forks' }, forks, h('span', { text: 'Preview branches for pull requests from forks' })),
+          h('div', { class: 'hint', text: 'Off by default: anyone can open a pull request from a fork of a public repository, and its SQL would run on a copy of your production data.' })),
+        err, h('div', { class: 'row wrap' }, save, connectBtn,
+          h('button', { class: 'btn btn-ghost danger-text', type: 'button', disabled: !owner, 'data-busy': 'Disconnecting…', onclick: function (e) { disconnect(e.currentTarget); } }, icon('x'), h('span', { text: 'Disconnect' }))));
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        if (!repo.value) { mount(err, errorBox({ message: 'Choose a repository', next_step: 'Or give the app access to one on GitHub.' })); return; }
+        busy(save, async function () {
+          await cp(ctx.orgId, path, { method: 'PUT', body: { repository_id: repo.value, directory: dir.value.trim(), production_branch: branch.value.trim(), allow_forks: forks.checked } });
+          toast('GitHub settings saved');
+          reload();
+        }, err);
+      });
+      if (conn.repository_url && /^https:\/\//.test(conn.repository_url)) parts.push(h('p', { class: 'small' }, 'Connected to ', h('a', { href: conn.repository_url, target: '_blank', rel: 'noopener noreferrer', text: conn.repository }), conn.account ? ' (installed on ' + conn.account + ')' : ''));
+      parts.push(form);
+    }
+    async function disconnect(btn) {
+      const ok = await confirmBox({ title: 'Disconnect GitHub?', danger: true, confirmText: 'Disconnect', message: 'Pushes and pull requests stop running migrations and making preview branches. Existing branches are kept until they expire or you delete them. The app stays installed on GitHub: uninstall it there if you no longer need it.' });
+      if (!ok) return;
+      busy(btn, async function () { await cp(ctx.orgId, path, { method: 'DELETE' }); toast('GitHub disconnected'); reload(); }, err);
+    }
+    if (conn && conn.status !== 'active' && conn.status !== 'choose_repo') parts.push(h('div', { class: 'row' }, h('button', { class: 'btn btn-ghost danger-text', type: 'button', disabled: !owner, 'data-busy': 'Disconnecting…', onclick: function (e) { disconnect(e.currentTarget); } }, icon('x'), h('span', { text: 'Disconnect' }))));
+    const runs = st.runs || [];
+    parts.push(h('div', { class: 'row between mt' }, h('h3', { text: 'Recent runs' }), h('button', { class: 'btn btn-ghost btn-xs', type: 'button', title: 'Refresh', 'aria-label': 'Refresh GitHub runs', onclick: reload }, icon('refresh'))));
+    parts.push(runs.length ? h('div', { class: 'gh-runs' }, runs.map(function (r) {
+      const results = (r.results || []).map(function (x) {
+        return h('li', null, h('code', { text: x.file }), ' ', h('span', { class: 'muted', text: x.status === 'skipped' ? 'already applied' : x.status }), x.error ? h('div', { class: 'small danger-text', text: x.error }) : null);
+      });
+      return h('div', { class: 'gh-run' },
+        h('div', { class: 'gh-run-head' }, ghBadge(GH_STATUS, r.status), h('strong', { class: 'ellipsis', text: ghRunTitle(r) }),
+          r.commit ? h('code', { class: 'small', text: r.commit.slice(0, 7) }) : null, h('span', { class: 'small muted', text: fmtAgo(r.created_at) })),
+        r.summary ? h('div', { class: 'small gh-run-summary', text: r.summary }) : null,
+        results.length ? h('details', { class: 'small' }, h('summary', { text: results.length + ' file' + (results.length === 1 ? '' : 's') }), h('ul', { class: 'gh-files' }, results)) : null,
+        r.operation_id ? h('a', { class: 'small', href: ctx.base + '/operations', text: 'Operation ' + r.operation_id }) : null);
+    })) : h('p', { class: 'small muted', text: conn && conn.status === 'active' ? 'Nothing yet. Push to ' + conn.production_branch + ' or open a pull request.' : 'Runs appear here once a repository is connected.' }));
+    const dels = st.deliveries || [];
+    if (dels.length) {
+      parts.push(h('details', { class: 'mt small' }, h('summary', { text: 'Recent webhook deliveries (' + dels.length + ')' }),
+        h('ul', { class: 'gh-deliveries' }, dels.map(function (d) {
+          return h('li', null, h('code', { text: d.event }), ' ', h('span', { text: d.outcome }), ' ', h('span', { class: 'muted', text: fmtAgo(d.received_at) }));
+        }))));
+    }
+    mount(host, parts);
+    if (location.hash === '#github' && !host.dataset.seen) { host.dataset.seen = '1'; host.scrollIntoView({ block: 'start' }); }
+  }
+
   // ---------------------------------------------------------------- tab: settings
   TAB_FN.settings = async function (ctx, el, my) {
     mount(el, loading());
@@ -5410,13 +5622,16 @@
         go('/dashboard/org/' + enc(ctx.orgId));
       });
     });
+    const ghHost = h('div', { class: 'card', id: 'github' }, h('h2', { text: 'Integrations · GitHub' }), loading());
+    githubCard(ctx, ghHost);
     const info = [['Name', p.name], ['Project ID', p.id], ['Organization', ctx.org.name], ['Region', p.region || ctx.org.region], ['Plan', (p.plan || ctx.org.plan) === 'pro' ? 'Pro (pay as you go)' : 'Free'], ['Created', fmtDate(p.created_at, true)], ['Status', null]];
     mount(el,
-      h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Settings' }), h('p', { class: 'muted', text: 'Project details, API keys and lifecycle.' }))),
+      h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Settings' }), h('p', { class: 'muted', text: 'Project details, integrations, API keys and lifecycle.' }))),
       h('div', { class: 'card' }, h('h2', { text: 'General' }), h('div', { class: 'kv-list' }, info.map(function (r) {
         return h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: r[0] }), h('div', { class: 'kv-v' }, r[1] === null ? stateBadge(p.state) : h('span', { class: r[0] === 'Project ID' ? 'mono' : '', text: r[1] }),
           r[0] === 'Project ID' ? copyBtn(p.id, 'Project ID', 'btn-xs') : null));
       })), p.state_reason ? h('p', { class: 'small muted mt-s', text: cap(p.state_reason) }) : null),
+      ghHost,
       h('div', { class: 'card' }, h('h2', { text: 'API keys' }),
         h('p', { class: 'small muted' }, 'Key generation ', h('strong', { text: String(api.generation || 1) }), '. Rotate the keys if the service_role key may have leaked.'),
         keysHost, h('div', { class: 'row' }, rotateBtn)),
