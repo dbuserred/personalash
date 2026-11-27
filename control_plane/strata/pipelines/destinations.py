@@ -244,10 +244,104 @@ def publish_parquet(store: Store, schema: str, name: str, run_id: str, files: li
     store.put(key, json.dumps(man, indent=1).encode(), "application/json")
 
 
+def _catalog_escape() -> errors.PermanentStepError:
+    return errors.PermanentStepError("the Iceberg catalog in the destination points outside its prefix", "destination",
+                                     next_step="Remove _strata/catalog.db (and the tables) from the destination, "
+                                               "or choose an empty prefix, then retry.")
+
+
+def _inside(root: str, location) -> bool:
+    """`location` is a file under `root` (a URI ending in /), with no `..` or backslash in it."""
+    return isinstance(location, str) and location.startswith(root) and "\\" not in location \
+        and ".." not in location[len(root):].split("/")
+
+
+_scoped = {}
+
+
+def _scoped_classes():
+    """A FileIO that reads and writes only under the destination's URI, and a SqlCatalog that uses
+    it whatever a table's own properties say. The catalog file and the table metadata come from
+    the customer's bucket: without this, a metadata_location, a table location or a table
+    property (py-io-impl, s3.endpoint, write.data.path) would aim the control plane's reads and
+    writes at its own filesystem (file://), another bucket or an internal endpoint."""
+    if _scoped:
+        return _scoped["io"], _scoped["catalog"]
+    from urllib.parse import urlsplit
+
+    from pyiceberg.catalog.sql import SqlCatalog
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    class ScopedFileIO(PyArrowFileIO):
+        def __init__(self, properties, root: str):
+            self.root = root
+            u = urlsplit(root)
+            self.scheme, self.netloc = u.scheme, u.netloc
+            super().__init__(properties)
+
+        def _initialize_fs(self, scheme, netloc=None):
+            if scheme != self.scheme or (netloc or "") != self.netloc:
+                raise _catalog_escape()
+            return super()._initialize_fs(scheme, netloc)
+
+        def _check(self, location):
+            loc = getattr(location, "location", location)
+            if not _inside(self.root, loc):
+                raise _catalog_escape()
+
+        def new_input(self, location):
+            self._check(location)
+            return super().new_input(location)
+
+        def new_output(self, location):
+            self._check(location)
+            return super().new_output(location)
+
+        def delete(self, location):
+            self._check(location)
+            return super().delete(location)
+
+    class ScopedSqlCatalog(SqlCatalog):
+        def __init__(self, name, root: str, **props):
+            self.strata_root = root
+            super().__init__(name, **props)
+
+        def _load_file_io(self, properties=None, location=None):
+            # The catalog's own properties only: a table's (attacker-writable) ones are ignored.
+            return ScopedFileIO(dict(self.properties), self.strata_root)
+
+    _scoped.update(io=ScopedFileIO, catalog=ScopedSqlCatalog)
+    return ScopedFileIO, ScopedSqlCatalog
+
+
+def _vet_catalog_file(path: Path, root: str) -> None:
+    """Before pyiceberg opens a catalog file that came from the bucket: no triggers or views (which
+    could rewrite a location after Strata wrote it), and every metadata location under `root`."""
+    import sqlite3
+
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        raise _catalog_escape() from None
+    try:
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type IN ('trigger', 'view')").fetchone():
+            raise _catalog_escape()
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'iceberg_tables'").fetchone():
+            for row in con.execute("SELECT metadata_location, previous_metadata_location FROM iceberg_tables"):
+                if any(v is not None and not _inside(root, v) for v in row):
+                    raise _catalog_escape()
+    except sqlite3.Error:
+        raise _catalog_escape() from None
+    finally:
+        con.close()
+
+
 class IcebergCatalog:
     """The destination's SqlCatalog: its SQLite file lives with the tables (_strata/catalog.db) and
     is copied here for the commit, then back. One run of a pipeline at a time (the lease), and one
-    pipeline per prefix, so nothing else writes it meanwhile."""
+    pipeline per prefix, so nothing else writes it meanwhile. The file and the tables' metadata are
+    the customer's to change, so every location in them must stay under the destination's prefix
+    (`_vet_catalog_file`, and a FileIO scoped to it)."""
 
     KEY = "_strata/catalog.db"
 
@@ -255,12 +349,17 @@ class IcebergCatalog:
         self.store = store
         self.tmp = tempfile.mkdtemp(prefix="strata-iceberg-")
         self.path = Path(self.tmp) / "catalog.db"
+        root = store.uri().rstrip("/") + "/"
         raw = store.get(self.KEY)
         if raw:
             self.path.write_bytes(raw)
-        from pyiceberg.catalog.sql import SqlCatalog
-
-        self.cat = SqlCatalog("strata", uri=f"sqlite:///{self.path}", warehouse=store.uri(), **store.iceberg_props())
+            try:
+                _vet_catalog_file(self.path, root)
+            except errors.StepError:
+                shutil.rmtree(self.tmp, ignore_errors=True)
+                raise
+        _, catalog = _scoped_classes()
+        self.cat = catalog("strata", root, uri=f"sqlite:///{self.path}", warehouse=store.uri(), **store.iceberg_props())
 
     def save(self) -> None:
         self.store.put(self.KEY, self.path.read_bytes())
