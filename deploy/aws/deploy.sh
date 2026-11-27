@@ -25,6 +25,12 @@
 #   deploy/aws/deploy.sh sql       <primary|recovery|rehearsal> [-c "SQL"]   psql on the control plane's store
 #   deploy/aws/deploy.sh diagnose  <primary|recovery|rehearsal>  controller errors, heartbeats, pods, warning events
 #   deploy/aws/deploy.sh retry-operation <op_…>        retry a failed operation from the step that failed
+#   deploy/aws/deploy.sh wipe-projects [rehearsal] [--include-legal-hold] [--yes] [--purge-engine-backups]
+#                                   staging only: delete EVERY project in every organization, with its
+#                                   databases, branches and backups (accounts and organizations stay);
+#                                   shows the list, then asks you to type "wipe staging";
+#                                   --purge-engine-backups then also empties the engine's S3 archives
+#                                   of older data (asks again: "purge backups staging")
 #   deploy/aws/deploy.sh assistant-key [both|remove]    set Strata's AI assistant key (asked for, hidden)
 #   deploy/aws/deploy.sh url       [primary|recovery]   the public address (the load balancer; default: the writer)
 #   deploy/aws/deploy.sh datasets  [--image <tag>]      build Strata's shared sample datasets (Iceberg, S3) once in
@@ -1056,6 +1062,88 @@ sys.exit(0 if op["state"] == "succeeded" else 1)
 PY
 }
 
+# Delete every project (staging's test data), from inside an API pod of the region that writes:
+# python -m control_plane wipe-projects (control_plane/wipe.py) submits the normal project.delete
+# for each, waits for the controller to run them, deletes their backups and checks the engine.
+# First a dry run shows everything that would go; then you type "wipe <env>". It refuses in
+# production (here and in the pod) and in GitHub Actions: a person runs it, at a terminal.
+wipe_exec() {  # wipe_exec <environment name> <wipe-projects flags...>
+  local env=$1; shift
+  # The pod's own CP_ENVIRONMENT wins; a pod deployed before it was set gets this deployment's name
+  # (the clusters reached here are this environment's: their config is /cp-$ENV_NAME/deploy-config).
+  # No -i: nothing on this terminal's stdin goes to the pod.
+  kubectl exec -n "$NS" deploy/cp-control-plane-api -c api -- \
+    sh -c 'CP_ENVIRONMENT="${CP_ENVIRONMENT:-$1}"; export CP_ENVIRONMENT; shift; exec python -m control_plane wipe-projects "$@"' \
+    sh "$env" "$@"
+}
+
+wipe_projects() {  # wipe_projects [primary|rehearsal]
+  local mode=${1:-primary} env=$ENV_NAME answer retention days until
+  [ -z "${GITHUB_ACTIONS:-}" ] || die "wipe-projects doesn't run in GitHub Actions: a person runs it, at a terminal"
+  [ "$mode" = rehearsal ] && env=rehearsal
+  case "$(printf %s "$env" | tr '[:upper:]' '[:lower:]')" in
+    *prod*|live) die "refusing: this is $env; wipe-projects never runs in production" ;;
+  esac
+  [ -z "$PURGE_ENGINE" ] || [ "$mode" != rehearsal ] \
+    || die "--purge-engine-backups: a rehearsal has no engine archive in S3; nothing was changed"
+  [ "$mode" != rehearsal ] && use_writer
+  log "every project in $env ($(kubectl config current-context)): a dry run, nothing is changed yet"
+  wipe_exec "$env" --dry-run $WIPE_FLAGS || die "the dry run failed; nothing was changed"
+  if [ "${WIPE_YES:-}" != 1 ]; then
+    printf '\nThis permanently deletes EVERY project listed above, in every organization: their databases,\n'
+    printf 'branches, endpoints, files and backups. Accounts and organizations stay. It cannot be undone.\n'
+    printf 'Type "wipe %s" to go ahead (anything else stops): ' "$env"
+    read -r answer || answer=""
+    [ "$answer" = "wipe $env" ] || die "not confirmed; nothing was changed"
+  fi
+  log "deleting (this waits for each deletion; it can take a while with many projects)"
+  local rc=0
+  wipe_exec "$env" --yes $WIPE_FLAGS || rc=$?
+  if [ -n "$PURGE_ENGINE" ]; then
+    [ "$rc" = 0 ] || die "wipe-projects did not finish (above: what failed), so the engine archives were not touched; running it again is safe"
+    purge_engine_backups "$env"
+    return
+  fi
+  if [ "$mode" != rehearsal ]; then
+    retention="$(kubectl get cluster -n "$NS" engine -o jsonpath='{.spec.backup.retentionPolicy}' 2>/dev/null || true)"
+    retention=${retention:-14d}
+    days=${retention%d}
+    case "$days" in *[!0-9]*|"") until="" ;; *) until=" (by $(date -u -d "+$days days" +%F 2>/dev/null || echo "$days days from now"))" ;; esac
+    log "note: the engine's own archives (CloudNativePG base backups and WAL in each region's engine-backups S3 bucket) still hold the old data until they age out under the cluster's retention policy, $retention$until, then 30 more days as old S3 versions; to remove them now: deploy/aws/deploy.sh wipe-projects --purge-engine-backups (deploy/aws/README.md, \"Wipe every project\")"
+  fi
+  [ "$rc" = 0 ] || die "wipe-projects did not finish (above: what failed); running it again is safe"
+  log "every project is deleted"
+}
+
+# --purge-engine-backups: after the wipe, also remove the deleted data from the engine's own
+# archives (CloudNativePG base backups and WAL in each region's engine bucket). Only after every
+# project is gone and the engine check is clean (wipe-projects exited 0), and after a second typed
+# confirmation that --yes does not skip. In each region, the writer's first, engine_purge.py takes
+# a fresh base backup and waits for it before deleting anything older; see that file. The
+# version cleanup uses this machine's AWS credentials (s3:ListBucketVersions,
+# s3:DeleteObjectVersion), not the engine pod's role, which stays as it is.
+purge_engine_backups() {  # purge_engine_backups <env>
+  local env=$1 answer slot rc=0
+  [ -z "${GITHUB_ACTIONS:-}" ] || die "--purge-engine-backups doesn't run in GitHub Actions"
+  case "$(printf %s "$env" | tr '[:upper:]' '[:lower:]')" in
+    *prod*|live) die "refusing: this is $env; the engine archives are never purged in production" ;;
+  esac
+  printf '\nEvery project is deleted. --purge-engine-backups now also deletes the engine archives in both\n'
+  printf 'regions: every base backup and WAL file older than a fresh base backup taken first, and their\n'
+  printf 'old S3 versions. The engine can then be restored only to points after now.\n'
+  printf 'Type "purge backups %s" to go ahead (anything else stops): ' "$env"
+  read -r answer || answer=""
+  [ "$answer" = "purge backups $env" ] || die "not confirmed; the engine archives were not touched (the projects are deleted)"
+  for slot in "$WRITER" "$STANDBY"; do
+    log "engine archive, $slot region ($(region_of "$slot"))"
+    use_cluster "$slot"
+    python3 "$HERE/engine_purge.py" --context "cp-$ENV_NAME-$slot" --namespace "$NS" \
+      --bucket "$(cfg "c['regions']['$slot']['engine_bucket']")" --region "$(region_of "$slot")" || rc=1
+  done
+  [ "$rc" = 0 ] || die "the engine archive purge did not finish in every region (above: why); running it again is safe"
+  log "every project is deleted, and the engine archives hold nothing older than the new base backups"
+}
+
 # psql on the control plane's own store, from inside an API pod with its credentials (runbooks).
 store_sql() {
   local mode=${1:-primary} query=${2:-}
@@ -1291,10 +1379,13 @@ proxy() {
 }
 
 cmd="${1:-}"; shift || true
-image=""; inject=""; query=""
+image=""; inject=""; query=""; WIPE_YES=""; WIPE_FLAGS=""; PURGE_ENGINE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --image) image="$2"; shift 2 ;;
+    --yes) WIPE_YES=1; shift ;;
+    --include-legal-hold) WIPE_FLAGS=--include-legal-hold; shift ;;
+    --purge-engine-backups) PURGE_ENGINE=1; shift ;;
     --inject) inject=--inject; shift ;;
     -c) query="$2"; shift 2 ;;
     --as-writer) AS_WRITER=1; shift ;;
@@ -1320,9 +1411,10 @@ case "$cmd" in
   alerts-check) alerts_check "${arg:-primary}" "${inject:-}" ;;
   sql) store_sql "${arg:-primary}" "${query:-}" ;;
   retry-operation) retry_operation "${arg:-}" ;;
+  wipe-projects) wipe_projects "${arg:-primary}" ;;
   assistant-key) assistant_key "${arg:-both}" ;;
   url) load_config; load_topology lenient; use_cluster "${arg:-$WRITER}"; u="$(public_url)"
        [ -n "$u" ] && echo "$u" || die "no load balancer address yet (deploy, after terraform apply)" ;;
   datasets) datasets ;;
-  *) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

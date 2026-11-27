@@ -12,6 +12,8 @@
     python -m control_plane ship-logs <csvlog> --url U --token T [--follow]   # OBS-02 database logs
     python -m control_plane datasets build --warehouse s3://<bucket>/iceberg [--only tpch,tpcds,nyc_taxi] [--scale 1]
     python -m control_plane datasets sync --from s3://<bucket>/iceberg [--to DIR]   # the region's read-only mirror
+    python -m control_plane wipe-projects [--dry-run] [--yes] [--include-legal-hold]  # non-production only:
+                                                  # delete every project and its backups (control_plane/wipe.py)
 """
 import sys
 
@@ -171,6 +173,10 @@ def main(argv: list[str]) -> None:
         from .datasets_build import main as datasets_main
 
         datasets_main(argv[1:], settings)
+    elif cmd == "wipe-projects":
+        from .wipe import main as wipe_main
+
+        wipe_main(argv[1:], settings)
     elif cmd == "digest":
         from .rebuild import release_digest
 

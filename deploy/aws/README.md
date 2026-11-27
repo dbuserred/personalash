@@ -176,6 +176,7 @@ confirmation before changing anything.
 | Strata's sample datasets | `deploy/aws/deploy.sh datasets [--image <tag>]` builds the shared catalog (NYC taxi 2024, TPC-H and TPC-DS at scale 1, as Iceberg tables in the `datasets` bucket from `terraform/staging/datasets.tf`). It builds once in the region that writes, with the write role, then mirrors the current snapshot read-only onto each region's volume, with the read role. It takes about 30 minutes the first time. A repeat run skips datasets that are up to date. See [docs/strata.md](../../docs/strata.md#sample-datasets-and-getting-started). |
 | Strata's GitHub integration | In each region, create a secret `cp-github` in namespace `cp` with `CP_GITHUB_APP_ID`, `CP_GITHUB_APP_SLUG`, `CP_GITHUB_CLIENT_ID`, and the secrets `CP_GITHUB_CLIENT_SECRET`, `CP_GITHUB_APP_PRIVATE_KEY` (the App's `.pem`) and `CP_GITHUB_WEBHOOK_SECRET`: `kubectl -n cp create secret generic cp-github --from-literal=CP_GITHUB_APP_ID=… --from-file=CP_GITHUB_APP_PRIVATE_KEY=app.pem …`. The next deploy carries them into `cp-secrets` (the private key with `\n` escapes). Never commit real values. Creating the App and its permissions: [docs/strata.md](../../docs/strata.md#github-integration). |
 | Strata's AI assistant | `deploy/aws/deploy.sh assistant-key` asks for an Anthropic API key (input hidden), stores it in each region and restarts the API pods; `assistant-key remove` turns it off. See [docs/strata.md](../../docs/strata.md). |
+| Delete every project (test data) | `deploy/aws/deploy.sh wipe-projects`: shows every project, then asks you to type `wipe staging`. Accounts and organizations stay. See [Wipe every project](#wipe-every-project). |
 | Kubeconfig | `terraform output kubeconfig_commands` |
 
 ### Move the writer between regions
@@ -286,6 +287,69 @@ moved from us-west-2 to us-east-2 this way.
    checks that the two stores match, and does nothing once the recovery store has data. Then it
    deploys the recovery region.
 
+### Wipe every project
+
+Staging holds only test data. To delete **every project in every organization**, with its
+databases, branches, endpoints, analytics sessions, files and backups, run this from the EC2
+machine you deploy from:
+
+```bash
+deploy/aws/deploy.sh wipe-projects
+```
+
+1. It first runs a dry run in the region that writes and prints, per organization, each project
+   (ID, name, state), its branches and its backups, then the totals. Nothing has changed yet.
+2. It asks you to type exactly `wipe staging`. Anything else stops it, and nothing is changed.
+3. It then deletes each project the normal way (the same `project.delete` operation the console's
+   Delete button starts, run by the controller), waits for each, deletes the projects' backups
+   straight away instead of after the plan's retention, and checks the database engine for
+   anything left over from deleted projects. It ends with a summary.
+
+Accounts and organizations stay, and people can still sign in. Backups on legal hold are kept and
+listed; add `--include-legal-hold` to delete them too. `--yes` skips the question (the dry run is
+still printed). It refuses in production (`CP_ENVIRONMENT` is checked inside the pod as well) and
+in GitHub Actions. If a deletion fails, the summary names its operation:
+`deploy/aws/deploy.sh retry-operation <op_…>`, or just run `wipe-projects` again; running it again
+is always safe and only does what is left. Inside an API pod it is
+`python -m control_plane wipe-projects [--dry-run] [--yes] [--include-legal-hold]`.
+
+**The engine's own archives.** CloudNativePG keeps base backups and WAL of the whole engine in
+each region's `…-engine-backups-…` S3 bucket. A plain `wipe-projects` leaves them alone: they
+still contain the old data until they age out under the cluster's retention policy
+(`retentionPolicy: 14d` in `deploy.sh`), and S3 then keeps the deleted files 30 more days as old
+versions (the bucket's lifecycle rule). The command prints the date. To remove them now instead:
+
+```bash
+deploy/aws/deploy.sh wipe-projects --purge-engine-backups
+```
+
+After the projects are deleted (only if the wipe finished and the engine check was clean), it
+asks a second question: type exactly `purge backups staging`. `--yes` does not skip this one.
+Then, in the region that writes and then in the standby region
+([`engine_purge.py`](engine_purge.py)):
+
+1. It reads where the engine cluster archives to; that must be the region's own engine bucket,
+   and nothing outside the cluster's prefix (`engine/engine/`) is touched. If the bucket has S3
+   Object Lock it stops and says so; the lock is not bypassed.
+2. It takes a fresh base backup (a CloudNativePG `Backup`) and waits until it has completed and
+   is in the bucket. Nothing is deleted before that, and nothing at all if it fails, so the engine
+   always stays recoverable, from a point after the wipe.
+3. It deletes every older base backup and every WAL file older than the new backup's start, with
+   `barman-cloud-backup-delete` in the engine's primary pod; anything older still left (if that
+   tool is missing or fails) is deleted with your AWS CLI, under the same prefix only.
+4. The bucket is versioned, so it then permanently deletes the old versions and delete markers of
+   the removed files, with your AWS CLI.
+5. It prints, per region: base backups removed, WAL files removed, object versions removed, the
+   new base backup, and the cluster's `ContinuousArchiving` status (it should say `True`).
+
+Your AWS credentials on this machine need, on both engine buckets, `s3:ListBucket`,
+`s3:ListBucketVersions`, `s3:GetObject`, `s3:DeleteObject`, `s3:DeleteObjectVersion` and
+`s3:GetBucketObjectLockConfiguration` (an administrator or the deploy role has them). The engine
+pod's own role is not widened: it can delete files in its archive but not old versions, so that
+part runs from this machine. Afterwards the engine can be restored only to points after the new
+base backups. Running it again is safe. Backups on legal hold in the control plane are still
+kept unless you also give `--include-legal-hold`.
+
 ### Rotate the operator token
 
 `CP_ADMIN_TOKEN` (the platform operator's token) is generated by Terraform. Rotate it if it may
@@ -319,6 +383,7 @@ images are deleted along with everything else.
 | `terraform/bootstrap` | State bucket, GitHub OIDC provider, deploy role |
 | `terraform/modules/region` | One region: VPC, EKS, EFS, KMS, engine backup bucket and role, RDS store |
 | `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, and the sample datasets bucket and its roles (`datasets.tf`) |
-| `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy |
+| `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project |
+| `engine_purge.py` | `wipe-projects --purge-engine-backups`: one region's engine archive emptied of everything older than a fresh base backup |
 | `values-staging*.yaml`, `values-rehearsal.yaml` | Chart values for staging, its standby, and the CI rehearsal |
 | `k8s/` | Tour Job, canary, the test tenant's Vault, and the sample datasets' build and sync Jobs |
