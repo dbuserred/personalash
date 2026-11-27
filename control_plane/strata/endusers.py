@@ -261,6 +261,10 @@ def verify_page(ref: str, request: Request, db: DB, token: str = "", type: str =
     fetches the link doesn't use it up."""
     from .dataplane import live_project
 
+    if type == "magiclink":
+        from .oauth.otp import landing_page
+
+        return landing_page(ref, db, token)  # a sign-in link (strata/oauth/otp.py)
     proj = live_project(db, ref)
     if not token or len(token) > 200:
         return _page("This link is incomplete", "<p>Open the full link from your email.</p>", 400)
@@ -292,6 +296,11 @@ async def verify(ref: str, request: Request, db: DB):
         body = await _body_json(request)
         if not isinstance(body, dict):
             raise errors.InvalidRequest("send type and token")
+    from .oauth.otp import verify_hook
+
+    signed_in = await verify_hook(ref, request, db, body, form)  # magic links and email codes (strata/oauth)
+    if signed_in is not None:
+        return signed_in
     if str(body.get("type") or "signup") not in ("signup", "email"):
         raise errors.InvalidRequest("type must be signup")
     token = str(body.get("token") or body.get("token_hash") or "")[:200]

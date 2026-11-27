@@ -185,3 +185,14 @@ input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; m
 .ai-md .code { padding-top: 34px; }
 .ai-md .code pre { padding-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ai-md .code .copy { top: 6px; }
+
+/* Authentication → Sign-in providers */
+.copy-line { display: flex; gap: 8px; align-items: center; }
+.copy-line input { flex: 1 1 auto; min-width: 0; font-size: 13px; }
+.prov-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; margin: 12px 0; }
+.prov-row { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); min-width: 0; }
+.prov-name { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; }
+.prov-name > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prov-badges { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.prov-adv summary { cursor: pointer; font-weight: 600; margin: 4px 0 8px; }
+.prov-adv[open] { padding-bottom: 4px; }

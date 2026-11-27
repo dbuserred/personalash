@@ -1363,6 +1363,204 @@ Rules worth knowing:
 - The Authentication page shows, for each user, whether their email is **Confirmed** and whether
   they use **MFA**.
 
+## End users: sign in with Google, GitHub, Apple and more
+
+Your app's users can sign in with an account they already have, the way Supabase does it: 19
+built-in providers, your own OAuth 2.0 / OpenID Connect providers, and email magic links or
+6-digit codes. Everything is on the project's **Authentication** page, under **Sign-in
+providers**.
+
+### How it works, in one picture
+
+```
+your app ──► GET /auth/v1/authorize?provider=google&redirect_to=…&code_challenge=…
+Strata   ──► the provider's sign-in page (Strata adds a state, its own PKCE challenge and a nonce)
+provider ──► /p/<project>/auth/v1/callback?code=…&state=…        (the Callback URL)
+Strata   ──► your redirect_to?code=<one-time code>
+your app ──► POST /auth/v1/token?grant_type=pkce {auth_code, code_verifier}  ──►  a session
+```
+
+The session is an ordinary one (`access_token`, `refresh_token`, `user`): row-level security,
+`auth.uid()` and refreshes work exactly as after a password sign-in. Its `amr` says
+`[{"method": "oauth", "provider": "google"}]` and its level is `aal1`; a user who has an
+authenticator app still challenges it to reach `aal2`.
+
+### Set up a provider (three steps)
+
+1. On **Authentication → Sign-in providers**, copy the **Callback URL**. It looks like
+   `https://<your Strata host>/p/<project id>/auth/v1/callback`.
+2. Create an "app" (an OAuth client) at the provider and paste that URL where it asks for the
+   *redirect URI* or *callback URL*. Each provider's **Set up** dialog says where to go; the short
+   version is below.
+3. Back in Strata, open the provider, paste its **client ID** and **client secret**, tick
+   **Enabled** and save. The secret is stored encrypted and never shown again (only "Saved").
+
+Also set the project's **Site URL** and **Redirect allow-list** (under **Sign-up settings**):
+`redirect_to` must be one of those origins, exactly.
+
+### Where to create the app, per provider
+
+- **Google**: Google Cloud console → APIs & Services → Credentials → *Create credentials → OAuth
+  client ID → Web application*. Add the Callback URL under *Authorized redirect URIs*.
+- **Apple**: developer.apple.com → Certificates, Identifiers & Profiles. Make an App ID with *Sign
+  in with Apple*, then a **Services ID** (that is the client ID) with your domain and the Callback
+  URL as a *Return URL*. Create a **key** with Sign in with Apple and download the `.p8` file:
+  paste the whole file as the secret, plus your **Team ID** and the **Key ID**. Strata signs a
+  five-minute client secret (an ES256 JWT) with it for every sign-in. Apple sends the user's name
+  only on their first sign-in; Strata keeps it.
+- **Microsoft (Azure / Entra ID)**: entra.microsoft.com → App registrations → New registration,
+  with a *Web* redirect URI (the Callback URL); create a client secret under *Certificates &
+  secrets* and copy its **Value**. **Tenant**: `common` (any account), `organizations`,
+  `consumers`, or your tenant ID / domain to allow only your directory. Microsoft emails count as
+  verified only when Microsoft says so (`xms_edov`).
+- **GitHub**: github.com/settings/developers → *New OAuth App*; *Authorization callback URL* =
+  the Callback URL. The user's verified primary email is used.
+- **GitLab**: User settings (or a group) → *Applications*; a confidential app with the scopes
+  `openid email profile`. For a self-managed GitLab, enter its URL (it must be reachable on the
+  public internet over https).
+- **Bitbucket**: Workspace settings → *OAuth consumers*; permissions *Account: Email, Read*.
+- **Discord**: discord.com/developers/applications → OAuth2 → *Redirects*.
+- **Facebook**: developers.facebook.com → your app → *Facebook Login → Settings → Valid OAuth
+  Redirect URIs*. The App ID and App secret are under *App settings → Basic*.
+- **X (Twitter)**: developer.x.com → your app → *User authentication settings*: OAuth 2.0, *Web
+  App*, the Callback URL. Use the **OAuth 2.0** Client ID and Secret. X shares an email only if your
+  app has the email permission; otherwise see "Providers without a verified email" below.
+- **Figma**, **Kakao**, **Notion**, **Spotify**, **Twitch**, **Zoom**: create an app in the
+  provider's developer site (the dialog names it), add the Callback URL as the redirect URL, copy
+  the client ID and secret. (Kakao: the *REST API key* is the client ID. Notion: a *public*
+  integration.) Spotify doesn't verify emails, so Spotify users never link to an existing account
+  by email.
+- **Keycloak**: in your realm, *Clients → Create client* (OpenID Connect, client authentication on,
+  standard flow), the Callback URL in *Valid redirect URIs*. Enter the **realm URL**,
+  `https://<host>/realms/<realm>`: public https only.
+- **LinkedIn**: add the product *Sign In with LinkedIn using OpenID Connect*; the Callback URL under
+  *Auth → Authorized redirect URLs*.
+- **Slack**: api.slack.com/apps → *OAuth & Permissions → Redirect URLs* (Sign in with Slack, OIDC).
+- **WorkOS**: dashboard → *Redirects*; the API key is the secret. Your app adds `connection=`,
+  `organization=` or `provider=` to `/authorize`; Strata passes them on.
+
+### Custom providers
+
+**Add a custom provider** takes any OAuth 2.0 or OpenID Connect provider:
+
+- **OpenID Connect**: enter the **issuer URL**; Strata reads its
+  `/.well-known/openid-configuration` and validates ID tokens against its published keys.
+- **OAuth 2.0**: enter the **authorization**, **token** and **userinfo** URLs.
+- **Attribute mapping** (optional): which claim holds the user's ID (`sub`, or `id`), email,
+  "email verified", name and avatar. Dotted paths work: `data.email`, `profile.0.url`. Without an
+  "email verified" claim, emails count as unverified.
+- Your app uses `provider=custom:<identifier>`.
+- Every URL must be a **public https address**: private, loopback, link-local and cloud-metadata
+  addresses are refused when you save, and again on every call.
+- The free plan has **3 custom providers per project**; Pro has no limit.
+
+### Which user signs in (linking rules)
+
+1. A provider account that signed in before reaches the same user, even if its email changed.
+2. Otherwise, if the provider says the email is **verified**: the user with that email is used (a
+   password user gets the provider added). A user still waiting for email confirmation is
+   *claimed*: confirmed, its password removed and its pending links voided, because whoever typed
+   that password may not own the address. Otherwise a new user is made, already confirmed.
+3. An email the provider does **not** vouch for never reaches an existing user (the app gets
+   `error_code=email_exists`), and with **Confirm email** on it doesn't make a user either
+   (`error_code=provider_email_not_verified`).
+
+Providers without a verified email: with **Confirm email** off, the user is created with the
+unverified email (or, with none, a placeholder `<provider>.<id>@identity.invalid` that nobody can
+receive mail at); with it on, such sign-ins are refused.
+
+The **Users** table shows how each user signs in, and `GET /auth/v1/user` lists `identities` and
+`app_metadata.providers`.
+
+### Your app's side (JavaScript)
+
+```js
+// 1. Send the user to the provider. Keep the verifier for step 2.
+const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
+const challenge = base64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
+sessionStorage.setItem('pkce_verifier', verifier);
+location.assign(`${STRATA_URL}/auth/v1/authorize?provider=google` +
+  `&redirect_to=${encodeURIComponent('https://app.example.com/auth/callback')}` +
+  `&code_challenge=${challenge}&code_challenge_method=S256`);
+
+// 2. On https://app.example.com/auth/callback: exchange the code.
+const params = new URLSearchParams(location.search);
+if (params.get('error')) throw new Error(params.get('error_description'));
+history.replaceState(null, '', location.pathname);            // drop the code from the address bar
+const res = await fetch(`${STRATA_URL}/auth/v1/token?grant_type=pkce`, {
+  method: 'POST',
+  headers: { apikey: STRATA_ANON_KEY, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ auth_code: params.get('code'), code_verifier: sessionStorage.getItem('pkce_verifier') }),
+});
+const { access_token, refresh_token, user } = await res.json();
+
+// 3. Who is signed in.
+const me = await (await fetch(`${STRATA_URL}/auth/v1/user`, {
+  headers: { apikey: STRATA_ANON_KEY, Authorization: `Bearer ${access_token}` },
+})).json();
+
+function base64url(bytes) {
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+```
+
+supabase-js works too: `createClient(STRATA_URL, STRATA_ANON_KEY, { auth: { flowType: 'pkce' } })`
+then `supabase.auth.signInWithOAuth({ provider: 'google', options: { redirectTo } })` and, on the
+callback page, `supabase.auth.exchangeCodeForSession(code)`.
+
+The same with curl (the browser part replaced by opening the URL):
+
+```bash
+VERIFIER=$(openssl rand -base64 48 | tr -d '=+/\n' | cut -c1-64)
+CHALLENGE=$(printf %s "$VERIFIER" | openssl dgst -sha256 -binary | base64 | tr '+/' '-_' | tr -d '=')
+echo "$STRATA_URL/auth/v1/authorize?provider=github&redirect_to=http://localhost:3000&code_challenge=$CHALLENGE&code_challenge_method=S256"
+# open it, sign in, copy ?code=... from where you land, then:
+curl -X POST "$STRATA_URL/auth/v1/token?grant_type=pkce" -H "apikey: $STRATA_ANON_KEY" \
+  -H "Content-Type: application/json" -d "{\"auth_code\": \"$CODE\", \"code_verifier\": \"$VERIFIER\"}"
+```
+
+The code works once, for five minutes, and only with its verifier (a wrong verifier spends it).
+**Implicit flow** (tokens in the URL fragment, `#access_token=…`, when the app sends no
+`code_challenge`): off by default; turn it on under Sign-in providers only for apps that can't do
+PKCE. Extra provider scopes: `&scopes=https://www.googleapis.com/auth/calendar.readonly`.
+
+### Magic links and one-time codes
+
+```bash
+# One email with a link and a 6-digit code. The same reply for every address.
+curl -X POST "$STRATA_URL/auth/v1/otp" -H "apikey: $STRATA_ANON_KEY" -H "Content-Type: application/json" \
+  -d '{"email": "someone@example.com", "redirect_to": "https://app.example.com/welcome"}'
+# Add "create_user": false to only sign in existing users.
+
+# The code the user types into your app:
+curl -X POST "$STRATA_URL/auth/v1/verify" -H "Content-Type: application/json" \
+  -d '{"type": "email", "email": "someone@example.com", "token": "123456"}'
+# {"access_token": "...", "refresh_token": "...", "user": {...}}
+```
+
+The link opens a page with a **Sign in** button (so mail scanners that fetch links don't use it
+up). Pressing it sends the user to `redirect_to` (or the site URL) with:
+
+- `?code=…` if your app sent `code_challenge` (S256) to `/otp`: exchange it with
+  `grant_type=pkce`, as above;
+- `#access_token=…` if the implicit flow is on;
+- otherwise `?token_hash=…&type=magiclink`: call `POST /auth/v1/verify` with
+  `{"type": "magiclink", "token_hash": "…"}` from that page.
+
+A link and its code are one: either works once and spends both; they expire after 10 minutes;
+five wrong codes spend them; at most one email a minute and five an hour per address. Signing in
+this way confirms the email (a pending password sign-up with that address is claimed, as above).
+Mail goes through the server's relay (`CP_SMTP_HOST`, links from `CP_PUBLIC_URL`); in show-links
+demo mode the reply carries the link and code instead.
+
+### Continue with Google for the Strata console (operator)
+
+To show **Continue with Google** on Strata's own sign-in page, create a Google OAuth client (Web
+application) with the redirect URI `https://<your Strata host>/dashboard/google/callback`, then set
+`CP_GOOGLE_CLIENT_ID` and `CP_GOOGLE_CLIENT_SECRET`. The button is hidden while they are unset.
+Google's email must be verified; an account with two-factor sign-in still asks for its code, and a
+locked account stays locked.
+
 ## Security notes
 
 The full threat model, with every finding and its fix, is in
