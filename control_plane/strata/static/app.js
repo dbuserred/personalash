@@ -2867,9 +2867,24 @@
           }
         } catch (e) {
           if (e instanceof Halt) throw e;
-          mount(results, h('div', { class: 'notice danger', role: 'alert' }, h('strong', { text: 'Error' }), h('pre', { class: 'err-pre', text: e.message }),
+          const envName = e.details && e.details.td_environment;
+          let startBtn = null;
+          if (envName && e.details.start_path) {
+            startBtn = h('button', { class: 'btn btn-sm btn-primary', type: 'button', 'data-busy': 'Starting…' }, icon('play'), h('span', { text: 'Start ' + envName }));
+            const opHost = h('div', { class: 'op-host' });
+            startBtn.addEventListener('click', function () {
+              busy(startBtn, async function () {
+                const r = await cp(ctx.orgId, base + '/cloud/environments/' + enc(envName) + ':start', { method: 'POST' });
+                mount(results, opHost);
+                const op = await trackOp(ctx, r.operation.id, opHost, 'Starting ' + envName, null);
+                if (op.state === 'succeeded') { toast(envName + ' is running. Run the query again.'); }
+              });
+            });
+          }
+          mount(results, h('div', { class: 'notice ' + (envName ? 'warn' : 'danger'), role: 'alert' }, h('strong', { text: envName ? 'The Teradata environment is not running' : 'Error' }), h('pre', { class: 'err-pre', text: e.message }),
             e.details && e.details.td_code ? h('div', { class: 'small muted', text: 'Teradata error ' + e.details.td_code }) : null,
-            e.next_step ? h('div', { class: 'small', text: e.next_step }) : null));
+            e.next_step ? h('div', { class: 'small', text: e.next_step }) : null,
+            startBtn ? h('div', { class: 'row' }, startBtn) : null));
         }
       });
     });
@@ -2880,7 +2895,7 @@
     }));
     const card = h('div', { class: 'card flush sql-card' },
       h('div', { class: 'branch-bar' }, h('span', { class: 'branch-label' }, icon('engine'), h('span', { text: 'Teradata' })),
-        h('span', { class: 'mono small', style: { overflowWrap: 'anywhere' }, text: t.user + '@' + t.host + (t.database ? ' · ' + t.database : '') }),
+        h('span', { class: 'mono small', style: { overflowWrap: 'anywhere' }, text: t.user + '@' + t.host + (t.database ? ' · ' + t.database : '') + (t.method === 'query_service' ? ' · Query Service' : '') + (t.cloud_environment ? ' · ' + t.cloud_environment : '') }),
         h('span', { class: 'grow' }), h('a', { class: 'small hide-sm', href: ctx.base + '/engines', text: 'Connection' })),
       snippetBar, ta,
       h('div', { class: 'sql-bar' }, run, h('label', { class: 'row small', for: 'td-write' }, write, h('span', { text: 'Allow changes (INSERT, CREATE, CALL…)' })), h('span', { class: 'grow' }), status));
@@ -2894,6 +2909,8 @@
     const pager = h('div', { class: 'pager' });
     const settingsHost = h('div', { class: 'card' }, loading('Loading sign-up settings…'));
     const providersHost = h('div', { class: 'card', id: 'providers' }, loading('Loading sign-in providers…'));
+    const oauthHost = h('div', { class: 'card', id: 'oauth-apps' }, loading('Loading OAuth apps…'));
+    const originsHost = h('div', { class: 'card', id: 'allowed-origins' }, loading('Loading allowed origins…'));
     let page = 1;
     const PER = 50;
     mount(el,
@@ -2906,6 +2923,8 @@
       settingsHost,
       providersHost,
       AX() ? AX().authPageSections(ctx) : null,
+      oauthHost,
+      originsHost,
       h('div', { class: 'card' },
         h('h2', { text: 'Protect data with policies' }),
         h('p', { class: 'small' }, 'When a signed-in user calls your API, their access token identifies them, and ', h('code', { text: 'auth.uid()' }),
@@ -2948,6 +2967,7 @@
     }
     loadSettings();
     providersCard(ctx, providersHost);
+    oauthCard(ctx, oauthHost, originsHost);
 
     async function load() {
       mount(list, loading('Loading users…'));
@@ -3015,6 +3035,208 @@
     }
     load();
   };
+
+  // ---------------------------------------------------------------- authentication: OAuth apps and allowed origins
+  // The project as an OAuth 2.1 authorization server: apps (and MCP clients) that ask the project's users
+  // to sign in. A client secret is shown once, when it is made or rotated; the server keeps only its hash.
+  // Allowed origins: who may call the project's API from a browser (CORS).
+  async function oauthCard(ctx, host, originsHost) {
+    const path = '/strata/v1/projects/' + enc(ctx.pid) + '/oauth';
+    let v;
+    try { v = await cp(ctx.orgId, path); }
+    catch (e) {
+      if (e instanceof Halt) throw e;
+      if (host.isConnected) { mount(host, h('h2', { text: 'OAuth apps' }), errorBox(e)); mount(originsHost, h('h2', { text: 'Allowed origins' }), errorBox(e)); }
+      return;
+    }
+    if (!host.isConnected) return;
+    draw(v);
+
+    async function save(body, msg) {
+      try { draw(await cp(ctx.orgId, path, { method: 'PATCH', body: body })); toast(msg || 'Saved'); }
+      catch (e) { if (e instanceof Halt) return; toast(errText(e), 'error'); draw(v); }
+    }
+    function urlLine(id, label, value) {
+      return h('div', { class: 'field' }, h('label', { for: id, text: label }),
+        h('div', { class: 'copy-line' }, h('input', { type: 'text', id: id, class: 'mono', readOnly: true, value: value, spellcheck: 'false' }), copyBtn(value, label)));
+    }
+    function showSecret(c, title) {
+      const m = modal({ title: title, body: h('div', null,
+        h('p', { class: 'small', text: 'Copy the client secret now: it is shown once. Keep it on your server, never in a browser or mobile app. If you lose it, rotate it.' }),
+        urlLine('oc-new-id', 'Client ID', c.client_id),
+        h('div', { class: 'secret' }, h('div', { class: 'secret-box' }, h('code', { text: c.client_secret })), h('div', { class: 'secret-actions' }, copyBtn(c.client_secret, 'Client secret')))),
+      foot: [h('button', { class: 'btn btn-primary', type: 'button', text: 'I saved it', onclick: function () { m.close(); } })] });
+    }
+    function keyRow(k) {
+      const remove = async function () {
+        const ok = await confirmBox({ title: 'Remove this key?', message: 'Tokens it signed stop working at once.', confirmText: 'Remove key', danger: true });
+        if (!ok) return;
+        try { draw(await cp(ctx.orgId, path + '/keys/' + enc(k.kid), { method: 'DELETE' })); toast('Key removed'); }
+        catch (e) { if (!(e instanceof Halt)) toast(errText(e), 'error'); }
+      };
+      return h('div', { class: 'prov-row', role: 'listitem' },
+        h('div', { class: 'prov-name' }, h('strong', { class: 'mono', text: k.kid }), h('span', { class: 'small muted', text: k.alg + ' · ' + fmtDate(k.created_at) })),
+        h('span', { class: 'badge ' + (k.status === 'active' ? 'ok' : 'plain'), text: k.status === 'active' ? 'Active' : 'Retired' }),
+        k.status === 'retired' ? h('button', { class: 'btn btn-sm danger-text', type: 'button', text: 'Remove', onclick: remove }) : h('span'));
+    }
+    async function rotateKey() {
+      try { draw(await cp(ctx.orgId, path + '/keys/rotate', { method: 'POST' })); toast('New signing key'); }
+      catch (e) { if (!(e instanceof Halt)) toast(errText(e), 'error'); }
+    }
+    function draw(nv) {
+      v = nv;
+      const lim = v.client_limit || {};
+      const full = lim.limit != null && lim.used >= lim.limit;
+      const on = h('input', { type: 'checkbox', id: 'oauth-enabled', checked: !!v.enabled });
+      on.addEventListener('change', function () { save({ enabled: on.checked }, on.checked ? 'OAuth server on' : 'OAuth server off'); });
+      const dcr = h('input', { type: 'checkbox', id: 'oauth-dcr', checked: !!v.dynamic_registration });
+      dcr.addEventListener('change', function () { save({ dynamic_registration: dcr.checked }); });
+      const login = h('input', { type: 'text', inputmode: 'url', id: 'oauth-login', value: v.login_url || '', placeholder: 'https://app.example.com/oauth/consent (optional)', autocomplete: 'off', spellcheck: 'false' });
+      const scopes = h('textarea', { id: 'oauth-scopes', rows: '3', class: 'mono', placeholder: 'notes:read Read your notes\nnotes:write Add and change your notes', spellcheck: 'false', autocapitalize: 'off' });
+      scopes.value = (v.custom_scopes || []).map(function (s) { return s.name + ' ' + (s.description || ''); }).join('\n');
+      const err = h('div', { class: 'form-error' });
+      const saveBtn = h('button', { class: 'btn btn-primary btn-sm', type: 'submit', text: 'Save', 'data-busy': 'Saving…' });
+      const form = h('form', { novalidate: true },
+        h('div', { class: 'field' }, h('label', { for: 'oauth-login', text: 'Sign-in page' }), login,
+          h('div', { class: 'hint', text: 'Leave empty to use Strata\'s hosted sign-in and consent page. Or send users to your own page (on your site URL or the redirect allow-list): it gets ?authorization_id= and answers with the user\'s session.' })),
+        h('div', { class: 'field' }, h('label', { for: 'oauth-scopes', text: 'Custom scopes' }), scopes,
+          h('div', { class: 'hint', text: 'One per line: the name, a space, and what users see on the consent screen. Check them in policies with auth.has_scope(\'notes:read\').' })),
+        err, saveBtn);
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        busy(saveBtn, async function () {
+          const list = scopes.value.split('\n').map(function (l) { return l.trim(); }).filter(Boolean).map(function (l) {
+            const i = l.search(/\s/);
+            return i < 0 ? { name: l, description: '' } : { name: l.slice(0, i), description: l.slice(i + 1).trim() };
+          });
+          draw(await cp(ctx.orgId, path, { method: 'PATCH', body: { login_url: login.value.trim(), custom_scopes: list } }));
+          toast('OAuth settings saved');
+        }, err);
+      });
+      mount(host,
+        h('h2', { text: 'OAuth apps' }),
+        h('p', { class: 'small muted', text: 'Let other apps and AI agents (MCP clients) sign your users in with this project, with their consent. Apps get tokens that work with your API and row-level security, like your own app\'s.' }),
+        h('label', { class: 'check', for: 'oauth-enabled' }, on, h('span', { text: 'Turn on the OAuth server' })),
+        v.enabled ? h('div', { class: 'stack mt' },
+          urlLine('oauth-authorize', 'Authorize URL', v.urls.authorize),
+          urlLine('oauth-token', 'Token URL', v.urls.token),
+          urlLine('oauth-metadata', 'Discovery URL', v.urls.metadata)) : null,
+        h('h3', { class: 'mt', text: 'Apps' }),
+        h('p', { class: 'small muted', text: lim.limit != null ? lim.used + ' of ' + lim.limit + ' apps used on the ' + lim.plan + ' plan' + (full ? ': upgrade to Pro for more.' : '.') : 'Unlimited apps on your plan.' }),
+        v.clients.length ? h('div', { class: 'prov-list', role: 'list', 'aria-label': 'OAuth apps' }, v.clients.map(row)) : h('p', { class: 'small muted', text: 'No apps yet.' }),
+        h('button', { class: 'btn btn-sm', type: 'button', id: 'oauth-add', disabled: full, onclick: function () { editor(null); } }, icon('plus'), h('span', { text: 'Register an app' })),
+        h('h3', { class: 'mt', text: 'Settings' }),
+        h('label', { class: 'check', for: 'oauth-dcr' }, dcr, h('span', { text: 'Allow dynamic client registration' })),
+        h('p', { class: 'small muted mt-s mb', text: 'Off by default. On: MCP clients and other apps can register themselves (public clients with PKCE, built-in scopes only, rate-limited). They show here as Dynamic and Unverified until you review them, and users see a warning on the consent screen.' }),
+        form,
+        h('h3', { class: 'mt', text: 'Signing keys' }),
+        h('p', { class: 'small muted', text: 'Tokens for apps are signed with an ES256 key, published at the JWKS URL. Rotate to start a new key; the old one keeps verifying until you remove it.' }),
+        (v.keys || []).length ? h('div', { class: 'prov-list', role: 'list', 'aria-label': 'Signing keys' }, v.keys.map(keyRow)) : h('p', { class: 'small muted', text: 'Made when the first token is signed.' }),
+        h('button', { class: 'btn btn-sm mt-s', type: 'button', onclick: rotateKey }, icon('refresh'), h('span', { text: 'Rotate signing key' })));
+      drawOrigins();
+    }
+    function row(c) {
+      return h('div', { class: 'prov-row', role: 'listitem' },
+        h('div', { class: 'prov-name' }, h('strong', { text: c.name }), h('span', { class: 'small muted mono', text: c.client_id })),
+        h('span', { class: 'row' },
+          h('span', { class: 'badge plain', text: c.client_type === 'public' ? 'Public' : 'Confidential' }),
+          c.dynamic ? h('span', { class: 'badge warn', text: 'Dynamic' }) : null,
+          c.verified ? null : h('span', { class: 'badge warn', text: 'Unverified' })),
+        h('button', { class: 'btn btn-sm', type: 'button', 'aria-label': 'Edit ' + c.name, text: 'Edit', onclick: function () { editor(c); } }));
+    }
+    function editor(c) {
+      const isNew = !c;
+      const err = h('div', { class: 'form-error' });
+      const name = h('input', { type: 'text', id: 'oc-name', value: c ? c.name : '', maxlength: '100', autocomplete: 'off' });
+      const logo = h('input', { type: 'text', inputmode: 'url', id: 'oc-logo', value: (c && c.logo_url) || '', placeholder: 'https://app.example.com/logo.png', autocomplete: 'off', spellcheck: 'false' });
+      const type = h('select', { id: 'oc-type', disabled: !isNew },
+        h('option', { value: 'confidential', text: 'Confidential: a server that can keep a secret', selected: !c || c.client_type === 'confidential' }),
+        h('option', { value: 'public', text: 'Public: a browser, mobile or desktop app (PKCE, no secret)', selected: !!c && c.client_type === 'public' }));
+      const uris = h('textarea', { id: 'oc-uris', rows: '3', class: 'mono', placeholder: 'https://app.example.com/oauth/callback', spellcheck: 'false', autocapitalize: 'off' });
+      uris.value = c ? c.redirect_uris.join('\n') : '';
+      const chosen = new Set(c ? c.scopes : ['openid', 'email', 'profile']);
+      const boxes = v.scopes.map(function (s) {
+        const b = h('input', { type: 'checkbox', id: 'oc-sc-' + s.name.replace(/[^a-z0-9]/g, '-'), checked: chosen.has(s.name) });
+        return { s: s, b: b, el: h('label', { class: 'check', for: b.id }, b, h('span', null, h('code', { text: s.name }), ' ', h('span', { class: 'small muted', text: s.description }))) };
+      });
+      const access = h('input', { type: 'number', id: 'oc-access', min: '300', max: '86400', value: String(c ? c.access_ttl_s : 3600) });
+      const refresh = h('input', { type: 'number', id: 'oc-refresh', min: '3600', max: '31536000', value: String(c ? c.refresh_ttl_s : 2592000) });
+      const verified = c && !c.verified ? h('input', { type: 'checkbox', id: 'oc-verified' }) : null;
+      const saveBtn = h('button', { class: 'btn btn-primary', type: 'submit', text: isNew ? 'Register app' : 'Save', 'data-busy': 'Saving…' });
+      const del = c ? h('button', { class: 'btn btn-ghost danger-text', type: 'button', text: 'Remove' }) : null;
+      const rotate = c && c.client_type === 'confidential' ? h('button', { class: 'btn', type: 'button', text: 'Rotate secret' }) : null;
+      const form = h('form', { novalidate: true, class: 'stack' },
+        c ? urlLine('oc-id', 'Client ID', c.client_id) : null,
+        c && c.dynamic ? h('div', { class: 'notice warn' }, h('strong', { text: 'This app registered itself' }), h('p', { class: 'small', text: 'Users see it as unverified. Check its name and redirect URIs before marking it reviewed.' })) : null,
+        h('div', { class: 'field' }, h('label', { for: 'oc-name', text: 'Name' }), name, h('div', { class: 'hint', text: 'Shown to users on the consent screen.' })),
+        h('div', { class: 'field' }, h('label', { for: 'oc-logo', text: 'Logo URL (optional)' }), logo, h('div', { class: 'hint', text: 'An https image, shown on the consent screen for verified apps.' })),
+        h('div', { class: 'field' }, h('label', { for: 'oc-type', text: 'Type' }), type),
+        h('div', { class: 'field' }, h('label', { for: 'oc-uris', text: 'Redirect URIs' }), uris, h('div', { class: 'hint', text: 'One per line, matched exactly. https, http://localhost for development, or an app scheme like com.example.app:/callback.' })),
+        h('fieldset', { class: 'field' }, h('legend', { text: 'Scopes the app may ask for' }), boxes.map(function (x) { return x.el; })),
+        h('div', { class: 'field' }, h('label', { for: 'oc-access', text: 'Access token lifetime (seconds)' }), access),
+        h('div', { class: 'field' }, h('label', { for: 'oc-refresh', text: 'Refresh token lifetime (seconds)' }), refresh),
+        verified ? h('label', { class: 'check', for: 'oc-verified' }, verified, h('span', { text: 'Reviewed: show it as verified' })) : null,
+        err);
+      const m = modal({ title: isNew ? 'Register an OAuth app' : c.name, body: form, wide: true,
+        foot: [del, rotate, h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: function () { m.close(); } }), saveBtn] });
+      async function submit(e) {
+        if (e) e.preventDefault();
+        busy(saveBtn, async function () {
+          const body = { name: name.value.trim(), logo_url: logo.value.trim(),
+            redirect_uris: uris.value.split(/\s+/).map(function (x) { return x.trim(); }).filter(Boolean),
+            scopes: boxes.filter(function (x) { return x.b.checked; }).map(function (x) { return x.s.name; }),
+            access_ttl_s: parseInt(access.value, 10), refresh_ttl_s: parseInt(refresh.value, 10) };
+          if (isNew) body.client_type = type.value;
+          if (verified && verified.checked) body.verified = true;
+          const out = await cp(ctx.orgId, path + '/clients' + (isNew ? '' : '/' + enc(c.client_id)), { method: isNew ? 'POST' : 'PATCH', body: body });
+          m.close();
+          if (out.client_secret) showSecret(out, 'App registered'); else toast(isNew ? 'App registered' : 'App saved');
+          draw(await cp(ctx.orgId, path));
+        }, err);
+      }
+      form.addEventListener('submit', submit);
+      saveBtn.addEventListener('click', submit);
+      if (rotate) rotate.addEventListener('click', async function () {
+        const ok = await confirmBox({ title: 'Rotate the client secret?', message: 'The current secret stops working at once. Update your server with the new one.', confirmText: 'Rotate secret', danger: true });
+        if (!ok) return;
+        try { const out = await cp(ctx.orgId, path + '/clients/' + enc(c.client_id) + '/secret', { method: 'POST' }); m.close(); showSecret(out, 'New client secret'); }
+        catch (e2) { if (!(e2 instanceof Halt)) toast(errText(e2), 'error'); }
+      });
+      if (del) del.addEventListener('click', async function () {
+        const ok = await confirmBox({ title: 'Remove ' + c.name + '?', message: 'Its tokens stop working and every user\'s grant to it is revoked.', confirmText: 'Remove app', danger: true });
+        if (!ok) return;
+        try { await cp(ctx.orgId, path + '/clients/' + enc(c.client_id), { method: 'DELETE' }); m.close(); toast('App removed'); draw(await cp(ctx.orgId, path)); }
+        catch (e2) { if (!(e2 instanceof Halt)) toast(errText(e2), 'error'); }
+      });
+    }
+    function drawOrigins() {
+      if (!originsHost.isConnected) return;
+      const extra = h('textarea', { id: 'cors-origins', rows: '3', class: 'mono', placeholder: 'https://partner.example.org', spellcheck: 'false', autocapitalize: 'off' });
+      extra.value = (v.cors_origins || []).join('\n');
+      const pub = h('input', { type: 'checkbox', id: 'cors-public', checked: !!v.cors_public_read });
+      const err = h('div', { class: 'form-error' });
+      const saveBtn = h('button', { class: 'btn btn-primary btn-sm', type: 'submit', text: 'Save origins', 'data-busy': 'Saving…' });
+      const form = h('form', { novalidate: true },
+        h('div', { class: 'field' }, h('label', { for: 'cors-origins', text: 'Extra allowed origins' }), extra,
+          h('div', { class: 'hint', text: 'Your site URL and redirect allow-list are always allowed. Add other origins here, one per line (scheme, host and port must match exactly).' })),
+        h('label', { class: 'check', for: 'cors-public' }, pub, h('span', { text: 'Allow any origin for public reads' })),
+        h('p', { class: 'small muted mt-s mb', text: 'Only GET requests to the REST API and public storage files, made with the anon key and no user token, get Access-Control-Allow-Origin: *. Never the service_role key, never writes. Leave it off unless the data is meant to be public.' }),
+        err, saveBtn);
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        busy(saveBtn, async function () {
+          const list = extra.value.split(/[\s,]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+          draw(await cp(ctx.orgId, path, { method: 'PATCH', body: { cors_origins: list, cors_public_read: pub.checked } }));
+          toast('Allowed origins saved');
+        }, err);
+      });
+      mount(originsHost,
+        h('h2', { text: 'Allowed origins' }),
+        h('p', { class: 'small muted', text: 'Browsers on these origins may call your project\'s API (CORS). Requests use the apikey and Authorization headers, never cookies. The SQL endpoint (/pg) is never open to browsers.' }),
+        h('div', { class: 'prov-badges mb' }, (v.cors_allowed || []).length ? v.cors_allowed.map(function (o) { return h('span', { class: 'badge plain mono', text: o }); }) : h('span', { class: 'small muted', text: 'None yet: set a site URL above.' })),
+        form);
+    }
+  }
 
   // ---------------------------------------------------------------- authentication: sign-in providers
   // Built-in providers (with setup help from the server), custom OAuth 2.0 / OIDC providers, and the
@@ -4505,7 +4727,7 @@
     const history = h('div', { class: 'op-history' }, loading());
     const tdHost = h('div');
     const tdPath = '/strata/v1/projects/' + enc(ctx.pid) + '/ec/teradata';
-    let data = null, liveId = null, td = null;
+    let data = null, liveId = null, td = null, tdc = null;
     const nameOf = function (s) { const c = data && (data.catalog || []).find(function (x) { return x.service === s; }); return c ? c.display_name : s; };
     const depName = function (s) { return s.length <= 3 ? s.toUpperCase() : nameOf(s); };
 
@@ -4514,6 +4736,8 @@
       catch (e) { if (e instanceof Halt) throw e; if (el.isConnected) mount(grid, errorBox(e, "We couldn't load the engines")); return; }
       try { td = await cp(ctx.orgId, tdPath); }
       catch (e) { if (e instanceof Halt) throw e; td = null; }
+      try { tdc = await cp(ctx.orgId, tdPath + '/cloud'); }
+      catch (e) { if (e instanceof Halt) throw e; tdc = null; }
       if (!el.isConnected) return;
       draw();
       loadHistory();
@@ -4569,7 +4793,7 @@
       connect.addEventListener('click', function () { tdForm(c, res); });
       if (!t) {
         return h('div', { class: 'stack' }, h('p', { class: 'small muted', text: (res ? 'Running as a compute allocation. ' : '') + 'Connect a Teradata Vantage system to run Teradata SQL here and from AI agents' + (res ? '.' : ', when you enable it or later.') }),
-          h('div', { class: 'row' }, connect));
+          h('div', { class: 'row' }, connect, cloudButton(c, res)));
       }
       const kind = t.status === 'ok' ? 'ok' : t.status === 'error' ? 'danger' : 'warn';
       const check = h('button', { class: 'btn btn-sm', type: 'button', 'data-busy': 'Checking…' }, icon('refresh'), h('span', { text: 'Check now' }));
@@ -4581,49 +4805,264 @@
           if (el.isConnected) draw();
         });
       });
+      const qs = t.method === 'query_service';
       return h('div', { class: 'stack' },
         h('div', { class: 'row' }, h('span', { class: 'badge ' + kind, text: t.status === 'ok' ? 'Teradata connected' : t.status === 'error' ? 'Teradata check failed' : 'Teradata not checked yet' }),
-          h('span', { class: 'mono small', style: { overflowWrap: 'anywhere' }, text: t.host + ':' + t.port })),
-        h('div', { class: 'small muted', text: 'User ' + t.user + (t.database ? ' · database ' + t.database : '') + (t.checked_at ? ' · checked ' + fmtAgo(t.checked_at) : '') }),
+          h('span', { class: 'mono small', style: { overflowWrap: 'anywhere' }, text: qs ? t.base_url + ' · ' + t.system : t.host + ':' + t.port })),
+        h('div', { class: 'small muted', text: (qs ? 'Query Service (HTTPS) · ' + ({ basic: 'password', bearer: 'token', lake: 'VantageCloud Lake key' }[t.auth] || t.auth) + ' · ' : 'Native driver · ') + 'User ' + t.user + (t.database ? ' · database ' + t.database : '') + (t.cloud_environment ? ' · environment ' + t.cloud_environment : '') + (t.checked_at ? ' · checked ' + fmtAgo(t.checked_at) : '') }),
+        qs && t.tls === 'unverified' ? h('div', { class: 'notice warn small', text: "Encrypted, but the server's certificate isn't verified." }) : null,
         t.status === 'error' && t.status_detail ? h('div', { class: 'notice danger small', text: t.status_detail }) : null,
-        h('div', { class: 'row' }, check, connect,
+        h('div', { class: 'row' }, check, connect, cloudButton(c, res),
           res && res.state === 'ready' ? h('a', { class: 'btn btn-sm', href: ctx.base + '/teradata' }, icon('sql'), h('span', { text: 'Teradata SQL' })) : null));
     }
+    // The project's Teradata cloud account (ClearScape Analytics Experience) and its environments.
+    function cloudButton(c, res) {
+      const a = tdc && tdc.account;
+      const b = h('button', { class: 'btn btn-sm', type: 'button', disabled: !c.entitled }, icon(a ? 'engine' : 'plus'), h('span', { text: a ? 'Teradata cloud' : 'Connect Teradata cloud' }));
+      b.addEventListener('click', function () { if (a) cloudPanel(c, res); else cloudConnect(c, res); });
+      return b;
+    }
+    function cloudConnect(c, res) {
+      const tok = h('input', { id: 'tdc-token', type: 'password', autocomplete: 'off', spellcheck: 'false', maxlength: '4096', placeholder: 'Paste the API token' });
+      const auto = h('input', { type: 'checkbox', id: 'tdc-auto' });
+      const err = h('div', { class: 'form-error' });
+      const save = h('button', { class: 'btn btn-primary', type: 'submit', 'data-busy': 'Connecting…' }, icon('bolt'), h('span', { text: 'Connect' }));
+      const form = h('form', { class: 'card mt', novalidate: true },
+        h('h2', { text: 'Connect Teradata cloud' }),
+        h('p', { class: 'small muted', text: 'Strata lists, starts and stops your ClearScape Analytics Experience environments with its API token, and can attach one to Elastic Compute. The token is checked, kept in the secret store and never shown again. It works only for this project.' }),
+        h('div', { class: 'field' }, h('label', { for: 'tdc-token', text: 'ClearScape Analytics Experience API token' }), tok,
+          h('div', { class: 'hint', text: 'Sign in to ClearScape Analytics Experience and copy your API token (docs: Teradata cloud).' })),
+        h('div', { class: 'field' }, h('label', { class: 'row', for: 'tdc-auto' }, auto, h('span', { text: 'Start the attached environment when a query finds it stopped (auto-start)' }))),
+        err, h('div', { class: 'row' }, save, h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: function () { tdHost.replaceChildren(); } })));
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        if (!tok.value.trim()) { mount(err, errorBox({ message: 'Paste the API token' })); return; }
+        busy(save, async function () {
+          tdc = await cp(ctx.orgId, tdPath + '/cloud', { method: 'PUT', body: { token: tok.value.trim(), auto_start: auto.checked } });
+          tok.value = '';
+          if (!el.isConnected) return;
+          toast('Teradata cloud connected');
+          draw();
+          await cloudPanel(c, res, tdc.environments);
+        }, err);
+      });
+      mount(tdHost, form);
+      form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      tok.focus();
+    }
+    async function cloudPanel(c, res, preloaded) {
+      const list = h('div', { class: 'stack' }, loading('Loading environments…'));
+      const opHost = h('div', { class: 'op-host' });
+      const formHost = h('div');
+      const err = h('div', { class: 'form-error' });
+      const a = (tdc && tdc.account) || {};
+      const auto = h('input', { type: 'checkbox', id: 'tdc-auto2', checked: !!a.auto_start });
+      auto.addEventListener('change', async function () {
+        try {
+          tdc = await cp(ctx.orgId, tdPath + '/cloud', { method: 'PATCH', body: { auto_start: auto.checked } });
+          toast(auto.checked ? 'Auto-start is on' : 'Auto-start is off');
+        } catch (e) { if (e instanceof Halt) throw e; auto.checked = !auto.checked; mount(err, errorBox(e)); }
+      });
+      const refresh = h('button', { class: 'btn btn-sm', type: 'button', 'data-busy': 'Refreshing…' }, icon('refresh'), h('span', { text: 'Refresh' }));
+      refresh.addEventListener('click', function () { busy(refresh, function () { return fill(); }, err); });
+      const create = h('button', { class: 'btn btn-sm', type: 'button' }, icon('plus'), h('span', { text: 'Create environment' }));
+      create.addEventListener('click', function () { createForm(); });
+      const disconnect = h('button', { class: 'btn btn-sm btn-danger', type: 'button', 'data-busy': 'Disconnecting…', text: 'Disconnect' });
+      disconnect.addEventListener('click', function () {
+        busy(disconnect, async function () {
+          const ok = await confirmBox({ title: 'Disconnect Teradata cloud?', danger: true, confirmText: 'Disconnect',
+            message: 'Strata forgets the API token. Your environments keep running or stay stopped, and an attached environment stays attached.' });
+          if (!ok) return;
+          tdc = await cp(ctx.orgId, tdPath + '/cloud', { method: 'DELETE' });
+          tdHost.replaceChildren();
+          toast('Teradata cloud disconnected');
+          draw();
+        }, err);
+      });
+      const card = h('div', { class: 'card mt' },
+        h('div', { class: 'row' }, h('h2', { class: 'grow', text: 'Teradata cloud environments' }), refresh),
+        h('p', { class: 'small muted', text: 'Your ClearScape Analytics Experience environments. Start and Stop run as operations (see Operations). Use attaches one to Elastic Compute after Strata signs in with SELECT 1.' }),
+        h('div', { class: 'field' }, h('label', { class: 'row', for: 'tdc-auto2' }, auto, h('span', { text: 'Auto-start: a query that finds the attached environment stopped starts it and waits' }))),
+        opHost, list, formHost, err,
+        h('div', { class: 'row' }, create, h('span', { class: 'grow' }), disconnect, h('button', { class: 'btn btn-sm', type: 'button', text: 'Close', onclick: function () { tdHost.replaceChildren(); } })));
+      mount(tdHost, card);
+      card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      async function fill(items) {
+        if (!items) {
+          try {
+            const r = await cp(ctx.orgId, tdPath + '/cloud/environments');
+            items = r.items || [];
+            tdc = Object.assign({}, tdc, { attached_environment: r.attached_environment });
+          } catch (e) { if (e instanceof Halt) throw e; mount(list, errorBox(e, "We couldn't list the environments")); return; }
+        }
+        if (!el.isConnected) return;
+        if (!items.length) { mount(list, h('p', { class: 'small muted', text: 'No environments in this account yet. Create one here or in ClearScape Analytics Experience.' })); return; }
+        mount(list, items.map(envRow));
+      }
+      function envRow(e) {
+        const kind = e.ready ? 'ok' : e.stopped ? 'plain' : 'warn';
+        const attached = tdc && tdc.attached_environment === e.name;
+        const act = function (verb) {
+          const b = h('button', { class: 'btn btn-sm' + (verb === 'start' ? ' btn-primary' : ''), type: 'button', 'data-busy': verb === 'start' ? 'Starting…' : 'Stopping…' }, icon(verb === 'start' ? 'play' : 'pause'), h('span', { text: verb === 'start' ? 'Start' : 'Stop' }));
+          b.addEventListener('click', function () {
+            busy(b, async function () {
+              const r = await cp(ctx.orgId, tdPath + '/cloud/environments/' + enc(e.name) + ':' + verb, { method: 'POST' });
+              const op = await trackOp(ctx, r.operation.id, opHost, (verb === 'start' ? 'Starting ' : 'Stopping ') + e.name, function () { return fill(); });
+              if (op.state === 'succeeded') toast(e.name + (verb === 'start' ? ' is running' : ' is stopped'));
+              await fill();
+            }, err);
+          });
+          return b;
+        };
+        const use = h('button', { class: 'btn btn-sm', type: 'button', disabled: !e.ready || !e.host, title: !e.ready ? 'Start it first' : !e.host ? 'No usable host' : null }, icon('bolt'), h('span', { text: attached ? 'Attach again' : 'Use this environment' }));
+        use.addEventListener('click', function () { useForm(e); });
+        return h('div', { class: 'td-env' },
+          h('div', { class: 'row' }, h('strong', { style: { overflowWrap: 'anywhere' }, text: e.name }), h('span', { class: 'badge ' + kind, text: e.state }), attached ? h('span', { class: 'badge info', text: 'Attached' }) : null,
+            e.region ? h('span', { class: 'small muted', text: e.region }) : null),
+          h('div', { class: 'mono small muted', style: { overflowWrap: 'anywhere' }, text: e.host || 'no host yet' }),
+          h('div', { class: 'row' }, e.ready ? act('stop') : act('start'), use));
+      }
+      function useForm(e) {
+        const user = h('input', { id: 'tdu-user', type: 'text', value: 'demo_user', maxlength: '128', autocomplete: 'off', spellcheck: 'false' });
+        const pw = h('input', { id: 'tdu-pw', type: 'password', autocomplete: 'new-password', maxlength: '1024', placeholder: td && td.teradata ? 'Empty: keep the saved password' : 'The password chosen for the environment' });
+        const method = h('select', { id: 'tdu-method' }, h('option', { value: 'native', text: 'Native driver (teradatasql)' }), h('option', { value: 'query_service', text: 'Query Service (HTTPS REST)' }));
+        const ferr = h('div', { class: 'form-error' });
+        const go_ = h('button', { class: 'btn btn-primary', type: 'submit', 'data-busy': 'Connecting…' }, icon('bolt'), h('span', { text: res ? 'Check and attach' : 'Check, attach and enable Elastic Compute' }));
+        const f = h('form', { class: 'card mt', novalidate: true }, h('h3', { text: 'Use ' + e.name }),
+          h('p', { class: 'small muted', style: { overflowWrap: 'anywhere' }, text: 'Host ' + e.host + '. The password is the database password chosen when the environment was created (it is dbc\'s and demo_user\'s).' }),
+          h('div', { class: 'form-grid' }, h('div', { class: 'field' }, h('label', { for: 'tdu-user', text: 'User' }), user),
+            h('div', { class: 'field' }, h('label', { for: 'tdu-pw', text: 'Password' }), pw),
+            h('div', { class: 'field' }, h('label', { for: 'tdu-method', text: 'Connect with' }), method)),
+          ferr, h('div', { class: 'row' }, go_, h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: function () { formHost.replaceChildren(); } })));
+        f.addEventListener('submit', function (ev) {
+          ev.preventDefault();
+          busy(go_, async function () {
+            const body = { user: user.value.trim() || 'demo_user', method: method.value };
+            if (pw.value) body.password = pw.value;
+            const r = await cp(ctx.orgId, tdPath + '/cloud/environments/' + enc(e.name) + ':use', { method: 'POST', body: body });
+            pw.value = '';
+            td = r; tdc = r.cloud;
+            formHost.replaceChildren();
+            toast(e.name + ' is attached. Teradata answered SELECT 1.');
+            if (!res) await doEnable(c); else { draw(); await fill(); }
+          }, ferr);
+        });
+        mount(formHost, f);
+        user.focus();
+      }
+      function createForm() {
+        const name = h('input', { id: 'tdn-name', type: 'text', maxlength: '64', autocomplete: 'off', spellcheck: 'false', placeholder: 'demo' });
+        const region = h('input', { id: 'tdn-region', type: 'text', maxlength: '32', value: (tdc && tdc.default_region) || 'us-central', autocomplete: 'off', spellcheck: 'false' });
+        const pw = h('input', { id: 'tdn-pw', type: 'password', autocomplete: 'new-password', maxlength: '128' });
+        const ferr = h('div', { class: 'form-error' });
+        const go_ = h('button', { class: 'btn btn-primary', type: 'submit', 'data-busy': 'Creating…' }, icon('plus'), h('span', { text: 'Create' }));
+        const f = h('form', { class: 'card mt', novalidate: true }, h('h3', { text: 'Create an environment' }),
+          h('p', { class: 'small muted', text: 'It is created in your ClearScape Analytics Experience account, within its limits. Note the password: it becomes the password of dbc and demo_user. Strata keeps it only if you use the environment.' }),
+          h('div', { class: 'form-grid' }, h('div', { class: 'field' }, h('label', { for: 'tdn-name', text: 'Name' }), name, h('div', { class: 'hint', text: 'Letters, digits, - and _.' })),
+            h('div', { class: 'field' }, h('label', { for: 'tdn-region', text: 'Region' }), region),
+            h('div', { class: 'field' }, h('label', { for: 'tdn-pw', text: 'Database password' }), pw, h('div', { class: 'hint', text: 'At least 8 characters.' }))),
+          ferr, h('div', { class: 'row' }, go_, h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: function () { formHost.replaceChildren(); } })));
+        f.addEventListener('submit', function (ev) {
+          ev.preventDefault();
+          if (!name.value.trim() || pw.value.length < 8) { mount(ferr, errorBox({ message: 'Enter a name and a password of at least 8 characters' })); return; }
+          busy(go_, async function () {
+            await cp(ctx.orgId, tdPath + '/cloud/environments', { method: 'POST', body: { name: name.value.trim(), region: region.value.trim(), password: pw.value } });
+            pw.value = '';
+            formHost.replaceChildren();
+            toast('Creating ' + name.value.trim() + '. It takes a few minutes: Refresh to see it running.');
+            await fill();
+          }, ferr);
+        });
+        mount(formHost, f);
+        name.focus();
+      }
+      await fill(preloaded);
+    }
+
     function tdForm(c, res) {
       const t = (td && td.teradata) || null;
+      const tqs = !!(t && t.method === 'query_service');
       const inp = function (id, type, value, extra) { return h('input', Object.assign({ id: id, type: type, value: value == null ? '' : String(value), autocomplete: 'off', spellcheck: 'false' }, extra || {})); };
-      const host = inp('td-host', 'text', t ? t.host : '', { placeholder: 'myenv-abc123.env.clearscape.teradata.com', maxlength: '253' });
-      const port = inp('td-port', 'number', t ? t.port : 1025, { min: '1', max: '65535' });
+      const sel = function (id, opts, cur) { return h('select', { id: id }, opts.map(function (o) { const v = Array.isArray(o) ? o[0] : o; return h('option', { value: v, selected: v === cur, text: Array.isArray(o) ? o[1] : o }); })); };
+      const method = sel('td-method', [['native', 'Native driver (teradatasql)'], ['query_service', 'Query Service (HTTPS REST)']], tqs ? 'query_service' : 'native');
+      const host = inp('td-host', 'text', t && !tqs ? t.host : '', { placeholder: 'myenv-abc123.env.clearscape.teradata.com', maxlength: '253' });
+      const port = inp('td-port', 'number', t && !tqs ? t.port : 1025, { min: '1', max: '65535' });
       const user = inp('td-user', 'text', t ? t.user : '', { placeholder: 'demo_user', maxlength: '128' });
       const pw = inp('td-pw', 'password', '', { autocomplete: 'new-password', maxlength: '1024', placeholder: t ? 'Leave empty to keep the saved password' : '' });
       const dbn = inp('td-db', 'text', t ? (t.database || '') : '', { placeholder: 'Optional, e.g. demo_user', maxlength: '128' });
-      const sel = function (id, opts, cur) { return h('select', { id: id }, opts.map(function (o) { return h('option', { value: o, selected: o === cur, text: o }); })); };
-      const logmech = sel('td-logmech', ['TD2', 'LDAP'], t ? t.logmech : 'TD2');
-      const sslmode = sel('td-ssl', ['PREFER', 'REQUIRE', 'VERIFY-CA', 'VERIFY-FULL', 'ALLOW', 'DISABLE'], t ? t.sslmode : 'PREFER');
-      const encrypt = h('input', { type: 'checkbox', id: 'td-enc', checked: t ? t.encryptdata : true });
+      const logmech = sel('td-logmech', ['TD2', 'LDAP'], t && t.logmech !== 'JWT' ? t.logmech : 'TD2');
+      const sslmode = sel('td-ssl', ['PREFER', 'REQUIRE', 'VERIFY-CA', 'VERIFY-FULL', 'ALLOW', 'DISABLE'], t && !tqs ? t.sslmode : 'PREFER');
+      const encrypt = h('input', { type: 'checkbox', id: 'td-enc', checked: t && !tqs ? t.encryptdata : true });
+      // Query Service
+      const baseUrl = inp('td-base', 'text', tqs ? t.base_url : '', { inputmode: 'url', placeholder: 'https://myenv-abc123.env.clearscape.teradata.com:1443', maxlength: '300' });
+      const system = inp('td-system', 'text', tqs ? t.system : 'local', { maxlength: '64' });
+      const auth = sel('td-auth', [['basic', 'User and password'], ['bearer', 'Bearer token (JWT)'], ['lake', 'VantageCloud Lake access token and key']], tqs ? t.auth : 'basic');
+      const token = inp('td-token', 'password', '', { maxlength: '8192', placeholder: tqs && t.auth === 'bearer' ? 'Leave empty to keep the saved token' : 'eyJ…' });
+      const orgId = inp('td-org', 'text', tqs ? (t.org_id || '') : '', { maxlength: '64', placeholder: 'Organization ID from the Lake Console' });
+      const keyId = inp('td-kid', 'text', tqs ? (t.key_id || '') : '', { maxlength: '64', placeholder: 'primary' });
+      const pat = inp('td-pat', 'password', '', { maxlength: '2000', placeholder: tqs && t.auth === 'lake' ? 'Leave empty to keep the saved one' : '' });
+      const pkey = h('textarea', { id: 'td-pkey', class: 'mono small', rows: '4', spellcheck: 'false', autocomplete: 'off', maxlength: '10000', placeholder: '-----BEGIN PRIVATE KEY-----' });
+      const tls = sel('td-tls', [['verify', 'Verify the certificate (recommended)'], ['ca', 'Verify against my CA certificate'], ['unverified', 'Encrypt, but don\'t verify the certificate']], tqs ? t.tls : 'verify');
+      const caPem = h('textarea', { id: 'td-ca', class: 'mono small', rows: '4', spellcheck: 'false', autocomplete: 'off', maxlength: '20000', placeholder: '-----BEGIN CERTIFICATE-----' });
       const err = h('div', { class: 'form-error' });
       const save = h('button', { class: 'btn btn-primary', type: 'submit', 'data-busy': 'Connecting…' }, icon('bolt'), h('span', { text: res ? 'Check and save' : 'Check, save and enable Elastic Compute' }));
       const cancel = h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: function () { tdHost.replaceChildren(); } });
       const remove = t ? h('button', { class: 'btn btn-danger', type: 'button', 'data-busy': 'Removing…', text: 'Remove connection' }) : null;
       const field = function (label, id, input, hint) { return h('div', { class: 'field' }, h('label', { for: id, text: label }), input, hint ? h('div', { class: 'hint', text: hint }) : null); };
+      const nativeBox = h('div', null,
+        h('div', { class: 'form-grid' }, field('Host', 'td-host', host, 'A public host name or address; private addresses are refused.'), field('Port', 'td-port', port, '1025 unless your system says otherwise.'), field('Logon mechanism', 'td-logmech', logmech)),
+        h('div', { class: 'form-grid two' }, field('TLS', 'td-ssl', sslmode, 'PREFER uses TLS when the system offers it. VERIFY-FULL also checks the certificate against the host name.'),
+          h('div', { class: 'field' }, h('label', { class: 'row', for: 'td-enc' }, encrypt, h('span', { text: 'Encrypt data in transit (encryptdata)' })))));
+      const caField = field('CA certificate (PEM)', 'td-ca', caPem, tqs && t.ca_set ? 'Leave empty to keep the saved certificate.' : null);
+      const tokenField = field('Token', 'td-token', token, 'Sent as Authorization: Bearer. A token that expires stops working.');
+      const lakeBox = h('div', { class: 'form-grid' }, field('Organization ID', 'td-org', orgId), field('Key name (kid)', 'td-kid', keyId),
+        field('Access token (PAT)', 'td-pat', pat), field('Private key (PEM)', 'td-pkey', pkey, 'The .pem the Lake Console downloads. Strata signs a one-hour token per request; the key stays in the secret store.'));
+      const qsBox = h('div', null,
+        h('div', { class: 'form-grid' }, field('Query Service URL', 'td-base', baseUrl, 'https only. ClearScape: https://<host>:1443. VantageCloud Lake: https://<site>/api/tdrest.'),
+          field('System', 'td-system', system, 'ClearScape: local. Lake: the environment name.'), field('Sign in with', 'td-auth', auth)),
+        tokenField, lakeBox, field('TLS', 'td-tls', tls), caField);
+      const pwField = field('Password', 'td-pw', pw);
+      function sync() {
+        const q = method.value === 'query_service';
+        nativeBox.hidden = q; qsBox.hidden = !q;
+        const a = auth.value;
+        tokenField.hidden = !q || a !== 'bearer';
+        lakeBox.hidden = !q || a !== 'lake';
+        pwField.hidden = q && a !== 'basic';
+        caField.hidden = !q || tls.value !== 'ca';
+      }
+      [method, auth, tls].forEach(function (x) { x.addEventListener('change', sync); });
       const form = h('form', { class: 'card mt', novalidate: true },
         h('h2', { text: t ? 'Teradata connection' : 'Connect Teradata to Elastic Compute' }),
-        h('p', { class: 'small muted', text: 'Strata signs in and runs SELECT 1 before it saves anything. The password is kept in the secret store and is never shown again. No Teradata system? A free ClearScape Analytics Experience environment works: use its host, user demo_user and the password you chose for it.' }),
-        h('div', { class: 'form-grid' }, field('Host', 'td-host', host, 'A public host name or address; private addresses are refused.'), field('Port', 'td-port', port, '1025 unless your system says otherwise.'), field('User', 'td-user', user)),
-        h('div', { class: 'form-grid' }, field('Password', 'td-pw', pw), field('Default database', 'td-db', dbn), field('Logon mechanism', 'td-logmech', logmech)),
-        h('div', { class: 'form-grid two' }, field('TLS', 'td-ssl', sslmode, 'PREFER uses TLS when the system offers it. VERIFY-FULL also checks the certificate against the host name.'),
-          h('div', { class: 'field' }, h('label', { class: 'row', for: 'td-enc' }, encrypt, h('span', { text: 'Encrypt data in transit (encryptdata)' })))),
+        h('p', { class: 'small muted', text: 'Strata signs in and runs SELECT 1 before it saves anything. Passwords, tokens and keys are kept in the secret store and never shown again. No Teradata system? A free ClearScape Analytics Experience environment works: use its host, user demo_user and the password you chose for it, or connect Teradata cloud.' }),
+        h('div', { class: 'form-grid' }, field('Connect with', 'td-method', method, 'Both run the same tools. Query Service needs no driver on this server.'), field('User', 'td-user', user), field('Default database', 'td-db', dbn)),
+        pwField, nativeBox, qsBox,
         err,
         h('div', { class: 'row' }, save, cancel, h('span', { class: 'grow' }), remove));
+      sync();
       form.addEventListener('submit', function (e) {
         e.preventDefault();
-        if (!host.value.trim() || !user.value.trim() || (!t && !pw.value)) { mount(err, errorBox({ message: 'Enter the host, user and password', next_step: 'They come from your Teradata system (on ClearScape: the environment page).' })); return; }
+        const q = method.value === 'query_service';
+        const a = auth.value;
+        const same = t && (t.method || 'native') === method.value && (!q || t.auth === a);
+        if (q ? !baseUrl.value.trim() : !host.value.trim()) { mount(err, errorBox({ message: q ? 'Enter the Query Service URL' : 'Enter the host', next_step: 'They come from your Teradata system (on ClearScape: the environment page).' })); return; }
+        if ((!q || a !== 'bearer') && !user.value.trim()) { mount(err, errorBox({ message: 'Enter the user' })); return; }
+        if (!same && ((!q || a === 'basic') ? !pw.value : a === 'bearer' ? !token.value : !(pat.value && pkey.value))) { mount(err, errorBox({ message: a === 'lake' && q ? 'Enter the access token and the private key' : a === 'bearer' && q ? 'Enter the token' : 'Enter the password' })); return; }
         busy(save, async function () {
-          const body = { host: host.value.trim(), port: Number(port.value) || 1025, user: user.value.trim(), database: dbn.value.trim() || null,
-            logmech: logmech.value, sslmode: sslmode.value, encryptdata: encrypt.checked };
-          if (pw.value) body.password = pw.value;
+          let body;
+          if (q) {
+            body = { method: 'query_service', base_url: baseUrl.value.trim(), system: system.value.trim() || 'local', auth: a, tls: tls.value, user: user.value.trim() || null, database: dbn.value.trim() || null, logmech: logmech.value };
+            if (tls.value === 'ca') body.ca_pem = caPem.value.trim() || null;
+            if (a === 'basic' && pw.value) body.password = pw.value;
+            if (a === 'bearer' && token.value) body.token = token.value;
+            if (a === 'lake') { body.org_id = orgId.value.trim(); body.key_id = keyId.value.trim(); if (pat.value) body.pat = pat.value; if (pkey.value) body.private_key = pkey.value; }
+          } else {
+            body = { host: host.value.trim(), port: Number(port.value) || 1025, user: user.value.trim(), database: dbn.value.trim() || null,
+              logmech: logmech.value, sslmode: sslmode.value, encryptdata: encrypt.checked };
+            if (pw.value) body.password = pw.value;
+          }
           td = await cp(ctx.orgId, tdPath, { method: 'PUT', body: body });
-          pw.value = '';
+          pw.value = ''; token.value = ''; pat.value = ''; pkey.value = '';
           if (!el.isConnected) return;
           tdHost.replaceChildren();
           toast('Teradata answered SELECT 1. The connection is saved.');
@@ -4643,7 +5082,7 @@
       });
       mount(tdHost, form);
       form.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      host.focus();
+      (tqs ? baseUrl : host).focus();
     }
     async function follow(opId, title) {
       liveId = opId;

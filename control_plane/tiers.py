@@ -75,6 +75,10 @@ STORES: dict[str, StoreTier] = {
     "strata_auth_methods": _t0("strata"), "strata_saml_providers": _t0("strata"),
     "strata_saml_domains": _t0("strata"), "strata_account_passkeys": _t0("strata"),
     "strata_webauthn_challenges": _t0("strata"),
+    # The OAuth server (strata/oauth_server): which apps may ask users to sign in, with which
+    # redirect URIs and scopes, and the keys that sign the tokens they get. Access, so Tier 0.
+    "strata_oauth_servers": _t0("strata"), "strata_oauth_clients": _t0("strata"),
+    "strata_oauth_keys": _t0("strata"),
     # Tier 1: shipped asynchronously, at most 1 minute behind
     "audit_events": StoreTier(1, "audit", "asynchronous shipping", "test_tier1_shipping_within_rpo", "id", 60),
     "alerts": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo", "updated_at", 60),
@@ -94,6 +98,10 @@ STORES: dict[str, StoreTier] = {
     # The attached Teradata system (its password is in the secret store, by reference).
     "strata_teradata_connections": StoreTier(1, "strata", "asynchronous shipping",
                                              "test_tier1_shipping_within_rpo", "updated_at", 60),
+    # The project's Teradata cloud account (its API token is in the secret store, by reference) and
+    # its auto-start setting: configuration, like the attached system.
+    "strata_teradata_cloud_accounts": StoreTier(1, "strata", "asynchronous shipping",
+                                                "test_tier1_shipping_within_rpo", "updated_at", 60),
     # GitHub (strata/github): the repository connection and its pull requests are configuration
     # (no secrets: installation tokens are minted per call); runs are history the next webhook
     # recomputes; deliveries dedupe webhooks (a delivery replayed after a failover inside the

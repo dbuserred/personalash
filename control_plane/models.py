@@ -1081,6 +1081,23 @@ class StrataTeradataConnection(TimestampMixin, Base):
     created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
+class StrataTeradataCloudAccount(TimestampMixin, Base):
+    """A project's Teradata cloud account (strata/teradata/cloud.py): the API token of a ClearScape
+    Analytics Experience account, by reference to the regional secret store (write-only), used only
+    for this project. `auto_start`: a query that finds the attached environment stopped starts it.
+    status: ok | error (the last call with the token)."""
+    __tablename__ = "strata_teradata_cloud_accounts"
+    project_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    provider: Mapped[str] = mapped_column(String(32), default="clearscape")
+    secret_ref: Mapped[str] = mapped_column(String(200))
+    auto_start: Mapped[bool] = mapped_column(Boolean, default=False)
+    status: Mapped[str] = mapped_column(String(16), default="ok")
+    status_detail: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    verified_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
 # ---- Strata's GitHub integration (control_plane/strata/github) -----------------------------------------
 
 class StrataGithubIdentity(TimestampMixin, Base):
@@ -1518,3 +1535,55 @@ class StrataWebauthnChallenge(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
     used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StrataOauthServer(TimestampMixin, Base):
+    """A project's OAuth 2.1 authorization server settings (strata/oauth_server), and who may call
+    its API from a browser (CORS). No row: the server is off, and browsers may call from the site
+    URL's origin and the redirect allow-list only."""
+    __tablename__ = "strata_oauth_servers"
+    project_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    dynamic_registration: Mapped[bool] = mapped_column(Boolean, default=False)
+    # The app's own sign-in and consent page (on an allowed origin); unset, Strata's hosted page.
+    login_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    custom_scopes: Mapped[list] = mapped_column(JSON, default=list)  # [{"name", "description"}]
+    cors_origins: Mapped[list] = mapped_column(JSON, default=list)   # extra allowed origins
+    cors_public_read: Mapped[bool] = mapped_column(Boolean, default=False)  # "*" for anon-key reads
+
+
+class StrataOauthClient(TimestampMixin, Base):
+    """A third-party app (or MCP client) that may ask a project's users to sign in. Only the
+    secret's SHA-256 is kept (it is 256 random bits); public clients have none and must use PKCE."""
+    __tablename__ = "strata_oauth_clients"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)  # the client_id
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    name: Mapped[str] = mapped_column(String(100))
+    logo_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    client_type: Mapped[str] = mapped_column(String(16))  # confidential | public
+    secret_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    secret_hint: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    redirect_uris: Mapped[list] = mapped_column(JSON, default=list)
+    scopes: Mapped[list] = mapped_column(JSON, default=list)
+    access_ttl_s: Mapped[int] = mapped_column(Integer, default=3600)
+    refresh_ttl_s: Mapped[int] = mapped_column(Integer, default=30 * 86400)
+    dynamic: Mapped[bool] = mapped_column(Boolean, default=False)   # registered through RFC 7591
+    verified: Mapped[bool] = mapped_column(Boolean, default=True)   # reviewed by the project
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class StrataOauthKey(TimestampMixin, Base):
+    """A project's signing key for the tokens its OAuth server issues (ES256). The private key is a
+    vault secret, by reference; the public half is published at the project's JWKS. A retired key
+    still verifies until it is removed."""
+    __tablename__ = "strata_oauth_keys"
+    kid: Mapped[str] = mapped_column(String(40), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    alg: Mapped[str] = mapped_column(String(10), default="ES256")
+    public_jwk: Mapped[dict] = mapped_column(JSON, default=dict)
+    secret_ref: Mapped[str] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(16), default="active")  # active | retired
+    retired_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)

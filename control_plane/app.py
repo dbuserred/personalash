@@ -394,6 +394,15 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     app.include_router(strata_oauth_console.router)
     app.include_router(strata_oauth_flow.router)
     app.include_router(strata_oauth_otp.router)
+    from .strata.oauth_server import authorize as oauth_server_authorize, console as oauth_server_console
+    from .strata.oauth_server import endpoints as oauth_server_endpoints, metadata as oauth_server_metadata
+    from .strata.oauth_server.cors import CORSMiddleware as StrataCORS
+
+    app.include_router(oauth_server_console.router)
+    app.include_router(oauth_server_authorize.router)
+    app.include_router(oauth_server_endpoints.router)
+    app.include_router(oauth_server_metadata.router)
+    app.add_middleware(StrataCORS)  # CORS for /p/<project>/... (not /pg): strata/oauth_server/cors.py
     app.include_router(strata_dataplane.router)
     app.include_router(strata_site.router)
     return app

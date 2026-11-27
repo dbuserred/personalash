@@ -27,6 +27,11 @@ Every query:
     replaced, cut short) and hashed, and Teradata's own error text reduced to its code.
 
 The driver (`teradatasql`) is imported only when a query runs, so the app runs without it.
+
+A system can also be reached through its Teradata Query Service (HTTPS REST, `qs.py`) instead of the
+driver: the same tools, checks, caps, timeouts and logs. And a project's owner can connect a
+Teradata cloud account (ClearScape Analytics Experience, `cloud.py`) to list, start, stop, create and
+attach its environments (docs/teradata-apis.md says which of Teradata's APIs these use).
 """
 from __future__ import annotations
 
@@ -68,6 +73,9 @@ class TeradataUnavailable(errors.ControlPlaneError):
 
 # ---- the connection ------------------------------------------------------------------------------
 
+METHODS = ("native", "query_service")
+
+
 @dataclass(frozen=True)
 class Config:
     host: str
@@ -77,15 +85,33 @@ class Config:
     logmech: str = "TD2"
     sslmode: str = "PREFER"
     encryptdata: bool = True
+    # How it is reached: the native driver, or its Query Service (qs.py) at
+    # https://host:port{path}/systems/{system}, signed in with `auth` (basic | bearer | lake).
+    method: str = "native"
+    path: str = ""
+    system: str = "local"
+    auth: str = "basic"
+    tls: str = "verify"              # verify | ca (ca_pem) | unverified
+    ca_pem: str | None = None
+    org_id: str | None = None        # VantageCloud Lake JWT: the site's organization ID ...
+    key_id: str | None = None        # ... and the key's name (the JWT's kid)
+    cloud_env: str | None = None     # the cloud account's environment this system is (cloud.py)
 
     @classmethod
     def of(cls, row) -> "Config":
         p = row.params or {}
         return cls(host=row.host, port=row.port, user=row.username, database=row.database,
                    logmech=p.get("logmech", "TD2"), sslmode=p.get("sslmode", "PREFER"),
-                   encryptdata=bool(p.get("encryptdata", True)))
+                   encryptdata=bool(p.get("encryptdata", True)), method=p.get("method", "native"),
+                   path=p.get("path", ""), system=p.get("system", "local"), auth=p.get("auth", "basic"),
+                   tls=p.get("tls", "verify"), ca_pem=p.get("ca_pem"), org_id=p.get("org_id"),
+                   key_id=p.get("key_id"), cloud_env=p.get("cloud_env"))
 
     def validated(self) -> "Config":
+        if self.method == "query_service":
+            return self._validated_qs()
+        if self.method != "native":
+            raise errors.InvalidRequest(f"method must be one of {', '.join(METHODS)}")
         host = (self.host or "").strip()
         if host.startswith("[") and host.endswith("]"):
             host = host[1:-1]
@@ -111,10 +137,66 @@ class Config:
         if sslmode not in SSLMODES:
             raise errors.InvalidRequest(f"sslmode must be one of {', '.join(SSLMODES)}")
         return Config(host=host, port=int(self.port), user=user, database=db, logmech=logmech, sslmode=sslmode,
-                      encryptdata=bool(self.encryptdata))
+                      encryptdata=bool(self.encryptdata), cloud_env=self.cloud_env)
+
+    def _validated_qs(self) -> "Config":
+        """`host` is the Query Service's base URL here (https://host[:port][/path])."""
+        from . import qs
+
+        ep = qs.parse_base_url(self.host, self.system)
+        auth = (self.auth or "basic").lower()
+        if auth not in qs.AUTHS:
+            raise errors.InvalidRequest(f"auth must be one of {', '.join(qs.AUTHS)}")
+        tls = (self.tls or "verify").lower()
+        if tls not in qs.TLS_MODES:
+            raise errors.InvalidRequest(f"tls must be one of {', '.join(qs.TLS_MODES)}")
+        ca = (self.ca_pem or "").strip() or None
+        if tls == "ca":
+            if not ca or len(ca) > qs.MAX_CA_PEM or "-----BEGIN CERTIFICATE-----" not in ca:
+                raise errors.InvalidRequest("tls ca needs the CA certificate, PEM (-----BEGIN CERTIFICATE-----...)")
+            qs.tls_context("ca", ca)
+        else:
+            ca = None
+        user = (self.user or "").strip()
+        if auth == "bearer" and not user:
+            user = "token"
+        if not user or len(user) > 128 or any(ord(c) < 32 for c in user):
+            raise errors.InvalidRequest("user is required (up to 128 characters)")
+        db = (self.database or "").strip() or None
+        if db is not None and (len(db) > 128 or any(ord(c) < 32 for c in db)):
+            raise errors.InvalidRequest("database must be up to 128 characters")
+        logmech = (self.logmech or "TD2").upper()
+        if auth == "basic" and logmech not in LOGMECHS:
+            raise errors.InvalidRequest(f"logmech must be one of {', '.join(LOGMECHS)}")
+        org_id = key_id = None
+        if auth == "lake":
+            org_id, key_id = (self.org_id or "").strip(), (self.key_id or "").strip()
+            if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", org_id):
+                raise errors.InvalidRequest("org_id must be the VantageCloud Lake organization ID (letters, digits, -)")
+            if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", key_id):
+                raise errors.InvalidRequest("key_id must be the name of the key pair in the VantageCloud Lake Console")
+        return Config(host=ep.host, port=ep.port, user=user, database=db, logmech=logmech if auth == "basic" else "JWT",
+                      method="query_service", path=ep.path, system=ep.system, auth=auth, tls=tls, ca_pem=ca,
+                      org_id=org_id, key_id=key_id, cloud_env=self.cloud_env)
+
+    @property
+    def base_url(self) -> str | None:
+        if self.method != "query_service":
+            return None
+        from . import qs
+
+        return qs.Endpoint(self.host, self.port, self.path or "", self.system).base_url
 
     def params(self) -> dict:
-        return {"logmech": self.logmech, "sslmode": self.sslmode, "encryptdata": self.encryptdata}
+        out = {"logmech": self.logmech, "sslmode": self.sslmode, "encryptdata": self.encryptdata}
+        if self.method == "query_service":
+            out.update(method="query_service", path=self.path, system=self.system, auth=self.auth, tls=self.tls)
+            for k in ("ca_pem", "org_id", "key_id"):
+                if getattr(self, k):
+                    out[k] = getattr(self, k)
+        if self.cloud_env:
+            out["cloud_env"] = self.cloud_env
+        return out
 
 
 def vet(host: str, port: int, *, allow_private: bool) -> str:
@@ -176,8 +258,8 @@ def describe_error(exc: Exception, secrets: tuple[str, ...] = ()) -> tuple[str, 
     return (line or "the request failed")[:300], code
 
 
-def _connect_error(exc: Exception, cfg: Config, password: str) -> errors.ControlPlaneError:
-    msg, code = describe_error(exc, (password,))
+def _connect_error(exc: Exception, cfg: Config, password: str, client=None) -> errors.ControlPlaneError:
+    msg, code = describe_error(exc, (password,) + (client.secrets() if client is not None else ()))
     if code in ("8017", "8018", "3004", "3032"):
         return TeradataUnavailable(f"Teradata refused the sign-in (error {code}): {msg}", td_code=code,
                                    next_step="Check the user and password on the Engines page.")
@@ -210,6 +292,8 @@ def connect(cfg: Config, password: str, *, allow_private: bool):
 
 def check(cfg: Config, password: str, *, allow_private: bool) -> None:
     """The readiness check: sign in and run SELECT 1. Raises with a clear reason."""
+    if cfg.method == "query_service":
+        return _qs_check(cfg, password, allow_private=allow_private)
     conn = connect(cfg, password, allow_private=allow_private)
     try:
         cur = conn.cursor()
@@ -226,6 +310,20 @@ def check(cfg: Config, password: str, *, allow_private: bool) -> None:
         raise _connect_error(exc, cfg, password) from None
     finally:
         _close(conn)
+
+
+def _qs_check(cfg: Config, secret: str, *, allow_private: bool) -> None:
+    from . import qs
+
+    c = qs.Client(cfg, secret, allow_private=allow_private, deadline=time.monotonic() + LOGON_TIMEOUT_S + 10)
+    try:
+        c.check()
+    except errors.ControlPlaneError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - Teradata's own error, worded as the driver's path words it
+        raise _connect_error(exc, cfg, secret, c) from None
+    finally:
+        c.close()
 
 
 def _close(conn) -> None:
@@ -503,11 +601,16 @@ def view(row) -> dict | None:
     if row is None:
         return None
     p = row.params or {}
+    cfg = Config.of(row)
+    qs_ = cfg.method == "query_service"
     return {"host": row.host, "port": row.port, "user": row.username, "database": row.database,
             "logmech": p.get("logmech", "TD2"), "sslmode": p.get("sslmode", "PREFER"),
             "encryptdata": bool(p.get("encryptdata", True)), "status": row.status, "status_detail": row.status_detail,
             "checked_at": row.checked_at.isoformat() if row.checked_at else None,
-            "updated_at": row.updated_at.isoformat() if row.updated_at else None, "password_set": True}
+            "updated_at": row.updated_at.isoformat() if row.updated_at else None, "password_set": True,
+            "method": cfg.method, "base_url": cfg.base_url, "system": cfg.system if qs_ else None,
+            "auth": cfg.auth if qs_ else None, "tls": cfg.tls if qs_ else None, "ca_set": bool(cfg.ca_pem),
+            "org_id": cfg.org_id, "key_id": cfg.key_id, "cloud_environment": cfg.cloud_env}
 
 
 def record_check(row, err: str | None) -> None:
@@ -672,6 +775,13 @@ def call(request, db, proj, name: str, args: dict, *, write: bool, role: str) ->
     row, password = load(db, request.app.state.platform, proj.id)
     db.commit()  # release the metadata store's transaction while Teradata works
     t = Target(request, proj, Config.of(row), password, role)
+    try:
+        return _call(t, name, args)
+    finally:
+        t.close()  # the Query Service's session, if this system is reached through one
+
+
+def _call(t: "Target", name: str, args: dict) -> dict:
     if name == "teradata_execute_query":
         n = max(1, min(int(args.get("max_rows") or 100), TOOL_ROWS))
         return t.run(name, str(args.get("sql") or ""), read_only=True, max_rows=n)
@@ -709,6 +819,34 @@ class Target:
     def __init__(self, request, proj, cfg: Config, password: str, role: str):
         self.request, self.proj, self.cfg, self.password, self.role = request, proj, cfg, password, role
         self.platform = request.app.state.platform
+        self._qs = None  # the Query Service client: its sessions are reused by this request's calls
+
+    def close(self) -> None:
+        if self._qs is not None:
+            self._qs.close()
+            self._qs = None
+
+    def _once(self, sql: str, params: list | None, read_only: bool, max_rows: int, started: float) -> dict:
+        allow = self.platform.settings.allow_private_webhooks
+        if self.cfg.method == "query_service":
+            from . import qs
+
+            if self._qs is None:
+                self._qs = qs.Client(self.cfg, self.password, allow_private=allow)
+            self._qs.deadline = time.monotonic() + DEADLINE_S
+            try:
+                return self._qs.run(sql, params, read_only=read_only, max_rows=max_rows, all_sets=not read_only)
+            except errors.ControlPlaneError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - Teradata's own error (qs.QsDatabaseError)
+                raise self._sql_error(exc, 0.0, self._qs.secrets()) from None
+        conn = connect(self.cfg, self.password, allow_private=allow)
+        try:
+            return execute(conn, sql, params, read_only=read_only, max_rows=max_rows, all_sets=not read_only)
+        except Exception as exc:  # noqa: BLE001 - the driver's errors
+            raise self._sql_error(exc, time.perf_counter() - started) from None
+        finally:
+            _close(conn)
 
     def run(self, tool: str, sql: str, *, read_only: bool, max_rows: int, params: list | None = None,
             checked: bool = False) -> dict:
@@ -721,13 +859,17 @@ class Target:
             else:
                 single(sql)
             with slot(self.proj.id):
-                conn = connect(self.cfg, self.password, allow_private=self.platform.settings.allow_private_webhooks)
                 try:
-                    out = execute(conn, sql, params, read_only=read_only, max_rows=max_rows, all_sets=not read_only)
-                except Exception as exc:  # noqa: BLE001 - the driver's errors
-                    raise self._sql_error(exc, time.perf_counter() - started) from None
-                finally:
-                    _close(conn)
+                    out = self._once(sql, params, read_only, max_rows, started)
+                except TeradataUnavailable as exc:
+                    if not self.cfg.cloud_env:
+                        raise
+                    # A cloud environment that doesn't answer may be stopped: say so (or, with the
+                    # owner's auto-start on, start it and wait up to the deadline), then try once more.
+                    from . import cloud
+
+                    cloud.wake(self.request, self.proj, self.cfg.cloud_env, exc, started=started)
+                    out = self._once(sql, params, read_only, max_rows, started)
             out["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 1)
             return out
         except errors.ControlPlaneError as exc:
@@ -740,8 +882,8 @@ class Target:
         finally:
             self._log(tool, sql, read_only, status, (time.perf_counter() - started) * 1000, logged, out)
 
-    def _sql_error(self, exc: Exception, elapsed: float) -> errors.ControlPlaneError:
-        msg, code = describe_error(exc, (self.password,))
+    def _sql_error(self, exc: Exception, elapsed: float, secrets: tuple = ()) -> errors.ControlPlaneError:
+        msg, code = describe_error(exc, (self.password,) + tuple(secrets))
         if elapsed >= QUERY_TIMEOUT_S - 1:
             return errors.InvalidRequest(f"the request took longer than {QUERY_TIMEOUT_S} s and was cancelled",
                                          td_code=code, next_step="Narrow the query, or summarize in-database.")
@@ -759,7 +901,7 @@ class Target:
         if recorder is None:
             return
         extra = {"sql": redact_sql(sql), "sql_sha256": hashlib.sha256(sql.encode("utf-8", "replace")).hexdigest(),
-                 "mode": "read" if read_only else "write"}
+                 "mode": "read" if read_only else "write", "method": self.cfg.method}
         if out is not None:
             extra.update(rows=len(out.get("rows") or []), truncated=bool(out.get("truncated")))
         try:

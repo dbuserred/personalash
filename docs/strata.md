@@ -413,6 +413,68 @@ If a query later says it can't connect, the ClearScape environment has probably 
 when idle): start it again on the ClearScape site, then choose **Check now** on the Engines page.
 A wrong password shows Teradata's error 8017; correct it with **Change connection**.
 
+### Teradata cloud: connect your ClearScape Analytics Experience account
+
+Instead of copying a host and starting environments on the ClearScape site, you can let Strata
+see your ClearScape Analytics Experience account. Strata then lists your environments, starts and
+stops them, creates one when you ask, and attaches one to Elastic Compute in a click. What Strata
+calls, and what Teradata documents about it, is in [teradata-apis.md](teradata-apis.md).
+
+**What you need.** A ClearScape Analytics Experience account and its **API token**. Only a project
+**owner** can connect the account; editors can list, start and stop environments; viewers only see
+whether an account is connected.
+
+1. **Get the API token.** Sign in at [clearscape.teradata.com](https://clearscape.teradata.com) and
+   copy your API token from your account (Teradata links its API reference at
+   `https://api.clearscape.teradata.com/api-docs/`). Treat it like a password: it controls every
+   environment in your account.
+2. **Connect it.** In Strata, open your project, then **Engines**. On the **Elastic Compute** card
+   choose **Connect Teradata cloud**, paste the token and choose **Connect**. Strata checks it by
+   listing your environments, then keeps it in the secret store; it is never shown again and works
+   only for this project. Tick **auto-start** if you want a query to start a stopped environment by
+   itself (you can change this later).
+3. **Start an environment.** The **Teradata cloud environments** panel lists each environment with
+   its state, region and host. Choose **Start** on a stopped one. Starting is an operation: you can
+   follow it on the page or under **Operations**; it finishes when the environment is `RUNNING`
+   (usually a few minutes). Pressing Start twice doesn't start it twice. No environment yet? Choose
+   **Create environment**, give it a name, a region (`us-central` unless you know another) and a
+   database password, and note the password: it becomes the password of `dbc` and `demo_user`. Strata
+   creates environments only when you ask, and your account's limits apply.
+4. **Use it.** On a running environment choose **Use this environment**. Enter user `demo_user`, the
+   database password, and how to connect: **Native driver** (port 1025) or **Query Service (HTTPS
+   REST)** (port 1443, nothing to install). Strata signs in with `SELECT 1` and attaches it; without
+   Elastic Compute on, it enables it too.
+5. **Run a query from the SQL page.** Open **Teradata SQL** and run `SELECT * FROM DBC.DBCInfoV`.
+   If the environment has stopped since (ClearScape stops idle ones), the page says
+   "the Teradata environment … is stopped: start it?" with a **Start** button; with auto-start on,
+   the query starts it and waits up to 40 seconds instead (run it again if it is still starting).
+6. **From the terminal.** Open **Terminal** and type:
+   ```
+   teradata env list
+   teradata env start demo
+   ops
+   teradata env use demo --user demo_user          # keeps the saved password; add --query-service to use HTTPS
+   teradata sql SELECT * FROM DBC.DBCInfoV
+   teradata env stop demo
+   ```
+   The terminal never asks for a password: give it once on the Engines page.
+7. **From Ask AI.** Choose **Ask AI** and ask, for example, "What version is my Teradata system, and
+   which tables are in demo_user?" The assistant uses the same `teradata_*` tools (read-only; a change
+   comes back for your approval). If the environment is stopped it tells you so: start it, then ask
+   again.
+
+**Query Service instead of the driver.** **Change connection** → **Connect with: Query Service** takes
+any Query Service URL: `https://<host>:1443` and system `local` on ClearScape; for VantageCloud Lake,
+`https://<site>.innovationlabs.teradata.com/api/tdrest` with the environment's name as the system and
+**VantageCloud Lake access token and key** (organization ID, key name, PAT and the private key from
+the Lake Console's Account settings: Strata signs a one-hour token per request). The server's
+certificate is verified; if yours uses a private CA, paste its certificate, or — knowingly — choose
+"encrypt, but don't verify". The same tools, limits and logs apply as with the driver.
+
+**Disconnect** in the panel forgets the token; your environments, and an attached one, are
+unaffected. VantageCloud Lake and Enterprise have no published API for listing or starting systems,
+so Strata doesn't start or stop those: connect them by URL or host.
+
 ## AI: the assistant, agents and the MCP server
 
 **Assistant.** Every project page has an **Ask AI** drawer.
@@ -1774,6 +1836,206 @@ Rules worth knowing:
   only if your customers need it (it can be used for login CSRF).
 - Free organizations see an upgrade message: SAML SSO is part of Pro.
 
+## Let other apps sign in with your project (OAuth 2.1)
+
+Your project can be an **OAuth 2.1 authorization server**, like "Sign in with Google", but for your
+own users: another app (a partner's website, a mobile app, a CLI, an AI agent) sends your user to
+your project, the user signs in and clicks **Allow**, and the app gets tokens that read and write
+your data *as that user*, with your row-level security policies deciding what it can see. The user
+can take the permission back at any time. The code lives in `control_plane/strata/oauth_server/`.
+
+Words you'll see:
+
+- **App** (OAuth *client*): the other program. **Confidential** apps run on a server and keep a
+  *client secret*; **public** apps (browser, mobile, desktop, MCP clients) can't keep one, so they
+  use PKCE instead.
+- **Scope**: a permission the app asks for, shown to the user: `openid` (who you are), `email`,
+  `profile` (name and picture), `offline_access` (a refresh token, to stay connected), `mcp` (your
+  MCP server), plus any you define, like `notes:read`.
+- **Code + PKCE**: the only flow. The app makes a random *verifier*, sends its SHA-256 (the
+  *challenge*) when it starts, and must show the verifier to swap the one-time *code* for tokens,
+  so a stolen code is useless.
+
+### 1. Turn it on and register an app
+
+**Authentication → OAuth apps**: check **Turn on the OAuth server**, then **Register an app**:
+
+- **Name** and an optional **logo URL** (https): what the user sees on the consent screen.
+- **Type**: confidential or public.
+- **Redirect URIs**: where the user comes back to, e.g. `https://partner.example.com/callback`.
+  Matched **exactly**, character for character. `http://` is only for `localhost`/`127.0.0.1`;
+  mobile apps may use `com.example.app:/callback`.
+- **Scopes** the app may ask for, and token lifetimes (access tokens 1 hour, refresh tokens 30
+  days by default).
+
+A confidential app's **client secret is shown once**: copy it to the app's server. Strata keeps
+only its SHA-256; **Rotate secret** makes a new one and the old one stops working at once. Free
+projects can register 3 apps (self-registered ones included); Pro has no limit.
+
+The page also shows the **Authorize URL**, the **Token URL** and the **Discovery URL**
+(`/p/<project>/.well-known/oauth-authorization-server`, also served as `openid-configuration`):
+most OAuth libraries only need the discovery URL, the client ID and the secret.
+
+### 2. Send the user to the authorize URL
+
+```
+https://<strata>/p/<project>/auth/v1/oauth/authorize
+  ?response_type=code
+  &client_id=oc_1234...
+  &redirect_uri=https://partner.example.com/callback
+  &scope=openid email offline_access
+  &state=<random, checked when the user comes back>
+  &code_challenge=<base64url(SHA-256(verifier))>
+  &code_challenge_method=S256
+```
+
+`state`, `code_challenge` and `code_challenge_method=S256` are required (no `plain`, no implicit
+flow). Optional: `nonce` (copied into the ID token), `prompt=consent|login|none`, and `resource`
+(see MCP below).
+
+The user signs in on Strata's **hosted sign-in page** (email and password with their second factor
+if they have one, a magic link, or any sign-in provider you turned on), then sees the **consent
+screen**: your app's name and logo, a *Verified* badge (apps you registered) or an *Unverified*
+warning (apps that registered themselves), what it asks for, where they'll be sent, and their own
+email, with **Allow** and **Deny**. Allowing is remembered: next time the same app asks for the same
+(or fewer) scopes, the user goes straight back.
+
+They come back to `https://partner.example.com/callback?code=...&state=...&iss=...`. Check that
+`state` is the one you sent and `iss` is your project's issuer
+(`https://<strata>/p/<project>/auth/v1`). A refusal comes back as `?error=access_denied&state=...`.
+
+Want your own sign-in and consent page instead? Set **Sign-in page** (on your site URL or redirect
+allow-list). Strata sends the browser there with `?authorization_id=...`; your page signs the user
+in as usual, then, with **the user's own session**:
+
+```js
+const h = { apikey: ANON_KEY, Authorization: `Bearer ${session.access_token}` };
+const req = await (await fetch(`${STRATA}/auth/v1/oauth/authorizations/${id}`, { headers: h })).json();
+// req.client.name, req.client.verified, req.scopes[].description ... show them, then:
+const { redirect_url } = await (await fetch(`${STRATA}/auth/v1/oauth/authorizations/${id}/consent`, {
+  method: 'POST', headers: { ...h, 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'approve' }),
+})).json();
+location.assign(redirect_url);
+```
+
+### 3. Exchange the code (the app's server)
+
+```bash
+curl -X POST "$STRATA/p/$PROJECT/auth/v1/oauth/token" -u "$CLIENT_ID:$CLIENT_SECRET" \
+  -d grant_type=authorization_code -d code="$CODE" -d code_verifier="$VERIFIER" \
+  -d redirect_uri=https://partner.example.com/callback
+# {"access_token": "eyJ...", "token_type": "Bearer", "expires_in": 3600,
+#  "refresh_token": "ort_...", "id_token": "eyJ...", "scope": "openid email offline_access"}
+```
+
+The code works **once**, for **60 seconds**, only for this app, this redirect URI and this
+verifier. A public app sends `-d client_id=...` instead of `-u` (no secret). In a browser:
+
+```js
+const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));   // keep it for later
+const challenge = base64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
+// ...send the user to /authorize with code_challenge=challenge, then on the callback page:
+const res = await fetch(`${STRATA}/p/${PROJECT}/auth/v1/oauth/token`, {
+  method: 'POST',
+  body: new URLSearchParams({ grant_type: 'authorization_code', code, code_verifier: verifier,
+                              redirect_uri: REDIRECT_URI, client_id: CLIENT_ID }),
+});
+const { access_token, refresh_token } = await res.json();
+```
+
+Then call your project's API with the token, exactly like a signed-in user's (the anon key is
+optional with these tokens):
+
+```bash
+curl "$STRATA/p/$PROJECT/rest/v1/notes" -H "Authorization: Bearer $ACCESS_TOKEN"
+```
+
+Other endpoints, all under `/p/<project>/auth/v1/oauth`:
+
+| | |
+|---|---|
+| `POST /token grant_type=refresh_token` | New tokens. Each refresh token works **once**; using an old one again ends the whole grant (it was copied). Needs `offline_access`. |
+| `POST /token grant_type=client_credentials` | A confidential app acting for itself, no user: only your custom scopes. Its token runs as `anon` with `auth.client_id()` and its scopes. |
+| `POST /revoke` | Revoke an access or refresh token (RFC 7009): the whole grant ends. |
+| `POST /introspect` | Is this token live? For confidential apps, about their own tokens (RFC 7662). |
+| `GET /userinfo` | The user (`sub`, `email` with `email`, `name`/`picture` with `profile`); needs `openid`. |
+| `GET /jwks` | The public keys (ES256) that sign the tokens. **Rotate signing key** on the OAuth apps page; the old key verifies until you remove it. |
+| `GET` / `DELETE /grants?client_id=` | The signed-in user's own allowed apps, and revoking one (with their own session, not an app's token). |
+| `POST /register` | Dynamic client registration (below). |
+
+Users can see and revoke the apps they allowed (`/auth/v1/oauth/grants`); you can too, under
+**OAuth apps** (`GET`/`DELETE /strata/v1/projects/<id>/oauth/grants`). Removing an app, the user
+signing out everywhere, or rotating the project's API keys ends its tokens at once.
+
+### Row-level security with scopes
+
+An app's access token is a JWT with `sub` (the user's ID), `role = authenticated`, `aal`/`amr`
+(how the user signed in), `scope`, `client_id`, `aud` and `iss`. So `auth.uid()` and `auth.aal()`
+work as usual, and two more helpers say which app is calling and what it may do:
+
+```sql
+-- Users read their own notes, whoever calls.
+create policy "own notes" on public.notes for select using (user_id = auth.uid());
+
+-- Your own app (no client_id) may add notes; other apps only with the notes:write scope.
+create policy "add notes" on public.notes for insert
+  with check (user_id = auth.uid() and (auth.client_id() is null or auth.has_scope('notes:write')));
+
+-- Reports for apps acting for themselves (client_credentials) with reports:read.
+create policy "reports for apps" on public.reports for select using (auth.has_scope('reports:read'));
+
+-- The raw scope string is there too: auth.jwt() ->> 'scope'  (e.g. 'openid email notes:write').
+```
+
+Define custom scopes under **OAuth apps → Custom scopes** (one per line: the name, then what users
+see on the consent screen). An app's token can't manage the user's account: factors, sign-out and
+grants need the user's own session.
+
+### Protect your MCP server with OAuth
+
+Your project's MCP server (`/p/<project>/mcp`) takes the project's **agent tokens** (made by you,
+for your own tools; see above) and, with the OAuth server on, **your users' OAuth tokens**, so an AI
+client (Claude, Cursor, an MCP Inspector) can work with a user's own data, as that user. What an MCP
+client does, with no setup but the URL:
+
+1. It calls `/p/<project>/mcp` with no token and gets `401` with
+   `WWW-Authenticate: Bearer resource_metadata="https://<strata>/p/<project>/.well-known/oauth-protected-resource"`.
+2. That document (RFC 9728) names the authorization server, `https://<strata>/p/<project>/auth/v1`,
+   whose discovery document lists the endpoints.
+3. It registers itself (if you turned on **Allow dynamic client registration**: public clients
+   only, built-in scopes only, rate-limited, marked *Dynamic* and *Unverified* until you review
+   them) or uses a client ID you registered for it.
+4. It runs the code + PKCE flow with `scope=mcp offline_access` and
+   `resource=https://<strata>/p/<project>/mcp` (RFC 8707): the user signs in and allows it.
+5. It calls the MCP server with the token. A token for your REST API (another `aud`) or without the
+   `mcp` scope is refused.
+
+The user gets **read-only** tools: `whoami`, `list_tables` (the tables they can read) and
+`execute_sql` (one read-only statement) — all running as that user, so your row-level security
+policies decide every row they see. Never the service role, never migrations, logs or keys (those
+are for agent tokens).
+
+### CORS: calling your API from a browser
+
+Browsers only let a web page call another site's API if that API says so (CORS). Your project's
+API (`/rest`, `/auth`, `/storage`, `/mcp`) allows:
+
+- your **site URL** and **redirect allow-list** origins, plus any **extra allowed origins** you add
+  under **Authentication → Allowed origins** — each matched exactly (scheme, host and port);
+- for `/auth/v1/oauth/token`, `/revoke` and `/userinfo`, also the origins of your apps' redirect
+  URIs (so a browser app can exchange its code).
+
+Preflights answer `GET, HEAD, POST, PUT, PATCH, DELETE` and the headers `apikey, authorization,
+content-type, prefer, range, x-client-info`, cached for 10 minutes; every reply says
+`Vary: Origin`. Cookies are never allowed (`Access-Control-Allow-Credentials` is never sent): the
+API takes keys and tokens in headers. Any other origin gets no CORS headers (its preflight answers
+403), and the SQL endpoint (`/pg`) is never open to browsers.
+
+**Allow any origin for public reads** (off by default) answers `Access-Control-Allow-Origin: *`
+for `GET` of `/rest/v1` and public storage files when the request carries only the anon key — for
+data that is public anyway (a blog's posts). Never with the service_role key, never for writes or
+for requests with a user's token. The discovery documents and the JWKS are always public (`*`).
+
 ## Security notes
 
 The full threat model, with every finding and its fix, is in
@@ -1808,6 +2070,14 @@ The full threat model, with every finding and its fix, is in
   - Refresh tokens work once and expire after 30 days. Reusing one signs the user out everywhere.
     Key rotation invalidates them.
   - Logout and deleting a user end access at once, access tokens included.
+- **OAuth server (apps signing your users in):** code + PKCE (S256) only, exact redirect URIs,
+  `state` and RFC 9207 `iss`; consent bound to the browser that started it, with form tokens and
+  `frame-ancestors 'none'`; codes single-use for 60 s; rotating refresh tokens with reuse
+  revoking the grant; per-project ES256 keys, and tokens checked for issuer, audience, project and
+  key generation; client secrets kept as SHA-256 and shown once; dynamic registration off by
+  default. See TM-OAUTHSRV-* in the threat model.
+- **CORS:** exact origins from the project's settings, no credentials, never `/pg`; `*` only for
+  anon-key reads when turned on.
 - **Requests:**
   - REST queries are built from catalog-checked identifiers and bound parameters.
   - SQL runs only with the service key, as the project's own roles, under a 15-second statement

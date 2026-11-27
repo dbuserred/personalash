@@ -12,6 +12,7 @@ environment is refused all but the GET (TM-AI-2).
 """
 from __future__ import annotations
 
+import json
 from typing import Literal
 
 from fastapi import APIRouter, Request
@@ -25,17 +26,54 @@ router = APIRouter(prefix="/strata/v1", tags=["strata"])
 
 
 class TeradataIn(BaseModel):
-    host: str = Field(min_length=1, max_length=253)
+    host: str | None = Field(default=None, max_length=253)  # the native driver's host
     port: int = TD.DEFAULT_PORT
-    user: str = Field(min_length=1, max_length=128)
+    user: str | None = Field(default=None, max_length=128)
     password: str | None = Field(default=None, max_length=1024)  # omitted on a change: the stored one is kept
     database: str | None = Field(default=None, max_length=128)
     logmech: str = "TD2"
     sslmode: str = "PREFER"
     encryptdata: bool = True
+    # The Query Service instead of the driver (strata/teradata/qs.py, docs/teradata-apis.md).
+    method: Literal["native", "query_service"] = "native"
+    base_url: str | None = Field(default=None, max_length=300)
+    system: str | None = Field(default=None, max_length=64)
+    auth: Literal["basic", "bearer", "lake"] = "basic"
+    tls: Literal["verify", "ca", "unverified"] = "verify"
+    ca_pem: str | None = Field(default=None, max_length=20_000)
+    token: str | None = Field(default=None, max_length=8192)         # bearer
+    pat: str | None = Field(default=None, max_length=2000)           # VantageCloud Lake ...
+    private_key: str | None = Field(default=None, max_length=10_000)
+    org_id: str | None = Field(default=None, max_length=64)
+    key_id: str | None = Field(default=None, max_length=64)
 
-    def __repr__(self) -> str:  # never the password, whatever prints this
-        return f"TeradataIn(host={self.host!r}, port={self.port}, user={self.user!r})"
+    def __repr__(self) -> str:  # never the password, token or key, whatever prints this
+        return f"TeradataIn(method={self.method!r}, host={self.host!r}, port={self.port}, user={self.user!r})"
+
+    def config(self, keep_env: str | None = None) -> "TD.Config":
+        if self.method == "query_service":
+            return TD.Config(host=self.base_url or "", system=self.system or "local", method="query_service",
+                             auth=self.auth, tls=self.tls, ca_pem=self.ca_pem, user=self.user or "",
+                             database=self.database, logmech=self.logmech, org_id=self.org_id, key_id=self.key_id,
+                             cloud_env=keep_env).validated()
+        if not (self.host or "").strip():
+            raise errors.InvalidRequest("host is required")
+        return TD.Config(host=self.host, port=self.port, user=self.user or "", database=self.database,
+                         logmech=self.logmech, sslmode=self.sslmode, encryptdata=self.encryptdata,
+                         cloud_env=keep_env).validated()
+
+    def secret(self) -> str | None:
+        """The secret this connection signs in with, if the request carries one."""
+        if self.method == "query_service" and self.auth == "bearer":
+            return self.token or None
+        if self.method == "query_service" and self.auth == "lake":
+            if not (self.pat or self.private_key):
+                return None
+            from .teradata import qs
+
+            return json.dumps(qs.check_lake_secret(json.dumps({"pat": self.pat or "",
+                                                               "private_key": self.private_key or ""})))
+        return self.password or None
 
     __str__ = __repr__
 
@@ -85,14 +123,23 @@ def put_teradata(project_id: str, body: TeradataIn, request: Request, db: DB, ct
 
     proj = _project(db, ctx, project_id, OWNER, "project.update")
     require_key(db, proj.tenant_id)
-    cfg = TD.Config(host=body.host, port=body.port, user=body.user, database=body.database, logmech=body.logmech,
-                    sslmode=body.sslmode, encryptdata=body.encryptdata).validated()
+    from ..models import StrataTeradataConnection
+
     platform = request.app.state.platform
-    password = body.password or None
+    old = db.get(StrataTeradataConnection, proj.id)
+    old_cfg = TD.Config.of(old) if old is not None else None
+    cfg = body.config()
+    if old_cfg is not None and old_cfg.cloud_env and (old_cfg.host, old_cfg.method) == (cfg.host, cfg.method):
+        cfg = body.config(keep_env=old_cfg.cloud_env)  # still the cloud account's environment
+    password = body.secret()
     if password is None:
-        row, password = TD.load(db, platform, proj.id)
-        if row is None:
-            raise errors.InvalidRequest("password is required")
+        # The stored secret is kept only for the same kind of sign-in: a password is never sent
+        # as a token, nor a token as a password.
+        if old_cfg is None or (old_cfg.method, old_cfg.auth if old_cfg.method == "query_service" else "") != \
+                (cfg.method, cfg.auth if cfg.method == "query_service" else ""):
+            raise errors.InvalidRequest({"bearer": "token is required", "lake": "pat and private_key are required"}
+                                        .get(cfg.auth if cfg.method == "query_service" else "", "password is required"))
+        _, password = TD.load(db, platform, proj.id)
     db.commit()  # no transaction held open while the check signs in
     try:
         TD.check(cfg, password, allow_private=platform.settings.allow_private_webhooks)
@@ -101,10 +148,11 @@ def put_teradata(project_id: str, body: TeradataIn, request: Request, db: DB, ct
               host=cfg.host, port=cfg.port, reason=exc.message[:300])
         db.commit()
         raise
-    row = TD.save(db, platform, proj, cfg, body.password or None, ctx.principal_id)
+    row = TD.save(db, platform, proj, cfg, body.secret(), ctx.principal_id)
     TD.record_check(row, None)
     audit(db, ctx, "ec.teradata.attach", tenant_id=proj.tenant_id, project_id=proj.id, result="ok", host=cfg.host,
-          port=cfg.port, user=cfg.user, password_changed=bool(body.password))
+          port=cfg.port, user=cfg.user, password_changed=bool(body.secret()), method=cfg.method,
+          **({"auth": cfg.auth, "tls": cfg.tls} if cfg.method == "query_service" else {}))
     db.commit()
     return _state(db, request, proj)
 
@@ -163,4 +211,13 @@ def query_teradata(project_id: str, body: QueryIn, request: Request, db: DB, ctx
               **sql_digest(body.query))
     db.commit()
     t = TD.Target(request, proj, TD.Config.of(row), password, "dashboard")
-    return t.run("dashboard_" + body.mode, body.query, read_only=not write, max_rows=TD.MAX_ROWS)
+    try:
+        return t.run("dashboard_" + body.mode, body.query, read_only=not write, max_rows=TD.MAX_ROWS)
+    finally:
+        t.close()
+
+
+# The Teradata cloud account's routes (strata/teradata/cloud_routes.py) and its operations' workflows.
+from .teradata.cloud_routes import router as _cloud_router  # noqa: E402
+
+router.include_router(_cloud_router)
