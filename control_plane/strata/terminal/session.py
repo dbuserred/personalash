@@ -97,6 +97,8 @@ HELP = [
     ("ops [--failed] [--limit n]", "operations, newest first"),
     ("analytics sql <duckdb sql> [--session id]", "DuckDB on an analytics session"),
     ("teradata sql <sql> [--write]", "Teradata SQL on the attached Elastic Compute system"),
+    ("teradata env list | start <name> | stop <name> | use <name> [--user u] [--query-service]",
+     "the Teradata cloud account's environments"),
     ("dashboards [list] / dashboards refresh <id>", "dashboards"),
     ("ai <question> [--new]", "ask the assistant (it only reads; changes come back as SQL to review)"),
     ("keys [--reveal]", "the anon key; --reveal also shows the service_role key (audited)"),
@@ -114,7 +116,7 @@ COMMANDS = ["help", "whoami", "project", "branch", "sql", "\\x", "tables", "desc
             "echo", "sleep", "history", "clear", "exit"]
 SUBCOMMANDS = {"branch": ["list", "create", "use", "delete"], "rest": ["get", "post", "patch", "delete"],
                "auth": ["users"], "storage": ["ls", "put", "get"], "analytics": ["sql", "sessions"],
-               "teradata": ["sql"], "dashboards": ["list", "refresh"], "script": ["ls", "new", "edit", "show", "rm"],
+               "teradata": ["sql", "env"], "dashboards": ["list", "refresh"], "script": ["ls", "new", "edit", "show", "rm"],
                "var": ["ls", "set", "rm"], "sql": ["import"],
                "aws": ["status", "verify", "resources", "link", "unlink", "console", "sts", "s3", "ec2", "rds",
                        "lambda", "cloudwatch", "logs", "secretsmanager", "dynamodb", "iam"]}
@@ -278,7 +280,7 @@ class Session:
         if name == "keys":
             return "--reveal" in words
         if name == "teradata":
-            return "--write" in words
+            return "--write" in words or (sub == "env" and len(words) > 1 and words[1] in ("start", "stop", "use"))
         if name == "sql":
             return True  # any statement may change something: each one is audited (its SHA-256 and an excerpt)
         if name == "aws":
@@ -781,14 +783,53 @@ class Session:
 
     async def cmd_teradata(self, rest, out, **_):
         sub, body = T.first(rest)
+        if sub == "env":
+            return await self.teradata_env(body, out)
         if sub != "sql":
-            raise CommandError("usage: teradata sql <sql> [--write]")
+            raise CommandError("usage: teradata sql <sql> [--write] | teradata env list|start|stop|use <name>")
         write = False
         if body.endswith(" --write") or body.startswith("--write "):
             write, body = True, body.replace("--write", "", 1).strip()
         r = await self.api("POST", f"/strata/v1/projects/{self.pid}/ec/teradata/query",
                            body={"query": body, "mode": "statement" if write else "query"})
         await self.show_result(r, out)
+
+    async def teradata_env(self, rest, out):
+        """The project's Teradata cloud account (strata/teradata/cloud_routes.py): the same routes,
+        and so the same permission checks, as the Engines page."""
+        w = T.split(rest)
+        base = f"/strata/v1/projects/{self.pid}/ec/teradata/cloud/environments"
+        sub = w[0] if w else "list"
+        if sub == "list":
+            r = await self.api("GET", base)
+            items = r.get("items") or []
+            att = r.get("attached_environment")
+            await out(T.table(["name", "state", "region", "host", ""],
+                              [[e["name"], e["state"], e.get("region") or "", e.get("host") or "(none)",
+                                "attached" if e["name"] == att else ""] for e in items])
+                      if items else "No environments in the Teradata cloud account yet. Create one on the Engines page.")
+            return
+        if sub in ("start", "stop"):
+            if len(w) < 2:
+                raise CommandError(f"usage: teradata env {sub} <name>")
+            r = await self.api("POST", f"{base}/{_enc_path(w[1])}:{sub}")
+            op = r.get("operation") or {}
+            verb = "Starting" if sub == "start" else "Stopping"
+            await out(f"{verb} {w[1]}: operation {op.get('id')} ({op.get('state')})"
+                      + (" — already in progress." if r.get("replayed") else "."), "ok")
+            await out("Follow it with `ops`, or on the Operations page.", "dim")
+            return
+        if sub == "use":
+            f, a = T.flags(w[1:], {"user": True, "database": True, "query-service": False})
+            if not a:
+                raise CommandError("usage: teradata env use <name> [--user demo_user] [--database db] [--query-service]")
+            body = {"user": f.get("user") or "demo_user", "database": f.get("database"),
+                    "method": "query_service" if f.get("query-service") else "native"}
+            r = await self.api("POST", f"{base}/{_enc_path(a[0])}:use", body=body)
+            t = r.get("teradata") or {}
+            await out(f"Attached {a[0]}: {t.get('user')}@{t.get('host')} ({t.get('method')}). SELECT 1 answered.", "ok")
+            return
+        raise CommandError("usage: teradata env list | start <name> | stop <name> | use <name>")
 
     async def cmd_dashboards(self, rest, out, **_):
         w = T.split(rest)

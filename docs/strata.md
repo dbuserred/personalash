@@ -413,6 +413,68 @@ If a query later says it can't connect, the ClearScape environment has probably 
 when idle): start it again on the ClearScape site, then choose **Check now** on the Engines page.
 A wrong password shows Teradata's error 8017; correct it with **Change connection**.
 
+### Teradata cloud: connect your ClearScape Analytics Experience account
+
+Instead of copying a host and starting environments on the ClearScape site, you can let Strata
+see your ClearScape Analytics Experience account. Strata then lists your environments, starts and
+stops them, creates one when you ask, and attaches one to Elastic Compute in a click. What Strata
+calls, and what Teradata documents about it, is in [teradata-apis.md](teradata-apis.md).
+
+**What you need.** A ClearScape Analytics Experience account and its **API token**. Only a project
+**owner** can connect the account; editors can list, start and stop environments; viewers only see
+whether an account is connected.
+
+1. **Get the API token.** Sign in at [clearscape.teradata.com](https://clearscape.teradata.com) and
+   copy your API token from your account (Teradata links its API reference at
+   `https://api.clearscape.teradata.com/api-docs/`). Treat it like a password: it controls every
+   environment in your account.
+2. **Connect it.** In Strata, open your project, then **Engines**. On the **Elastic Compute** card
+   choose **Connect Teradata cloud**, paste the token and choose **Connect**. Strata checks it by
+   listing your environments, then keeps it in the secret store; it is never shown again and works
+   only for this project. Tick **auto-start** if you want a query to start a stopped environment by
+   itself (you can change this later).
+3. **Start an environment.** The **Teradata cloud environments** panel lists each environment with
+   its state, region and host. Choose **Start** on a stopped one. Starting is an operation: you can
+   follow it on the page or under **Operations**; it finishes when the environment is `RUNNING`
+   (usually a few minutes). Pressing Start twice doesn't start it twice. No environment yet? Choose
+   **Create environment**, give it a name, a region (`us-central` unless you know another) and a
+   database password, and note the password: it becomes the password of `dbc` and `demo_user`. Strata
+   creates environments only when you ask, and your account's limits apply.
+4. **Use it.** On a running environment choose **Use this environment**. Enter user `demo_user`, the
+   database password, and how to connect: **Native driver** (port 1025) or **Query Service (HTTPS
+   REST)** (port 1443, nothing to install). Strata signs in with `SELECT 1` and attaches it; without
+   Elastic Compute on, it enables it too.
+5. **Run a query from the SQL page.** Open **Teradata SQL** and run `SELECT * FROM DBC.DBCInfoV`.
+   If the environment has stopped since (ClearScape stops idle ones), the page says
+   "the Teradata environment … is stopped: start it?" with a **Start** button; with auto-start on,
+   the query starts it and waits up to 40 seconds instead (run it again if it is still starting).
+6. **From the terminal.** Open **Terminal** and type:
+   ```
+   teradata env list
+   teradata env start demo
+   ops
+   teradata env use demo --user demo_user          # keeps the saved password; add --query-service to use HTTPS
+   teradata sql SELECT * FROM DBC.DBCInfoV
+   teradata env stop demo
+   ```
+   The terminal never asks for a password: give it once on the Engines page.
+7. **From Ask AI.** Choose **Ask AI** and ask, for example, "What version is my Teradata system, and
+   which tables are in demo_user?" The assistant uses the same `teradata_*` tools (read-only; a change
+   comes back for your approval). If the environment is stopped it tells you so: start it, then ask
+   again.
+
+**Query Service instead of the driver.** **Change connection** → **Connect with: Query Service** takes
+any Query Service URL: `https://<host>:1443` and system `local` on ClearScape; for VantageCloud Lake,
+`https://<site>.innovationlabs.teradata.com/api/tdrest` with the environment's name as the system and
+**VantageCloud Lake access token and key** (organization ID, key name, PAT and the private key from
+the Lake Console's Account settings: Strata signs a one-hour token per request). The server's
+certificate is verified; if yours uses a private CA, paste its certificate, or — knowingly — choose
+"encrypt, but don't verify". The same tools, limits and logs apply as with the driver.
+
+**Disconnect** in the panel forgets the token; your environments, and an attached one, are
+unaffected. VantageCloud Lake and Enterprise have no published API for listing or starting systems,
+so Strata doesn't start or stop those: connect them by URL or host.
+
 ## AI: the assistant, agents and the MCP server
 
 **Assistant.** Every project page has an **Ask AI** drawer.
