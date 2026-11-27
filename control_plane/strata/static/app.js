@@ -2817,7 +2817,7 @@
   };
 
   // ---------------------------------------------------------------- tab: teradata sql
-  // Teradata SQL on the project's Elastic Compute, when a Teradata Vantage system is attached.
+  // Teradata SQL on the project's Elastic Compute, when a Teradata Database system is attached.
   // Read-only unless "Allow changes" is ticked; results are capped like the SQL editor's.
   TAB_FN.teradata = async function (ctx, el) {
     const base = '/strata/v1/projects/' + enc(ctx.pid) + '/ec/teradata';
@@ -2827,10 +2827,10 @@
     catch (e) { if (e instanceof Halt) throw e; if (el.isConnected) mount(el, errorBox(e, "We couldn't load Elastic Compute")); return; }
     if (!el.isConnected) return;
     const head = h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Teradata SQL' }),
-      h('p', { class: 'muted', text: "Run Teradata SQL on your project's Elastic Compute: the Teradata Vantage system attached to it. Queries are read-only unless you allow changes." })));
+      h('p', { class: 'muted', text: "Run Teradata SQL on your project's Elastic Compute: the Teradata Database system attached to it. Queries are read-only unless you allow changes." })));
     if (st.tools !== 'on') {
       mount(el, head, h('div', { class: 'card' }, h('h2', { text: 'No Teradata system yet' }),
-        h('p', { class: 'muted', text: st.teradata ? 'Enable Elastic Compute to use the Teradata system you connected.' : 'Connect a Teradata Vantage system to Elastic Compute first. A free ClearScape Analytics Experience environment works.' }),
+        h('p', { class: 'muted', text: st.teradata ? 'Enable Elastic Compute to use the Teradata system you connected.' : 'Connect a Teradata Database system to Elastic Compute first. A free ClearScape Analytics Experience environment works.' }),
         h('div', { class: 'row' }, h('a', { class: 'btn btn-primary', href: ctx.base + '/engines' }, icon('engine'), h('span', { text: 'Go to Engines' })))));
       return;
     }
@@ -4710,6 +4710,8 @@
   const CORE_ENGINES = ['mercury'];
   // Strata's own REST, Storage and Auth are part of every project (strata/dataplane.py), not
   // platform engines to enable: their generic cards say so instead of offering Enable or Disable.
+  // How Elastic Compute reaches Teradata: the three ways the Engines page offers.
+  const CONNECT_WITH = [['native', 'Native driver (teradatasql)'], ['query_service', 'Query Service (HTTPS REST)'], ['emcp', 'Teradata Enterprise MCP']];
   const BUILT_IN_ENGINES = {
     data_api: 'Powers your project\'s REST API (/rest/v1): every table, with row-level security.',
     storage: 'Powers file buckets and uploads (/storage/v1), public or behind your policies.',
@@ -4727,7 +4729,8 @@
     const history = h('div', { class: 'op-history' }, loading());
     const tdHost = h('div');
     const tdPath = '/strata/v1/projects/' + enc(ctx.pid) + '/ec/teradata';
-    let data = null, liveId = null, td = null, tdc = null;
+    const emPath = '/strata/v1/projects/' + enc(ctx.pid) + '/ec/emcp';
+    let data = null, liveId = null, td = null, tdc = null, em = null;
     const nameOf = function (s) { const c = data && (data.catalog || []).find(function (x) { return x.service === s; }); return c ? c.display_name : s; };
     const depName = function (s) { return s.length <= 3 ? s.toUpperCase() : nameOf(s); };
 
@@ -4736,6 +4739,8 @@
       catch (e) { if (e instanceof Halt) throw e; if (el.isConnected) mount(grid, errorBox(e, "We couldn't load the engines")); return; }
       try { td = await cp(ctx.orgId, tdPath); }
       catch (e) { if (e instanceof Halt) throw e; td = null; }
+      try { em = await cp(ctx.orgId, emPath); }
+      catch (e) { if (e instanceof Halt) throw e; em = null; }
       try { tdc = await cp(ctx.orgId, tdPath + '/cloud'); }
       catch (e) { if (e instanceof Halt) throw e; tdc = null; }
       if (!el.isConnected) return;
@@ -4770,8 +4775,9 @@
         const limits = Object.keys(c.limits || {}).map(function (k) { return fmtLimit(k, c.limits[k]); }).filter(Boolean);
         return h('div', { class: 'engine-card' + (res ? ' on' : '') + (!c.entitled ? ' locked' : '') },
           h('div', { class: 'engine-top' }, h('div', { class: 'link-icon' }, icon(c.service === 'analytics' ? 'chart' : c.service === 'mercury' ? 'table' : c.service === 'storage' ? 'storage' : c.service === 'auth' ? 'users' : c.service === 'vector' ? 'sparkle' : 'engine')),
-            h('div', { class: 'grow', style: { minWidth: '0' } }, h('h3', { text: c.display_name }), h('div', { class: 'mono small muted', text: c.service })),
+            h('div', { class: 'grow', style: { minWidth: '0' } }, h('h3', { text: c.service === 'ec' ? c.display_name + ' — Teradata' : c.display_name }), h('div', { class: 'mono small muted', text: c.service === 'ec' ? 'ec · a Strata engine' : c.service })),
             res ? stateBadge(res.state) : h('span', { class: 'badge plain', text: 'Off' })),
+          c.service === 'ec' ? h('p', { class: 'small muted', text: "Strata's engine for your Teradata Database: Teradata SQL, and Teradata's tools for AI agents. Not the same as Teradata's own Elastic Compute (the compute clusters formerly called Compute Engine)." }) : null,
           h('div', { class: 'engine-tags' },
             c.entitled ? h('span', { class: 'badge plain ok', text: 'On your plan' }) : h('span', { class: 'badge plain warn', text: 'Not on your plan' }),
             (c.dependencies || []).map(function (d) { return h('span', { class: 'badge plain' + (enabled[d] || BUILT_IN_ENGINES[d] ? '' : ' info'), text: 'Needs ' + depName(d) }); }),
@@ -4786,13 +4792,57 @@
             } }, icon('sql'), h('span', { text: 'Try it in the SQL editor' })) : null));
       }));
     }
-    // Elastic Compute's Teradata Vantage system: its status on the card, and a form to connect it.
+    // Elastic Compute's Teradata Database system and its Enterprise MCP server: their status on the
+    // card, and the forms to connect them.
     function tdSummary(c, res) {
+      return h('div', { class: 'stack' }, tdConn(c, res), emSummary(c, res));
+    }
+    // Teradata Enterprise MCP (strata/teradata/emcp.py): the server, its version and its tools.
+    function emSummary(c, res) {
+      const e = em && em.emcp;
+      const open = h('button', { class: 'btn btn-sm', type: 'button', disabled: !c.entitled }, icon(e ? 'settings' : 'plus'), h('span', { text: e ? 'Change Enterprise MCP' : 'Connect Enterprise MCP' }));
+      open.addEventListener('click', function () { emcpForm(c, res); });
+      if (!e) {
+        return h('div', { class: 'stack emcp-summary' }, h('p', { class: 'small muted', text: "Or connect Teradata Enterprise MCP: Teradata's own MCP server, whose tools your AI agents, the assistant and the terminal then use through Strata." }),
+          h('div', { class: 'row' }, open));
+      }
+      const kind = e.status === 'ok' ? 'ok' : e.status === 'error' ? 'danger' : 'warn';
+      const test = h('button', { class: 'btn btn-sm', type: 'button', 'data-busy': 'Testing…' }, icon('refresh'), h('span', { text: 'Test connection' }));
+      const tools = h('button', { class: 'btn btn-sm', type: 'button', 'data-busy': 'Listing…', disabled: !em.available, title: em.available ? null : 'Enable Elastic Compute first' }, icon('list'), h('span', { text: 'Tools' }));
+      const list = h('div', { class: 'emcp-tools' });
+      test.addEventListener('click', function () {
+        busy(test, async function () {
+          const r = await cp(ctx.orgId, emPath + ':check', { method: 'POST' });
+          em = r;
+          if (r.ok) toast('Enterprise MCP ' + ((r.summary.server || {}).version || '') + ' answered: ' + r.summary.tool_count + ' tools (' + r.summary.read_only_count + ' read-only)');
+          else toast(r.error || 'The test failed', 'error');
+          if (el.isConnected) draw();
+        });
+      });
+      tools.addEventListener('click', function () {
+        busy(tools, async function () {
+          const r = await cp(ctx.orgId, emPath + '/tools?refresh=true');
+          mount(list, (r.items || []).length ? h('ul', { class: 'emcp-tool-list' }, r.items.map(function (t) {
+            return h('li', null, h('span', { class: 'mono small', style: { overflowWrap: 'anywhere' }, text: t.name }),
+              h('span', { class: 'badge plain' + (t.read_only ? ' ok' : ' warn'), text: t.read_only ? (t.why === 'allow-list' ? 'read-only (your list)' : 'read-only') : 'changes things' }),
+              t.description ? h('div', { class: 'small muted', text: t.description }) : null);
+          })) : h('p', { class: 'small muted', text: 'This server lists no tools for this token.' }));
+        });
+      });
+      const srv = e.server || {};
+      return h('div', { class: 'stack emcp-summary' },
+        h('div', { class: 'row' }, h('span', { class: 'badge ' + kind, text: e.status === 'ok' ? 'Enterprise MCP connected' : e.status === 'error' ? 'Enterprise MCP test failed' : 'Enterprise MCP not tested yet' }),
+          h('span', { class: 'mono small', style: { overflowWrap: 'anywhere' }, text: e.endpoint })),
+        h('div', { class: 'small muted', text: 'Teradata Enterprise MCP ' + e.version + (srv.version ? ' · server ' + srv.version : '') + (e.tool_count != null ? ' · ' + e.tool_count + ' tools, ' + e.read_only_count + ' read-only' : '') + (e.connection_id ? ' · connection ' + (e.connection_name || e.connection_id) : e.namespace ? ' · namespace ' + e.namespace : '') + (e.app_users ? ' · offered to app users' : '') + (e.checked_at ? ' · tested ' + fmtAgo(e.checked_at) : '') }),
+        e.status === 'error' && e.status_detail ? h('div', { class: 'notice danger small', text: e.status_detail }) : null,
+        h('div', { class: 'row' }, test, tools, open), list);
+    }
+    function tdConn(c, res) {
       const t = td && td.teradata;
       const connect = h('button', { class: 'btn btn-sm' + (t ? '' : ' btn-primary'), type: 'button', disabled: !c.entitled }, icon(t ? 'settings' : 'plus'), h('span', { text: t ? 'Change connection' : 'Connect Teradata' }));
       connect.addEventListener('click', function () { tdForm(c, res); });
       if (!t) {
-        return h('div', { class: 'stack' }, h('p', { class: 'small muted', text: (res ? 'Running as a compute allocation. ' : '') + 'Connect a Teradata Vantage system to run Teradata SQL here and from AI agents' + (res ? '.' : ', when you enable it or later.') }),
+        return h('div', { class: 'stack' }, h('p', { class: 'small muted', text: (res ? 'Running as a compute allocation. ' : '') + 'Connect a Teradata Database system to run Teradata SQL here and from AI agents' + (res ? '.' : ', when you enable it or later.') }),
           h('div', { class: 'row' }, connect, cloudButton(c, res)));
       }
       const kind = t.status === 'ok' ? 'ok' : t.status === 'error' ? 'danger' : 'warn';
@@ -4979,12 +5029,14 @@
       await fill(preloaded);
     }
 
-    function tdForm(c, res) {
+    function tdForm(c, res, want) {
       const t = (td && td.teradata) || null;
       const tqs = !!(t && t.method === 'query_service');
+      const start = want || (tqs ? 'query_service' : 'native');
       const inp = function (id, type, value, extra) { return h('input', Object.assign({ id: id, type: type, value: value == null ? '' : String(value), autocomplete: 'off', spellcheck: 'false' }, extra || {})); };
       const sel = function (id, opts, cur) { return h('select', { id: id }, opts.map(function (o) { const v = Array.isArray(o) ? o[0] : o; return h('option', { value: v, selected: v === cur, text: Array.isArray(o) ? o[1] : o }); })); };
-      const method = sel('td-method', [['native', 'Native driver (teradatasql)'], ['query_service', 'Query Service (HTTPS REST)']], tqs ? 'query_service' : 'native');
+      const method = sel('td-method', CONNECT_WITH, start);
+      method.addEventListener('change', function () { if (method.value === 'emcp') emcpForm(c, res); });
       const host = inp('td-host', 'text', t && !tqs ? t.host : '', { placeholder: 'myenv-abc123.env.clearscape.teradata.com', maxlength: '253' });
       const port = inp('td-port', 'number', t && !tqs ? t.port : 1025, { min: '1', max: '65535' });
       const user = inp('td-user', 'text', t ? t.user : '', { placeholder: 'demo_user', maxlength: '128' });
@@ -5035,7 +5087,7 @@
       const form = h('form', { class: 'card mt', novalidate: true },
         h('h2', { text: t ? 'Teradata connection' : 'Connect Teradata to Elastic Compute' }),
         h('p', { class: 'small muted', text: 'Strata signs in and runs SELECT 1 before it saves anything. Passwords, tokens and keys are kept in the secret store and never shown again. No Teradata system? A free ClearScape Analytics Experience environment works: use its host, user demo_user and the password you chose for it, or connect Teradata cloud.' }),
-        h('div', { class: 'form-grid' }, field('Connect with', 'td-method', method, 'Both run the same tools. Query Service needs no driver on this server.'), field('User', 'td-user', user), field('Default database', 'td-db', dbn)),
+        h('div', { class: 'form-grid' }, field('Connect with', 'td-method', method, 'The driver and Query Service run the same teradata_* tools; Query Service needs no driver on this server. Enterprise MCP brings Teradata’s own tools.'), field('User', 'td-user', user), field('Default database', 'td-db', dbn)),
         pwField, nativeBox, qsBox,
         err,
         h('div', { class: 'row' }, save, cancel, h('span', { class: 'grow' }), remove));
@@ -5082,7 +5134,104 @@
       });
       mount(tdHost, form);
       form.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      (tqs ? baseUrl : host).focus();
+      (start === 'query_service' ? baseUrl : host).focus();
+    }
+    // Teradata Enterprise MCP: the third way next to the driver and Query Service. Strata lists its
+    // tools before it saves anything; the token is write-only.
+    function emcpForm(c, res) {
+      const e = (em && em.emcp) || null;
+      const inp = function (id, type, value, extra) { return h('input', Object.assign({ id: id, type: type, value: value == null ? '' : String(value), autocomplete: 'off', spellcheck: 'false' }, extra || {})); };
+      const sel = function (id, opts, cur) { return h('select', { id: id }, opts.map(function (o) { return h('option', { value: o[0], selected: o[0] === cur, text: o[1] }); })); };
+      const field = function (label, id, input, hint) { return h('div', { class: 'field' }, h('label', { for: id, text: label }), input, hint ? h('div', { class: 'hint', text: hint }) : null); };
+      const method = sel('em-method', CONNECT_WITH, 'emcp');
+      method.addEventListener('change', function () { if (method.value !== 'emcp') tdForm(c, res, method.value); });
+      const baseUrl = inp('em-base', 'text', e ? e.base_url : '', { inputmode: 'url', placeholder: 'https://mcp.example.com', maxlength: '300' });
+      const version = sel('em-version', [['4.0.0', '4.0.0 — Teradata AI Studio 1.4'], ['3.0.0', '3.0.0 — Enterprise MCP Software, or on TMS'], ['detect', 'Detect from the server']], e ? e.version : '4.0.0');
+      const token = inp('em-token', 'password', '', { maxlength: '8192', placeholder: e ? 'Leave empty to keep the saved token' : 'eyJ…' });
+      const target = sel('em-target', [['none', 'The server’s own default'], ['existing', 'A connection saved in Enterprise MCP'], ['create', 'Create a connection now']], e && e.connection_id ? 'existing' : 'none');
+      const ns = inp('em-ns', 'text', e ? (e.namespace || '') : '', { maxlength: '64', placeholder: 'Optional, e.g. teradata-base' });
+      const cid = inp('em-cid', 'text', e ? (e.connection_id || '') : '', { maxlength: '128', placeholder: 'The connection’s ID' });
+      const cName = inp('em-cname', 'text', '', { maxlength: '100', placeholder: 'sales-prod' });
+      const cHost = inp('em-chost', 'text', '', { maxlength: '253', placeholder: 'sales.example.com' });
+      const cMech = sel('em-cmech', [['td2', 'TD2'], ['ldap', 'LDAP']], 'td2');
+      const cUser = inp('em-cuser', 'text', '', { maxlength: '128', placeholder: 'svc_sales' });
+      const cPw = inp('em-cpw', 'password', '', { autocomplete: 'new-password', maxlength: '1024' });
+      const cPats = inp('em-cpats', 'text', 'teradata-base', { maxlength: '400', placeholder: 'teradata-base, teradata-dba' });
+      const cAdmin = inp('em-cadmin', 'password', '', { maxlength: '8192', placeholder: 'Optional: an admin JWT, if the token above can’t create connections' });
+      const allow = inp('em-allow', 'text', e ? (e.read_only_tools || []).join(', ') : '', { maxlength: '4000', placeholder: 'Optional, e.g. qlty_*, base_columnDescription' });
+      const appUsers = h('input', { type: 'checkbox', id: 'em-app', checked: !!(e && e.app_users) });
+      const err = h('div', { class: 'form-error' });
+      const save = h('button', { class: 'btn btn-primary', type: 'submit', 'data-busy': 'Connecting…' }, icon('bolt'), h('span', { text: res ? 'Test and save' : 'Test, save and enable Elastic Compute' }));
+      const cancel = h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: function () { tdHost.replaceChildren(); } });
+      const remove = e ? h('button', { class: 'btn btn-danger', type: 'button', 'data-busy': 'Removing…', text: 'Remove Enterprise MCP' }) : null;
+      const targetField = field('Target system', 'em-target', target, 'A connection binds every request to a system saved in Enterprise MCP, so no database credentials pass through agents.');
+      const nsField = field('Namespace (tool group)', 'em-ns', ns, 'Limits the tools to one functional group. Empty: the standard endpoint.');
+      const cidField = field('Connection ID', 'em-cid', cid);
+      const createBox = h('div', { class: 'stack' },
+        h('p', { class: 'small muted', text: 'Strata asks Enterprise MCP to create the connection (POST /connections), tests it, and keeps only its ID. The password goes to Enterprise MCP once and is never stored by Strata: change it in Enterprise MCP later.' }),
+        h('div', { class: 'form-grid' }, field('Connection name', 'em-cname', cName), field('Teradata Database host', 'em-chost', cHost), field('Logon mechanism', 'em-cmech', cMech)),
+        h('div', { class: 'form-grid' }, field('User', 'em-cuser', cUser), field('Password', 'em-cpw', cPw), field('Allowed tool groups', 'em-cpats', cPats, 'Comma-separated, e.g. teradata-base, teradata-dba.')),
+        field('Admin token (optional)', 'em-cadmin', cAdmin, 'A public connection needs admin access. Used once, not kept.'));
+      function sync() {
+        const four = version.value !== '3.0.0';
+        targetField.hidden = !four;
+        if (!four) target.value = 'none';
+        cidField.hidden = target.value !== 'existing';
+        createBox.hidden = target.value !== 'create';
+        nsField.hidden = target.value !== 'none';
+      }
+      [version, target].forEach(function (x) { x.addEventListener('change', sync); });
+      const form = h('form', { class: 'card mt', novalidate: true },
+        h('h2', { text: e ? 'Teradata Enterprise MCP' : 'Connect Teradata Enterprise MCP' }),
+        h('p', { class: 'small muted', text: 'Strata connects as an MCP client, lists the server’s tools, and offers them as tdmcp_* to your agents, the assistant and the terminal. Tools the server marks read-only run for read-only callers; anything else needs a read-write agent token or your approval. The token is kept in the secret store and never shown again; Enterprise MCP’s own access rules still apply.' }),
+        h('div', { class: 'form-grid' }, field('Connect with', 'em-method', method), field('Server address', 'em-base', baseUrl, 'https only. Strata adds /mcp and the rest.'), field('Version', 'em-version', version, 'Which Enterprise MCP you run: the endpoints differ.')),
+        field('Access token', 'em-token', token, 'The JWT or bearer token Enterprise MCP gave you. Sent as Authorization: Bearer, only to this server.'),
+        h('div', { class: 'form-grid two' }, targetField, nsField, cidField),
+        createBox,
+        field('Also read-only', 'em-allow', allow, 'Tools the server doesn’t mark read-only that only read, by name (or a prefix ending in *). Read-only callers then get them too.'),
+        h('div', { class: 'field' }, h('label', { class: 'row', for: 'em-app' }, appUsers, h('span', { text: 'Offer the read-only tools to your app’s signed-in users (OAuth MCP clients). They run with this project’s token, not as the user.' }))),
+        err,
+        h('div', { class: 'row' }, save, cancel, h('span', { class: 'grow' }), remove));
+      sync();
+      const list = function (s) { return s.split(',').map(function (x) { return x.trim(); }).filter(Boolean); };
+      form.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        if (!baseUrl.value.trim()) { mount(err, errorBox({ message: 'Enter the server address', next_step: 'It is the https address of your Enterprise MCP server.' })); return; }
+        if (!e && !token.value.trim()) { mount(err, errorBox({ message: 'Enter the access token' })); return; }
+        if (target.value === 'existing' && !cid.value.trim()) { mount(err, errorBox({ message: 'Enter the connection ID' })); return; }
+        if (target.value === 'create' && !(cName.value.trim() && cHost.value.trim() && cUser.value.trim() && cPw.value)) { mount(err, errorBox({ message: 'Enter the connection’s name, host, user and password' })); return; }
+        busy(save, async function () {
+          const body = { base_url: baseUrl.value.trim(), version: version.value, read_only_tools: list(allow.value), app_users: appUsers.checked };
+          if (token.value.trim()) body.token = token.value.trim();
+          if (target.value === 'none' && ns.value.trim()) body.namespace = ns.value.trim();
+          if (target.value === 'existing') body.connection_id = cid.value.trim();
+          if (target.value === 'create') {
+            body.create_connection = { connection_name: cName.value.trim(), system_hostname: cHost.value.trim(), log_mech: cMech.value, username: cUser.value.trim(), password: cPw.value, allowed_tool_patterns: list(cPats.value) };
+            if (cAdmin.value.trim()) body.create_connection.admin_token = cAdmin.value.trim();
+          }
+          const r = await cp(ctx.orgId, emPath, { method: 'PUT', body: body });
+          token.value = ''; cPw.value = ''; cAdmin.value = '';
+          em = r;
+          if (!el.isConnected) return;
+          tdHost.replaceChildren();
+          toast('Enterprise MCP answered: ' + r.summary.tool_count + ' tools (' + r.summary.read_only_count + ' read-only). Saved.');
+          if (!res) await doEnable(c); else load();
+        }, err);
+      });
+      if (remove) remove.addEventListener('click', function () {
+        busy(remove, async function () {
+          const ok = await confirmBox({ title: 'Remove Enterprise MCP?', danger: true, confirmText: 'Remove',
+            message: 'The tdmcp_* tools leave your agents, the assistant and the terminal, and Strata forgets the token. Nothing changes in Enterprise MCP (a connection Strata created stays there).' });
+          if (!ok) return;
+          em = await cp(ctx.orgId, emPath, { method: 'DELETE' });
+          tdHost.replaceChildren();
+          toast('Enterprise MCP removed');
+          load();
+        }, err);
+      });
+      mount(tdHost, form);
+      form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      baseUrl.focus();
     }
     async function follow(opId, title) {
       liveId = opId;

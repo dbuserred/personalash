@@ -102,6 +102,10 @@ STORES: dict[str, StoreTier] = {
     # its auto-start setting: configuration, like the attached system.
     "strata_teradata_cloud_accounts": StoreTier(1, "strata", "asynchronous shipping",
                                                 "test_tier1_shipping_within_rpo", "updated_at", 60),
+    # The project's Teradata Enterprise MCP server (its token is in the secret store, by reference):
+    # configuration, like the attached system.
+    "strata_teradata_emcp": StoreTier(1, "strata", "asynchronous shipping",
+                                      "test_tier1_shipping_within_rpo", "updated_at", 60),
     # GitHub (strata/github): the repository connection and its pull requests are configuration
     # (no secrets: installation tokens are minted per call); runs are history the next webhook
     # recomputes; deliveries dedupe webhooks (a delivery replayed after a failover inside the

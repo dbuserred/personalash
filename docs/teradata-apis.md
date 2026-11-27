@@ -1,6 +1,6 @@
-# Teradata cloud APIs: what is documented, and what Strata uses
+# Teradata APIs: what is documented, and what Strata uses
 
-Research notes behind Elastic Compute's Teradata cloud integration (control_plane/strata/teradata/qs.py
+Research notes behind Elastic Compute's Teradata integrations (control_plane/strata/teradata/qs.py, emcp.py
 and cloud.py). Every request and response shape below is copied from a Teradata source named next to
 it. Where a detail could not be confirmed from Teradata's own material it says so, and Strata either
 does not use it or treats it as an assumption that is visible in code (a named constant) and in the
@@ -234,7 +234,7 @@ quickstart: `airflow-u9usja4twtauvt3s.env.clearscape.teradata.com`).
 - **Whether the token can be scoped** (read-only, single environment). Not documented: Strata treats
   it as full control of the ClearScape account.
 
-## (c) VantageCloud Lake and VantageCloud Enterprise management APIs
+## (c) VantageCloud Lake and Teradata Cloud (formerly VantageCloud Enterprise) management APIs
 
 - **VantageCloud Lake**: the Lake quickstart says "VantageCloud Lake exposes a set of REST APIs to
   manage environments", and documents only the JWT construction above and Query Service calls with it.
@@ -243,8 +243,129 @@ quickstart: `airflow-u9usja4twtauvt3s.env.clearscape.teradata.com`).
   Query Service only (base `https://<site-host>/api/tdrest`, system = environment name, Lake JWT
   auth). Compute groups can still be managed in SQL from the Teradata SQL page by people who know
   Lake's SQL for it.
-- **VantageCloud Enterprise**: the only published Enterprise API in the Developer Portal repository
+- **Teradata Cloud (formerly VantageCloud Enterprise)**: the only published Enterprise API in the Developer Portal repository
   is Backup as a Service (`apis/baas-service.yaml`, server `https://api3.baas.intellicloud.teradata.com`,
-  `/data-protection/v2/sites/{site-id}/jobs|executions|restores`, Bearer token from the Console or
+  `/data-protection/v2/sites/{site-id}/jobs|executions|restores`, Bearer token from the Admin Console (formerly Vantage Console) or
   Basic). It manages backups, not compute. No system start/stop/resize API is published. *Not
   implemented.* An Enterprise system is attached with the native driver or its Query Service URL.
+
+## (d) Teradata Enterprise MCP
+
+What Strata's Enterprise MCP client (control_plane/strata/teradata/emcp.py) relies on, and where each
+piece comes from.
+
+**How this was researched (27 November 2026).** docs.teradata.com (the *Teradata Enterprise MCP User
+Guide*) was again not reachable from this build environment: the session's network allowlist does not
+include it, so a fetch fails to resolve. A web search found only Teradata's product pages
+(teradata.com/platform/ai-studio/enterprise-mcp), which describe Enterprise MCP as giving agents
+enterprise data and tools "with authentication and role-based access control" and nothing about its
+API. Teradata's GitHub organization was reachable: **Teradata/teradata-mcp-server** (the open-source
+Teradata MCP Server, commit `2df7fcb`, 25 October 2026) was read. It is not Enterprise MCP, but it is
+Teradata's MCP server code and its tool names and annotations match what the user guide's facts
+describe. The facts the user copied from the user guide are treated as confirmed and are marked
+**[guide]** below; what was read in teradata-mcp-server is marked **[oss]**; the rest is
+*unconfirmed* and kept small and visible in code.
+
+### Versions and endpoints [guide]
+
+| | Enterprise MCP 4.0.0 (Teradata AI Studio 1.4) | Enterprise MCP 3.0.0 (Enterprise MCP Software; Enterprise MCP on TMS) |
+|---|---|---|
+| Standard | `/mcp` | `/mcp` |
+| Namespace (tool group) | `/<namespace>/mcp` | `/mcp/<namespace>` |
+| Connection-scoped | `/<connection_id>/mcp/` (trailing slash) | none |
+| Progressive disclosure | on the standard `/mcp` (do not append `/progressive`) | `/mcp/progressive` |
+
+A namespace endpoint limits the functional groups exposed; a connection-scoped endpoint binds the
+request to a saved target system and its connection settings, so agents reach it without passing
+credentials. Strata builds exactly these paths (`emcp.Config.mcp_path`), on the owner's base URL.
+Strata never uses the progressive endpoint: it lists the tools itself (on 4.0.0, a server with
+progressive disclosure on answers `/mcp` with its proxy tools — `search_tool`/`execute_tool` in
+teradata-mcp-server [oss] — and Strata offers those like any others: unannotated, so not read-only).
+
+### Transport [oss, and the MCP specification]
+
+teradata-mcp-server runs FastMCP with `--mcp_transport streamable-http` at `MCP_PATH` (default
+`/mcp/`). Strata speaks MCP Streamable HTTP as its specification (2025-06-18) defines it: each
+JSON-RPC message is an HTTP POST with `Accept: application/json, text/event-stream`; the answer is
+JSON or Server-Sent Events carrying the JSON-RPC response (possibly after notifications, or requests
+from the server); `initialize` may return an `Mcp-Session-Id` header that later requests repeat; after
+initialization every request carries `MCP-Protocol-Version`; a 404 for a known session means the
+session ended (Strata initializes again, once); `DELETE` on the endpoint ends a session. Strata
+declares no client capabilities, so a compliant server sends it no sampling, elicitation or roots
+requests; any it does send are answered with JSON-RPC error -32601.
+
+### Authentication and authorization [guide]
+
+Requests carry `Authorization: Bearer <token>`. The guide has sections "How authorization works"
+and "Order of authorization enforcement" (RBAC on Enterprise MCP's side) that could not be read here;
+Strata doesn't depend on their details: it sends the project's own token and shows Enterprise MCP's
+401 or 403 as it comes. *Unconfirmed:* how tokens are issued and how long they last; Strata treats
+the token as opaque and write-only.
+
+### Tool annotations [oss]
+
+teradata-mcp-server annotates tools with MCP `ToolAnnotations` by name prefix (`app.py`,
+`_PREFIX_ANNOTATIONS`): `base_`, `dba_`, `sec_`, `rag_`, `qlty_`, `graph_`, `plot_` and `tdvs_` are
+`read_only_hint=True`; `sql_` and `tdml_` are `read_only_hint=False`; `bar_` is `read_only_hint=False,
+destructive_hint=True`; three `tdvs_` permission and destroy tools are destructive. On the wire these
+are `annotations.readOnlyHint` and `destructiveHint`. Strata treats a tool as read-only only when
+`readOnlyHint` is exactly `true` (or the owner lists it); a tool without annotations is not.
+*Unconfirmed:* that Enterprise MCP annotates its tools the same way; the owner's allow-list covers a
+server that doesn't.
+
+### Connections API (4.0.0) [guide]
+
+```http
+POST https://<host>:443/connections
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{"connection_name": "sales-prod", "system_hostname": "sales.example.com", "log_mech": "td2",
+ "username": "svc_sales", "password": "<password>", "allowed_tool_patterns": ["teradata-base", "teradata-dba"]}
+```
+The response includes the connection identifier. `POST /connections/{connection_id}/test` tests it.
+Prerequisites: PostgreSQL configured through `APP_DB_URL` on the server side (where Enterprise MCP
+keeps connections), an authentication token, and admin access with a JWT to create a public
+connection. Agents then reach the target system through `/{connection_id}/mcp/` without passing
+credentials. The guide also has update / rotate-credentials pages and a reference page that could
+not be read here.
+
+*Unconfirmed, and how Strata handles it:*
+- **The identifier's key** in the create response: Strata reads `connection_id`, then `connectionId`,
+  then `id` (also inside a `connection` or `data` object) — `emcp._connection_id`. If none is
+  there it says so and asks for the ID.
+- **The test response**: Strata takes a 2xx as success unless the body says `success`/`ok` false or
+  `status` failed/error, and then shows its message (with the password and token removed).
+- **Update and rotate**: their shapes couldn't be confirmed, so Strata doesn't call them; credentials
+  are changed in Enterprise MCP. Strata never stores the connection's password: it is sent once, to
+  `POST /connections`, and Enterprise MCP keeps it. There is nothing for Strata to rotate.
+- **Which `log_mech` values** are accepted: the guide shows `td2`; Strata offers `td2` and `ldap`.
+
+### Health and version [guide sections; details unconfirmed]
+
+The guide has "Verify server health" and "Management APIs (AI Studio)" sections that couldn't be
+read; teradata-mcp-server's configuration guide mentions `curl http://localhost:8001/mcp/ping`
+[oss], but no such route is in its code. So "Test connection" uses only MCP itself: `initialize`
+(the server's `serverInfo.name` and `version`, the negotiated protocol version), then `tools/list`;
+the tool count and read-only count come from that. **Detect** reads `serverInfo.version` on `/mcp`
+(the same path on both versions) and accepts it only when it starts with `4.` or `3.`.
+
+### Other guide sections, not used
+
+Environment variables, Connect MCP clients, Enterprise MCP Tools (the tool reference), Prompts and
+Prompt Templates (Strata passes `prompts/list` and `prompts/get` through), Category-specific endpoints
+(AI Studio), Managing Skills, Limitations & Best Practices.
+
+## Product names
+
+Teradata renamed several products with the Teradata Autonomous Knowledge Platform launch (from the
+user, who read Teradata's announcement): VantageCloud Enterprise → **Teradata Cloud**; QueryGrid →
+**Teradata Fabric**; Backup and Restore (BAR) → **Enterprise Data Protection**; Enterprise Cluster →
+**Active Compute**; Compute Engine → **Elastic Compute**; Vantage Console → **Admin Console**;
+ClearScape Analytics → **In-Database Analytics**; VantageCore → **Teradata Factory**; Advanced SQL
+Engine / Analytics Database / Database Engine 20 → **Teradata Database**. Not in that list, so
+unchanged here: **ClearScape Analytics Experience** (the free environments and their API at
+api.clearscape.teradata.com) and **VantageCloud Lake**; whether they were renamed couldn't be
+checked. Strata's own engine is also called Elastic Compute; the dashboard titles its card
+"Elastic Compute — Teradata" and says it is not Teradata's Elastic Compute (compute clusters).
+The sections above keep the names their sources used where they quote them.
