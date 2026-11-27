@@ -152,13 +152,16 @@ def test_query_service_pages_results_under_the_same_caps(sc, sapp, project, td):
     td.qs.handler = lambda sql, params: Rows([("i", "INTEGER"), ("v", "VARCHAR")], [[i, "v"] for i in range(2500)]) \
         if "MANY" in sql else None
     out = q(sc, p, "SELECT * FROM MANY").json()
+    assert "rows" in out, out
     assert len(out["rows"]) == TD.MAX_ROWS and out["truncated"] is True and out["rows"][999] == [999, "v"]
     pages = [x for x in td.qs.requests if x["path"].endswith("/results")]
     assert all(int(x["query"]["rowLimit"]) <= QS.PAGE_ROWS for x in pages) and len(pages) == TD.MAX_ROWS // QS.PAGE_ROWS
     assert [int(x["query"]["rowOffset"]) for x in pages][:3] == [0, 100, 200]
     # Exactly the cap, and nothing more: not truncated.
     tok = agent_token(sc, p)["token"]
-    res = call(sc, p, tok, "teradata_execute_query", sql="SELECT * FROM MANY", max_rows=5000)["structuredContent"]
+    got = call(sc, p, tok, "teradata_execute_query", sql="SELECT * FROM MANY", max_rows=5000)
+    assert "structuredContent" in got, got
+    res = got["structuredContent"]
     assert len(res["rows"]) == TD.TOOL_ROWS and res["truncated"]
     td.qs.handler = lambda sql, params: Rows([("i", "INTEGER")], [[i] for i in range(200)]) if "TWO" in sql else None
     assert q(sc, p, "SELECT * FROM TWO").json()["truncated"] is False
