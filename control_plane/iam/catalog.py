@@ -105,6 +105,15 @@ ACTIONS: list[Action] = [
     _A("ManageAuthSettings", "editor", "project", "Change the project's end-user auth settings and methods",
        ("project.auth_settings", "project.auth_methods")),
     _A("ManageDashboards", "editor", "project", "Create and change dashboards", ("dashboard.write",)),
+    _A("GetNotebook", "viewer", "project", "List, open and export notebooks (and the list_notebooks and get_notebook "
+                                           "tools)", ("notebook.read", "tool.list_notebooks", "tool.get_notebook"),
+       API + "; MCP; assistant"),
+    _A("ManageNotebooks", "editor", "project", "Create, change, duplicate, import and delete notebooks, and clear "
+                                               "their saved outputs", ("notebook.write",)),
+    _A("RunNotebook", "viewer", "project", "Run notebook cells. Each cell also needs its engine's action: "
+                                           "strata:ExecuteSql (read-only SQL), strata:RevealKeys (SQL that writes, "
+                                           "as in the SQL editor), strata:QueryTeradata or "
+                                           "strata:ExecuteTeradataStatement", ("notebook.run",)),
     _A("ListServices", "viewer", "project", "List a project's services", ("service.list",)),
     _A("ManageServices", "editor", "project", "Enable and disable a project's services",
        ("service.enable", "service.disable")),

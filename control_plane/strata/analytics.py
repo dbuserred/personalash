@@ -139,7 +139,14 @@ try:
         lock(con)
         mount(con, datasets)
         vet(con, sql)
-        cur = con.execute(sql)
+        params = spec.get("params")
+        if params is not None:
+            # A notebook cell's {{name}} placeholders, bound as $1, $2, ... (one statement only).
+            if len(con.extract_statements(sql)) != 1:
+                raise duckdb.InvalidInputException("Invalid Input Error: a cell with parameters runs one statement")
+            cur = con.execute(sql, params)
+        else:
+            cur = con.execute(sql)
         if cur.description:
             rows = cur.fetchmany(row_limit + 1)
             out({"columns": [d[0] for d in cur.description], "types": [str(d[1]) for d in cur.description],
@@ -257,7 +264,8 @@ def _room(size: int, cap: int, frees_space: bool) -> int:
 
 
 def _run(path: Path, mode: str, stdin: str, cap: int = DEFAULT_SESSION_BYTES, listing: bool = False,
-         datasets: dict | None = None) -> dict:
+         datasets: dict | None = None, params: list | None = None) -> dict:
+    """`params`: values bound to $1, $2, ... in the SQL (query and read modes; one statement)."""
     lock = path.with_name(path.name + ".lock")
     import fcntl
 
@@ -270,7 +278,9 @@ def _run(path: Path, mode: str, stdin: str, cap: int = DEFAULT_SESSION_BYTES, li
             raise errors.CapacityExhausted("analytics is at capacity right now", retry_after=5,
                                            next_step="Retry in a few seconds.")
         try:
-            payload = json.dumps({"sql": stdin, "datasets": datasets or {}}) if mode in ("query", "read") else stdin
+            payload = json.dumps({"sql": stdin, "datasets": datasets or {},
+                                  **({"params": params} if params is not None else {})}) \
+                if mode in ("query", "read") else stdin
             try:
                 p = _spawn(path, mode, payload, fsize, QUERY_TIMEOUT_S)
             except subprocess.TimeoutExpired:

@@ -192,7 +192,7 @@ class deadline:
 
 
 def stream_result(conn, query: str, *, single: bool, max_rows: int, stop_early: bool = False,
-                  max_bytes: int | None = None) -> dict:
+                  max_bytes: int | None = None, params: list | None = None) -> dict:
     """Run `query` and keep the last statement's rows, bounded: rows arrive one at a time
     (libpq single-row mode), so this process never holds more than one row beyond what it keeps;
     it keeps at most `max_rows` rows and MAX_RESULT_BYTES of values, and cuts any value longer than
@@ -200,7 +200,9 @@ def stream_result(conn, query: str, *, single: bool, max_rows: int, stop_early: 
     `; COMMIT; ...` tail). `stop_early`: once the budget is spent, cancel the rest (read-only
     callers, which have nothing to lose); otherwise the remaining rows are read and dropped, so
     earlier statements in the same request still commit. `max_bytes`: a smaller byte budget than
-    MAX_RESULT_BYTES (a dashboard widget keeps at most 1 MB)."""
+    MAX_RESULT_BYTES (a dashboard widget keeps at most 1 MB). `params`: values for $1, $2, ...,
+    sent as text parameters of untyped (unknown) type, never spliced into the SQL; one statement
+    only, like `single` (a notebook's {{name}} placeholders, strata/notebooks.py)."""
     import psycopg
     from psycopg import pq
     from psycopg.adapt import Transformer
@@ -224,7 +226,10 @@ def stream_result(conn, query: str, *, single: bool, max_rows: int, stop_early: 
 
     try:
         with conn.lock:
-            if single:
+            if params is not None:
+                pgconn.send_query_params(query.encode(enc), [None if v is None else str(v).encode(enc)
+                                                             for v in params])
+            elif single:
                 pgconn.send_query_params(query.encode(enc), None)
             else:
                 pgconn.send_query(query.encode(enc))
@@ -1635,6 +1640,9 @@ def purge(db, platform, proj: Project) -> None:
     from .dashboards import purge as purge_dashboards
 
     purge_dashboards(db, proj)
+    from .notebooks import purge as purge_notebooks
+
+    purge_notebooks(db, proj)  # notebooks and their saved outputs
     from .assistant import purge_project as purge_assistant
 
     purge_assistant(db, proj.id)  # the assistant's conversations on the project

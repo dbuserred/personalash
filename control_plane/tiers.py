@@ -108,6 +108,12 @@ STORES: dict[str, StoreTier] = {
                                    "updated_at", 60),
     "strata_widgets": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
                                 "updated_at", 60),
+    # Notebooks: definitions (people's work, versioned) plus each cell's capped last output, which a
+    # run recomputes. Like dashboards.
+    "strata_notebooks": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                  "updated_at", 60),
+    "strata_notebook_cells": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                       "updated_at", 60),
     # The attached Teradata system (its password is in the secret store, by reference).
     "strata_teradata_connections": StoreTier(1, "strata", "asynchronous shipping",
                                              "test_tier1_shipping_within_rpo", "updated_at", 60),

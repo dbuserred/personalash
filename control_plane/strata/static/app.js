@@ -360,6 +360,7 @@ function errorBox(e, title) {
     const headers = Object.assign({}, o.headers || {});
     if (o.token) headers.Authorization = 'Bearer ' + o.token;
     const init = { method: o.method || 'GET', headers: headers, credentials: 'same-origin' };
+    if (o.signal) init.signal = o.signal; // a notebook's Cancel stops waiting for the answer
     if (o.body !== undefined) {
       if (o.body instanceof Blob || o.body instanceof ArrayBuffer) init.body = o.body;
       else { init.body = JSON.stringify(o.body); headers['Content-Type'] = 'application/json'; }
@@ -1903,7 +1904,7 @@ function errorBox(e, title) {
   // [key, label, icon]; an entry without an icon is a section heading.
   const TABS = [
     ['overview', 'Overview', 'home'], ['engines', 'Engines', 'engine'], ['analytics', 'Analytics', 'chart'], ['dashboards', 'Dashboards', 'grid'], ['pipelines', 'Pipelines', 'pipe'], ['transformations', 'Transformations', 'flow'], ['agents', 'AI agents', 'agent'],
-    ['tables', 'Table editor', 'table'], ['sql', 'SQL editor', 'sql'], ['database', 'Database', 'database'], ['terminal', 'Terminal', 'terminal'], ['teradata', 'Teradata SQL', 'sql'], ['branches', 'Branches', 'branch'], ['backups', 'Backups', 'backup'],
+    ['tables', 'Table editor', 'table'], ['sql', 'SQL editor', 'sql'], ['notebooks', 'Notebooks', 'docs'], ['database', 'Database', 'database'], ['terminal', 'Terminal', 'terminal'], ['teradata', 'Teradata SQL', 'sql'], ['branches', 'Branches', 'branch'], ['backups', 'Backups', 'backup'],
     ['auth', 'Authentication', 'users'], ['storage', 'Storage', 'storage'], ['functions', 'Functions', 'bolt'], ['docs', 'API docs', 'docs'],
     ['-obs', 'Observability'], ['logs', 'Logs', 'list'], ['reports', 'Reports', 'gauge'], ['alerts', 'Alerts', 'bell'], ['operations', 'Operations', 'ops'],
     ['-end', ''], ['settings', 'Settings', 'settings']
@@ -6067,6 +6068,21 @@ function errorBox(e, title) {
     }
     if (!txModule) { mount(el, errorBox({ message: "The Transformations page didn't load" }, 'Reload the page')); return; }
     return txModule.render(ctx, el);
+  };
+
+  // ---------------------------------------------------------------- tab: notebooks
+  // notebooks.js (loaded before this file): SQL, Analytics, Teradata and Markdown cells, with
+  // {{parameters}}; results use the SQL editor's grid and the dashboards' charts (widgetBody).
+  let nbModule = null;
+  TAB_FN.notebooks = async function (ctx, el) {
+    if (!nbModule && window.StrataNotebooks) {
+      nbModule = window.StrataNotebooks({ h: h, mount: mount, add: add, icon: icon, enc: enc, cp: cp, busy: busy, toast: toast,
+        modal: modal, confirmBox: confirmBox, errorBox: errorBox, loading: loading, fmtAgo: fmtAgo, fmtDate: fmtDate,
+        parseDate: parseDate, go: go, local: local, session: session, Halt: Halt, setTitle: setTitle,
+        resultGrid: resultGrid, widgetBody: widgetBody, cellText: cellText });
+    }
+    if (!nbModule) { mount(el, errorBox({ message: "The Notebooks page didn't load", next_step: 'Reload the page.' })); return; }
+    return nbModule.render(ctx, el);
   };
 
   // ---------------------------------------------------------------- tab: dashboards

@@ -48,6 +48,9 @@ Level: the least built-in role that holds the action (viewer < editor < owner; a
 | `strata:DeleteProject` | owner | project | Delete a project | `project.delete` | API (/v1, /strata/v1) |
 | `strata:ManageAuthSettings` | editor | project | Change the project's end-user auth settings and methods | `project.auth_settings`, `project.auth_methods` | API (/v1, /strata/v1) |
 | `strata:ManageDashboards` | editor | project | Create and change dashboards | `dashboard.write` | API (/v1, /strata/v1) |
+| `strata:GetNotebook` | viewer | project | List, open and export notebooks (and the list_notebooks and get_notebook tools) | `notebook.read`, `tool.list_notebooks`, `tool.get_notebook` | API (/v1, /strata/v1); MCP; assistant |
+| `strata:ManageNotebooks` | editor | project | Create, change, duplicate, import and delete notebooks, and clear their saved outputs | `notebook.write` | API (/v1, /strata/v1) |
+| `strata:RunNotebook` | viewer | project | Run notebook cells. Each cell also needs its engine's action: strata:ExecuteSql (read-only SQL), strata:RevealKeys (SQL that writes, as in the SQL editor), strata:QueryTeradata or strata:ExecuteTeradataStatement | `notebook.run` | API (/v1, /strata/v1) |
 | `strata:ListServices` | viewer | project | List a project's services | `service.list` | API (/v1, /strata/v1) |
 | `strata:ManageServices` | editor | project | Enable and disable a project's services | `service.enable`, `service.disable` | API (/v1, /strata/v1) |
 | `strata:DescribeResources` | viewer | project | List and read databases, branches and other resources | `resource.list`, `resource.read` | API (/v1, /strata/v1) |

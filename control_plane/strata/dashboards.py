@@ -76,14 +76,15 @@ class Paused(Exception):
 
 # ---- running widgets ------------------------------------------------------------------------------
 
-def bound(out: dict) -> dict:
-    """A query's answer as a widget keeps it: at most MAX_ROWS rows and MAX_BYTES of JSON."""
+def bound(out: dict, max_rows: int = MAX_ROWS, max_bytes: int = MAX_BYTES) -> dict:
+    """A query's answer as a widget keeps it: at most MAX_ROWS rows and MAX_BYTES of JSON (a
+    notebook's saved output passes its own, smaller caps)."""
     rows = list(out.get("rows") or [])
     res = {"columns": list(out.get("columns") or []), "types": list(out.get("types") or []),
            "rows": [], "truncated": bool(out.get("truncated") or out.get("cells_truncated"))}
-    if len(rows) > MAX_ROWS:
-        rows, res["truncated"] = rows[:MAX_ROWS], True
-    room = MAX_BYTES - len(json.dumps(res, default=str)) - 16
+    if len(rows) > max_rows:
+        rows, res["truncated"] = rows[:max_rows], True
+    room = max_bytes - len(json.dumps(res, default=str)) - 16
     kept = []
     for r in rows:
         n = len(json.dumps(r, default=str)) + 1
