@@ -43,6 +43,12 @@ class Plan:
     egress_cap_bytes: int | None = None
     unverified_egress_cap_bytes: int | None = None
     customer_managed_keys: bool = False  # CMP-02
+    # Custom sign-in providers (`custom:<slug>`) per Strata project (strata/oauth). 0 = no limit.
+    max_custom_auth_providers: int = 0
+    # Strata end-user auth: SAML enterprise SSO (strata/saml), and SMS codes a project may send a day
+    # (strata/phone.py; a cap against SMS pumping).
+    enterprise_sso: bool = False
+    sms_per_day: int = 50
 
 
 ALL_SERVICES = frozenset({"mercury", "auth", "data_api", "storage", "analytics", "ec", "vector"})
@@ -58,6 +64,7 @@ PLANS: dict[str, Plan] = {
         services=ALL_SERVICES, restricted_egress=True,
         availability="No availability commitment. Developer private preview; free plans carry no SLA.",
         price_multiplier=0.0, egress_cap_bytes=5 * 1024 ** 3, unverified_egress_cap_bytes=100 * 1024 ** 2,
+        max_custom_auth_providers=3,
     ),
     "payg": Plan(
         "payg", paid=True, compute_cap_cu_s=None, storage_cap_bytes=None,
@@ -69,7 +76,7 @@ PLANS: dict[str, Plan] = {
         services=ALL_SERVICES, restricted_egress=False,
         availability="99.9% monthly for critical management in regions with a qualified recovery "
                      "pair, from Phase 1 (HA-01). None during the private preview.",
-        price_multiplier=1.0,
+        price_multiplier=1.0, enterprise_sso=True, sms_per_day=10_000,
     ),
     "committed": Plan(
         "committed", paid=True, compute_cap_cu_s=None, storage_cap_bytes=None,
@@ -80,7 +87,7 @@ PLANS: dict[str, Plan] = {
         log_retention_s=30 * DAY, pitr_window_s=30 * DAY, isolation=frozenset({"shared", "dedicated"}),
         services=ALL_SERVICES, restricted_egress=False,
         availability="99.9% monthly for critical management (HA-01), with contract credits.",
-        price_multiplier=0.85, customer_managed_keys=True,
+        price_multiplier=0.85, customer_managed_keys=True, enterprise_sso=True, sms_per_day=100_000,
     ),
 }
 

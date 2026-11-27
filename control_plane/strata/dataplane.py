@@ -476,6 +476,13 @@ def bootstrap(backend, database: str, owner: str, login: str) -> None:
     # ACCESS SHARE, or own anything (TM-AI-3). Set on every bootstrap, so existing projects get it.
     backend._run(f'ALTER ROLE "{ro}" NOLOGIN NOINHERIT BYPASSRLS')
     backend._run(BOOTSTRAP_SQL.format(owner=owner, anon=anon, authn=authn, ro=ro), dbname=database)
+    from .oauth.flow import bootstrap as oauth_bootstrap
+
+    oauth_bootstrap(backend, database, owner)  # identities, PKCE codes, email one-time codes (strata/oauth)
+
+    from .auth_schema import SQL as AUTH_METHODS_SQL  # passkeys, phone sign-in, SAML (strata/auth_schema.py)
+
+    backend._run(AUTH_METHODS_SQL.format(owner=owner, ro=ro), dbname=database)
 
 
 BOOTSTRAP_SQL = r"""
@@ -1043,7 +1050,8 @@ def _session(pdb: ProjectDB, conn, user: dict, *, aal: str = "aal1", amr: list |
     now = int(time.time())
     amr = amr if amr is not None else [{"method": "password", "timestamp": now}]
     access = tokens.sign({"iss": "strata", "ref": pdb.project.id, "gen": pdb.generation, "role": "authenticated",
-                          "sub": str(user["id"]), "email": user["email"], "aal": aal, "amr": amr,
+                          "sub": str(user["id"]), "email": user["email"], "phone": user.get("phone") or "",
+                          "aal": aal, "amr": amr,
                           "iat": now, "exp": now + ACCESS_TTL_S}, pdb.secret)
     refresh = secrets.token_urlsafe(32)
     conn.execute("INSERT INTO auth.refresh_tokens (token_hash, user_id, generation, aal, amr) VALUES (%s, %s, %s, %s, %s)",
@@ -1057,10 +1065,13 @@ def _user_view(u: dict) -> dict:
     return {"id": str(u["id"]), "email": u["email"], "user_metadata": u.get("raw_user_meta_data") or {},
             "created_at": u["created_at"].isoformat(),
             "last_sign_in_at": u["last_sign_in_at"].isoformat() if u.get("last_sign_in_at") else None,
-            "email_confirmed_at": confirmed.isoformat() if confirmed else None}
+            "email_confirmed_at": confirmed.isoformat() if confirmed else None,
+            "phone": u.get("phone") or "",
+            "phone_confirmed_at": u["phone_confirmed_at"].isoformat() if u.get("phone_confirmed_at") else None}
 
 
-USER_COLS = "id, email, encrypted_password, raw_user_meta_data, created_at, last_sign_in_at, email_confirmed_at"
+USER_COLS = "id, email, encrypted_password, raw_user_meta_data, created_at, last_sign_in_at, email_confirmed_at, " \
+            "phone, phone_confirmed_at"
 
 
 def _fetch_user(conn, where: str, arg) -> dict | None:
@@ -1204,9 +1215,12 @@ async def auth_token(ref: str, request: Request, db: DB, grant_type: str = "pass
 
     from .endusers import EmailNotConfirmed, has_verified_factor
 
-    grants = {"password": password_grant, "refresh_token": refresh_grant}
+    from .oauth.flow import pkce_grant
+
+    grants = {"password": password_grant, "refresh_token": refresh_grant,
+              "pkce": lambda conn: pkce_grant(pdb, conn, body)}  # a provider or magic-link sign-in (strata/oauth)
     if grant_type not in grants or not isinstance(body, dict):
-        raise errors.InvalidRequest("grant_type must be password or refresh_token")
+        raise errors.InvalidRequest("grant_type must be password, refresh_token or pkce")
     out = _run(pdb, _owner(pdb), grants[grant_type])
     if isinstance(out, errors.ControlPlaneError):
         raise out
@@ -1232,13 +1246,19 @@ def auth_user(ref: str, request: Request, db: DB, apikey: Key = None, authorizat
                              (who.user_id,)).fetchone()
         return user, ended[0] if ended else None
 
-    user, ended, factors = _run(pdb, _owner(pdb), lambda conn: go(conn) + (factors_of(conn, who.user_id),))
+    from .oauth.flow import identities_of
+
+    user, ended, factors, idents = _run(pdb, _owner(pdb), lambda conn: go(conn) + (
+        factors_of(conn, who.user_id), identities_of(conn, who.user_id)))
     if user is None:
         raise errors.Unauthorized("this user no longer exists")
     if ended is not None and int(who.claims.get("iat") or 0) < int(ended):
         raise errors.Unauthorized("this session has ended", next_step="Sign in again.")
+    providers = (["email"] if not user["encrypted_password"].endswith("$") else []) + \
+        sorted({i["provider"] for i in idents})
     return {**_user_view(user), "aal": who.claims.get("aal") or "aal1", "amr": who.claims.get("amr") or [],
-            "factors": [_factor_view(f) for f in factors]}
+            "factors": [_factor_view(f) for f in factors], "identities": idents,
+            "app_metadata": {"provider": providers[0] if providers else "email", "providers": providers or ["email"]}}
 
 
 @router.post("/auth/v1/logout", status_code=204)
@@ -1271,13 +1291,16 @@ def admin_users(ref: str, request: Request, db: DB, page: int = 1, per_page: int
 
     def go(conn):
         cur = conn.execute(f"SELECT {USER_COLS}, (SELECT count(*) FROM auth.mfa_factors f WHERE f.user_id = u.id "
-                           "AND f.status = 'verified') AS verified_factors FROM auth.users u "
+                           "AND f.status = 'verified') AS verified_factors, "
+                           "(SELECT coalesce(json_agg(json_build_object('provider', i.provider, 'email', i.email, "
+                           "'last_sign_in_at', i.last_sign_in_at) ORDER BY i.created_at), '[]'::json) "
+                           "FROM auth.identities i WHERE i.user_id = u.id) AS identities FROM auth.users u "
                            "ORDER BY created_at DESC LIMIT %s OFFSET %s", (per_page, (max(page, 1) - 1) * per_page))
         users = []
         for r in cur.fetchall():
             u = dict(zip([c.name for c in cur.description], r))
             users.append({**_user_view(u), "mfa_enabled": u["verified_factors"] > 0,
-                          "factors": int(u["verified_factors"])})
+                          "factors": int(u["verified_factors"]), "identities": u["identities"] or []})
         total = conn.execute("SELECT count(*) FROM auth.users").fetchone()[0]
         return {"users": users, "total": total}
 
@@ -1586,6 +1609,9 @@ def purge(db, platform, proj: Project) -> None:
 
     remove_aws(db, proj.id)  # its AWS connection (a role ARN and ExternalId) and linked resources
     purge_terminal(db, proj.id)  # terminal scripts, variables and history
+    from .oauth.config import purge as purge_providers
+
+    purge_providers(db, proj.id)  # sign-in providers (and their secrets) and sign-ins in flight
     shutil.rmtree(Path(platform.settings.data_dir) / "strata" / proj.id, ignore_errors=True)
 
 

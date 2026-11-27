@@ -367,6 +367,17 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
 
     app.include_router(strata_endusers.manage)
     app.include_router(strata_endusers.router)
+    # Passkeys, phone sign-in and SAML SSO (strata/passkeys.py, account_passkeys.py, phone.py, saml/)
+    from .strata import account_passkeys, authmethods, passkeys as strata_passkeys, phone as strata_phone
+    from .strata.saml import routes as strata_saml
+
+    app.include_router(account_passkeys.router)
+    app.include_router(authmethods.manage)
+    app.include_router(strata_passkeys.router)
+    app.include_router(strata_phone.router)
+    app.include_router(strata_phone.manage)
+    app.include_router(strata_saml.router)
+    app.include_router(strata_saml.manage)
 
     from .strata.github import routes as strata_github  # also registers the strata.github.sync workflow
 
@@ -376,6 +387,13 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
 
     app.include_router(strata_aws.router)
     app.include_router(strata_terminal.router)
+    from .strata.oauth import config as strata_oauth_config, console as strata_oauth_console
+    from .strata.oauth import flow as strata_oauth_flow, otp as strata_oauth_otp
+
+    app.include_router(strata_oauth_config.router)
+    app.include_router(strata_oauth_console.router)
+    app.include_router(strata_oauth_flow.router)
+    app.include_router(strata_oauth_otp.router)
     app.include_router(strata_dataplane.router)
     app.include_router(strata_site.router)
     return app

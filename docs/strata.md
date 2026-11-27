@@ -1363,6 +1363,417 @@ Rules worth knowing:
 - The Authentication page shows, for each user, whether their email is **Confirmed** and whether
   they use **MFA**.
 
+## End users: sign in with Google, GitHub, Apple and more
+
+Your app's users can sign in with an account they already have, the way Supabase does it: 19
+built-in providers, your own OAuth 2.0 / OpenID Connect providers, and email magic links or
+6-digit codes. Everything is on the project's **Authentication** page, under **Sign-in
+providers**.
+
+### How it works, in one picture
+
+```
+your app ──► GET /auth/v1/authorize?provider=google&redirect_to=…&code_challenge=…
+Strata   ──► the provider's sign-in page (Strata adds a state, its own PKCE challenge and a nonce)
+provider ──► /p/<project>/auth/v1/callback?code=…&state=…        (the Callback URL)
+Strata   ──► your redirect_to?code=<one-time code>
+your app ──► POST /auth/v1/token?grant_type=pkce {auth_code, code_verifier}  ──►  a session
+```
+
+The session is an ordinary one (`access_token`, `refresh_token`, `user`): row-level security,
+`auth.uid()` and refreshes work exactly as after a password sign-in. Its `amr` says
+`[{"method": "oauth", "provider": "google"}]` and its level is `aal1`; a user who has an
+authenticator app still challenges it to reach `aal2`.
+
+### Set up a provider (three steps)
+
+1. On **Authentication → Sign-in providers**, copy the **Callback URL**. It looks like
+   `https://<your Strata host>/p/<project id>/auth/v1/callback`.
+2. Create an "app" (an OAuth client) at the provider and paste that URL where it asks for the
+   *redirect URI* or *callback URL*. Each provider's **Set up** dialog says where to go; the short
+   version is below.
+3. Back in Strata, open the provider, paste its **client ID** and **client secret**, tick
+   **Enabled** and save. The secret is stored encrypted and never shown again (only "Saved").
+
+Also set the project's **Site URL** and **Redirect allow-list** (under **Sign-up settings**):
+`redirect_to` must be one of those origins, exactly.
+
+### Where to create the app, per provider
+
+- **Google**: Google Cloud console → APIs & Services → Credentials → *Create credentials → OAuth
+  client ID → Web application*. Add the Callback URL under *Authorized redirect URIs*.
+- **Apple**: developer.apple.com → Certificates, Identifiers & Profiles. Make an App ID with *Sign
+  in with Apple*, then a **Services ID** (that is the client ID) with your domain and the Callback
+  URL as a *Return URL*. Create a **key** with Sign in with Apple and download the `.p8` file:
+  paste the whole file as the secret, plus your **Team ID** and the **Key ID**. Strata signs a
+  five-minute client secret (an ES256 JWT) with it for every sign-in. Apple sends the user's name
+  only on their first sign-in; Strata keeps it.
+- **Microsoft (Azure / Entra ID)**: entra.microsoft.com → App registrations → New registration,
+  with a *Web* redirect URI (the Callback URL); create a client secret under *Certificates &
+  secrets* and copy its **Value**. **Tenant**: `common` (any account), `organizations`,
+  `consumers`, or your tenant ID / domain to allow only your directory. Microsoft emails count as
+  verified only when Microsoft says so (`xms_edov`).
+- **GitHub**: github.com/settings/developers → *New OAuth App*; *Authorization callback URL* =
+  the Callback URL. The user's verified primary email is used.
+- **GitLab**: User settings (or a group) → *Applications*; a confidential app with the scopes
+  `openid email profile`. For a self-managed GitLab, enter its URL (it must be reachable on the
+  public internet over https).
+- **Bitbucket**: Workspace settings → *OAuth consumers*; permissions *Account: Email, Read*.
+- **Discord**: discord.com/developers/applications → OAuth2 → *Redirects*.
+- **Facebook**: developers.facebook.com → your app → *Facebook Login → Settings → Valid OAuth
+  Redirect URIs*. The App ID and App secret are under *App settings → Basic*.
+- **X (Twitter)**: developer.x.com → your app → *User authentication settings*: OAuth 2.0, *Web
+  App*, the Callback URL. Use the **OAuth 2.0** Client ID and Secret. X shares an email only if your
+  app has the email permission; otherwise see "Providers without a verified email" below.
+- **Figma**, **Kakao**, **Notion**, **Spotify**, **Twitch**, **Zoom**: create an app in the
+  provider's developer site (the dialog names it), add the Callback URL as the redirect URL, copy
+  the client ID and secret. (Kakao: the *REST API key* is the client ID. Notion: a *public*
+  integration.) Spotify doesn't verify emails, so Spotify users never link to an existing account
+  by email.
+- **Keycloak**: in your realm, *Clients → Create client* (OpenID Connect, client authentication on,
+  standard flow), the Callback URL in *Valid redirect URIs*. Enter the **realm URL**,
+  `https://<host>/realms/<realm>`: public https only.
+- **LinkedIn**: add the product *Sign In with LinkedIn using OpenID Connect*; the Callback URL under
+  *Auth → Authorized redirect URLs*.
+- **Slack**: api.slack.com/apps → *OAuth & Permissions → Redirect URLs* (Sign in with Slack, OIDC).
+- **WorkOS**: dashboard → *Redirects*; the API key is the secret. Your app adds `connection=`,
+  `organization=` or `provider=` to `/authorize`; Strata passes them on.
+
+### Custom providers
+
+**Add a custom provider** takes any OAuth 2.0 or OpenID Connect provider:
+
+- **OpenID Connect**: enter the **issuer URL**; Strata reads its
+  `/.well-known/openid-configuration` and validates ID tokens against its published keys.
+- **OAuth 2.0**: enter the **authorization**, **token** and **userinfo** URLs.
+- **Attribute mapping** (optional): which claim holds the user's ID (`sub`, or `id`), email,
+  "email verified", name and avatar. Dotted paths work: `data.email`, `profile.0.url`. Without an
+  "email verified" claim, emails count as unverified.
+- Your app uses `provider=custom:<identifier>`.
+- Every URL must be a **public https address**: private, loopback, link-local and cloud-metadata
+  addresses are refused when you save, and again on every call.
+- The free plan has **3 custom providers per project**; Pro has no limit.
+
+### Which user signs in (linking rules)
+
+1. A provider account that signed in before reaches the same user, even if its email changed.
+2. Otherwise, if the provider says the email is **verified**: the user with that email is used (a
+   password user gets the provider added). A user still waiting for email confirmation is
+   *claimed*: confirmed, its password removed and its pending links voided, because whoever typed
+   that password may not own the address. Otherwise a new user is made, already confirmed.
+3. An email the provider does **not** vouch for never reaches an existing user (the app gets
+   `error_code=email_exists`), and with **Confirm email** on it doesn't make a user either
+   (`error_code=provider_email_not_verified`).
+
+Providers without a verified email: with **Confirm email** off, the user is created with the
+unverified email (or, with none, a placeholder `<provider>.<id>@identity.invalid` that nobody can
+receive mail at); with it on, such sign-ins are refused.
+
+The **Users** table shows how each user signs in, and `GET /auth/v1/user` lists `identities` and
+`app_metadata.providers`.
+
+### Your app's side (JavaScript)
+
+```js
+// 1. Send the user to the provider. Keep the verifier for step 2.
+const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
+const challenge = base64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
+sessionStorage.setItem('pkce_verifier', verifier);
+location.assign(`${STRATA_URL}/auth/v1/authorize?provider=google` +
+  `&redirect_to=${encodeURIComponent('https://app.example.com/auth/callback')}` +
+  `&code_challenge=${challenge}&code_challenge_method=S256`);
+
+// 2. On https://app.example.com/auth/callback: exchange the code.
+const params = new URLSearchParams(location.search);
+if (params.get('error')) throw new Error(params.get('error_description'));
+history.replaceState(null, '', location.pathname);            // drop the code from the address bar
+const res = await fetch(`${STRATA_URL}/auth/v1/token?grant_type=pkce`, {
+  method: 'POST',
+  headers: { apikey: STRATA_ANON_KEY, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ auth_code: params.get('code'), code_verifier: sessionStorage.getItem('pkce_verifier') }),
+});
+const { access_token, refresh_token, user } = await res.json();
+
+// 3. Who is signed in.
+const me = await (await fetch(`${STRATA_URL}/auth/v1/user`, {
+  headers: { apikey: STRATA_ANON_KEY, Authorization: `Bearer ${access_token}` },
+})).json();
+
+function base64url(bytes) {
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+```
+
+supabase-js works too: `createClient(STRATA_URL, STRATA_ANON_KEY, { auth: { flowType: 'pkce' } })`
+then `supabase.auth.signInWithOAuth({ provider: 'google', options: { redirectTo } })` and, on the
+callback page, `supabase.auth.exchangeCodeForSession(code)`.
+
+The same with curl (the browser part replaced by opening the URL):
+
+```bash
+VERIFIER=$(openssl rand -base64 48 | tr -d '=+/\n' | cut -c1-64)
+CHALLENGE=$(printf %s "$VERIFIER" | openssl dgst -sha256 -binary | base64 | tr '+/' '-_' | tr -d '=')
+echo "$STRATA_URL/auth/v1/authorize?provider=github&redirect_to=http://localhost:3000&code_challenge=$CHALLENGE&code_challenge_method=S256"
+# open it, sign in, copy ?code=... from where you land, then:
+curl -X POST "$STRATA_URL/auth/v1/token?grant_type=pkce" -H "apikey: $STRATA_ANON_KEY" \
+  -H "Content-Type: application/json" -d "{\"auth_code\": \"$CODE\", \"code_verifier\": \"$VERIFIER\"}"
+```
+
+The code works once, for five minutes, and only with its verifier (a wrong verifier spends it).
+**Implicit flow** (tokens in the URL fragment, `#access_token=…`, when the app sends no
+`code_challenge`): off by default; turn it on under Sign-in providers only for apps that can't do
+PKCE. Extra provider scopes: `&scopes=https://www.googleapis.com/auth/calendar.readonly`.
+
+### Magic links and one-time codes
+
+```bash
+# One email with a link and a 6-digit code. The same reply for every address.
+curl -X POST "$STRATA_URL/auth/v1/otp" -H "apikey: $STRATA_ANON_KEY" -H "Content-Type: application/json" \
+  -d '{"email": "someone@example.com", "redirect_to": "https://app.example.com/welcome"}'
+# Add "create_user": false to only sign in existing users.
+
+# The code the user types into your app:
+curl -X POST "$STRATA_URL/auth/v1/verify" -H "Content-Type: application/json" \
+  -d '{"type": "email", "email": "someone@example.com", "token": "123456"}'
+# {"access_token": "...", "refresh_token": "...", "user": {...}}
+```
+
+The link opens a page with a **Sign in** button (so mail scanners that fetch links don't use it
+up). Pressing it sends the user to `redirect_to` (or the site URL) with:
+
+- `?code=…` if your app sent `code_challenge` (S256) to `/otp`: exchange it with
+  `grant_type=pkce`, as above;
+- `#access_token=…` if the implicit flow is on;
+- otherwise `?token_hash=…&type=magiclink`: call `POST /auth/v1/verify` with
+  `{"type": "magiclink", "token_hash": "…"}` from that page.
+
+A link and its code are one: either works once and spends both; they expire after 10 minutes;
+five wrong codes spend them; at most one email a minute and five an hour per address. Signing in
+this way confirms the email (a pending password sign-up with that address is claimed, as above).
+Mail goes through the server's relay (`CP_SMTP_HOST`, links from `CP_PUBLIC_URL`); in show-links
+demo mode the reply carries the link and code instead.
+
+### Continue with Google for the Strata console (operator)
+
+To show **Continue with Google** on Strata's own sign-in page, create a Google OAuth client (Web
+application) with the redirect URI `https://<your Strata host>/dashboard/google/callback`, then set
+`CP_GOOGLE_CLIENT_ID` and `CP_GOOGLE_CLIENT_SECRET`. The button is hidden while they are unset.
+Google's email must be verified; an account with two-factor sign-in still asks for its code, and a
+locked account stays locked.
+
+## End users: passkeys, phone sign-in and enterprise SSO
+
+Three more ways for your users to sign in, all set up on the project's **Authentication** page.
+Each one gives the same session as a password sign-in (`access_token`, `refresh_token`, `user`), and
+the access token's `amr` says which way was used.
+
+| Method | `amr` | `aal` | Plan |
+|---|---|---|---|
+| Passkey with user verification (Face ID, Touch ID, Windows Hello, a PIN) | `[{"method": "webauthn"}]` | `aal2` | all |
+| Passkey without user verification (a bare security key) | `[{"method": "webauthn"}]` | `aal1` | all |
+| Code by SMS | `[{"method": "otp"}]` | `aal1` | all (daily SMS limit: Free 50, Pro 10,000) |
+| SAML single sign-on | `[{"method": "sso/saml", "provider": "<id>"}]` | `aal1` | Pro |
+
+Why a passkey is aal2: it is something you have (the device holding the private key) checked
+together with something you are or know (the biometric or PIN that unlocks it), and it only works on
+your site, so it can't be phished. `auth.aal() = 'aal2'` policies accept it like a TOTP code.
+
+### Passkeys
+
+**1. Turn them on.** On the Authentication page, set the **Site URL** (for example
+`https://app.example.com`) and save. Then, under **Passkeys**, tick *Let users sign in with
+passkeys* and set the **Passkey domain (RP ID)**: your app's domain, or a parent domain of it.
+`example.com` lets passkeys work on `app.example.com` and `www.example.com`; it must match the site
+URL or an origin on the redirect allow-list. Choose it once: passkeys are bound to it, and changing it
+later means users have to add new ones. For local development use `localhost` with
+`http://localhost:3000` on the allow-list.
+
+**2. Add the helper to your app.** No library is needed; copy this file (the page has it too):
+
+```js
+// passkeys.js
+const STRATA_URL = 'https://<your-strata-host>/p/<project-id>';   // API page
+const ANON_KEY = '<anon key>';                                      // API page
+const unb64u = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+
+async function auth(path, body, accessToken) {
+  const res = await fetch(`${STRATA_URL}/auth/v1${path}`, { method: 'POST',
+    headers: { apikey: ANON_KEY, 'Content-Type': 'application/json',
+               ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}) },
+    body: JSON.stringify(body || {}) });
+  if (!res.ok) throw new Error((await res.json()).error.message);
+  return res.json();
+}
+
+// A signed-in user adds a passkey (show this in their account settings).
+export async function addPasskey(accessToken, name) {
+  const o = await auth('/passkeys/register/options', {}, accessToken);
+  o.challenge = unb64u(o.challenge); o.user.id = unb64u(o.user.id);
+  o.excludeCredentials = (o.excludeCredentials || []).map((c) => ({ ...c, id: unb64u(c.id) }));
+  const cred = await navigator.credentials.create({ publicKey: o });
+  return auth('/passkeys/register/verify', { credential: cred.toJSON(), friendly_name: name }, accessToken);
+}
+
+// Sign in. Without an email the browser offers the user's passkeys ("usernameless");
+// with one, it asks for that user's.
+export async function signInWithPasskey(email) {
+  const o = await auth('/passkeys/authenticate/options', email ? { email } : {});
+  o.challenge = unb64u(o.challenge);
+  o.allowCredentials = (o.allowCredentials || []).map((c) => ({ ...c, id: unb64u(c.id) }));
+  const cred = await navigator.credentials.get({ publicKey: o });
+  return auth('/passkeys/authenticate/verify', { credential: cred.toJSON() });  // the session
+}
+```
+
+(`PublicKeyCredential.toJSON()` is in every current browser; for older ones encode the
+ArrayBuffers with base64url yourself.)
+
+**3. Manage them.** `GET /auth/v1/passkeys` lists the user's passkeys, `PATCH /auth/v1/passkeys/<id>`
+with `{"friendly_name": ...}` renames one, `DELETE /auth/v1/passkeys/<id>` removes one.
+
+Rules worth knowing:
+- Each challenge works once, for five minutes. A passkey whose signature counter goes backwards (a
+  copied authenticator) is refused.
+- Once a user has a verified factor (a TOTP app or a passkey with user verification), adding a
+  passkey or a TOTP factor, and removing a verified passkey, need an aal2 session.
+- Each user gets a random WebAuthn user handle, never their user ID.
+- A refresh keeps aal2 while the user still has a verified factor.
+
+**Console accounts** have passkeys too: **Settings, Security, Passkeys, Add a passkey** (it asks for
+your password). Then use **Sign in with a passkey** on the sign-in page, without typing your email. A
+passkey counts as two-factor authentication: after a password (or GitHub) sign-in you confirm with
+it, and organizations that require MFA let you in. To change your password or email, or remove a
+passkey, press **Use a passkey instead** next to the code field.
+
+### Phone sign-in (SMS codes)
+
+Users type their phone number, get a 6-digit code by SMS, and type it in. Numbers are in
+international form (`+14155550123`).
+
+**Set up Twilio, step by step:**
+1. Sign up at twilio.com and open the **Console**. On the dashboard, copy the **Account SID**
+   (starts with `AC`) and the **Auth Token** (press *Show*).
+2. Get a number that can send SMS: **Phone Numbers, Manage, Buy a number**, with SMS ticked (in the
+   US, register it for A2P 10DLC or use a toll-free number, as Twilio asks). Or create a
+   **Messaging Service** (**Messaging, Services**) and add the number to it: its SID starts with `MG`.
+3. In Strata, open the project's **Authentication** page, **Phone**:
+   - tick *Let users sign in with a code sent by SMS*;
+   - **SMS provider**: *Twilio*;
+   - **Account SID**: the `AC...` value; **Sender**: your Twilio number (`+15005550006`), or fill
+     **Messaging Service SID** instead;
+   - **Auth token**: the token. It is stored encrypted and never shown again;
+   - **Countries allowed**: the calling codes of the countries your users are in, such as `+1, +44`.
+     Leave it empty only if you really serve every country (see SMS pumping below).
+4. Save, then type your own number in **Test the provider** and press **Send a test SMS**.
+
+Prefer Twilio to make and check codes itself? Create a **Verify Service** (**Verify, Services**,
+SID starts with `VA`) and choose *Twilio Verify*. Vonage (API key, API secret, sender), MessageBird
+(access key, originator) and Amazon SNS work the same way. Amazon SNS uses the project's AWS
+connection (Settings, Integrations, AWS; the role needs `sns:Publish`), or, on servers that set
+`CP_STRATA_SMS_SNS_REGION`, the operator's own SNS.
+
+**Use it from your app:**
+
+```js
+// 1. Send a code.
+await fetch(`${STRATA_URL}/auth/v1/otp`, { method: 'POST',
+  headers: { apikey: ANON_KEY, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ phone: '+14155550123' }) });
+// 2. Check it: the reply is a session. A new number gets a new user.
+const session = await fetch(`${STRATA_URL}/auth/v1/verify`, { method: 'POST',
+  headers: { apikey: ANON_KEY, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ type: 'sms', phone: '+14155550123', token: '123456' }) }).then((r) => r.json());
+```
+
+Pass `"create_user": false` to `/otp` to send codes only to numbers that already have a user (the
+reply is the same either way). To change a signed-in user's number, `PUT /auth/v1/user` with
+`{"phone": ...}`, then `POST /auth/v1/verify` with `{"type": "phone_change", "phone", "token"}` and
+the user's access token.
+
+Limits, and why:
+- **SMS pumping** is fraud where bots request codes to premium numbers whose owners get paid per
+  message. Defences: the country allow-list; per number one code a minute and five an hour; ten an
+  hour per client address; and a daily cap per project by plan.
+- A code is good for 5 minutes and once. Five wrong tries end it; ten wrong codes for a number lock
+  it for 15 minutes. Codes are stored only as a keyed hash.
+- Replies never say whether a number has an account.
+- **SIM swap:** whoever controls the number gets the code, so a phone sign-in is aal1. Ask for a
+  passkey or TOTP (aal2) before anything that matters.
+- On demo servers (`CP_STRATA_SHOW_LINKS`) the *Test* provider sends nothing and returns the code in
+  the reply (`delivery.code`).
+
+### Enterprise SSO (SAML 2.0), Pro plan
+
+Companies that use Okta, Microsoft Entra ID, Google Workspace or another SAML identity provider (IdP)
+can sign their people in to your app with their work account. You add one IdP per company and the
+email domains it owns; a user who types `alice@acme.com` is sent to Acme's IdP.
+
+On the Authentication page, **Enterprise SSO** shows three values to give the IdP:
+
+| Strata shows | Okta calls it | Entra ID calls it | Google Workspace calls it |
+|---|---|---|---|
+| **ACS URL** (`.../auth/v1/sso/saml/acs`) | Single sign-on URL (also tick *Use this for Recipient URL and Destination URL*) | Reply URL (Assertion Consumer Service URL) | ACS URL |
+| **Entity ID** (`.../auth/v1/sso/saml/metadata`) | Audience URI (SP Entity ID) | Identifier (Entity ID) | Entity ID |
+| **SP metadata URL** | (not needed) | Upload metadata file (optional) | (not needed) |
+
+**Okta:**
+1. **Applications, Create App Integration, SAML 2.0**, name it after your app.
+2. Paste the ACS URL into **Single sign-on URL** and the Entity ID into **Audience URI**.
+   **Name ID format**: EmailAddress; **Application username**: Email.
+3. **Attribute statements**: `email` = `user.email`, `name` = `user.displayName` (optional).
+4. Finish, open **Sign On**, and copy the **Metadata URL**. Assign the app to people or groups.
+5. In Strata: **Add identity provider**, paste the metadata URL, enter the company's domains
+   (`acme.com`), save.
+
+**Microsoft Entra ID:**
+1. **Enterprise applications, New application, Create your own application**, *Integrate any other
+   application (Non-gallery)*.
+2. **Single sign-on, SAML**. In *Basic SAML Configuration* set **Identifier (Entity ID)** to the
+   Entity ID and **Reply URL** to the ACS URL.
+3. *Attributes & Claims*: the defaults already send the email
+   (`http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress`) and the display name.
+4. In *SAML Certificates*, copy the **App Federation Metadata Url**. Assign users or groups.
+5. In Strata: **Add identity provider** with that URL and the company's domains.
+
+**Google Workspace:**
+1. Admin console, **Apps, Web and mobile apps, Add app, Add custom SAML app**.
+2. On *Google Identity Provider details*, **Download metadata** (an XML file).
+3. *Service provider details*: **ACS URL** = the ACS URL, **Entity ID** = the Entity ID, **Name ID
+   format** EMAIL, **Name ID** Basic Information > Primary email. Leave *Signed response* off or on
+   (both work).
+4. *Attribute mapping*: Primary email → `email`, First name → `firstName`, Last name → `lastName`.
+   Turn the app **ON for everyone** (or a group).
+5. In Strata: **Add identity provider**, upload the XML file, enter the company's domains.
+
+**Sign in from your app:**
+
+```js
+const r = await fetch(`${STRATA_URL}/auth/v1/sso`, { method: 'POST',
+  headers: { apikey: ANON_KEY, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ domain: 'acme.com', redirect_to: 'https://app.example.com/welcome' }) });
+const { url } = await r.json();
+window.location.href = url;   // the company's sign-in page, then back to redirect_to
+// Back at redirect_to, the session is in the URL fragment:
+// #access_token=...&refresh_token=...&expires_in=3600&token_type=bearer&type=sso
+const p = new URLSearchParams(location.hash.slice(1));
+history.replaceState(null, '', location.pathname);   // take the tokens out of the address bar
+```
+
+(supabase-js' `signInWithSSO({ domain })` makes the same call.) `redirect_to` must be the site URL's
+origin or on the redirect allow-list.
+
+Rules worth knowing:
+- Responses must be signed (the whole response or the assertion), with SHA-256, by a certificate in
+  the IdP's metadata. Encrypted assertions aren't supported: turn assertion encryption off at the IdP.
+- When the IdP rotates its certificate, press the refresh button next to the IdP (metadata URL) or
+  upload the new metadata XML.
+- A user is the same user next time by (IdP, Name ID), never matched by email: an IdP can't sign in
+  as one of your existing password users, and the email it sends must be on its own domains. If
+  someone already signed up with that email, SSO says so and stops.
+- **Sign-in started at the IdP** (from the Okta or Microsoft dashboard) is off by default; turn it on
+  only if your customers need it (it can be used for login CSRF).
+- Free organizations see an upgrade message: SAML SSO is part of Pro.
+
 ## Security notes
 
 The full threat model, with every finding and its fix, is in

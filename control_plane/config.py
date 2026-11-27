@@ -104,6 +104,9 @@ class Settings:
     github_app_private_key: str = field(default="", repr=False)
     github_webhook_secret: str = field(default="", repr=False)
     github_allow_private: bool = False
+    # "Continue with Google" for Strata console accounts (strata/oauth/console.py); hidden when unset.
+    google_client_id: str = ""
+    google_client_secret: str = field(default="", repr=False)
     # Strata's AWS integration (control_plane/strata/aws): the API pods' own AWS identity (an IRSA
     # role that may only assume roles named StrataAccess-*), which customers' roles trust. Unset,
     # the integration is off. Partitions other than `aws` (aws-us-gov, aws-cn) are an operator's
@@ -111,6 +114,9 @@ class Settings:
     aws_trust_principal_arn: str = ""
     aws_partitions: tuple[str, ...] = ("aws",)
     aws_sts_region: str = ""
+    # Strata phone sign-in through the operator's own AWS SNS (projects without their own SMS
+    # provider credentials or AWS role). Unset: off.
+    strata_sms_sns_region: str = ""
     session_token_ttl_s: int = 12 * 3600
     # Encryption in transit (CMP-01): the API serves TLS when given a certificate and key, and
     # every Postgres connection (metadata, replica, directory, Mercury) can be required to use TLS.
@@ -194,9 +200,12 @@ class Settings:
             github_app_private_key=e("CP_GITHUB_APP_PRIVATE_KEY", "").replace("\\n", "\n").strip(),
             github_webhook_secret=e("CP_GITHUB_WEBHOOK_SECRET", "").strip(),
             github_allow_private=_bool(e("CP_GITHUB_ALLOW_PRIVATE", "0")),
+            google_client_id=e("CP_GOOGLE_CLIENT_ID", "").strip(),
+            google_client_secret=e("CP_GOOGLE_CLIENT_SECRET", "").strip(),
             aws_trust_principal_arn=e("CP_AWS_TRUST_PRINCIPAL_ARN", "").strip(),
             aws_partitions=tuple(p.strip() for p in e("CP_AWS_PARTITIONS", "aws").split(",") if p.strip()) or ("aws",),
             aws_sts_region=e("CP_AWS_STS_REGION", "").strip(),
+            strata_sms_sns_region=e("CP_STRATA_SMS_SNS_REGION", "").strip(),
             tls_cert_file=e("CP_TLS_CERT", ""),
             tls_key_file=e("CP_TLS_KEY", ""),
             require_db_tls=_bool(e("CP_REQUIRE_DB_TLS", "0")),
