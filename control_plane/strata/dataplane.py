@@ -1549,6 +1549,11 @@ def purge(db, platform, proj: Project) -> None:
     from .github.sync import purge as purge_github
 
     purge_github(db, proj.id)  # its GitHub connection, pull requests, runs and deliveries
+    from .aws.routes import remove as remove_aws
+    from .terminal.routes import purge as purge_terminal
+
+    remove_aws(db, proj.id)  # its AWS connection (a role ARN and ExternalId) and linked resources
+    purge_terminal(db, proj.id)  # terminal scripts, variables and history
     shutil.rmtree(Path(platform.settings.data_dir) / "strata" / proj.id, ignore_errors=True)
 
 

@@ -228,6 +228,10 @@ locals {
       read_role  = module.datasets_read_irsa.iam_role_arn
       write_role = module.datasets_write_irsa.iam_role_arn
     }
+    # Strata's AWS integration (aws_integration.tf): the API pods' role, which customers' roles trust.
+    aws_integration = {
+      role_arn = module.api_aws_irsa.iam_role_arn
+    }
     regions = {
       primary = {
         region        = var.primary_region

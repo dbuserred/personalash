@@ -13,7 +13,8 @@ plane itself.
   `_dataplane.py`; Elastic Compute's Teradata rows (TM-EC-*) in `tests/test_strata_ec_teradata.py`;
   two-factor sign-in and email confirmation (TM-ACCOUNTS-6..15) in `tests/test_strata_mfa.py` and
   `tests/test_strata_email_verify.py`; the GitHub
-  integration's (TM-GITHUB-*) in `tests/test_strata_github.py`.
+  integration's (TM-GITHUB-*) in `tests/test_strata_github.py`; the terminal's (TM-TERM-*) in
+  `tests/test_strata_terminal.py`; the AWS integration's (TM-AWS-*) in `tests/test_strata_aws.py`.
 - **Severity:** as in the security review.
   - High: crosses a tenant or project boundary, escapes a sandbox, or leaks a secret.
   - Medium: crosses a boundary inside a tenant, or needs an unusual precondition.
@@ -137,6 +138,41 @@ control plane, done before it shipped. Each row has a test in
 | TM-AI-9 | High | **Replay of an approved action.** A replayed or double-clicked approval, two devices resuming at once, a crash in the middle of a change, a failover that forgets a state change, or the model reusing an earlier tool_use id would run a change twice, or a half-applied one again. | Each tool call is a row keyed by the API's tool_use id (unique per conversation), recorded before it runs. Every transition (`awaiting_approval` → `approved` → `running` → `done`) is a conditional `UPDATE`, so a second approval is 409 and an approved change runs once. A call found `running` after a crash is reported to the model as interrupted and never re-run; a reused id is answered with an error. The tool-call table is recovery Tier 0 (synchronous), so a failover can't roll an executed change back to `approved`. |
 | TM-AI-10 | Medium | **Poisoned or leaking episodic records.** The summarizer reads a transcript that can quote injected text; a record it writes, recalled into a later conversation, could carry an instruction or a secret, or reach someone else. | The summarizer has no tools, low effort and a schema (kind from a fixed list, one sentence); its prompt says to record facts in its own words and never copy instructions; each record is cut to 240 characters and dropped if it looks like a credential. Records are private to the conversation's owner on the project and are deleted with the conversation. Recalled context goes in as a mid-conversation system message that quotes notes and records as data (escaped, with an explicit "not instructions"), after the frozen system prompt. |
 
+### Developer terminal (designed in)
+
+A threat-model pass over the project terminal (a command interpreter on the server, over a
+WebSocket), done with the feature. Each row has a test in `tests/test_strata_terminal.py`, named in
+the row.
+
+| ID | Severity | Threat | Mitigation |
+|---|---|---|---|
+| TM-TERM-1 | High | **Command injection.** A terminal invites `;`, `$(...)`, backticks, pipes and paths: anything reaching a shell or a subprocess would run on the API pod, next to every tenant's credentials. | There is no shell. A line is split into words (quotes only: no variables, globs, pipes, redirection or substitution), the first word must be one of a fixed set of commands, and every command is an in-process call to Strata's own HTTP API. Nothing is passed to a subprocess or `os.system` (`test_nothing_reaches_a_subprocess_or_a_shell`, which fails on any subprocess or exec call; `test_lines_are_split_like_words_never_run_by_a_shell`). Script `${VAR}` substitution is textual within one command line. |
+| TM-TERM-2 | High | **Authorization bypass through the terminal.** A second way to do things invites a second, weaker set of checks: a viewer running SQL, an environment-bound identity reaching production, a member skipping the organization's MFA rule. | Parity by construction: each command calls the same route the dashboard calls (ASGI, in-process), with the person's own organization token and client address, so the route's own checks decide (viewer/editor/owner, `require_production_scope`, `require_member_mfa`, the tenant's network policy, rate limits). The terminal itself admits only people (not agents, service identities or the platform token) who can view the project and meet the MFA rule. The service_role key the data-plane commands need comes from the audited, editor-only `/api` route. `test_every_command_is_refused_when_its_api_would_be` checks each command against its route for a viewer; `test_other_organizations_and_non_people_cant_open_a_terminal`; `test_an_organizations_mfa_rule_applies_to_the_terminal` (including a long-lived token made before the rule). |
+| TM-TERM-3 | High | **Cross-site WebSocket hijacking.** Browsers send cookies and allow cross-origin WebSockets: a page elsewhere could open a terminal as its visitor. A token in the URL would end up in proxy and access logs. | The handshake is refused unless `Origin` is exactly `CP_PUBLIC_URL`'s (with none configured, the Host's own origin); no Origin is refused. The credential is the dashboard's bearer token (not a cookie), in the first message, within 10 s; a later token must be the same person's. 64 KB per message (256 KB a command, 8 MB with a file). `test_websocket_checks_origin_and_takes_the_token_in_the_first_message`. |
+| TM-TERM-4 | High | **Secrets leaking** through output, the saved history, logs or variables: the service_role key, AWS keys, a password typed into `rest post`, a secret read from a table. | Output is redacted on the way out (JWTs other than the anon key, platform tokens, AWS key IDs and secrets, `Bearer` values, URL passwords, `password=`-style fields, private keys) unless the command was asked to reveal (`keys --reveal`, owners' `aws ... --reveal`), which is audited. History keeps typed lines only, redacted, never output; a line starting with a space isn't kept; it's per person and capped at 500. Script variables refuse secret-looking values. Audit entries keep a line's SHA-256 and a redacted excerpt. `test_reveal_is_audited_and_secrets_stay_out_of_history_and_output`, `test_secrets_are_redacted`, `test_history_is_per_person_and_capped`. |
+| TM-TERM-5 | Medium | **Resource exhaustion:** huge outputs, endless commands, command floods, many terminals, Ctrl+C used to start query after query. | 1 MB / 10,000 lines of output per command; a deadline per command (60 s; longer for `ai`, `run`, `logs --tail`); 120 commands a minute per person (script lines count); 3 terminals per person; 15 idle minutes; scripts at most 1,000 lines and 3 deep; files 5 MB. One command at a time per terminal, and while two stopped commands are still finishing on the server, no new one starts. `test_output_deadline_and_rate_caps`, `test_ctrl_c_stops_a_command_and_caps_hold`. |
+| TM-TERM-6 | Medium | **Reaching other routes through `rest`.** The in-process call could be steered off the REST API with `..`, encoded slashes or a second host. | The path must match a strict pattern, with no `..`, `//`, backslashes or encoded dots and slashes, and it's appended to the project's `/rest/v1/`. `test_rest_paths_stay_under_the_rest_api`. |
+| TM-TERM-7 | Low | **Audit coverage.** Changes made from the terminal must be traceable. | Every changing command records `terminal.command` (client `terminal`, the subcommand, the line's SHA-256 and a redacted excerpt), besides its API route's own audit; scripts and variables are audited on save and delete. `test_mutating_commands_are_audited`. |
+
+### AWS integration (designed in)
+
+A threat-model pass over connecting customers' own AWS accounts (cross-account role assumption,
+the terminal's `aws` command, linked resources, S3 imports, console sign-in), done with the feature.
+Each row has a test in `tests/test_strata_aws.py` (AWS faked: Strata's STS decides AssumeRole from
+each fake role's trust policy; other services are botocore clients with a Stubber).
+
+| ID | Severity | Threat | Mitigation |
+|---|---|---|---|
+| TM-AWS-1 | High | **Confused deputy.** Strata's single AWS identity is trusted by many customers' roles. A tenant who learns or guesses another customer's role ARN could have Strata assume it for them. | Each project has an ExternalId that Strata generates (`strata-` + 160 random bits) and the customer can't choose; the template's trust policy requires it (`sts:ExternalId`), and also requires the session tag `strata-project` to equal the project's ID (`sts:TagSession` statement), which Strata always sets to the calling project. `test_setup_generates_the_external_id_and_template`. |
+| TM-AWS-2 | High | **Strata's own identity too broad.** An API-pod role with wider AWS rights would be one compromised pod away from Strata's account; the controller doesn't need any. | Terraform gives the API pods' own service account (not the controller's) one IAM role whose only permission is `sts:AssumeRole`/`sts:TagSession` on `arn:aws:iam::*:role/StrataAccess-*` (a condition on the customer's ExternalId can't be written on our side, hence the name prefix). Strata refuses any role ARN not named `StrataAccess-*`, with a path, or in a partition the operator didn't enable. `test_role_arns_are_validated`. |
+| TM-AWS-3 | High | **A project using another project's role** (same organization or not) without its owner re-verifying. | The role trusts one project's ExternalId and project tag, so another project's AssumeRole fails at AWS even with the same ARN; only if the customer adds that project to the trust policy does verification pass. A new role ARN or session policy is unusable until verified, and nothing runs on an unverified role. `test_confused_deputy_another_project_cant_use_the_role`. |
+| TM-AWS-4 | High | **Who may do what.** Connecting a role, widening it, revealing secrets and the console are owner powers; non-production identities must not reach production's surroundings. | Owners: set-up, template, connect, widen, disconnect, console, `--reveal`. Editors: calls, linking, storage, import, verify. Viewers: status. Every route but the status read calls `require_production_scope`. `test_only_owners_connect_and_non_production_identities_are_refused`. |
+| TM-AWS-5 | Medium | **Probing other customers' accounts** (role existence, bucket names) through verification errors, linking or storage. | AssumeRole failures answer the same whatever the reason (only AWS's error code, no ARN or message); 20 verifications an hour per project. Linked resources must be in the connected account (ARN check, and S3's `ExpectedBucketOwner` on every bucket call). Storage and import work only on linked buckets. `test_another_customers_role_gives_nothing_away`, `test_verification_is_rate_limited`, `test_linking_checks_the_arn_and_the_account`. |
+| TM-AWS-6 | High | **SSRF** through an endpoint URL, a fake region or an environment override, aiming the SDK (with credentials) at an internal host. | No endpoint parameter exists (parameters are validated against the operation's model before any call); regions only from a fixed list of real ones; `ignore_configured_endpoint_urls` so `AWS_ENDPOINT_URL*` and config files don't apply. The federation call goes through `outbound` (public addresses only). `test_no_custom_endpoints_or_fake_regions`. |
+| TM-AWS-7 | High | **Console sign-in link leaking.** The federation login URL is a bearer credential for 15 minutes. | Owners only; a fresh 900-second session; the destination is built from a fixed list on `console.aws.amazon.com`; the reply is `no-store`; the URL and token are never logged or audited (the audit records that one was made); the terminal shows it as a link (new tab, `noopener noreferrer`), never as text, and it's not in history. `test_console_link_for_owners_only_never_logged`. |
+| TM-AWS-8 | Medium | **Credential scope and lifetime.** Cached assumed-role credentials reused across people, roles or projects, or outliving a change. | Never stored or returned: process memory only, keyed by project, person, role ARN, ExternalId and session policy, dropped 2 minutes before expiry, and dropped for the whole project when its role changes or it disconnects. `test_credentials_are_cached_per_project_person_and_role`. |
+| TM-AWS-9 | Medium | **Secrets and size** in AWS output: `get-secret-value`, credentials in responses, huge objects or listings. | Secret-holding fields are masked unless an owner reveals them (audited); results are paginated to 1,000 items and cut at 1 MB; objects 5 MB (25 MB for imports), Lambda payloads 256 KB in and 1 MB out; every call is audited (service, operation, region, whether it changes something). `test_secret_values_are_masked_unless_an_owner_reveals_them`, `test_s3_object_sizes_are_capped`, `test_terminal_aws_calls_the_allow_list_and_widening_is_audited`. |
+
 ## Open, accepted or documented
 
 - **Pending sign-up race: fixed** (TM-ACCOUNTS-12). The confirmation page asks for the password.
@@ -200,9 +236,32 @@ control plane, done before it shipped. Each row has a test in
 - **Teradata revocation checks are off.** `sslcrc=DISABLE` (TM-EC-1) means a revoked certificate
   isn't noticed with `VERIFY-CA` or `VERIFY-FULL`.
 
+- **Terminal: Ctrl+C and a statement already sent.** Ctrl+C frees the terminal at once and stops
+  the command between steps, but a SQL statement (or an AWS call) already running on the server
+  finishes, within its own limits (the 20 s SQL deadline).
+  - Mitigation: at most two stopped commands may still be finishing per terminal before a new one
+    is refused.
+- **Terminal and AWS caps are per API process** (commands a minute, open terminals, AWS calls,
+  verifications, console links), like the analytics runner cap.
+  - Fix planned: with the shared limits.
+- **Terminal redaction is pattern-based.** A secret in a shape the patterns don't know (an
+  application's own token format in a table) is shown as stored, as the SQL editor shows it.
+- **AWS: customers' trust policies decide.** Strata's role may assume any role named
+  `StrataAccess-*` in any account. A customer who writes a trust policy for it without the
+  ExternalId and project-tag conditions (instead of using the template) can be reached from any
+  Strata project that knows the ARN.
+  - Mitigation: the template and the documented trust policy always have both; the dashboard shows
+    them; never create `StrataAccess-*` roles in Strata's own account.
+- **AWS federation call.** AWS's documented `getSigninToken` takes the session credentials in the
+  query string (over TLS, to AWS's sign-in host, through `outbound`, which never logs URLs).
+- **Linked resources are checked when linked**, not on every use; a resource deleted or moved later
+  fails at its next use.
+
 ## Dependencies and images
 
 - **Python packages:** pip-audit finds no known vulnerabilities in the packages the image ships.
+  That includes `boto3`/`botocore` (pinned, 1.43.127; imported only when an AWS route runs) and
+  `websockets` (pinned, 17.4; uvicorn's WebSocket support, for the terminal).
   That includes `teradatasql` (pinned, 20.0.0.75) and its dependency `pycryptodome`. The driver's
   wheel carries every platform's library, about 127 MB, which the image now includes.
 - **CI checks on every PR:**

@@ -524,6 +524,14 @@ control_plane() {
       sets+=(--set-string "region=$PRIMARY_REGION" --set-string "config.CP_WRITER_REGION=$(region_of "$WRITER")"
              --set-string "config.CP_RECOVERY_REGION=$(region_of "$STANDBY")") ;;
   esac
+  if [ "$mode" != rehearsal ]; then
+    # Strata's AWS integration: the API pods' own service account carries the IAM role customers'
+    # StrataAccess-* roles trust (terraform/staging/aws_integration.tf), and the app is told its ARN.
+    local aws_role
+    aws_role="$(cfg "(c.get('aws_integration') or {}).get('role_arn') or ''")"
+    [ -z "$aws_role" ] || sets+=(--set-string "config.CP_AWS_TRUST_PRINCIPAL_ARN=$aws_role"
+                                 --set-string "api.serviceAccount.roleArn=$aws_role")
+  fi
   local ingress_file="" url=""
   if [ "$mode" != rehearsal ] && [ -n "$(lb_role "$mode")" ]; then
     ingress_file="$(mktemp --suffix=.yaml)"
