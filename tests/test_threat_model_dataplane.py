@@ -15,6 +15,24 @@ from tests.test_strata import account, needs_pg, org, project, run, sapp, sc, sq
 from tests.test_strata_ai import FakeClaude, Resp, agent_token, call, mcp  # noqa: F401
 
 
+import dataclasses
+
+import pytest
+
+from tests.conftest import DATABASE_URL
+
+
+@pytest.fixture
+def settings(settings, tmp_path):
+    """A store file instead of an in-memory one. The concurrent-upload test sends requests from
+    several threads at once; an in-memory SQLite store is one connection shared by every thread
+    (StaticPool), and using one SQLite connection from several threads at the same time can crash
+    the interpreter (it did: a segfault in CI). With a file, each thread gets its own connection."""
+    if DATABASE_URL:
+        return settings
+    return dataclasses.replace(settings, database_url=f"sqlite:///{tmp_path}/cp.db")
+
+
 def _service_identity(sc, sapp, p, env_name="development", tier="development"):
     if env_name != "production":
         r = sc.post(f"/v1/projects/{p['pid']}/environments", headers={**p["h"], "Idempotency-Key": uuid.uuid4().hex},
