@@ -55,7 +55,7 @@ REHEARSAL_POD_CIDR = "10.244.0.0/16"   # kind's pod network
 MAILPIT_IMAGE = os.environ.get("MAILPIT_IMAGE") or \
     "axllent/mailpit:v1.33.1@sha256:aef2aacc11f075ec0fb6874275ee4a421e688e11a96ebb296134d1735c7761ce"
 POSTFIX_IMAGE = os.environ.get("POSTFIX_IMAGE") or \
-    "boky/postfix:v5.2.1-debian@sha256:0632783c64183446c4edeae9092a2e015fdc0c4e8a3976bdf8878a7fc2146361"
+    "boky/postfix:v5.2.1-alpine@sha256:f88cc3667ca4f48e0f96edc63fb1689b8f47430724b383938908449d17aa060b"
 
 PART_OF = {"app.kubernetes.io/part-of": "cp-mail"}
 CONTROL_PLANE_PODS = {"app.kubernetes.io/name": "control-plane", "app.kubernetes.io/instance": "cp"}

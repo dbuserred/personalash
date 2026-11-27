@@ -1146,16 +1146,16 @@ function errorBox(e, title) {
       if (!mfaCard.isConnected) return;
       const st = await acct('/mfa');
       if (!mfaCard.isConnected) return;
-      showMfa(st);
       const pk = (st.methods || []).indexOf('webauthn') >= 0;
+      showMfa(st, pk);
       showPassword(st.enabled || pk, pk);
       showEmail(st.enabled || pk, pk);
       if (AX()) AX().accountCard(pkCard, st, refresh);
     }
-    function showMfa(st) {
+    function showMfa(st, pk) {
       if (!st.enabled) {
         const start = h('button', { class: 'btn btn-primary', type: 'button' }, icon('lock'), h('span', { text: 'Set up authenticator app' }));
-        start.addEventListener('click', function () { enrolStep1(); });
+        start.addEventListener('click', function () { enrolStep1(pk); });
         mount(mfaCard, h('div', { class: 'row between' }, h('h2', { text: 'Two-factor authentication' }), h('span', { class: 'badge', text: 'Off' })),
           h('p', { class: 'small', text: 'Sign in with your password and a 6-digit code from an app on your phone, so a stolen password alone is not enough. Any authenticator app works: Google Authenticator, Microsoft Authenticator, 1Password, Authy, Bitwarden and others.' }),
           start);
@@ -1173,18 +1173,20 @@ function errorBox(e, title) {
             h('span', { class: st.recovery_codes_left <= 2 ? 'danger-text strong' : '', text: String(st.recovery_codes_left) + ' of 10' })))),
         h('div', { class: 'row mt' }, regen, off));
     }
-    function enrolStep1() {
+    function enrolStep1(pk) {
       const pw = pwField('mfa-pw', 'current-password');
+      // A passkey already protects the account: adding an app needs it too (a passkey confirmation).
+      const f = codeField('mfa-code', pk, false, pk);
       const err = h('div', { class: 'form-error' });
       const btn = h('button', { class: 'btn btn-primary', type: 'submit', text: 'Continue', 'data-busy': 'Checking…' });
       const cancel = h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: refresh });
       const form = h('form', { novalidate: true },
         h('div', { class: 'field' }, h('label', { for: 'mfa-pw', text: 'Your password' }), pw.el, h('div', { class: 'hint', text: 'To make sure it is you before adding a second factor.' })),
-        err, h('div', { class: 'row' }, btn, cancel));
+        f.el, err, h('div', { class: 'row' }, btn, cancel));
       form.addEventListener('submit', function (e) {
         e.preventDefault();
         busy(btn, async function () {
-          const r = await acct('/mfa/totp', { method: 'POST', body: { password: pw.input.value } });
+          const r = await acct('/mfa/totp', { method: 'POST', body: { password: pw.input.value, code: f.input.value.trim() } });
           enrolStep2(r);
         }, err);
       });

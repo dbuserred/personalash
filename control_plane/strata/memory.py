@@ -11,7 +11,7 @@ paths can't reach anything else by construction.
 Rules (TM-AI-5..7):
   * nothing that looks like a secret is stored (the log redaction patterns, plus API-key shapes);
   * every memory carries its provenance: who, which conversation and turn, through which call;
-  * a write the model makes after it read untrusted data in the same question (rows, logs, tool
+  * a write the model makes after it read untrusted data in the same conversation (rows, logs, tool
     output), or outside a question the person asked, waits for the person to confirm it;
   * sizes and counts are capped; memories unused for RETENTION_DAYS are deleted; deleting a
     project or offboarding an organization deletes its memories.

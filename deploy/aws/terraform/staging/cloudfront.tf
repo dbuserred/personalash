@@ -513,6 +513,27 @@ resource "aws_wafv2_web_acl_logging_configuration" "public" {
   count                   = local.cf_waf_on && var.enable_waf_logging ? 1 : 0
   resource_arn            = aws_wafv2_web_acl.public[0].arn
   log_destination_configs = [aws_cloudwatch_log_group.waf[0].arn]
+
+  # WAF logs every header and the query string: never credentials (bearer tokens, project keys,
+  # session cookies) or emailed links' tokens (?token=...). TM-INFRA-1.
+  redacted_fields {
+    single_header {
+      name = "authorization"
+    }
+  }
+  redacted_fields {
+    single_header {
+      name = "cookie"
+    }
+  }
+  redacted_fields {
+    single_header {
+      name = "apikey"
+    }
+  }
+  redacted_fields {
+    query_string {}
+  }
 }
 
 # ---- the deploy role may point the distribution's origin (and nothing else) -----------------------

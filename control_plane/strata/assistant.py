@@ -25,7 +25,7 @@ run again, and an approved action runs at most once (each state change is a cond
 
 Long-term memory is the memory tool (memory_20250818) over strata/memory.py: /memories/project/
 (the project's editors) and /memories/me/ (the person), in the control plane's database. A memory
-write the model makes after reading project data in the same question, or outside a question the
+write the model makes after reading project data in the same conversation, or outside a question the
 person asked (after an approval), waits for the person to confirm it, like a change.
 
 Episodic memory: once a conversation has been idle for IDLE_S, the controller makes one cheap
@@ -746,7 +746,12 @@ class _Run:
         self.usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0}
         self.owner = owner_of(db, ctx)
         self._pdb = None
-        self.user_driven, self.tainted = True, False
+        # Project data read earlier in this conversation is still in the model's context (the history
+        # is resent each turn), so it taints every later question too (TM-AI-5, TM-OAUTHAI-1).
+        self.user_driven = True
+        self.tainted = db.scalar(select(Call.id).where(
+            Call.conversation_id == conv.id, Call.name.not_in(TRUSTED_READS),
+            Call.state.in_(("done", "failed"))).limit(1)) is not None
 
     def pdb(self):
         if self._pdb is None:
@@ -1230,6 +1235,16 @@ def _memory_store(db, ctx, project_id: str):
     return proj, M.Store(db, tenant_id=proj.tenant_id, project_id=proj.id, owner_id=owner_of(db, ctx))
 
 
+def _shared_memory_write(db, ctx, proj, scope: str) -> None:
+    """A hand edit of the project's shared memories changes what the assistant tells every editor:
+    the organization's IAM policies decide it like the memory tool (strata:UseAssistantMemory,
+    TM-OAUTHAI-5). A person's own private memories stay theirs to change and delete."""
+    if scope == "project":
+        from ..iam.enforce import check as iam_check
+
+        iam_check(db, ctx, "assistant.memory.write", tenant_id=proj.tenant_id, project_id=proj.id)
+
+
 @router.get("/projects/{project_id}/assistant/memory")
 def list_memory(project_id: str, db: DB, ctx: CTX):
     """The project's shared memories and the caller's own, with each one's provenance."""
@@ -1254,6 +1269,7 @@ def edit_memory(project_id: str, memory_id: str, body: MemoryIn, db: DB, ctx: CT
 
     proj, store = _memory_store(db, ctx, project_id)
     m = store.by_id(memory_id)
+    _shared_memory_write(db, ctx, proj, m.scope)
     try:
         store.put(m.scope, m.name, body.content, {"by": store.owner_id, "source": "person"}, existing=m)
     except M.MemoryError_ as exc:
@@ -1271,6 +1287,7 @@ def delete_memory(project_id: str, memory_id: str, db: DB, ctx: CTX):
 
     proj, store = _memory_store(db, ctx, project_id)
     m = store.by_id(memory_id)
+    _shared_memory_write(db, ctx, proj, m.scope)
     path = M.path_of(m)
     db.delete(m)
     audit(db, ctx, "assistant.memory.delete", tenant_id=proj.tenant_id, project_id=proj.id, resource_id=memory_id,
@@ -1288,6 +1305,7 @@ def forget_me(project_id: str, db: DB, ctx: CTX, scope: str = "me"):
     proj, store = _memory_store(db, ctx, project_id)
     if scope not in M.SCOPES:
         raise errors.InvalidRequest("scope is me or project")
+    _shared_memory_write(db, ctx, proj, scope)
     for m in store.rows(scope):
         db.delete(m)
     audit(db, ctx, "assistant.memory.clear", tenant_id=proj.tenant_id, project_id=proj.id, result="ok", scope=scope)

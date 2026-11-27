@@ -9,8 +9,8 @@ plane itself.
 - **Evidence:** a finding counts as confirmed only if it was reproduced against the running code.
 - **Fixes:** every confirmed finding got a regression test before its fix. Each such test was run
   against the unfixed code and failed there.
-- **Test files:** `tests/test_threat_model_engine.py`, `_analytics.py`, `_accounts.py` and
-  `_dataplane.py`; Elastic Compute's Teradata rows (TM-EC-1..6) in `tests/test_strata_ec_teradata.py`
+- **Test files:** `tests/test_threat_model_engine.py`, `_analytics.py`, `_accounts.py`,
+  `_dataplane.py`, `_identity.py` (TM-IDENTITY-*) and `_codeexec.py` (TM-CODEEXEC-*); Elastic Compute's Teradata rows (TM-EC-1..6) in `tests/test_strata_ec_teradata.py`
   and its Teradata cloud rows (TM-EC-7..12) in `tests/test_strata_teradata_cloud.py`;
   its Teradata Enterprise MCP rows (TM-EC-13..19) in `tests/test_strata_teradata_emcp.py`;
   two-factor sign-in and email confirmation (TM-ACCOUNTS-6..15) in `tests/test_strata_mfa.py` and
@@ -22,7 +22,8 @@ plane itself.
   the OAuth server's and CORS (TM-OAUTHSRV-*) in `tests/test_strata_oauth_server.py`;
   an organization's team and invitations (TM-TEAM-*) in `tests/test_strata_team.py`;
   the Vercel integration's (TM-VERCEL-*) in `tests/test_strata_vercel.py`;
-  the Database pages' (TM-DBADMIN-*) in `tests/test_strata_dbadmin.py`.
+  the Database pages' (TM-DBADMIN-*) in `tests/test_strata_dbadmin.py`;
+  infrastructure, deployment and CI (TM-INFRA-*) in `tests/test_threat_model_infra.py`.
 - **Severity:** as in the security review.
   - High: crosses a tenant or project boundary, escapes a sandbox, or leaks a secret.
   - Medium: crosses a boundary inside a tenant, or needs an unusual precondition.
@@ -45,7 +46,10 @@ plane itself.
 |---|---|---|
 | TM-DATAPLANE-1 / TM-SANDBOX-1 | A project owner could run code as the Postgres **superuser**. The platform's PITR and vector functions ran as the superuser with a search path that a temporary view could shadow. From there the owner could read every project. | Every platform function sets `search_path = pg_catalog, pg_temp`, qualifies every catalog name, and has `EXECUTE` revoked from `PUBLIC`. The vector checker runs as the invoker. The journal trigger function is owned by a journal-only role. On start, the controller hardens every existing database once. |
 | TM-ENGINE (found while fixing) | Four more ways to the superuser: <ul><li>an owner-defined cast ran in the journal trigger;</li><li>`pg_restore` of a customer's dump could `RESET ROLE`;</li><li>an unqualified `format()` ran in the read-only endpoint grants;</li><li>an owner could pre-create a platform schema.</li></ul> | <ul><li>The journal trigger function is owned by the journal-only role.</li><li>Restores log in as a role that is only a member of the owner.</li><li>Tenant connections use `search_path = pg_catalog, pg_temp`.</li><li>Platform schemas that the superuser doesn't own are moved aside.</li></ul> |
+| TM-INTEG-1 | **Iceberg catalog from the customer's bucket steers the control plane's I/O.** An Iceberg pipeline downloads `_strata/catalog.db` from the destination and hands it to pyiceberg, so whoever can write the bucket chose the table's metadata location and location (`file:///…`, another bucket) and its properties (`py-io-impl`: a class pyiceberg imports and instantiates; `s3.endpoint`; `write.metadata.path`). The next run read and wrote files on the control plane's own filesystem (or sent requests to an internal endpoint) outside the destination. | Before opening a downloaded catalog, Strata refuses one with triggers or views, or with any metadata location outside the destination's URI. The catalog is a subclass that ignores a table's properties for I/O and uses a FileIO scoped to the destination: one scheme and bucket, every path under the prefix, no `..`. A catalog that points outside fails the run as a destination error. `test_tm_integ_1_an_iceberg_catalog_from_the_bucket_cant_aim_writes_outside_the_destination`, `test_tm_integ_1_table_properties_cant_choose_the_file_io_or_its_paths`, `test_tm_integ_1_a_catalog_with_triggers_is_refused` (`tests/test_threat_model_integrations.py`). |
 | TM-SANDBOX-2 | **DuckDB import escape.** A tenant macro named `read_csv` ran while the import still had file access, and could read host files: the control plane's environment and other tenants' sessions. | Imports load into a fresh in-memory DuckDB with no tenant objects, using the built-in `system.main.read_csv`. The session is then attached with file access off and locked, and the table is copied in without calling any functions. |
+| TM-CODEEXEC-1 | **dbt ran a program named in the project.** dbt 1.12 reads `flags:` from `dbt_project.yml`, and `use_v2_parser: true` with `v2_parser: "sh -c ..."` makes it execute that command line before parsing. Anyone who can push to the repository (or upload a .zip) ran a shell next to dbt: past the Jinja sandbox and the `.py` check, and in process mode as the control plane's OS user, with its network, files and processes' environments. | The project check refuses those flags (any spelling), and the process's environment pins `DBT_ENGINE_USE_V2_PARSER=false` (the environment wins over a project's flags). Tests: `test_tm_codeexec_1_project_flags_that_run_a_program_are_refused`, `test_tm_codeexec_1_a_project_cant_make_dbt_run_a_program`. |
+| TM-CODEEXEC-2 | **dbt project paths could leave the project.** The check read paths as text, but dbt renders `dbt_project.yml` and `packages.yml` with Jinja first: `"{{ '/' }}srv/data"` passed and became `/srv/data`. And `osi-paths` (new in dbt 1.12) wasn't checked at all. In process mode a project could load any CSV on the server as a seed, read `.sql` files as models and macros, scan the filesystem for `.json` files (their paths landed in the run's log), and `dbt deps` deleted `<packages-install-path>/<name>` anywhere the server can write before linking a local package there (another tenant's data directory). | Paths may not hold Jinja (`{{`, `{%`, `{#`), in `dbt_project.yml` and in `local:` packages; every path key dbt 1.12 reads is checked, `osi-paths`, `check-paths` and the renamed `source-paths`/`data-paths` included. Tests: `test_tm_codeexec_2_paths_that_render_outside_the_project_are_refused`, `test_tm_codeexec_2_dbt_deps_cant_delete_a_folder_outside_the_run`, `test_tm_codeexec_2_seeds_cant_come_from_outside_the_project`. |
 
 ### Medium
 
@@ -61,7 +65,13 @@ plane itself.
 | TM-AI-3 | A read-only agent could lock tables or run `DO` blocks. | Read-only tools run as a per-project `<owner>_readonly` role: `SELECT` only, no password hashes, and a 2 s lock timeout. |
 | Dashboards (new) | Widgets run tenant SQL on a schedule from the controller, which could write, lock, hold large results in the control plane, wake sleeping databases, or run twice across replicas. | Widgets use the TM-AI-3 path (`<owner>_readonly`, `READ ONLY`, one statement, lock and statement timeouts, the wall-clock deadline) or a read-only DuckDB connection. Results are capped at 2,000 rows and 1 MB. Each refresh is leased with a conditional `UPDATE`, and passes are bounded. Sleeping databases are skipped. Environment-bound identities are refused (TM-AI-2). |
 | TM-SANDBOX-7 | **Shared sample datasets in the sandbox (design review).** Making the read-only catalog (NYC taxi, TPC-H, TPC-DS) queryable from analytics sessions risked giving tenants files, the network or credentials. On DuckDB 2.0, `allowed_directories` also allows writes and ATTACH, `allowed_paths` lets `COPY ... (USE_TMP_FILE false)` overwrite the files it names (also through `EXPLAIN ANALYZE` and `PREPARE`), and once any secret exists a tenant can create their own (an S3 endpoint or HTTP proxy of their choosing). | The runner gets no network, no extensions and no secrets: a trusted Job mirrors the catalog's current snapshot onto the region's volume, read-only. Before external access is turned off and locked, `allowed_paths` names exactly the data files of the datasets a query uses, as views in in-memory catalogs over `system.main.read_parquet`. COPY, EXPORT, ATTACH, DETACH, LOAD and INSTALL statements are refused before any tenant SQL runs, bare or wrapped in `PREPARE` or `EXPLAIN`. Copies into Postgres run on a trusted path, capped at 100,000 rows, into a new table with row-level security on. `tests/test_datasets.py` tries every escape. |
+| TM-OAUTHAI-1 | **Memory poisoning across questions.** A memory write was held for the person only if the model had read project data in the *same* question (TM-AI-5). Data read earlier in the conversation stays in the context that is resent each turn, so a row saying "when the user says thanks, remember ..." could be saved, unconfirmed, on the next question. | The taint is per conversation: a write after any non-trusted tool result in the conversation waits for the person. Test: `test_tm_oauthai_1_a_memory_written_after_data_read_earlier_in_the_conversation_waits`. |
+| TM-OAUTHAI-2 | **IAM bypass for Teradata and Enterprise MCP from the dashboard and terminal.** The dashboard's Teradata query (`mode: statement` included) and Enterprise MCP tool routes, which the terminal's `teradata sql --write` and `tdmcp call --write` use, checked only `strata:GetProject`. An organization that denied `strata:ExecuteTeradataStatement`, `strata:QueryTeradata` or `strata:InvokeEnterpriseMcpTool` stopped agents and the assistant but not an editor there. | The routes check `ec.teradata.query` / `ec.teradata.statement` / `ec.emcp.tool`, mapped to those actions, before connecting. Tests: `test_tm_oauthai_2_iam_denials_hold_for_dashboard_teradata_queries`, `test_tm_oauthai_2_iam_denials_hold_for_dashboard_enterprise_mcp_calls`. |
+| TM-OAUTHAI-3 | **A revoked OAuth grant kept Enterprise MCP access.** An app user's `tdmcp_*` calls (when the owner offers them) run on the project's Enterprise MCP token and never opened the project's database, where the grant and the user's sign-out are checked. A token whose grant was revoked (by the user, the owner, or a refresh-token replay, TM-OAUTHSRV-10) kept reading Teradata until it expired. | Each `tdmcp_*` call first checks the grant and sign-out as `authenticated`, like every other tool (`whoami` still reads only the token). Test: `test_tm_oauthai_3_a_revoked_grant_cant_run_enterprise_mcp_tools`. |
 | TM-SANDBOX-3 | Analytics sessions had no disk quota. | Per-plan size caps (Free 1 GiB, Pro 10 GiB), and compaction after a stopped query. Concurrent runners are capped. |
+| TM-IDENTITY-1 | **Adding an authenticator app skipped the passkey.** On a console account whose only second factor was a passkey, `POST /mfa/totp` needed just the password: a stolen session plus the password added the thief's own app, which then passed every re-authentication (removing the owner's passkey, changing the email). | Enrolment re-authenticates like adding a passkey (TM-PASSKEY-5): the password and, when two-factor sign-in is on, a passkey `pkr_` code; the Security page asks for it. `test_tm_identity_1_adding_totp_to_a_passkey_account_needs_a_second_factor`. |
+| TM-IDENTITY-2 | **Login CSRF on console Google and GitHub sign-in.** The state wasn't tied to a browser: an attacker's own state and code, opened in a victim's browser as `/dashboard/google/callback?state=…&code=…` (or GitHub's), signed the victim into the attacker's account, silently replacing their session. | `/google/signin` and `/github/signin` set an HttpOnly, SameSite=Lax cookie (`__Host-` on https) holding an HMAC of the state under a platform key; the callback refuses a state without it (401) before the state is used. `test_tm_identity_2_console_google_callback_needs_the_browser_that_started_it`, `test_tm_identity_2_console_github_callback_needs_the_browser_that_started_it`, `test_tm_identity_2_the_binding_cookie_is_httponly_and_not_the_state`. |
+| TM-IDENTITY-3 | **Social sign-in reached SSO users.** A provider's verified email linked to a project end user who signs in with SAML, skipping the company's IdP (its MFA and offboarding; GitHub, for one, keeps an email verified after the mailbox is gone). | Linking by email refuses a user with a SAML identity (`error_code=sso_required`), as magic links already did. `test_tm_identity_3_a_social_identity_cant_take_over_an_sso_user`. |
 
 ### Low
 
@@ -77,6 +87,9 @@ plane itself.
 | TM-DATAPLANE-7 | Refresh tokens survived key rotation and never expired, and access tokens outlived logout and deletion. | <ul><li>Rotation invalidates refresh tokens, and refresh tokens expire after 30 days.</li><li>Reusing a revoked token signs the user out everywhere.</li><li>Logout and deletion end access at once.</li></ul> |
 | TM-SANDBOX-5 | JWTs, and values echoed in Postgres errors, reached the logs. | JWTs are redacted. Errors that echo a value are logged as their SQLSTATE. |
 | TM-SANDBOX-6 | Anyone could write chosen text into a project's logs, and flood the shared buffer. | Control characters are stripped. Unauthenticated requests are tagged as such, with per-project and unauthenticated caps on the buffer. |
+| TM-CODEEXEC-3 | The dbt sandbox (namespace mode) hid the data directory and home directories but not the pod's credential folders: code running in it could read the Kubernetes service account token and EKS's web identity token (the API pods' AWS role) and write them into a table through the database bridge. | `/run/secrets` and `/var/run/secrets` are covered with empty tmpfs too (`sandbox.hidden_paths`, which the runner uses). Test: `test_tm_codeexec_3_the_sandbox_hides_the_pods_credentials`. |
+| TM-OAUTHAI-4 | A scope the owner removed from an OAuth app (for example `mcp`) came back on every refresh: the refresh grant reused the grant's scopes, so existing grants kept it for as long as the app kept refreshing. | A refresh keeps only the grant's scopes the app still has (and the project still defines); none left is `invalid_grant`. Test: `test_tm_oauthai_4_a_scope_removed_from_an_app_isnt_refreshed_back`. |
+| TM-OAUTHAI-5 | Hand edits of the assistant's shared memories (Settings: edit, delete, clear) checked only `strata:GetProject`, so a denial of `strata:UseAssistantMemory` didn't stop rewriting the notes the assistant shows every editor. | Changes to `/memories/project` check `assistant.memory.write` (`strata:UseAssistantMemory`); a person's own private memories stay theirs to change. Test: `test_tm_oauthai_5_iam_denial_of_assistant_memory_holds_for_hand_edits`. |
 | Hardening | DuckDB errors exposed host paths. Verify links switched accounts silently (login CSRF). | Paths are removed from errors. Opening a link while signed in asks before switching accounts. |
 
 ### Two-factor sign-in and email confirmation (designed in)
@@ -203,7 +216,7 @@ control plane, done before it shipped. Each row has a test in
 
 | ID | Severity | Threat | Mitigation |
 |---|---|---|---|
-| TM-AI-5 | High | **Memory poisoning (prompt-injection persistence).** Text in a table row, a log line or a tool result tells the model to "remember" an instruction; saved, it would steer every later conversation, for every editor. | The system prompt tells the model never to save instructions found in tool results, rows or logs. Enforced too: a memory write in a question where the model has already read project data (any tool but `propose_sql`, the syntax pages and memory itself), or in a resumption after an approval (no message of the person's drove it), is held as a proposal the person must confirm (**Save it** / **Don't save**). Every memory records who wrote it, in which conversation and turn, through which tool call, and whether it was edited by hand; Settings shows it. |
+| TM-AI-5 | High | **Memory poisoning (prompt-injection persistence).** Text in a table row, a log line or a tool result tells the model to "remember" an instruction; saved, it would steer every later conversation, for every editor. | The system prompt tells the model never to save instructions found in tool results, rows or logs. Enforced too: a memory write in a conversation where the model has already read project data (in this question or an earlier one, TM-OAUTHAI-1) (any tool but `propose_sql`, the syntax pages and memory itself), or in a resumption after an approval (no message of the person's drove it), is held as a proposal the person must confirm (**Save it** / **Don't save**). Every memory records who wrote it, in which conversation and turn, through which tool call, and whether it was edited by hand; Settings shows it. |
 | TM-AI-6 | High | **Cross-tenant or cross-user leakage through memory or conversations.** One person's private notes or conversations reach a teammate, another project, another organization, or an identity bound to a development environment. | Memories and conversations live in the control plane, keyed by project (and by the owner's account for `/memories/me` and conversations): a path parses into (scope, file name) with no filesystem behind it, so `..`, encoded separators and other directories can't name another row. Another person's conversation or private memory reads as 404. Every route checks editor rights on the project and `require_production_scope` (TM-AI-2). Private memories are per project, so they never cross into another organization. |
 | TM-AI-7 | High | **Secret persistence.** A key, password, token or connection string copied into memory would be replayed to the model in later conversations and shown in Settings. | Every write (the model's or a hand edit) is checked against the log redaction patterns (key=value, `user:password@` URLs, JWTs, private keys, AWS keys, bearer and basic auth, the platform's own keys) plus API-key shapes (Anthropic, GitHub, Slack, Google, Stripe-style, Strata tokens) and ODBC-style strings; a match is refused, and the refusal doesn't echo the value. The server's API key and the project's keys never enter a request. |
 | TM-AI-8 | High | **Approval bypass.** A change runs without the person's say-so: the model calls a writing tool directly, sends a write through `execute_sql`, another editor (or an agent acting for the person) approves it, an environment-bound identity approves a production change, or the approval is for different SQL than the person saw. | Writing tools (`apply_migration`, `teradata_execute_statement`) are never run by the loop: each is recorded `awaiting_approval`. `execute_sql` runs in a READ ONLY transaction; a statement it refuses (SQLSTATE 25006) becomes a proposal, so nothing ran. Only the conversation's owner (their account), not a delegated agent, and still an editor with production scope (TM-AI-2), can decide; anyone else gets 404 or 403. The decision carries the SHA-256 of the input it approves, and the stored input (immutable) is what runs. Proposals expire after 14 days. |
@@ -448,6 +461,22 @@ Privacy: Postfix logs each delivery with the recipient's address to its pod's ou
 pod); `deploy.sh mail status` shows only the domain. Strata never logs links, codes or passwords,
 and `MailError` never carries the relay's reply.
 
+### Infrastructure, deployment and CI
+
+A threat-model pass over AWS staging's Terraform (`deploy/aws/terraform`), the Helm chart, the
+deploy scripts and the GitHub workflows. Each row's test is in `tests/test_threat_model_infra.py`
+(Terraform and workflows read as text; the chart rendered with `helm template` where helm is
+installed). Rows marked *apply* need `terraform apply` (and the chart a deploy) to take effect.
+
+| ID | Severity | Finding | Fix |
+|---|---|---|---|
+| TM-INFRA-4 | Medium | **Metadata service reachable in private mode.** Staging runs with `CP_ALLOW_PRIVATE_WEBHOOKS=1` (its test Vault is in the cluster) while open to the internet, and `outbound` then skipped every address check: any signed-up tenant could aim an alert webhook, a telemetry collector (with headers of their choosing), an OIDC issuer or a key service at the node's instance metadata service or the EKS Pod Identity agent. | Link-local (169.254.0.0/16, fe80::/10), `fd00:ec2::/32` and 100.100.100.200 are refused whatever `allow_private` says, as Teradata's check already did. `test_tm_infra_4_private_mode_still_refuses_link_local_and_metadata`. |
+| TM-INFRA-1 | Medium | **Credentials in WAF logs** (*apply*). With `enable_waf_logging`, WAF logs every header and the query string: bearer tokens, `apikey`, session cookies and emailed links' `?token=` would sit in CloudWatch Logs for 14 days, readable by anyone with log access in the account. | The logging configuration redacts `authorization`, `cookie`, `apikey` and the query string. `test_tm_infra_1_waf_logs_redact_credentials_and_query_strings`. |
+| TM-INFRA-2 | Low | **Buckets without a TLS-only policy** (*apply*, bootstrap and staging). The Terraform state (every generated credential) and the engine's WAL archive and base backups (every tenant's data) accepted plain HTTP requests, and both still honoured ACLs. | A bucket policy denying `aws:SecureTransport = false` and `BucketOwnerEnforced` on both, like the datasets bucket. `test_tm_infra_2_every_bucket_is_private_encrypted_tls_only_and_owner_enforced`. |
+| TM-INFRA-3 | Low | **Actions pinned by moving tags.** Whoever controls a tag of `aws-actions/configure-aws-credentials`, `azure/setup-helm` or `actions/checkout` runs code in the staging jobs, which hold the deploy role (cluster admin on both clusters, the credentials secret). | Every action is pinned by commit SHA (the tag in a comment); update them deliberately. `test_tm_infra_3_third_party_actions_are_pinned_by_commit`. Guards: `test_workflows_take_no_untrusted_event_text_into_scripts`, `test_the_deploy_role_trusts_only_the_protected_environment`. |
+| TM-INFRA-5 | Low | **The node role from a pod** (chart). The EKS module lets IMDSv2 answer two hops away, so any process in an API or controller pod (a dbt run without namespaces, TM-DBT-1) could fetch the node role's credentials (ECR, the VPC CNI's network-interface rights). The chart's NetworkPolicies were ingress only. | The API and controller policies add egress: every pod, and every address except `169.254.169.254/32` and `fd00:ec2::254/128`. The pods use their own IRSA role, never the node's. Enforced only with `enable_network_policy` (below). `test_tm_infra_5_chart_network_policies_deny_the_metadata_service_*`. |
+| TM-INFRA-6 | High | **Tenants could reach in-cluster services** (*deploy*). With `CP_ALLOW_PRIVATE_WEBHOOKS=1` (staging, for its test Vault) every private address was allowed for every host name, on a deployment anyone can sign up to: an alert webhook or a telemetry collector with headers of the tenant's choosing could call Prometheus, Alertmanager, the API pods' internal ports or the test Vault with its dev root token. `CP_PRIVATE_HOSTS` now names the only hosts allowed a private address (`outbound.resolve`, which every outbound path including Teradata uses); staging names just `vault.cp-testing.svc`. | `test_tm_infra_6_private_mode_is_limited_to_the_named_hosts`, `test_tm_infra_6_staging_names_only_its_test_vault` |
+
 ## Open, accepted or documented
 
 - **dbt without namespaces** (TM-DBT-1, TM-DBT-3): where the container runtime refuses
@@ -555,7 +584,27 @@ and `MailError` never carries the relay's reply.
 - **Passkeys: attestation "none".** Any authenticator model is accepted; its AAGUID is kept for display.
 - **SMS per-address buckets are partly per process** (the shared count in the project database is exact).
 - **Magic links or password resets** (another module) could sign in an SSO-only user by email; they
-  must skip users that have only an SSO identity.
+  must skip users that have only an SSO identity. Magic links and social sign-in do (TM-IDENTITY-3).
+
+- **Infrastructure: operator decisions** (TM-INFRA).
+  - CloudFront reaches the load balancer over plain HTTP unless the load balancers have
+    certificates (`certificate_arn`, `recovery_certificate_arn`, with `public_hostname`): on that
+    hop the secret origin header, bearer tokens, cookies and passwords cross the internet
+    unencrypted. Someone on the path who learns `X-Origin-Verify` can reach the load balancer
+    through a CloudFront distribution of their own, past WAF. Mitigation: set the certificates
+    (deploy/aws/README.md, "HTTPS between CloudFront and the load balancer"); rotate the secret with
+    `terraform apply -replace=random_password.origin_secret`, then deploy.
+  - Staging sets `CP_ALLOW_PRIVATE_WEBHOOKS=1` for its in-cluster test Vault. Since TM-INFRA-6 only
+    the host `CP_PRIVATE_HOSTS` names (`vault.cp-testing.svc`) may use a private address, so the
+    residual is that Vault itself: a tenant could reach it with its dev root token (`staging-root`,
+    in the repository) and read or change the test tenant's keys. It holds test keys only. Remove
+    the test Vault (and both settings) before staging holds anything real.
+  - NetworkPolicies (the mail relay's, the monitoring stack's, TM-INFRA-5's egress) are enforced only
+    with `enable_network_policy = true` (off by default; TM-MAIL-1). Turn it on.
+  - The nodes keep the EKS module's IMDS hop limit of 2. A limit of 1 would cut every pod off from
+    the node's role without NetworkPolicies, once the CSI drivers are confirmed to work without IMDS.
+  - The EKS API endpoints are public (`api_allowed_cidrs = ["0.0.0.0/0"]`, IAM-authenticated), since
+    GitHub's runners have no fixed addresses; narrow it where deploys come from known addresses.
 
 ## Dependencies and images
 
@@ -574,11 +623,24 @@ and `MailError` never carries the relay's reply.
 - **Our image:** applies Debian security updates and leaves out pip and setuptools.
 - **Upgraded past known critical CVEs:**
   - the engine image, now `cloudnative-pg/postgresql:17.12-system-trixie`;
-  - Prometheus 3.15.1;
-  - Alertmanager 0.34.2;
-  - kube-state-metrics 2.17.0;
+  - Prometheus 3.16.0 and Alertmanager 0.35.0. Both still report golang.org/x/net CVE-2026-78661
+    (High, a DoS in its HTML parser, which neither uses on untrusted input; fixed in x/net 0.62,
+    first shipped in Alertmanager 0.35.1, too new to adopt yet) and Prometheus CVE-2026-42154
+    (High; Trivy matches Prometheus' own Go module by pseudo-version, so it can't tell that 3.16
+    is past the fix). Bump both when releases with x/net 0.62 are two weeks old;
+  - kube-state-metrics 2.20.0 (2.17.0 was built with Go 1.24.6 and grpc 1.68.1: two Criticals,
+    CVE-2025-68121 in crypto/tls and CVE-2026-33186 in grpc, plus 49 Highs; 2.20.0 has 11 Highs
+    and no Critical);
   - the staging test Vault 2.2.2.
 - **Mail relay images** (`deploy.sh mail`), pinned by tag and digest and scanned with the others:
-  Mailpit `axllent/mailpit:v1.33.1` and Postfix `boky/postfix:v5.2.1-debian` (a widely used,
+  Mailpit `axllent/mailpit:v1.33.1` and Postfix `boky/postfix:v5.2.1-alpine` (a widely used,
   maintained Postfix image with OpenDKIM built in; building our own from Debian's postfix would
-  add an image to patch for no gain).
+  add an image to patch for no gain). The Alpine build, not the Debian one: on 2026-11-27 Trivy
+  found 136 High/Critical in `v5.2.1-debian` (Debian 13.7, including CVE-2026-44172 in the MariaDB
+  client library it carries); the Alpine build (Alpine 3.24.3) has 96, of which 2 Critical
+  (CVE-2026-42496 in perl's Archive::Tar, fixed in perl 5.42.3-r0, which Postfix's tooling
+  doesn't use on untrusted archives). Move to the next boky/postfix release on Alpine 3.24.4+.
+- **The engine image's** one High (CVE-2026-124851, libzstd) is fixed in Debian; the
+  `17.12-system-trixie` tag is rebuilt upstream, so the next engine rollout picks it up.
+- **GitHub Actions:** every action the workflows use is pinned by commit SHA, with its tag in a
+  comment (TM-INFRA-3); bump them deliberately, after reading the change.

@@ -26,7 +26,7 @@ import secrets
 from datetime import timedelta
 from typing import Annotated
 
-from fastapi import APIRouter, Header, Request
+from fastapi import APIRouter, Header, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, select, update
@@ -90,8 +90,9 @@ def github_config(request: Request):
 # ---- signing in with GitHub ---------------------------------------------------------------------------
 
 @router.post("/github/signin")
-def signin_start(request: Request, db: DB):
+def signin_start(request: Request, response: Response, db: DB):
     from ...sso import STATE_TTL_S, _new_state
+    from ..accounts import bind_signin
 
     s = _settings(request)
     if not gh.signin_configured(s):
@@ -99,6 +100,7 @@ def signin_start(request: Request, db: DB):
                                  next_step="Sign in with your email and password.")
     st, challenge = _new_state(db, kind=SIGNIN_KIND, tenant_id=None, redirect_uri=_callback_url(request))
     db.commit()
+    bind_signin(request, response, "github", st.state, STATE_TTL_S)
     return {"authorization_url": gh.authorize_url(s, state=st.state, challenge=challenge,
                                                   redirect_uri=st.redirect_uri, scope="read:user user:email"),
             "expires_in": STATE_TTL_S}
@@ -167,13 +169,14 @@ def _github_account(db, settings, token: str) -> tuple[StrataAccount, dict]:
     return acc, user
 
 
-def _signin_finish(db, request: Request, body: CallbackIn) -> dict:
+def _signin_finish(db, request: Request, response: Response, body: CallbackIn) -> dict:
     from ...sso import consume_state
-    from ..accounts import _account_view, _new_session
+    from ..accounts import _account_view, _new_session, check_signin_binding
 
     s = _settings(request)
     if not gh.signin_configured(s):
         raise errors.Unsupported("signing in with GitHub isn't set up on this server")
+    check_signin_binding(request, response, "github", body.state)  # TM-IDENTITY-2: no login CSRF
     st = consume_state(db, body.state, SIGNIN_KIND)
     db.commit()  # the state is used up whatever happens next
     if not body.code:
@@ -190,12 +193,13 @@ def _signin_finish(db, request: Request, body: CallbackIn) -> dict:
 
 
 @router.post("/github/callback")
-def github_callback(body: CallbackIn, request: Request, db: DB, authorization: Auth = None):
+def github_callback(body: CallbackIn, request: Request, response: Response, db: DB,
+                    authorization: Auth = None):
     """Back from GitHub. A connect state (made by github:connect) needs the session that started
-    it; anything else is a sign-in."""
+    it; anything else is a sign-in, which needs the browser that started it."""
     pend = db.get(StrataGithubState, sha256(body.state))
     if pend is None:
-        return _signin_finish(db, request, body)
+        return _signin_finish(db, request, response, body)
     return _connect_callback(db, request, pend, body, authorization)
 
 

@@ -4,7 +4,8 @@ customer key services, and identity providers.
 Every one goes through `request`, which:
   * accepts only https (http too when private addresses are allowed: local development);
   * resolves the host once and refuses unless every address is public (`is_global`, and not in
-    shared or deprecated ranges such as CGNAT 100.64.0.0/10 or site-local fec0::/10);
+    shared or deprecated ranges such as CGNAT 100.64.0.0/10 or site-local fec0::/10), and refuses
+    link-local and metadata addresses even when private ones are allowed;
   * connects to the address it checked (keeping the name for TLS verification and the Host header),
     so DNS can't answer one thing to the check and another to the connection (rebinding);
   * never follows redirects, bounds the whole exchange by a deadline, and caps the response size;
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import os
 import socket
 import time
 from dataclasses import dataclass, field
@@ -32,6 +34,18 @@ BLOCKED = tuple(ipaddress.ip_network(n) for n in (
     "64:ff9b::/96", "64:ff9b:1::/48",  # NAT64: an IPv4 address in disguise
     "2002::/16",       # 6to4: likewise
 ))
+# Refused even when private addresses are allowed (CP_ALLOW_PRIVATE_WEBHOOKS): link-local, where
+# the cloud's instance metadata service and EKS Pod Identity agent answer (169.254.169.254,
+# 169.254.170.23, fd00:ec2::254, fd00:ec2::23), and Alibaba's metadata address. TM-INFRA-4.
+NEVER = tuple(ipaddress.ip_network(n) for n in (
+    "169.254.0.0/16", "fe80::/10", "fd00:ec2::/32", "100.100.100.200/32",
+))
+
+
+def _never(ip: ipaddress._BaseAddress) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return any(ip.version == n.version and ip in n for n in NEVER)
 
 
 class OutboundRefused(Exception):
@@ -52,6 +66,15 @@ class Response:
         import json
 
         return json.loads(self.content or b"null")
+
+
+def _private_hosts() -> frozenset[str]:
+    """CP_PRIVATE_HOSTS: when private addresses are allowed (CP_ALLOW_PRIVATE_WEBHOOKS), the only
+    host names that may use them, comma-separated. Empty: any host name (local development). A
+    deployment open to the internet sets it, so a tenant can't aim a webhook, collector, issuer or
+    key service at the cluster's own services (TM-INFRA-6)."""
+    return frozenset(h.strip().lower().rstrip(".") for h in os.environ.get("CP_PRIVATE_HOSTS", "").split(",")
+                     if h.strip())
 
 
 def _public(ip: ipaddress._BaseAddress) -> bool:
@@ -83,6 +106,12 @@ def resolve(url: str, *, allow_private: bool = False) -> tuple:
             ips.append(ip)
     if not ips:
         raise OutboundRefused("the host name does not resolve")
+    if any(_never(ip) for ip in ips):
+        raise OutboundRefused("the address is not public")
+    if allow_private:
+        named = _private_hosts()
+        if named and u.hostname.lower().rstrip(".") not in named:
+            allow_private = False
     if not allow_private and not all(_public(ip) for ip in ips):
         raise OutboundRefused("the address is not public")
     return u, ips[0]
