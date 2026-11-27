@@ -226,7 +226,7 @@ def _go(platform, run_id: str):
                              password=password)
         (ws / "profiles" / "profiles.yml").write_text(
             sandbox.profiles_yml(info["profile"], tgt, ws / "pg", schema, threads))
-        hide = sorted({p for p in (settings.data_dir, os.path.expanduser("~"), "/root", "/home") if p})
+        hide = sandbox.hidden_paths(settings)
         argvs = ([["deps"]] if info["packages"] == "local" else []) + [_argv(c) for c in commands]
         for argv in argvs:
             if run_id in _cancelled:

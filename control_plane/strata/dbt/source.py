@@ -41,9 +41,17 @@ MAX_RATIO = 200                       # a zip member's size / its compressed siz
 MAX_DEPTH = 24
 MAX_PATH = 400
 PART = re.compile(r"^[^\x00-\x1f\x7f/\\]{1,255}$")
+# Every key dbt (1.12) reads a folder from, the renamed and newer ones too (osi-paths: dbt scans it for
+# *.json from wherever it points).
 PATH_KEYS = ("model-paths", "seed-paths", "test-paths", "analysis-paths", "macro-paths", "snapshot-paths",
-             "docs-paths", "asset-paths", "function-paths")
+             "docs-paths", "asset-paths", "function-paths", "osi-paths", "check-paths", "source-paths", "data-paths")
 SINGLE_PATH_KEYS = ("target-path", "log-path", "packages-install-path")
+# dbt renders dbt_project.yml and packages.yml with Jinja before it uses a path, so `{{ '/' }}etc`
+# passes a check of the text and becomes /etc: paths may not hold Jinja at all.
+JINJA = re.compile(r"\{[{%#]")
+# Project `flags:` that make dbt run a program: the "v2 parser" is a command line dbt executes
+# (dbt/parser/v2.py). The process's environment also turns it off (sandbox.environment).
+REFUSED_FLAGS = ("use_v2_parser", "v2_parser")
 
 
 class SourceError(Exception):
@@ -247,6 +255,8 @@ def _yaml(path: Path, what: str):
 def _inside(root: Path, value, key: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise SourceError(f"dbt_project.yml: {key} must be a relative path")
+    if JINJA.search(value):
+        raise SourceError(f"dbt_project.yml: {key} ({value[:80]!r}) can't use Jinja: write the folder's relative path")
     try:
         parts = safe_parts(value.strip())
     except SourceError:
@@ -276,6 +286,13 @@ def check_project(root: Path) -> dict:
             _inside(root, cfg[key], key)
     for item in cfg.get("clean-targets") or []:
         _inside(root, item, "clean-targets")
+    flags = cfg.get("flags")
+    if flags is not None:
+        if not isinstance(flags, dict):
+            raise SourceError("dbt_project.yml: flags must be a mapping")
+        bad = [str(k) for k in flags if str(k).strip().lower().replace("-", "_") in REFUSED_FLAGS]
+        if bad:
+            raise SourceError(f"dbt_project.yml: flags: {bad[0][:40]} isn't allowed here: it makes dbt run a program")
     py = [p for p in root.rglob("*.py") if p.is_file()]
     if py:
         raise SourceError(f"{py[0].relative_to(root)}: Python files aren't allowed. Strata runs dbt-postgres, which "
