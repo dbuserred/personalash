@@ -1,7 +1,7 @@
 """strata teradata enterprise mcp: a project's Teradata Enterprise MCP server (base URL, version,
 namespace or connection ID) and its access token by reference to the secret store
 
-Revision ID: 0023
+Revision ID: 0022
 Revises: 0021
 Create Date: 2026-11-27 18:00:00.000000
 """
@@ -11,7 +11,7 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision: str = '0023'
+revision: str = '0022'
 down_revision: Union[str, Sequence[str], None] = '0021'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
