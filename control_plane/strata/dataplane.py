@@ -1640,6 +1640,9 @@ def purge(db, platform, proj: Project) -> None:
     from .github.sync import purge as purge_github
 
     purge_github(db, proj.id)  # its GitHub connection, pull requests, runs and deliveries
+    from .vercel.sync import purge as purge_vercel
+
+    purge_vercel(db, platform, proj)  # its Vercel links: their variables are removed by an operation
     from .aws.routes import remove as remove_aws
     from .terminal.routes import purge as purge_terminal
 
@@ -1722,6 +1725,9 @@ def rotate_api_keys(project_id: str, request: Request, db: DB, ctx: CTX):
     row.secret_ref, row.generation = secret_ref(sec), row.generation + 1
     audit(db, ctx, "resource.rotate_credentials", tenant_id=proj.tenant_id, project_id=proj.id, result="ok",
           what="api-keys")
+    from .vercel.sync import keys_rotated
+
+    keys_rotated(db, request.app.state.platform, proj)  # linked Vercel projects get the new keys
     db.commit()
     for k in [k for k in _cache(request) if k[0] == proj.id]:
         _cache(request).pop(k, None)

@@ -1608,3 +1608,77 @@ class StrataOauthKey(TimestampMixin, Base):
     secret_ref: Mapped[str] = mapped_column(String(200))
     status: Mapped[str] = mapped_column(String(16), default="active")  # active | retired
     retired_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+# ---- Strata's Vercel integration (control_plane/strata/vercel) ---------------------------------------
+
+class StrataVercelState(Base):
+    """One "Install Vercel integration" round trip in progress: single use, ten minutes, bound to
+    the organization and to the signed-in owner (account and principal) who started it. Only the
+    state's SHA-256 is kept."""
+    __tablename__ = "strata_vercel_states"
+    state_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32))
+    account_id: Mapped[str] = mapped_column(String(32))
+    principal_id: Mapped[str] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    consumed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StrataVercelInstallation(TimestampMixin, Base):
+    """The Vercel integration installed on a Vercel team (or personal account) for one organization.
+    Its access token is in the secret store, by reference (write-only: never returned or logged).
+    status: confirm (an owner must confirm which Vercel team this is, because Vercel didn't send
+    Strata's state back) | active | removed (uninstalled here or on Vercel)."""
+    __tablename__ = "strata_vercel_installations"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("vci"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    configuration_id: Mapped[str] = mapped_column(String(64), unique=True)
+    team_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    user_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    team_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    team_slug: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    secret_ref: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="active")
+    installed_by: Mapped[str | None] = mapped_column(String(32), nullable=True)  # principal
+    account_id: Mapped[str | None] = mapped_column(String(32), nullable=True)    # Strata account
+    removed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StrataVercelLink(TimestampMixin, Base):
+    """A Strata project linked to one Vercel project (optionally only for one git branch's preview
+    deployments): which environment variables Strata keeps there, and the IDs of those it created
+    (only those are ever changed or removed). status: pending | synced | failed | removing |
+    removed (the installation or the Vercel project went away)."""
+    __tablename__ = "strata_vercel_links"
+    __table_args__ = (UniqueConstraint("installation_id", "vercel_project_id", "git_branch",
+                                       name="uq_strata_vercel_link"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("vcl"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    installation_id: Mapped[str] = mapped_column(String(32), index=True)
+    vercel_project_id: Mapped[str] = mapped_column(String(64), index=True)
+    vercel_project_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    git_branch: Mapped[str] = mapped_column(String(200), default="")  # "" = not branch-specific
+    strata_branch: Mapped[str | None] = mapped_column(String(63), nullable=True)
+    targets: Mapped[list] = mapped_column(JSON, default=list)
+    # names (strata and/or supabase), service_role (opt-in), database_url (opt-in)
+    options: Mapped[dict] = mapped_column(JSON, default=dict)
+    env: Mapped[list] = mapped_column(JSON, default=list)  # [{id, key}] that Strata created
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)  # what was last synced
+    synced_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    operation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class StrataVercelDelivery(Base):
+    """A Vercel webhook event already handled (by its `id`): a replay of it does nothing."""
+    __tablename__ = "strata_vercel_deliveries"
+    event_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    type: Mapped[str] = mapped_column(String(64))
+    configuration_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    outcome: Mapped[str] = mapped_column(String(200))
+    received_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, index=True)
