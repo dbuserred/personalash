@@ -80,3 +80,19 @@ topologySpreadConstraints:
   readOnly: true
 {{- end }}
 {{- end -}}
+
+{{/* Egress of the API and controller pods (networkpolicy.yaml). */}}
+{{- define "cp.egress" -}}
+# Anywhere, except the node's instance metadata service: the pods use their own service account's
+# role (IRSA), never the node's (TM-INFRA-5). Pods in every namespace are listed separately because
+# an ipBlock isn't meant to match pod addresses.
+- to:
+    - namespaceSelector: {}
+- to:
+    - ipBlock:
+        cidr: "0.0.0.0/0"
+        except: ["169.254.169.254/32"]
+    - ipBlock:
+        cidr: "::/0"
+        except: ["fd00:ec2::254/128"]
+{{- end -}}

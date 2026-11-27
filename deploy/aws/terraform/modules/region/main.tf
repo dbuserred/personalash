@@ -222,6 +222,38 @@ resource "aws_s3_bucket_public_access_block" "engine_backups" {
   restrict_public_buckets = true
 }
 
+resource "aws_s3_bucket_ownership_controls" "engine_backups" {
+  bucket = aws_s3_bucket.engine_backups.id
+  rule {
+    object_ownership = "BucketOwnerEnforced" # no ACLs at all
+  }
+}
+
+# TLS only (TM-INFRA-2).
+data "aws_iam_policy_document" "engine_backups_bucket" {
+  statement {
+    sid       = "DenyInsecureTransport"
+    effect    = "Deny"
+    actions   = ["s3:*"]
+    resources = [aws_s3_bucket.engine_backups.arn, "${aws_s3_bucket.engine_backups.arn}/*"]
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["false"]
+    }
+  }
+}
+
+resource "aws_s3_bucket_policy" "engine_backups" {
+  bucket     = aws_s3_bucket.engine_backups.id
+  policy     = data.aws_iam_policy_document.engine_backups_bucket.json
+  depends_on = [aws_s3_bucket_public_access_block.engine_backups]
+}
+
 resource "aws_s3_bucket_lifecycle_configuration" "engine_backups" {
   bucket = aws_s3_bucket.engine_backups.id
   rule {
