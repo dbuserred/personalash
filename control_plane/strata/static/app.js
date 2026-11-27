@@ -453,6 +453,7 @@
     [/^\/dashboard\/sign-up\/?$/, rSignUp],
     [/^\/dashboard\/verify\/?$/, rVerify],
     [/^\/dashboard\/github\/(callback|setup)\/?$/, rGitHub],
+    [/^\/dashboard\/google\/callback\/?$/, rGoogle],
     [/^\/dashboard\/new-org\/?$/, rNewOrg],
     [/^\/dashboard\/account\/security\/?$/, rSecurity],
     [/^\/dashboard\/org\/([^/]+)\/?$/, rOrg],
@@ -673,6 +674,7 @@
     });
     mount(card, h('h1', { text: 'Create your account' }), h('p', { class: 'muted', text: 'Start building on Strata in a couple of minutes.' }), form,
       githubSignIn('', err),
+      googleSignIn('', err),
       h('p', { class: 'auth-alt' }, 'Already have an account? ', h('a', { href: '/dashboard/sign-in', text: 'Sign in' })));
     authLayout(card);
   }
@@ -726,6 +728,7 @@
       flash(),
       h('h1', { text: 'Welcome back' }), h('p', { class: 'muted', text: 'Sign in to your Strata account.' }), form,
       githubSignIn(next, err),
+      googleSignIn(next, err),
       h('p', { class: 'auth-alt' }, "Don't have an account? ", h('a', { href: '/dashboard/sign-up', text: 'Sign up' })));
     authLayout(card);
   }
@@ -815,6 +818,60 @@
       host.hidden = false;
     });
     return host;
+  }
+
+  // Continue with Google: shown only when the operator set CP_GOOGLE_CLIENT_ID/SECRET
+  // (GET /strata/v1/google/config). The same rules as GitHub: MFA still applies.
+  let gConfig = null;
+  async function googleConfig() {
+    if (gConfig) return gConfig;
+    try { gConfig = await request('/strata/v1/google/config'); } catch (e) { return { signin: false }; }
+    return gConfig;
+  }
+  function googleSignIn(next, err) {
+    const host = h('div', { class: 'gh-signin', hidden: true });
+    Promise.all([googleConfig(), githubConfig()]).then(function (c) {
+      if (!c[0].signin) return;
+      const btn = h('button', { class: 'btn btn-block', type: 'button', id: 'google-signin', 'data-busy': 'Opening Google…' }, icon('globe'), h('span', { text: 'Continue with Google' }));
+      btn.addEventListener('click', function () {
+        busy(btn, async function () {
+          const r = await request('/strata/v1/google/signin', { method: 'POST' });
+          if (!/^https:\/\//.test(r.authorization_url || '')) throw new Error("Google sign-in isn't available");
+          if (safeNext(next)) session.set('strata.google.next', next); else session.del('strata.google.next');
+          location.assign(r.authorization_url);
+          await sleep(5000); // leaving the page
+        }, err);
+      });
+      mount(host, c[1].signin ? null : h('div', { class: 'or-line', role: 'presentation' }, h('span', { text: 'or' })), btn);
+      host.hidden = false;
+    });
+    return host;
+  }
+  async function rGoogle(my) {
+    setTitle('Google');
+    const p = new URLSearchParams(location.search);
+    const card = h('div', { class: 'auth-card' }, loading('Finishing with Google…'));
+    authLayout(card);
+    const state = p.get('state');
+    const back = h('div', { class: 'row' }, h('a', { class: 'btn btn-primary', href: '/dashboard/sign-in', text: 'Back to sign in' }));
+    if (p.get('error') || !state) {
+      mount(card, h('h1', { text: "Google didn't finish" }), h('p', { class: 'muted', text: p.get('error') === 'access_denied' ? 'The sign-in was cancelled on Google.' : 'This link is incomplete. Start again from Strata.' }), back);
+      return;
+    }
+    const body = { state: state, code: p.get('code') || undefined };
+    history.replaceState(null, '', '/dashboard/google/callback');
+    const next = safeNext(session.get('strata.google.next'));
+    session.del('strata.google.next');
+    try {
+      const r = await request('/strata/v1/google/callback', { method: 'POST', body: body });
+      if (!alive(my)) return;
+      if (r && r.session) { clearAll(); setSession(r.session, r.account); toast('Signed in with Google'); go(next || '/dashboard', true); return; }
+      if (r && r.mfa_required && r.challenge) { mfaStep(card, r.challenge, next || '/dashboard'); return; }
+      throw new ApiError(500, { error: { message: 'Unexpected reply from the server' } });
+    } catch (e) {
+      if (e instanceof Halt || !alive(my)) return;
+      mount(card, h('h1', { text: "We couldn't finish with Google" }), errorBox(e), back);
+    }
   }
 
   // Back from GitHub: a sign-in, or a project connecting its repository (installing the app, then
@@ -2818,6 +2875,7 @@
     const list = h('div', null, loading('Loading users…'));
     const pager = h('div', { class: 'pager' });
     const settingsHost = h('div', { class: 'card' }, loading('Loading sign-up settings…'));
+    const providersHost = h('div', { class: 'card', id: 'providers' }, loading('Loading sign-in providers…'));
     let page = 1;
     const PER = 50;
     mount(el,
@@ -2828,6 +2886,7 @@
           h('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: addUser }, icon('plus'), h('span', { text: 'Add user' })))),
       h('div', { class: 'card flush' }, list, pager),
       settingsHost,
+      providersHost,
       h('div', { class: 'card' },
         h('h2', { text: 'Protect data with policies' }),
         h('p', { class: 'small' }, 'When a signed-in user calls your API, their access token identifies them, and ', h('code', { text: 'auth.uid()' }),
@@ -2869,6 +2928,7 @@
       mount(settingsHost, h('h2', { text: 'Sign-up settings' }), form);
     }
     loadSettings();
+    providersCard(ctx, providersHost);
 
     async function load() {
       mount(list, loading('Loading users…'));
@@ -2886,10 +2946,11 @@
         return;
       }
       mount(list, h('div', { class: 'grid-wrap borderless' }, h('table', { class: 'grid' },
-        h('thead', null, h('tr', null, h('th', { text: 'Email' }), h('th', { text: 'User ID' }), h('th', { text: 'Confirmed' }), h('th', { text: 'MFA' }), h('th', { text: 'Created' }), h('th', { text: 'Last sign-in' }), h('th', { class: 'actions-col' }, h('span', { class: 'sr-only', text: 'Actions' })))),
+        h('thead', null, h('tr', null, h('th', { text: 'Email' }), h('th', { text: 'Signs in with' }), h('th', { text: 'User ID' }), h('th', { text: 'Confirmed' }), h('th', { text: 'MFA' }), h('th', { text: 'Created' }), h('th', { text: 'Last sign-in' }), h('th', { class: 'actions-col' }, h('span', { class: 'sr-only', text: 'Actions' })))),
         h('tbody', null, users.map(function (u) {
           return h('tr', null,
             h('td', null, h('span', { class: 'cell strong', text: u.email || '—' })),
+            h('td', null, h('span', { class: 'cell prov-badges' }, (u.identities || []).length ? u.identities.map(function (i) { return h('span', { class: 'badge plain', title: i.last_sign_in_at ? 'Last sign-in ' + fmtDate(i.last_sign_in_at, true) : '', text: i.provider }); }) : h('span', { class: 'small muted', text: 'email' }))),
             h('td', null, h('span', { class: 'cell mono small muted', text: u.id })),
             h('td', { title: u.email_confirmed_at ? fmtDate(u.email_confirmed_at, true) : 'Waiting for the user to open the confirmation link' },
               u.email_confirmed_at ? h('span', { class: 'badge ok', text: 'Confirmed' }) : h('span', { class: 'badge warn', text: 'Waiting' })),
@@ -2935,6 +2996,128 @@
     }
     load();
   };
+
+  // ---------------------------------------------------------------- authentication: sign-in providers
+  // Built-in providers (with setup help from the server), custom OAuth 2.0 / OIDC providers, and the
+  // implicit-flow switch. Client secrets are write-only: the server only says whether one is set.
+  async function providersCard(ctx, host) {
+    const path = '/strata/v1/projects/' + enc(ctx.pid) + '/auth/providers';
+    let v;
+    try { v = await cp(ctx.orgId, path); }
+    catch (e) { if (e instanceof Halt) throw e; if (host.isConnected) mount(host, h('h2', { text: 'Sign-in providers' }), errorBox(e)); return; }
+    if (!host.isConnected) return;
+    draw(v);
+
+    function callbackField(id) {
+      return h('div', { class: 'field' }, h('label', { for: id, text: 'Callback URL' }),
+        h('div', { class: 'copy-line' }, h('input', { type: 'text', id: id, class: 'mono', readOnly: true, value: v.callback_url, spellcheck: 'false' }), copyBtn(v.callback_url, 'Callback URL')),
+        h('div', { class: 'hint', text: 'Paste this where the provider asks for the redirect (or callback) URL.' }));
+    }
+    function draw(nv) {
+      v = nv;
+      const lim = v.custom_limit || {};
+      const full = lim.limit != null && lim.used >= lim.limit;
+      const implicit = h('input', { type: 'checkbox', id: 'prov-implicit', checked: !!v.allow_implicit_flow });
+      implicit.addEventListener('change', async function () {
+        try { draw(await cp(ctx.orgId, path, { method: 'PATCH', body: { allow_implicit_flow: implicit.checked } })); toast('Saved'); }
+        catch (e) { if (e instanceof Halt) return; implicit.checked = !implicit.checked; toast(errText(e), 'error'); }
+      });
+      mount(host,
+        h('h2', { text: 'Sign-in providers' }),
+        h('p', { class: 'small muted', text: 'Let your users sign in with an account they already have. Create an app at the provider, paste the Callback URL there, then enter its client ID and secret here. Your app sends users to /auth/v1/authorize?provider=… (see the API docs).' }),
+        callbackField('prov-callback'),
+        h('div', { class: 'prov-list', role: 'list', 'aria-label': 'Built-in providers' }, v.providers.map(function (p) { return row(p, false); })),
+        h('h3', { class: 'mt', text: 'Custom providers' }),
+        h('p', { class: 'small muted', text: 'Any OAuth 2.0 or OpenID Connect provider. ' + (lim.limit != null ? lim.used + ' of ' + lim.limit + ' used on the ' + lim.plan + ' plan' + (full ? ': upgrade to Pro for more.' : '.') : 'Unlimited on your plan.') }),
+        v.custom.length ? h('div', { class: 'prov-list', role: 'list', 'aria-label': 'Custom providers' }, v.custom.map(function (p) { return row(p, true); })) : null,
+        h('button', { class: 'btn btn-sm', type: 'button', id: 'prov-add-custom', disabled: full, onclick: function () { editor(null, true); } }, icon('plus'), h('span', { text: 'Add a custom provider' })),
+        h('label', { class: 'check mt', for: 'prov-implicit' }, implicit, h('span', { text: 'Allow the implicit flow' })),
+        h('p', { class: 'small muted mt-s', text: 'Off: apps get a one-time code they exchange with their PKCE verifier (recommended). On: apps that ask without a code_challenge get tokens in the URL fragment.' }));
+    }
+    function row(p, custom) {
+      const status = p.enabled ? h('span', { class: 'badge ok', text: 'On' }) : p.configured ? h('span', { class: 'badge', text: 'Off' }) : h('span', { class: 'badge plain', text: 'Not set up' });
+      return h('div', { class: 'prov-row', role: 'listitem' },
+        h('div', { class: 'prov-name' }, h('strong', { text: p.name }), h('span', { class: 'small muted mono', text: p.provider })),
+        status,
+        h('button', { class: 'btn btn-sm', type: 'button', 'aria-label': (p.configured ? 'Edit ' : 'Set up ') + p.name, text: p.configured ? 'Edit' : 'Set up', onclick: function () { editor(p, custom); } }));
+    }
+    function input(f, id, cur) {
+      if (f.kind === 'bool') return h('input', { type: 'checkbox', id: id, checked: cur == null ? !!f.default : !!cur });
+      if (f.kind === 'select') return h('select', { id: id }, f.options.map(function (o) { return h('option', { value: o[0], text: o[1], selected: (cur == null ? f.default : cur) === o[0] }); }));
+      return h('input', { type: 'text', id: id, inputmode: f.kind === 'url' ? 'url' : null, value: cur == null ? '' : String(cur), placeholder: f.placeholder || '', autocomplete: 'off', spellcheck: 'false', autocapitalize: 'off' });
+    }
+    function fieldEl(f, id, el) {
+      if (f.kind === 'bool') return h('div', { class: 'field' }, h('label', { class: 'check', for: id }, el, h('span', { text: f.label })), f.help ? h('div', { class: 'hint', text: f.help }) : null);
+      return h('div', { class: 'field' }, h('label', { for: id, text: f.label + (f.required ? '' : ' (optional)') }), el, f.help ? h('div', { class: 'hint', text: f.help }) : null);
+    }
+    function editor(p, custom) {
+      const isNew = !p;
+      const spec = custom ? { fields: v.custom_catalog.fields, steps: v.custom_catalog.steps, client_id_label: 'Client ID', secret_label: 'Client secret', secret_help: '' } : p;
+      const cfg = (p && p.config) || {};
+      const err = h('div', { class: 'form-error' });
+      const slug = custom && isNew ? h('input', { type: 'text', id: 'pe-slug', placeholder: 'acme', autocomplete: 'off', spellcheck: 'false', autocapitalize: 'off' }) : null;
+      const enabled = h('input', { type: 'checkbox', id: 'pe-enabled', checked: p ? (p.enabled || !p.configured) : true });
+      const cid = h('input', { type: 'text', id: 'pe-client-id', value: (p && p.client_id) || '', autocomplete: 'off', spellcheck: 'false', autocapitalize: 'off' });
+      const secretProps = { id: 'pe-secret', autocomplete: 'new-password', spellcheck: 'false', autocapitalize: 'off', placeholder: p && p.secret_set ? 'Saved. Leave blank to keep it.' : '' };
+      const secret = spec.secret_multiline ? h('textarea', Object.assign({ rows: '4', class: 'mono' }, secretProps)) : h('input', Object.assign({ type: 'password' }, secretProps));
+      const inputs = {};
+      const fieldEls = spec.fields.map(function (f) { inputs[f.name] = input(f, 'pe-f-' + f.name, cfg[f.name]); return { f: f, el: fieldEl(f, 'pe-f-' + f.name, inputs[f.name]) }; });
+      const advanced = function (n) { return custom && /^map_|^token_auth$|^pkce$|^scopes$/.test(n); };
+      function sync() { // custom: show the URLs that apply to the chosen type
+        if (!custom) return;
+        const t = inputs.type.value;
+        fieldEls.forEach(function (x) {
+          const n = x.f.name;
+          x.el.hidden = (t === 'oidc' && /^(authorization|token|userinfo)_url$/.test(n)) || (t === 'oauth2' && n === 'issuer');
+        });
+      }
+      if (custom) inputs.type.addEventListener('change', sync);
+      const main = fieldEls.filter(function (x) { return !advanced(x.f.name); }).map(function (x) { return x.el; });
+      const adv = custom ? h('details', { class: 'prov-adv' }, h('summary', { text: 'Scopes, PKCE and attribute mapping' }),
+        fieldEls.filter(function (x) { return advanced(x.f.name); }).map(function (x) { return x.el; })) : null;
+      sync();
+      const save = h('button', { class: 'btn btn-primary', type: 'submit', text: 'Save', 'data-busy': 'Saving…' });
+      const remove = p && (p.configured || custom) ? h('button', { class: 'btn btn-ghost danger-text', type: 'button', text: 'Remove' }) : null;
+      const form = h('form', { novalidate: true, class: 'stack' },
+        h('div', { class: 'notice' }, h('strong', { text: custom ? 'Register Strata with your provider' : 'Where to create the app' }),
+          custom ? null : h('p', { class: 'small', text: p.console }), h('p', { class: 'small', text: spec.steps })),
+        callbackField('pe-callback'),
+        slug ? h('div', { class: 'field' }, h('label', { for: 'pe-slug', text: 'Identifier' }), slug, h('div', { class: 'hint', text: 'Lowercase letters, digits and dashes. Your app signs in with provider=custom:<identifier>.' })) : null,
+        h('label', { class: 'check', for: 'pe-enabled' }, enabled, h('span', { text: 'Enabled' })),
+        h('div', { class: 'field' }, h('label', { for: 'pe-client-id', text: spec.client_id_label || 'Client ID' }), cid),
+        h('div', { class: 'field' }, h('label', { for: 'pe-secret', text: spec.secret_label || 'Client secret' }), secret,
+          h('div', { class: 'hint', text: (spec.secret_help ? spec.secret_help + ' ' : '') + 'Stored encrypted and never shown again.' })),
+        main, adv, err);
+      const m = modal({ title: (custom ? (isNew ? 'Add a custom provider' : p.name) : p.name) + (custom && isNew ? '' : ' sign-in'), body: form, wide: true,
+        foot: [remove, h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: function () { m.close(); } }), save] });
+      async function submit(e) {
+        if (e) e.preventDefault();
+        busy(save, async function () {
+          let name = p ? p.provider : '';
+          if (slug) {
+            const s = slug.value.trim().toLowerCase();
+            if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(s)) throw new ApiError(422, { error: { message: 'Choose an identifier: lowercase letters, digits and dashes' } });
+            name = 'custom:' + s;
+          }
+          const config = {};
+          spec.fields.forEach(function (f) { const el = inputs[f.name]; config[f.name] = f.kind === 'bool' ? el.checked : el.value.trim(); });
+          const body = { enabled: enabled.checked, client_id: cid.value.trim(), config: config };
+          if (secret.value.trim()) body.client_secret = secret.value;
+          const out = await cp(ctx.orgId, path + '/' + enc(name), { method: 'PUT', body: body });
+          secret.value = '';
+          m.close(); toast((p ? p.name : config.name || 'Provider') + ' saved'); draw(out);
+        }, err);
+      }
+      form.addEventListener('submit', submit);
+      save.addEventListener('click', submit);
+      if (remove) remove.addEventListener('click', async function () {
+        const ok = await confirmBox({ title: 'Remove ' + p.name + '?', danger: true, confirmText: 'Remove', message: 'Users can no longer sign in with it, and its client secret is deleted. Users who signed in with it keep their accounts.' });
+        if (!ok) return;
+        try { draw(await cp(ctx.orgId, path + '/' + enc(p.provider), { method: 'DELETE' })); m.close(); toast(p.name + ' removed'); }
+        catch (e2) { if (!(e2 instanceof Halt)) mount(err, errorBox(e2)); }
+      });
+    }
+  }
 
   // ---------------------------------------------------------------- tab: storage
   TAB_FN.storage = async function (ctx, el) {
@@ -3206,6 +3389,12 @@
       example('Sign in', 'Exchange an email and password for an access token.',
         'curl -X POST "' + U + '/auth/v1/token?grant_type=password" \\\n' + curlH + ' \\\n  -H "Content-Type: application/json" \\\n  -d \'{"email": "someone@example.com", "password": "a-strong-password"}\'',
         jsHead + "\nconst res = await fetch(`${STRATA_URL}/auth/v1/token?grant_type=password`, {\n  method: 'POST',\n  headers: { apikey: STRATA_ANON_KEY, 'Content-Type': 'application/json' },\n  body: JSON.stringify({ email: 'someone@example.com', password: 'a-strong-password' }),\n});\nconst session = await res.json(); // { access_token, refresh_token, user, ... }"),
+      example('Sign in with a provider (Google, GitHub, …)', 'Turn the provider on under Authentication → Sign-in providers. Send the user to /authorize with a PKCE challenge; they come back to redirect_to with ?code=, which you exchange with the verifier you kept.',
+        '# 1. Open in the browser (CHALLENGE = base64url(sha256(VERIFIER))):\n# ' + U + '/auth/v1/authorize?provider=google&redirect_to=http://localhost:3000&code_challenge=$CHALLENGE&code_challenge_method=S256\n# 2. Exchange the ?code= you land with:\ncurl -X POST "' + U + '/auth/v1/token?grant_type=pkce" \\\n' + curlH + ' \\\n  -H "Content-Type: application/json" \\\n  -d \'{"auth_code": "\'$CODE\'", "code_verifier": "\'$VERIFIER\'"}\'',
+        jsHead + "\n// Before: location.assign(`${STRATA_URL}/auth/v1/authorize?provider=google&redirect_to=${encodeURIComponent(location.origin + '/auth/callback')}&code_challenge=${challenge}&code_challenge_method=S256`)\n// On /auth/callback:\nconst code = new URLSearchParams(location.search).get('code');\nconst res = await fetch(`${STRATA_URL}/auth/v1/token?grant_type=pkce`, {\n  method: 'POST',\n  headers: { apikey: STRATA_ANON_KEY, 'Content-Type': 'application/json' },\n  body: JSON.stringify({ auth_code: code, code_verifier: sessionStorage.getItem('pkce_verifier') }),\n});\nconst session = await res.json();"),
+      example('Magic link or one-time code', 'Emails a sign-in link and a 6-digit code (the same reply for every address). Verify the code the user types:',
+        'curl -X POST "' + U + '/auth/v1/otp" \\\n' + curlH + ' \\\n  -H "Content-Type: application/json" \\\n  -d \'{"email": "someone@example.com"}\'\n\ncurl -X POST "' + U + '/auth/v1/verify" \\\n  -H "Content-Type: application/json" \\\n  -d \'{"type": "email", "email": "someone@example.com", "token": "123456"}\'',
+        jsHead + "\nawait fetch(`${STRATA_URL}/auth/v1/otp`, {\n  method: 'POST',\n  headers: { apikey: STRATA_ANON_KEY, 'Content-Type': 'application/json' },\n  body: JSON.stringify({ email: 'someone@example.com' }),\n});\nconst res = await fetch(`${STRATA_URL}/auth/v1/verify`, {\n  method: 'POST',\n  headers: { 'Content-Type': 'application/json' },\n  body: JSON.stringify({ type: 'email', email: 'someone@example.com', token: '123456' }),\n});\nconst session = await res.json();"),
       example('Get the signed-in user', null,
         'curl "' + U + '/auth/v1/user" \\\n' + curlH + ' \\\n  -H "Authorization: Bearer $ACCESS_TOKEN"',
         jsHead + "\nconst res = await fetch(`${STRATA_URL}/auth/v1/user`, {\n  headers: { apikey: STRATA_ANON_KEY, Authorization: `Bearer ${session.access_token}` },\n});\nconst user = await res.json();"),
