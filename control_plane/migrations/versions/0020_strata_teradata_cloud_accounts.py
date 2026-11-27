@@ -2,8 +2,7 @@
 to the secret store) and its auto-start setting
 
 Revision ID: 0020
-Revises: 0017 (for now: 0018 and 0019 are being added on other branches; when they land, this
-             revises 0019)
+Revises: 0019
 Create Date: 2026-11-27 10:00:00.000000
 """
 from typing import Sequence, Union
@@ -13,7 +12,7 @@ import sqlalchemy as sa
 
 
 revision: str = '0020'
-down_revision: Union[str, Sequence[str], None] = '0017'
+down_revision: Union[str, Sequence[str], None] = '0019'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
