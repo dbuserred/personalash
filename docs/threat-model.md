@@ -14,7 +14,8 @@ plane itself.
   two-factor sign-in and email confirmation (TM-ACCOUNTS-6..15) in `tests/test_strata_mfa.py` and
   `tests/test_strata_email_verify.py`; the GitHub
   integration's (TM-GITHUB-*) in `tests/test_strata_github.py`; the terminal's (TM-TERM-*) in
-  `tests/test_strata_terminal.py`; the AWS integration's (TM-AWS-*) in `tests/test_strata_aws.py`.
+  `tests/test_strata_terminal.py`; the AWS integration's (TM-AWS-*) in `tests/test_strata_aws.py`; passkeys, SMS and SAML
+  (TM-PASSKEY-*, TM-SMS-*, TM-SAML-*) in `tests/test_strata_passkeys.py`, `_phone.py` and `_saml.py`.
 - **Severity:** as in the security review.
   - High: crosses a tenant or project boundary, escapes a sandbox, or leaks a secret.
   - Medium: crosses a boundary inside a tenant, or needs an unusual precondition.
@@ -173,6 +174,37 @@ each fake role's trust policy; other services are botocore clients with a Stubbe
 | TM-AWS-8 | Medium | **Credential scope and lifetime.** Cached assumed-role credentials reused across people, roles or projects, or outliving a change. | Never stored or returned: process memory only, keyed by project, person, role ARN, ExternalId and session policy, dropped 2 minutes before expiry, and dropped for the whole project when its role changes or it disconnects. `test_credentials_are_cached_per_project_person_and_role`. |
 | TM-AWS-9 | Medium | **Secrets and size** in AWS output: `get-secret-value`, credentials in responses, huge objects or listings. | Secret-holding fields are masked unless an owner reveals them (audited); results are paginated to 1,000 items and cut at 1 MB; objects 5 MB (25 MB for imports), Lambda payloads 256 KB in and 1 MB out; every call is audited (service, operation, region, whether it changes something). `test_secret_values_are_masked_unless_an_owner_reveals_them`, `test_s3_object_sizes_are_capped`, `test_terminal_aws_calls_the_allow_list_and_widening_is_audited`. |
 
+### Passkeys, phone sign-in and SAML SSO (designed in)
+
+A threat-model pass over passkeys (console accounts and end users), SMS codes and SAML 2.0 enterprise
+SSO, done with the features. Each row has a regression test: TM-PASSKEY-* in
+`tests/test_strata_passkeys.py` (a software authenticator makes real attestations and assertions),
+TM-SMS-* in `tests/test_strata_phone.py` (vendors faked in-process), TM-SAML-* in
+`tests/test_strata_saml.py` (a test IdP signs real responses with signxml).
+
+| ID | Severity | Threat | Mitigation |
+|---|---|---|---|
+| TM-PASSKEY-1 | High | **Assertion replay.** A captured assertion, or one for an old challenge, used again; a challenge made for re-authentication used to sign in. | Challenges are 32 random bytes, kept as SHA-256, five minutes, bound to a purpose (and an account or user); the challenge the credential signed is claimed with one conditional `UPDATE` before the signature is checked, so it works once, even on failure. `test_challenges_are_single_use_short_lived_and_bound_to_their_purpose`, `test_end_user_replay_counter_origin_and_handle_are_checked`. |
+| TM-PASSKEY-2 | High | **Phishing / another origin.** An assertion made on a look-alike site, or for another RP ID. | The RP ID is fixed (CP_PUBLIC_URL's host; a project's configured domain, which must match one of its allow-listed origins) and its hash is checked; the client data's origin must be exactly one of the allowed origins on that domain. `test_origin_rp_id_and_user_verification_are_checked`, `test_the_rp_id_must_match_an_allowed_origin`. |
+| TM-PASSKEY-3 | Medium | **A passkey without user verification counted as two factors.** | Console passkeys require UV at registration and at every use. End users: only a UV assertion gives aal2; without UV it is aal1. `test_origin_rp_id_and_user_verification_are_checked`, `test_end_user_passkey_sign_in_gives_aal2_and_refresh_keeps_it`. |
+| TM-PASSKEY-4 | Medium | **Cloned authenticator.** | A signature counter that doesn't grow (when the authenticator keeps one) is refused and logged. `test_a_signature_counter_that_goes_back_is_refused`. |
+| TM-PASSKEY-5 | High | **A stolen session or password adds the thief's passkey, or removes the owner's.** | Console: adding or removing a passkey needs the password and, when two-factor sign-in is on, a second factor (a TOTP code or a passkey re-authentication `pkr_` code, single-use, five minutes); the first passkey ends other sessions. End users: once a user has a verified factor (TOTP or a UV passkey), adding a passkey or a TOTP factor, and removing a UV passkey, need aal2. `test_adding_a_passkey_needs_the_password_and_the_user_handle_is_random`, `test_removing_a_passkey_needs_a_second_factor_and_ends_org_tokens`, `test_end_user_adding_or_removing_a_verified_passkey_needs_aal2`. |
+| TM-PASSKEY-6 | High | **Second step with someone else's passkey.** | The second step's options list only the account's credentials, the WebAuthn challenge is tied to that sign-in's challenge, and the credential must belong to that account; failures count in the lockout. `test_another_accounts_passkey_cant_be_the_second_step`. |
+| TM-PASSKEY-7 | Low | **Enumeration and tracking.** Options with an email revealing who has an account; the user handle linking a person across sites. | An unknown address (or one without passkeys) gets one credential ID derived from the address under a key derived from the master key: same shape, stable. Every failure answers the same. User handles are 32 random bytes, never the user or account ID. `test_end_user_options_dont_reveal_who_has_an_account`. |
+| TM-SMS-1 | High | **SMS pumping / toll fraud.** Bots request codes to premium numbers the attacker is paid for, at the project's (or the platform's) cost. | The API key is required; per number one code a minute and five an hour; ten an hour per client address (shared count in the project's database, plus a per-process bucket); a per-project country allow-list (calling-code prefixes); a daily cap per project by plan (free 50, Pro 10,000), counted in the control plane where the project's own SQL can't reset it. `test_sms_pumping_limits_per_number_address_country_and_day`. |
+| TM-SMS-2 | High | **Brute-forcing a code.** | Six random digits, five minutes, one use, a new code replaces the old; five wrong tries end a code; ten wrong codes for a number in 15 minutes lock it for 15 minutes; codes are HMAC-SHA-256 under a key derived from the master key (a database copy can't test guesses). `test_codes_are_hashed_expire_and_wrong_codes_lock`. |
+| TM-SMS-3 | Low | **Enumeration.** | `/otp` answers the same for numbers with and without an account (with `create_user: false`, nothing is sent and the answer is unchanged); every verification failure answers `invalid or expired code`; a phone change to a number another user has answers the same and sends nothing. `test_replies_dont_reveal_who_has_an_account`, `test_changing_the_phone_number`. |
+| TM-SMS-4 | Medium | **SIM swap / SS7 interception** (residual). Whoever controls the number receives the code. | Documented: a phone code is one factor, sessions are aal1, policies that matter require aal2 (TOTP or a passkey). Phone users have no password. `test_sign_in_with_a_code_creates_the_user_and_gives_aal1`. |
+| TM-SMS-5 | High | **Provider credentials leaking.** | Write-only: stored in the secret store, never returned, logged or audited (the reply says only whether they are set); errors name the status, never bodies. `test_configuring_checks_fields_and_never_returns_credentials`, `test_owners_send_a_test_message`. |
+| TM-SMS-6 | High | **SSRF / credentials sent elsewhere.** | Each provider's host is fixed (api.twilio.com, verify.twilio.com, rest.nexmo.com, rest.messagebird.com) and checked before the call; calls go through `outbound` (public addresses, no redirects). SNS uses boto3 on its standard endpoint with the project's verified role or the operator's. The test provider exists only in show-links mode. `test_a_provider_only_calls_its_own_host`, `test_the_test_provider_exists_only_in_show_links_mode`, `test_amazon_sns_through_the_projects_aws_role`. |
+| TM-SAML-1 | High | **Forged or wrapped responses.** Unsigned responses; signatures by another key; signature wrapping (a forged assertion processed while a signed one hides elsewhere); comment injection truncating the NameID. | A signed Response or Assertion is required (enveloped, exactly one reference, SHA-256+, signxml), verified only with certificates pinned from the IdP's metadata; only what signxml returns as signed is read, and the document must hold exactly one Assertion (no EncryptedAssertion); text is read with XPath `string()` so comments can't truncate. `test_unsigned_and_wrongly_signed_responses_are_refused`, `test_signature_wrapping_is_refused`, `test_a_comment_in_the_name_id_cant_truncate_it`. |
+| TM-SAML-2 | High | **XXE, billion laughs** in metadata or responses. | A DOCTYPE or ENTITY is refused before parsing; lxml with `resolve_entities=False`, `no_network`, no DTD loading, no huge trees; 512 KB cap. `test_metadata_is_parsed_and_hostile_xml_refused`, `test_xxe_and_dtds_in_a_response_are_refused`. |
+| TM-SAML-3 | High | **Replay.** | InResponseTo must name a request this project made (10 minutes, single-use, bound to the provider); assertion IDs are kept until they expire and a repeat is refused. `test_replay_and_in_response_to_are_single_use`. |
+| TM-SAML-4 | High | **Audience, recipient, destination, time.** A response for another SP (or another project) or a stale one. | Audience must be this project's entity ID; the bearer SubjectConfirmationData Recipient this project's ACS; Destination (required on a signed Response) the ACS; Issuers the IdP; NotBefore/NotOnOrAfter within 2 minutes' skew. `test_audience_recipient_destination_and_time_are_checked`. |
+| TM-SAML-5 | Medium | **IdP-initiated sign-in and login CSRF.** An unsolicited response, or an attacker's own response posted into the victim's browser. | IdP-initiated is off by default (per project). SP-initiated sign-in goes through `/sso/saml/start`, which sets an HttpOnly cookie with the RelayState; the ACS requires it to match the request's. `test_idp_initiated_is_off_by_default_and_login_csrf_is_refused`. |
+| TM-SAML-6 | High | **Domain hijack and account takeover.** An IdP asserting emails of domains it doesn't own, or an existing user's email; one domain routed to two IdPs. | Users are found and created only by (provider, NameID), never matched by email; the asserted email's domain must be one of the IdP's domains; an email that belongs to another user is refused (409); a domain routes to one IdP per project. IdPs and domains are per project, so one tenant can't affect another's. `test_domain_hijack_and_existing_accounts`, `test_providers_by_url_or_xml_with_unique_domains`. |
+| TM-SAML-7 | Medium | **Certificate rotation.** Old certificates trusted forever, or metadata swapped for another IdP's. | Only the certificates in the current metadata are trusted; owners refresh it (or upload new XML), and the entity ID can't change. Metadata URLs are https, public, fetched through `outbound`. `test_certificate_rotation_by_refreshing_metadata`. |
+
 ## Open, accepted or documented
 
 - **Pending sign-up race: fixed** (TM-ACCOUNTS-12). The confirmation page asks for the password.
@@ -257,11 +289,21 @@ each fake role's trust policy; other services are botocore clients with a Stubbe
 - **Linked resources are checked when linked**, not on every use; a resource deleted or moved later
   fails at its next use.
 
+- **SAML tokens in the URL fragment.** After SSO the session reaches the app in the redirect's
+  fragment (Supabase's implicit flow): not sent to servers, but in the browser's history.
+  - Fix planned: a PKCE code exchange, shared with social sign-in.
+- **SAML: SHA-1 signatures are refused** (older ADFS defaults); the IdP must sign with SHA-256.
+- **Passkeys: attestation "none".** Any authenticator model is accepted; its AAGUID is kept for display.
+- **SMS per-address buckets are partly per process** (the shared count in the project database is exact).
+- **Magic links or password resets** (another module) could sign in an SSO-only user by email; they
+  must skip users that have only an SSO identity.
+
 ## Dependencies and images
 
 - **Python packages:** pip-audit finds no known vulnerabilities in the packages the image ships.
   That includes `boto3`/`botocore` (pinned, 1.43.127; imported only when an AWS route runs) and
-  `websockets` (pinned, 17.4; uvicorn's WebSocket support, for the terminal).
+  `websockets` (pinned, 17.4; uvicorn's WebSocket support, for the terminal), `webauthn` (pinned,
+  3.0.1, Duo Labs; with `cbor2` 6.2.1, `pyOpenSSL`, `pyasn1`) and `signxml` (pinned, 5.3.0; with `lxml`).
   That includes `teradatasql` (pinned, 20.0.0.75) and its dependency `pycryptodome`. The driver's
   wheel carries every platform's library, about 127 MB, which the image now includes.
 - **CI checks on every PR:**

@@ -1381,3 +1381,94 @@ class StrataAwsResource(TimestampMixin, Base):
     region: Mapped[str | None] = mapped_column(String(32), nullable=True)
     label: Mapped[str | None] = mapped_column(String(100), nullable=True)
     created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+# ---- passkeys, phone sign-in and SAML SSO (strata/passkeys.py, phone.py, saml/) ----------------------
+
+class StrataAuthMethods(TimestampMixin, Base):
+    """A project's passkey, phone and enterprise-SSO settings for its end users. No row: all off.
+    The SMS provider's credentials are in the secret store (`phone_secret_ref`), write-only."""
+    __tablename__ = "strata_auth_methods"
+    project_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    passkeys_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    passkey_rp_id: Mapped[str | None] = mapped_column(String(253), nullable=True)
+    phone_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    phone_provider: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    phone_config: Mapped[dict] = mapped_column(JSON, default=dict)        # non-secret (sender, service SID)
+    phone_secret_ref: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    phone_countries: Mapped[list] = mapped_column(JSON, default=list)     # calling-code prefixes; [] = all
+    saml_idp_initiated: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class StrataSamlProvider(TimestampMixin, Base):
+    """A SAML 2.0 identity provider of a project. `certs` are the signing certificates (PEM) taken
+    from its metadata: only a signature by one of them is accepted."""
+    __tablename__ = "strata_saml_providers"
+    __table_args__ = (UniqueConstraint("project_id", "entity_id", name="uq_strata_saml_entity"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("ssp"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    name: Mapped[str] = mapped_column(String(100))
+    entity_id: Mapped[str] = mapped_column(String(1000))
+    sso_url: Mapped[str] = mapped_column(String(1000))
+    sso_binding: Mapped[str] = mapped_column(String(16), default="redirect")  # redirect | post
+    certs: Mapped[list] = mapped_column(JSON, default=list)
+    metadata_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    metadata_xml: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attribute_mapping: Mapped[dict] = mapped_column(JSON, default=dict)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class StrataSamlDomain(Base):
+    """An email domain routed to one identity provider. Unique within a project."""
+    __tablename__ = "strata_saml_domains"
+    __table_args__ = (UniqueConstraint("project_id", "domain", name="uq_strata_saml_domain"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("ssd"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    provider_id: Mapped[str] = mapped_column(String(32), index=True)
+    domain: Mapped[str] = mapped_column(String(253))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+
+
+class StrataSmsUsage(TimestampMixin, Base):
+    """SMS sent for a project's end users on one UTC day: the plan's daily cap (SMS pumping)."""
+    __tablename__ = "strata_sms_usage"
+    project_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    day: Mapped[str] = mapped_column(String(10), primary_key=True)  # YYYY-MM-DD
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    sent: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class StrataAccountPasskey(TimestampMixin, Base):
+    """A console account's passkey (WebAuthn credential). It is a second factor, and with user
+    verification a whole sign-in. `user_handle` is the account's random WebAuthn user ID."""
+    __tablename__ = "strata_account_passkeys"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("apk"))
+    account_id: Mapped[str] = mapped_column(String(32), index=True)
+    credential_id: Mapped[str] = mapped_column(String(1400), unique=True)  # base64url
+    public_key: Mapped[str] = mapped_column(Text)                          # COSE key, base64url
+    sign_count: Mapped[int] = mapped_column(BigInteger, default=0)
+    aaguid: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    transports: Mapped[list] = mapped_column(JSON, default=list)
+    backed_up: Mapped[bool] = mapped_column(Boolean, default=False)
+    user_handle: Mapped[str] = mapped_column(String(100), index=True)
+    name: Mapped[str] = mapped_column(String(100))
+    last_used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StrataWebauthnChallenge(Base):
+    """A WebAuthn challenge for a console account (register, sign in, second step, re-auth), or a
+    re-authentication proof from one: kept as SHA-256, single-use, five minutes."""
+    __tablename__ = "strata_webauthn_challenges"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    purpose: Mapped[str] = mapped_column(String(16))
+    account_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    # the second-step sign-in challenge this one belongs to, or the user handle being registered
+    ref: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)

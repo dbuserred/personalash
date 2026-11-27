@@ -1363,6 +1363,219 @@ Rules worth knowing:
 - The Authentication page shows, for each user, whether their email is **Confirmed** and whether
   they use **MFA**.
 
+## End users: passkeys, phone sign-in and enterprise SSO
+
+Three more ways for your users to sign in, all set up on the project's **Authentication** page.
+Each one gives the same session as a password sign-in (`access_token`, `refresh_token`, `user`), and
+the access token's `amr` says which way was used.
+
+| Method | `amr` | `aal` | Plan |
+|---|---|---|---|
+| Passkey with user verification (Face ID, Touch ID, Windows Hello, a PIN) | `[{"method": "webauthn"}]` | `aal2` | all |
+| Passkey without user verification (a bare security key) | `[{"method": "webauthn"}]` | `aal1` | all |
+| Code by SMS | `[{"method": "otp"}]` | `aal1` | all (daily SMS limit: Free 50, Pro 10,000) |
+| SAML single sign-on | `[{"method": "sso/saml", "provider": "<id>"}]` | `aal1` | Pro |
+
+Why a passkey is aal2: it is something you have (the device holding the private key) checked
+together with something you are or know (the biometric or PIN that unlocks it), and it only works on
+your site, so it can't be phished. `auth.aal() = 'aal2'` policies accept it like a TOTP code.
+
+### Passkeys
+
+**1. Turn them on.** On the Authentication page, set the **Site URL** (for example
+`https://app.example.com`) and save. Then, under **Passkeys**, tick *Let users sign in with
+passkeys* and set the **Passkey domain (RP ID)**: your app's domain, or a parent domain of it.
+`example.com` lets passkeys work on `app.example.com` and `www.example.com`; it must match the site
+URL or an origin on the redirect allow-list. Choose it once: passkeys are bound to it, and changing it
+later means users have to add new ones. For local development use `localhost` with
+`http://localhost:3000` on the allow-list.
+
+**2. Add the helper to your app.** No library is needed; copy this file (the page has it too):
+
+```js
+// passkeys.js
+const STRATA_URL = 'https://<your-strata-host>/p/<project-id>';   // API page
+const ANON_KEY = '<anon key>';                                      // API page
+const unb64u = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+
+async function auth(path, body, accessToken) {
+  const res = await fetch(`${STRATA_URL}/auth/v1${path}`, { method: 'POST',
+    headers: { apikey: ANON_KEY, 'Content-Type': 'application/json',
+               ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}) },
+    body: JSON.stringify(body || {}) });
+  if (!res.ok) throw new Error((await res.json()).error.message);
+  return res.json();
+}
+
+// A signed-in user adds a passkey (show this in their account settings).
+export async function addPasskey(accessToken, name) {
+  const o = await auth('/passkeys/register/options', {}, accessToken);
+  o.challenge = unb64u(o.challenge); o.user.id = unb64u(o.user.id);
+  o.excludeCredentials = (o.excludeCredentials || []).map((c) => ({ ...c, id: unb64u(c.id) }));
+  const cred = await navigator.credentials.create({ publicKey: o });
+  return auth('/passkeys/register/verify', { credential: cred.toJSON(), friendly_name: name }, accessToken);
+}
+
+// Sign in. Without an email the browser offers the user's passkeys ("usernameless");
+// with one, it asks for that user's.
+export async function signInWithPasskey(email) {
+  const o = await auth('/passkeys/authenticate/options', email ? { email } : {});
+  o.challenge = unb64u(o.challenge);
+  o.allowCredentials = (o.allowCredentials || []).map((c) => ({ ...c, id: unb64u(c.id) }));
+  const cred = await navigator.credentials.get({ publicKey: o });
+  return auth('/passkeys/authenticate/verify', { credential: cred.toJSON() });  // the session
+}
+```
+
+(`PublicKeyCredential.toJSON()` is in every current browser; for older ones encode the
+ArrayBuffers with base64url yourself.)
+
+**3. Manage them.** `GET /auth/v1/passkeys` lists the user's passkeys, `PATCH /auth/v1/passkeys/<id>`
+with `{"friendly_name": ...}` renames one, `DELETE /auth/v1/passkeys/<id>` removes one.
+
+Rules worth knowing:
+- Each challenge works once, for five minutes. A passkey whose signature counter goes backwards (a
+  copied authenticator) is refused.
+- Once a user has a verified factor (a TOTP app or a passkey with user verification), adding a
+  passkey or a TOTP factor, and removing a verified passkey, need an aal2 session.
+- Each user gets a random WebAuthn user handle, never their user ID.
+- A refresh keeps aal2 while the user still has a verified factor.
+
+**Console accounts** have passkeys too: **Settings, Security, Passkeys, Add a passkey** (it asks for
+your password). Then use **Sign in with a passkey** on the sign-in page, without typing your email. A
+passkey counts as two-factor authentication: after a password (or GitHub) sign-in you confirm with
+it, and organizations that require MFA let you in. To change your password or email, or remove a
+passkey, press **Use a passkey instead** next to the code field.
+
+### Phone sign-in (SMS codes)
+
+Users type their phone number, get a 6-digit code by SMS, and type it in. Numbers are in
+international form (`+14155550123`).
+
+**Set up Twilio, step by step:**
+1. Sign up at twilio.com and open the **Console**. On the dashboard, copy the **Account SID**
+   (starts with `AC`) and the **Auth Token** (press *Show*).
+2. Get a number that can send SMS: **Phone Numbers, Manage, Buy a number**, with SMS ticked (in the
+   US, register it for A2P 10DLC or use a toll-free number, as Twilio asks). Or create a
+   **Messaging Service** (**Messaging, Services**) and add the number to it: its SID starts with `MG`.
+3. In Strata, open the project's **Authentication** page, **Phone**:
+   - tick *Let users sign in with a code sent by SMS*;
+   - **SMS provider**: *Twilio*;
+   - **Account SID**: the `AC...` value; **Sender**: your Twilio number (`+15005550006`), or fill
+     **Messaging Service SID** instead;
+   - **Auth token**: the token. It is stored encrypted and never shown again;
+   - **Countries allowed**: the calling codes of the countries your users are in, such as `+1, +44`.
+     Leave it empty only if you really serve every country (see SMS pumping below).
+4. Save, then type your own number in **Test the provider** and press **Send a test SMS**.
+
+Prefer Twilio to make and check codes itself? Create a **Verify Service** (**Verify, Services**,
+SID starts with `VA`) and choose *Twilio Verify*. Vonage (API key, API secret, sender), MessageBird
+(access key, originator) and Amazon SNS work the same way. Amazon SNS uses the project's AWS
+connection (Settings, Integrations, AWS; the role needs `sns:Publish`), or, on servers that set
+`CP_STRATA_SMS_SNS_REGION`, the operator's own SNS.
+
+**Use it from your app:**
+
+```js
+// 1. Send a code.
+await fetch(`${STRATA_URL}/auth/v1/otp`, { method: 'POST',
+  headers: { apikey: ANON_KEY, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ phone: '+14155550123' }) });
+// 2. Check it: the reply is a session. A new number gets a new user.
+const session = await fetch(`${STRATA_URL}/auth/v1/verify`, { method: 'POST',
+  headers: { apikey: ANON_KEY, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ type: 'sms', phone: '+14155550123', token: '123456' }) }).then((r) => r.json());
+```
+
+Pass `"create_user": false` to `/otp` to send codes only to numbers that already have a user (the
+reply is the same either way). To change a signed-in user's number, `PUT /auth/v1/user` with
+`{"phone": ...}`, then `POST /auth/v1/verify` with `{"type": "phone_change", "phone", "token"}` and
+the user's access token.
+
+Limits, and why:
+- **SMS pumping** is fraud where bots request codes to premium numbers whose owners get paid per
+  message. Defences: the country allow-list; per number one code a minute and five an hour; ten an
+  hour per client address; and a daily cap per project by plan.
+- A code is good for 5 minutes and once. Five wrong tries end it; ten wrong codes for a number lock
+  it for 15 minutes. Codes are stored only as a keyed hash.
+- Replies never say whether a number has an account.
+- **SIM swap:** whoever controls the number gets the code, so a phone sign-in is aal1. Ask for a
+  passkey or TOTP (aal2) before anything that matters.
+- On demo servers (`CP_STRATA_SHOW_LINKS`) the *Test* provider sends nothing and returns the code in
+  the reply (`delivery.code`).
+
+### Enterprise SSO (SAML 2.0), Pro plan
+
+Companies that use Okta, Microsoft Entra ID, Google Workspace or another SAML identity provider (IdP)
+can sign their people in to your app with their work account. You add one IdP per company and the
+email domains it owns; a user who types `alice@acme.com` is sent to Acme's IdP.
+
+On the Authentication page, **Enterprise SSO** shows three values to give the IdP:
+
+| Strata shows | Okta calls it | Entra ID calls it | Google Workspace calls it |
+|---|---|---|---|
+| **ACS URL** (`.../auth/v1/sso/saml/acs`) | Single sign-on URL (also tick *Use this for Recipient URL and Destination URL*) | Reply URL (Assertion Consumer Service URL) | ACS URL |
+| **Entity ID** (`.../auth/v1/sso/saml/metadata`) | Audience URI (SP Entity ID) | Identifier (Entity ID) | Entity ID |
+| **SP metadata URL** | (not needed) | Upload metadata file (optional) | (not needed) |
+
+**Okta:**
+1. **Applications, Create App Integration, SAML 2.0**, name it after your app.
+2. Paste the ACS URL into **Single sign-on URL** and the Entity ID into **Audience URI**.
+   **Name ID format**: EmailAddress; **Application username**: Email.
+3. **Attribute statements**: `email` = `user.email`, `name` = `user.displayName` (optional).
+4. Finish, open **Sign On**, and copy the **Metadata URL**. Assign the app to people or groups.
+5. In Strata: **Add identity provider**, paste the metadata URL, enter the company's domains
+   (`acme.com`), save.
+
+**Microsoft Entra ID:**
+1. **Enterprise applications, New application, Create your own application**, *Integrate any other
+   application (Non-gallery)*.
+2. **Single sign-on, SAML**. In *Basic SAML Configuration* set **Identifier (Entity ID)** to the
+   Entity ID and **Reply URL** to the ACS URL.
+3. *Attributes & Claims*: the defaults already send the email
+   (`http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress`) and the display name.
+4. In *SAML Certificates*, copy the **App Federation Metadata Url**. Assign users or groups.
+5. In Strata: **Add identity provider** with that URL and the company's domains.
+
+**Google Workspace:**
+1. Admin console, **Apps, Web and mobile apps, Add app, Add custom SAML app**.
+2. On *Google Identity Provider details*, **Download metadata** (an XML file).
+3. *Service provider details*: **ACS URL** = the ACS URL, **Entity ID** = the Entity ID, **Name ID
+   format** EMAIL, **Name ID** Basic Information > Primary email. Leave *Signed response* off or on
+   (both work).
+4. *Attribute mapping*: Primary email → `email`, First name → `firstName`, Last name → `lastName`.
+   Turn the app **ON for everyone** (or a group).
+5. In Strata: **Add identity provider**, upload the XML file, enter the company's domains.
+
+**Sign in from your app:**
+
+```js
+const r = await fetch(`${STRATA_URL}/auth/v1/sso`, { method: 'POST',
+  headers: { apikey: ANON_KEY, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ domain: 'acme.com', redirect_to: 'https://app.example.com/welcome' }) });
+const { url } = await r.json();
+window.location.href = url;   // the company's sign-in page, then back to redirect_to
+// Back at redirect_to, the session is in the URL fragment:
+// #access_token=...&refresh_token=...&expires_in=3600&token_type=bearer&type=sso
+const p = new URLSearchParams(location.hash.slice(1));
+history.replaceState(null, '', location.pathname);   // take the tokens out of the address bar
+```
+
+(supabase-js' `signInWithSSO({ domain })` makes the same call.) `redirect_to` must be the site URL's
+origin or on the redirect allow-list.
+
+Rules worth knowing:
+- Responses must be signed (the whole response or the assertion), with SHA-256, by a certificate in
+  the IdP's metadata. Encrypted assertions aren't supported: turn assertion encryption off at the IdP.
+- When the IdP rotates its certificate, press the refresh button next to the IdP (metadata URL) or
+  upload the new metadata XML.
+- A user is the same user next time by (IdP, Name ID), never matched by email: an IdP can't sign in
+  as one of your existing password users, and the email it sends must be on its own domains. If
+  someone already signed up with that email, SSO says so and stops.
+- **Sign-in started at the IdP** (from the Okta or Microsoft dashboard) is off by default; turn it on
+  only if your customers need it (it can be used for login CSRF).
+- Free organizations see an upgrade message: SAML SSO is part of Pro.
+
 ## Security notes
 
 The full threat model, with every finding and its fix, is in

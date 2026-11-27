@@ -292,6 +292,10 @@ async def verify(ref: str, request: Request, db: DB):
         body = await _body_json(request)
         if not isinstance(body, dict):
             raise errors.InvalidRequest("send type and token")
+    if not form and str(body.get("type") or "") in ("sms", "phone_change"):
+        from .phone import verify_code  # phone sign-in and phone change (strata/phone.py)
+
+        return verify_code(ref, request, db, body)
     if str(body.get("type") or "signup") not in ("signup", "email"):
         raise errors.InvalidRequest("type must be signup")
     token = str(body.get("token") or body.get("token_hash") or "")[:200]
@@ -456,7 +460,7 @@ async def enroll(ref: str, request: Request, db: DB):
     def go(conn):
         conn.execute("SELECT id FROM auth.users WHERE id = %s FOR UPDATE", (who.user_id,))
         mine = factors_of(conn, who.user_id)
-        if any(f["status"] == "verified" for f in mine) and _aal(who) != "aal2":
+        if has_verified_factor(conn, who.user_id) and _aal(who) != "aal2":
             return AalRequired("adding another factor needs a session verified with a current one (aal2)",
                                next_step="Challenge and verify an existing factor first.")
         if name and any(f["friendly_name"] == name for f in mine):
@@ -593,6 +597,9 @@ async def unenroll(ref: str, factor_id: str, request: Request, db: DB):
 
 
 def has_verified_factor(conn, user_id) -> bool:
-    return conn.execute("SELECT 1 FROM auth.mfa_factors WHERE user_id = %s AND status = 'verified' LIMIT 1",
-                        (user_id,)).fetchone() is not None
+    """A verified TOTP factor, or a passkey registered with user verification (strata/passkeys.py):
+    what keeps a session at aal2 across refreshes, and what adding another factor must prove."""
+    return conn.execute("SELECT 1 FROM auth.mfa_factors WHERE user_id = %s AND status = 'verified' "
+                        "UNION ALL SELECT 1 FROM auth.passkeys WHERE user_id = %s AND user_verified LIMIT 1",
+                        (user_id, user_id)).fetchone() is not None
 

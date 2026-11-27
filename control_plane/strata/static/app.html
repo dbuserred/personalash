@@ -826,10 +826,22 @@
     .page-head h1 { font-size: 24px; }
     .docs-section { padding: 16px; }
   }
+  /* passkeys, phone and enterprise SSO (auth-methods.js) */
+  .pk-signin { margin-top: 4px; }
+  .pk-list, .sso-list { list-style: none; margin: 12px 0; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+  .pk-item, .sso-item { display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; border-bottom: 1px solid var(--border); min-width: 0; }
+  .pk-item:last-child, .sso-item:last-child { border-bottom: 0; }
+  .pk-icon { color: var(--muted); padding-top: 2px; }
+  .pk-item .grow, .sso-item .grow { min-width: 0; flex: 1 1 auto; }
+  .wrap-any { overflow-wrap: anywhere; word-break: break-word; min-width: 0; }
+  #auth-sso .kv-v.row { flex-wrap: nowrap; justify-content: space-between; }
+  #auth-sso .kv-v code { flex: 1 1 auto; }
+  @media (max-width: 640px) { #auth-sso .kv { grid-template-columns: minmax(0, 1fr); gap: 4px; } }
 </style>
 </head>
 <body>
 <div id="app"><noscript>The Strata dashboard needs JavaScript.</noscript></div>
+<script src="/strata-static/auth-methods.js"></script>
 <script src="/strata-static/app.js"></script>
 </body>
 </html>
