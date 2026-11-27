@@ -5,6 +5,8 @@ storage) built as a customer of the multi-tenant control plane.
     the organizations they belong to. An organization is a control-plane tenant; creating one is
     the control plane's own sign-up (TEN-04), and the console then works through /v1 with a
     short-lived token for that tenant.
+  * team.py: an organization's members, their roles (owner, administrator, developer,
+    read-only) and invitations by email (the console's Team page).
   * mfa.py and qr.py: TOTP codes and recovery codes (standard library only), and the QR code
     (SVG) an authenticator app scans; accounts.py uses them for two-factor sign-in.
   * endusers.py: a project's end users' confirmation emails, redirect allow-list and TOTP

@@ -1439,6 +1439,100 @@ Endpoints (all under `/strata/v1`, with the session): `GET /mfa`, `POST /mfa/tot
 - **Changing your email** (Settings: Security): we send a link to the **new** address, and a
   notice to the current one. Nothing changes until the link is opened (with your password).
 
+## Team members and invitations
+
+An organization can have more than one person in it. Each person signs in with their **own**
+Strata account, and has a **role** in the organization. You manage them on the **Team** page: open
+the organization (its projects page) and press **Team**.
+
+### Roles
+
+| Role | What it can do |
+|---|---|
+| **Owner** | Everything. Only owners can change the organization's settings (such as "Require two-factor authentication"), delete the organization, and make, demote or remove owners. |
+| **Administrator** | Everything in every project (create and delete projects, API keys, AI agent tokens, GitHub and AWS integrations), usage and billing, the audit log, and managing the team: inviting people, changing roles, removing members. An administrator can **never** do anything about owners: not invite an owner, not make anyone an owner (themselves included), not change or remove an owner. |
+| **Developer** | Create projects and work in them: SQL, tables, storage, API keys, AI agent tokens. Can't delete projects or manage the team. |
+| **Read-only** | See the projects and their data. Changes nothing. AI agent tokens need someone who can edit, so a read-only member's agent tokens don't work. |
+
+Every organization keeps **at least one owner**: the last owner can't be demoted, removed, or
+leave. Make someone else an owner first.
+
+### Invite people
+
+1. On the Team page, press **Invite members**.
+2. Type one or more email addresses, separated by commas or new lines (up to 50 at a time).
+3. Choose the role they get, and press **Send invitations**.
+
+Each person gets an email with a link. The link:
+
+- works **once**, and for **7 days**;
+- works **only for the address it was sent to**. Whoever opens it must sign in (or create an
+  account) with that exact email; capital letters don't matter.
+
+Invitations not yet accepted are listed under **Pending invitations**, with **Resend** (a new link;
+the old one stops working, and the 7 days start again) and **Revoke** (the link stops working).
+
+On a server without email set up (demo mode, `CP_STRATA_SHOW_LINKS`), the links are shown to you
+instead, with a **Copy** button: send each one to the person it is for.
+
+Limits, to stop invitations being used for spam: 50 addresses per invitation, 200 pending
+invitations per organization, 200 invitation emails per organization per day, and a resend at most
+once a minute, five times per invitation.
+
+### Accept an invitation
+
+Open the link from the email. You see which organization invited you, who sent it, and the role.
+
+- **No Strata account yet?** Choose a password and press **Create account and join**. You don't
+  need to confirm your email separately: the link already proves the address is yours.
+- **Already have an account?** Press **Sign in as you@example.com**. Signing in with GitHub,
+  Google or a passkey works too, as long as the account's email is the invited address. You come
+  back to the invitation, and press **Accept invitation**.
+- **Signed in as someone else?** The page says who is signed in and offers **Sign out and
+  continue**. It never switches accounts by itself.
+
+If the organization requires two-factor authentication, you're asked to set it up before you can
+open its projects (see "Two-factor sign-in and email" above).
+
+### Change a role, remove someone, leave
+
+- **Change a role:** pick a new one in the person's **Role** list. It applies at once; any extra
+  access given to them on a single project is reset to what the role allows.
+- **Remove a member:** press **Remove** on their row. Their access ends **at once**: their
+  organization tokens stop working, AI agent tokens they made for its projects are revoked, and
+  invitations they sent that are still pending are revoked. Their Strata account stays (it is
+  theirs, and may be in other organizations). Project **API keys** they have seen keep working
+  until you rotate them (the project's **Settings, API keys**): rotate them if that matters.
+- **Leave team:** press **Leave team** at the top of the page. To come back, someone must invite
+  you again.
+
+Use the filters above the table to find people: by email, by **MFA status** (whether they sign in
+with an authenticator app or a passkey), or by **role**.
+
+### For developers: the API
+
+All under `/strata/v1`, with the session (`Authorization: Bearer sts_...`):
+
+| | |
+|---|---|
+| `GET /orgs/{id}/members` | Members: email, role, `mfa`, `you`. Any member. |
+| `PATCH /orgs/{id}/members/{account_id}` | `{"role": "owner" \| "admin" \| "developer" \| "read_only"}`. Owners and administrators. |
+| `DELETE /orgs/{id}/members/{account_id}` | Remove a member. |
+| `POST /orgs/{id}/leave` | Leave. |
+| `GET /orgs/{id}/invitations` | Pending (and expired) invitations. |
+| `POST /orgs/{id}/invitations` | `{"emails": "a@x.com, b@y.com", "role": "developer"}`: one result per address, `invited`, `already_invited` or `already_member`. |
+| `POST /orgs/{id}/invitations/{inv}/resend`, `DELETE /orgs/{id}/invitations/{inv}` | Resend, revoke. |
+| `POST /invitations/lookup` | `{"token"}`: what the link is for (no session needed; with one, who is signed in). |
+| `POST /invitations/accept` | `{"token"}`, with the session of the invited address. |
+| `POST /invitations/signup` | `{"token", "password"}`: a new account for the invited address, joined and signed in. |
+
+How roles map onto the control plane: an owner holds the tenant role `owner`, an administrator
+`admin`; a developer and a read-only member hold `member`, plus `editor` or `viewer` on the
+organization's workspace. Audit events: `team.invite`, `team.invite_resend`, `team.invite_revoke`,
+`team.invite_accept`, `team.role_change`, `team.member_remove`, `team.leave`. Invitations are
+stored in `strata_invitations` (Tier 0), with the link's token as SHA-256 only. The threat model's
+rows TM-TEAM-1..8 cover the design.
+
 ## End users: confirmation emails and MFA
 
 This part is about **your app's users**: the people who sign up through your project's

@@ -345,6 +345,9 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     from .strata import dataplane as strata_dataplane, site as strata_site
 
     app.include_router(strata_accounts.router)
+    from .strata import team as strata_team  # members, roles and invitations (the Team page)
+
+    app.include_router(strata_team.router)
     app.include_router(strata_dataplane.manage)
     app.include_router(strata_agents.manage)
     app.include_router(strata_agents.mcp_router)

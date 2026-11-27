@@ -942,7 +942,8 @@ def org_token(tenant_id: str, db: DB, authorization: Auth = None):
                                                  Credential.expires_at <= clock.now())):
         db.delete(c)
     token = _token_for(db, user, "strata", ttl_s=ORG_TOKEN_TTL_S)
-    ws = db.scalars(select(Workspace).where(Workspace.tenant_id == t.id, Workspace.is_default.is_(True))).first()
+    ws = db.scalars(select(Workspace).where(Workspace.tenant_id == t.id, Workspace.is_default.is_(True))
+                    .order_by(Workspace.created_at, Workspace.id)).first()  # the org's own (strata/team.py)
     db.commit()
     return {"token": token, "expires_in_s": ORG_TOKEN_TTL_S, "tenant_id": t.id, "workspace_id": ws.id if ws else None,
             "organization": _org_view(m, t, db=db)}

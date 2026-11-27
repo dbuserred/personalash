@@ -468,6 +468,8 @@
     [/^\/dashboard\/account\/security\/?$/, rSecurity],
     [/^\/dashboard\/org\/([^/]+)\/?$/, rOrg],
     [/^\/dashboard\/org\/([^/]+)\/settings\/?$/, rOrgSettings],
+    [/^\/dashboard\/org\/([^/]+)\/team\/?$/, rTeam],
+    [/^\/dashboard\/invite\/?$/, rInvite],
     [/^\/dashboard\/org\/([^/]+)\/new-project\/?$/, rNewProject],
     [/^\/dashboard\/org\/([^/]+)\/project\/([^/]+)(?:\/([a-z-]+))?\/?$/, rProject]
   ];
@@ -706,6 +708,7 @@
     if (!/^\/dashboard\/[A-Za-z0-9/_\-.?=&%]*$/.test(next) || next.indexOf('//') >= 0) next = '';
     if (S.token) { go(next || '/dashboard', true); return; }
     const email = h('input', { type: 'email', id: 'si-email', name: 'email', required: true, autocomplete: 'email', placeholder: 'you@example.com', autofocus: true });
+    if (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(params.get('email') || '')) email.value = params.get('email'); // from an invitation
     const pw = pwField('si-pw', 'current-password');
     const err = h('div', { class: 'form-error' });
     const btn = h('button', { class: 'btn btn-primary btn-block', type: 'submit', text: 'Sign in', 'data-busy': 'Signing in…' });
@@ -1282,6 +1285,330 @@
       err);
   }
 
+  // ---------------------------------------------------------------- Team: members, roles, invitations
+  // GET/PATCH/DELETE /strata/v1/orgs/{id}/members, /invitations, /leave (strata/team.py). The server
+  // decides who may do what; the page only hides what would be refused.
+  const ROLE_NAMES = { owner: 'Owner', admin: 'Administrator', developer: 'Developer', read_only: 'Read-only' };
+  const ROLE_HELP = [
+    ['owner', 'Everything, including the organization\'s settings, deleting it, and managing owners.'],
+    ['admin', 'Owner-level access to every project, billing, and inviting, changing or removing members. Never anything about owners.'],
+    ['developer', 'Create and work on projects: SQL, tables, storage, API keys, AI agent tokens. Can\'t delete projects or manage the team.'],
+    ['read_only', 'See projects and their data. Changes nothing.']];
+  function orgManager(org) { return !!org && (org.role === 'owner' || org.role === 'admin'); }
+  function teamDocs() {
+    modal({ title: 'Team members and invitations', wide: true, body: h('div', { class: 'stack' },
+      h('p', { text: 'Invite people by email. Each invitation is a link that works once, for 7 days, and only for the address it was sent to: the person signs in (or creates an account) with that email to join.' }),
+      h('div', { class: 'grid-wrap borderless' }, h('table', { class: 'grid compact' },
+        h('thead', null, h('tr', null, h('th', { scope: 'col', text: 'Role' }), h('th', { scope: 'col', text: 'What it can do' }))),
+        h('tbody', null, ROLE_HELP.map(function (r) { return h('tr', null, h('td', null, h('strong', { text: ROLE_NAMES[r[0]] })), h('td', { text: r[1] })); })))),
+      h('p', { class: 'small', text: 'Every organization keeps at least one owner. Removing a member ends their access at once: their organization tokens, and the AI agent tokens they made for its projects, stop working. Project API keys they saw keep working until you rotate them.' }),
+      h('p', { class: 'small muted' }, 'More in the Strata guide, ', h('code', { text: 'docs/strata.md' }), ', section "Team members and invitations".')) });
+  }
+  function avatarInitial(email) { return h('span', { class: 'team-avatar', 'aria-hidden': 'true', text: (email || '?').charAt(0).toUpperCase() }); }
+
+  async function rTeam(orgId, my) {
+    if (!S.token) { signedOut(); return; }
+    const r = await requireOrg(orgId);
+    if (!alive(my)) return;
+    const me = r.me, org = r.org;
+    setTitle('Team · ' + org.name);
+    const base = '/orgs/' + enc(org.id);
+    const q = h('input', { type: 'search', id: 'team-filter', placeholder: 'Filter members', 'aria-label': 'Filter members', autocomplete: 'off' });
+    const mfaSel = selectEl('team-mfa', [['enabled', 'MFA enabled'], ['disabled', 'MFA disabled']], 'All MFA status');
+    mfaSel.setAttribute('aria-label', 'MFA status');
+    const roleSel = selectEl('team-role', ROLE_HELP.map(function (x) { return [x[0], ROLE_NAMES[x[0]]]; }), 'All roles');
+    roleSel.setAttribute('aria-label', 'Roles');
+    const inviteBtn = h('button', { class: 'btn btn-primary', type: 'button', id: 'team-invite', hidden: true }, icon('plus'), h('span', { text: 'Invite members' }));
+    const leaveBtn = h('button', { class: 'btn', type: 'button', id: 'team-leave', 'data-busy': 'Leaving…' }, icon('ext'), h('span', { text: 'Leave team' }));
+    const docsBtn = h('button', { class: 'btn', type: 'button', id: 'team-docs', onclick: teamDocs }, icon('docs'), h('span', { text: 'Docs' }));
+    const err = h('div', { class: 'form-error' });
+    const listHost = h('div', null, loading('Loading members…'));
+    const foot = h('p', { class: 'muted small mt-s', id: 'team-count' });
+    const invHost = h('div');
+    appPage(me, org, [h('span', { class: 'crumb-name', text: 'Team' })],
+      h('div', { class: 'container team-page' },
+        h('div', { class: 'page-head' },
+          h('div', null, h('h1', { text: 'Team' }), h('p', { class: 'muted', text: 'Who is in ' + org.name + ', and what they can do.' })),
+          h('div', { class: 'row' }, docsBtn, leaveBtn, inviteBtn)),
+        h('div', { class: 'row team-filters mb' }, q, mfaSel, roleSel),
+        err, listHost, foot, invHost));
+    let data = null;
+    function shown() {
+      const t = q.value.trim().toLowerCase();
+      return data.items.filter(function (m) {
+        return (!t || m.email.toLowerCase().indexOf(t) >= 0 || (ROLE_NAMES[m.role] || m.role).toLowerCase().indexOf(t) >= 0) &&
+          (!mfaSel.value || (mfaSel.value === 'enabled') === !!m.mfa) && (!roleSel.value || m.role === roleSel.value);
+      });
+    }
+    function canChange(m) {
+      if (!data.can_manage) return false;
+      if (data.role !== 'owner' && m.role === 'owner') return false;
+      if (m.role === 'owner' && data.items.filter(function (x) { return x.role === 'owner'; }).length <= 1) return false; // the last owner stays
+      return true;
+    }
+    function roleCell(m) {
+      if (!canChange(m)) return h('span', { class: 'badge plain', text: ROLE_NAMES[m.role] || m.role });
+      const opts = (data.grantable_roles || []).slice();
+      if (opts.indexOf(m.role) < 0) opts.unshift(m.role);
+      const s = h('select', { class: 'team-role-select', 'aria-label': 'Role of ' + m.email },
+        opts.map(function (x) { return h('option', { value: x, text: ROLE_NAMES[x] || x, selected: x === m.role }); }));
+      s.addEventListener('change', async function () {
+        err.replaceChildren();
+        const to = s.value;
+        if (m.you && (to === 'developer' || to === 'read_only')) {
+          const ok = await confirmBox({ title: 'Change your own role?', message: 'You will become ' + ROLE_NAMES[to] + ' and can no longer manage the team.', confirmText: 'Change my role', danger: true });
+          if (!ok) { s.value = m.role; return; }
+        }
+        s.disabled = true;
+        try {
+          await acct(base + '/members/' + enc(m.account_id), { method: 'PATCH', body: { role: to } });
+          toast(m.email + ' is now ' + (ROLE_NAMES[to] || to));
+          if (m.you) { S.me = null; session.del('strata.orgtoken.' + org.id); render(); return; }
+          await load();
+        } catch (e) { if (e instanceof Halt) throw e; s.value = m.role; mount(err, errorBox(e)); }
+        finally { if (s.isConnected) s.disabled = false; }
+      });
+      return s;
+    }
+    function actionsCell(m) {
+      if (m.you || !canChange(m)) return null;
+      const b = h('button', { class: 'btn btn-xs btn-ghost', type: 'button', 'data-busy': 'Removing…', 'aria-label': 'Remove ' + m.email, title: 'Remove from team' }, icon('trash'), h('span', { text: 'Remove' }));
+      b.addEventListener('click', async function () {
+        const ok = await confirmBox({ title: 'Remove ' + m.email + '?', danger: true, confirmText: 'Remove member',
+          message: 'They lose access to ' + org.name + ' and its projects at once. AI agent tokens they made for its projects stop working. Project API keys they have seen keep working until you rotate them.' });
+        if (!ok) return;
+        busy(b, async function () {
+          await acct(base + '/members/' + enc(m.account_id), { method: 'DELETE' });
+          toast(m.email + ' was removed');
+          await load();
+        }, err);
+      });
+      return b;
+    }
+    function drawMembers() {
+      const items = shown();
+      const n = data.items.length;
+      foot.textContent = (items.length !== n ? items.length + ' of ' : '') + n + (n === 1 ? ' member' : ' members');
+      if (!items.length) { mount(listHost, h('div', { class: 'empty small-empty' }, h('p', { class: 'muted', text: 'No members match these filters.' }))); return; }
+      mount(listHost, h('div', { class: 'grid-wrap team-wrap' }, h('table', { class: 'grid team-table', id: 'team-table' },
+        h('thead', null, h('tr', null, ['Member', 'MFA', 'Role'].concat(data.can_manage ? [''] : []).map(function (c) { return h('th', { scope: 'col' }, h('span', { class: 'th-name', text: c })); }))),
+        h('tbody', null, items.map(function (m) {
+          return h('tr', { dataset: { email: m.email } },
+            h('td', { 'data-label': 'Member', class: 'team-member' }, h('div', { class: 'row nowrap-row' }, avatarInitial(m.email),
+              h('span', { class: 'ellipsis', text: m.email }), m.you ? h('span', { class: 'badge accent plain team-you', text: 'YOU' }) : null)),
+            h('td', { 'data-label': 'MFA', class: 'team-mfa' }, h('span', { class: 'team-mfa-ic ' + (m.mfa ? 'on' : 'off'), title: m.mfa ? 'Two-factor authentication on' : 'Two-factor authentication off', 'aria-label': m.mfa ? 'MFA enabled' : 'MFA disabled', role: 'img' }, icon(m.mfa ? 'check' : 'x'))),
+            h('td', { 'data-label': 'Role' }, roleCell(m)),
+            data.can_manage ? h('td', { class: 'actions-col' }, actionsCell(m)) : null);
+        })))));
+    }
+    function inviteLinks(results) {
+      const shownLinks = results.filter(function (x) { return x.delivery && x.delivery.link; });
+      if (!shownLinks.length) return null;
+      return h('div', { class: 'notice demo' },
+        h('strong', { text: "Demo mode: email isn't configured on this server" }),
+        h('p', { class: 'small', text: 'These invitation links would normally arrive by email. Send each one to the person it is for: it works once, for that address only.' }),
+        h('ul', { class: 'team-links' }, shownLinks.map(function (x) {
+          return h('li', null, h('span', { class: 'small ellipsis', text: x.email }), copyBtn(x.delivery.link, 'Invitation link', 'btn-xs'));
+        })));
+    }
+    async function loadInvites() {
+      if (!data.can_manage) { invHost.replaceChildren(); return; }
+      let inv;
+      try { inv = await acct(base + '/invitations'); }
+      catch (e) { if (e instanceof Halt) throw e; mount(invHost, h('div', { class: 'mt-l' }, errorBox(e, "We couldn't load the invitations"))); return; }
+      if (!invHost.isConnected) return;
+      const items = inv.items || [];
+      const ierr = h('div', { class: 'form-error' });
+      const body = !items.length ? h('p', { class: 'muted small', text: 'No pending invitations.' }) :
+        h('div', { class: 'grid-wrap team-wrap' }, h('table', { class: 'grid team-table', id: 'team-invites' },
+          h('thead', null, h('tr', null, ['Email', 'Role', 'Invited', 'Expires', ''].map(function (c) { return h('th', { scope: 'col' }, h('span', { class: 'th-name', text: c })); }))),
+          h('tbody', null, items.map(function (i) {
+            const mayAct = data.role === 'owner' || i.role !== 'owner';
+            const again = h('button', { class: 'btn btn-xs', type: 'button', 'data-busy': 'Sending…', disabled: !mayAct }, icon('mail'), h('span', { text: 'Resend' }));
+            const rev = h('button', { class: 'btn btn-xs btn-ghost', type: 'button', 'data-busy': 'Revoking…', disabled: !mayAct }, icon('x'), h('span', { text: 'Revoke' }));
+            again.addEventListener('click', function () {
+              busy(again, async function () {
+                const out = await acct(base + '/invitations/' + enc(i.id) + '/resend', { method: 'POST' });
+                toast('Invitation sent again to ' + i.email);
+                await loadInvites();
+                if (out.delivery) { const l = inviteLinks([{ email: i.email, delivery: out.delivery }]); if (l) invHost.appendChild(l); }
+              }, ierr);
+            });
+            rev.addEventListener('click', async function () {
+              const ok = await confirmBox({ title: 'Revoke the invitation?', message: 'The link sent to ' + i.email + ' stops working.', confirmText: 'Revoke', danger: true });
+              if (!ok) return;
+              busy(rev, async function () { await acct(base + '/invitations/' + enc(i.id), { method: 'DELETE' }); toast('Invitation revoked'); await loadInvites(); }, ierr);
+            });
+            return h('tr', { dataset: { email: i.email } },
+              h('td', { 'data-label': 'Email' }, h('div', { class: 'row nowrap-row' }, avatarInitial(i.email), h('span', { class: 'ellipsis', text: i.email }))),
+              h('td', { 'data-label': 'Role', text: ROLE_NAMES[i.role] || i.role }),
+              h('td', { 'data-label': 'Invited', text: fmtAgo(i.last_sent_at) + (i.invited_by ? ' by ' + i.invited_by : '') }),
+              h('td', { 'data-label': 'Expires' }, i.state === 'expired' ? h('span', { class: 'badge warn', text: 'Expired' }) : h('span', { text: fmtDate(i.expires_at) })),
+              h('td', { class: 'actions-col' }, h('div', { class: 'row row-actions' }, again, rev)));
+          }))));
+      mount(invHost, h('section', { class: 'mt-l', id: 'team-pending' }, h('h2', { text: 'Pending invitations' }), ierr, body));
+    }
+    function inviteDialog() {
+      const emails = h('textarea', { id: 'invite-emails', rows: '4', placeholder: 'ada@example.com, grace@example.com', autocomplete: 'off', spellcheck: 'false' });
+      const role = h('select', { id: 'invite-role' }, (data.grantable_roles || []).map(function (x) { return h('option', { value: x, text: ROLE_NAMES[x], selected: x === 'developer' }); }));
+      const help = h('div', { class: 'hint' });
+      function upd() { const f = ROLE_HELP.find(function (x) { return x[0] === role.value; }); help.textContent = f ? f[1] : ''; }
+      role.addEventListener('change', upd); upd();
+      const derr = h('div', { class: 'form-error' });
+      const send = h('button', { class: 'btn btn-primary', type: 'button', id: 'invite-send', text: 'Send invitations', 'data-busy': 'Sending…' });
+      const cancel = h('button', { class: 'btn', type: 'button', text: 'Close' });
+      const out = h('div', { id: 'invite-out' });
+      const m = modal({ title: 'Invite members', body: h('div', { class: 'stack' },
+        h('div', { class: 'field' }, h('label', { for: 'invite-emails', text: 'Email addresses' }), emails, h('div', { class: 'hint', text: 'Separate addresses with commas or new lines. Up to 50 at a time.' })),
+        h('div', { class: 'field' }, h('label', { for: 'invite-role', text: 'Role' }), role, help), derr, out), foot: [cancel, send] });
+      cancel.addEventListener('click', function () { m.close(); });
+      send.addEventListener('click', function () {
+        derr.replaceChildren();
+        const list = emails.value.split(/[,;\s]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+        if (!list.length) { mount(derr, errorBox({ message: 'Enter at least one email address' })); emails.focus(); return; }
+        if (list.length > 50) { mount(derr, errorBox({ message: 'At most 50 addresses at a time' })); return; }
+        busy(send, async function () {
+          const res = await acct(base + '/invitations', { method: 'POST', body: { emails: emails.value, role: role.value } });
+          const rs = res.results || [];
+          const sent = rs.filter(function (x) { return x.status === 'invited'; }).length;
+          const already = rs.filter(function (x) { return x.status === 'already_member'; }).map(function (x) { return x.email; });
+          const waiting = rs.filter(function (x) { return x.status === 'already_invited'; }).map(function (x) { return x.email; });
+          toast(sent ? (sent === 1 ? 'Invitation sent' : sent + ' invitations sent') : 'No new invitations sent');
+          await loadInvites();
+          const links = inviteLinks(rs);
+          if (!links && !already.length && !waiting.length) { m.close(); return; }
+          emails.value = '';
+          mount(out, links,
+            already.length ? h('div', { class: 'notice info mt-s' }, h('span', { class: 'small', text: 'Already members: ' + already.join(', ') })) : null,
+            waiting.length ? h('div', { class: 'notice info mt-s' }, h('span', { class: 'small', text: 'Invited a moment ago, not sent again: ' + waiting.join(', ') })) : null);
+        }, derr);
+      });
+    }
+    inviteBtn.addEventListener('click', function () { if (data) inviteDialog(); });
+    leaveBtn.addEventListener('click', async function () {
+      const ok = await confirmBox({ title: 'Leave ' + org.name + '?', danger: true, confirmText: 'Leave team', requireText: org.name,
+        message: 'You lose access to its projects at once. To come back, someone has to invite you again.' });
+      if (!ok) return;
+      busy(leaveBtn, async function () {
+        await acct(base + '/leave', { method: 'POST' });
+        session.del('strata.orgtoken.' + org.id);
+        if (local.get('strata.lastOrg') === org.id) local.del('strata.lastOrg');
+        S.me = null;
+        toast('You left ' + org.name);
+        go('/dashboard', true);
+      }, err);
+    });
+    [q, mfaSel, roleSel].forEach(function (el) { el.addEventListener(el === q ? 'input' : 'change', function () { if (data) drawMembers(); }); });
+    async function load() {
+      const d = await acct(base + '/members');
+      if (!alive(my)) return;
+      data = d;
+      inviteBtn.hidden = !d.can_manage;
+      const owners = d.items.filter(function (m) { return m.role === 'owner'; }).length;
+      const lastOwner = d.role === 'owner' && owners <= 1;
+      leaveBtn.disabled = lastOwner;
+      leaveBtn.title = lastOwner ? 'You are the only owner: make someone else an owner first' : '';
+      drawMembers();
+    }
+    try { await load(); } catch (e) { if (e instanceof Halt) throw e; mount(listHost, errorBox(e, "We couldn't load the team")); return; }
+    if (alive(my)) await loadInvites();
+  }
+
+  // An invitation link (/dashboard/invite?token=...). The token moves out of the address bar into
+  // this tab's storage at once. Joining needs the invited email: signed in as someone else, the
+  // page says so and offers to switch; it never switches accounts by itself (as verify links ask).
+  const INVITE_KEY = 'strataInvite'; // not "strata.": signing in or out (clearAll) keeps it
+  async function rInvite(my) {
+    setTitle('Invitation');
+    const p = new URLSearchParams(location.search);
+    if (p.get('token')) { session.set(INVITE_KEY, p.get('token')); history.replaceState(null, '', '/dashboard/invite'); }
+    const token = session.get(INVITE_KEY);
+    const card = h('div', { class: 'auth-card' }, loading('Opening your invitation…'));
+    authLayout(card);
+    if (!token) {
+      mount(card, h('h1', { text: 'This link is incomplete' }), h('p', { class: 'muted', text: 'Open the full invitation link from your email.' }),
+        h('div', { class: 'row' }, h('a', { class: 'btn btn-primary', href: '/dashboard', text: 'Go to the dashboard' })));
+      return;
+    }
+    let inv;
+    try { inv = await request('/strata/v1/invitations/lookup', { method: 'POST', body: { token: token }, token: S.token || undefined }); }
+    catch (e) {
+      if (!alive(my)) return;
+      session.del(INVITE_KEY);
+      mount(card, h('div', { class: 'big-icon' }, icon('mail')), h('h1', { text: "This invitation can't be used" }), errorBox(e),
+        h('div', { class: 'row' }, h('a', { class: 'btn btn-primary', href: '/dashboard', text: 'Go to the dashboard' })));
+      return;
+    }
+    if (!alive(my)) return;
+    const err = h('div', { class: 'form-error' });
+    const head = [h('div', { class: 'big-icon' }, icon('users')),
+      h('h1', null, 'Join ', h('span', { text: inv.organization.name })),
+      h('p', { class: 'muted' }, inv.invited_by ? h('span', { text: inv.invited_by + ' invited ' }) : 'You were invited as ',
+        h('strong', { text: inv.email }), inv.invited_by ? ' to join as ' : ', as ', h('strong', { text: inv.role_label || ROLE_NAMES[inv.role] }), '.')];
+    function joined(r) {
+      session.del(INVITE_KEY);
+      S.me = r.account || null;
+      toast('You joined ' + inv.organization.name);
+      go('/dashboard/org/' + enc(inv.organization.id), true);
+    }
+    if (S.token && inv.signed_in_as && inv.email_matches) {
+      const btn = h('button', { class: 'btn btn-primary btn-block', type: 'button', id: 'invite-accept', text: 'Accept invitation', 'data-busy': 'Joining…' });
+      btn.addEventListener('click', function () {
+        busy(btn, async function () { joined(await acct('/invitations/accept', { method: 'POST', body: { token: token } })); }, err);
+      });
+      mount(card, head, h('p', { class: 'small' }, 'Signed in as ', h('strong', { text: inv.signed_in_as }), '.'), err, btn,
+        h('p', { class: 'auth-alt' }, h('a', { href: '/dashboard', text: 'Not now' })));
+      return;
+    }
+    if (S.token && inv.signed_in_as) {
+      const sw = h('button', { class: 'btn btn-primary', type: 'button', id: 'invite-switch', text: 'Sign out and continue', 'data-busy': 'Signing out…' });
+      sw.addEventListener('click', function () {
+        busy(sw, async function () {
+          try { await request('/strata/v1/signout', { method: 'POST', token: S.token }); } catch (e) { /* signing out locally either way */ }
+          clearAll();
+          render();
+        }, err);
+      });
+      mount(card, head,
+        h('div', { class: 'notice warn', role: 'alert', id: 'invite-mismatch' }, h('strong', null, 'You are signed in as ', h('span', { text: inv.signed_in_as })),
+          h('p', { class: 'small' }, 'This invitation is for ', h('span', { style: { fontWeight: '600' }, text: inv.email }), '. To accept it, sign out, then sign in or create an account with that address.')),
+        err, h('div', { class: 'row mt' }, sw, h('a', { class: 'btn', href: '/dashboard', text: 'Stay signed in' })));
+      return;
+    }
+    if (S.token) clearAll(); // the session had ended
+    // Not signed in: create the account here (the link proves the address), or sign in.
+    const pw = pwField('inv-pw', 'new-password');
+    const btn = h('button', { class: 'btn btn-primary btn-block', type: 'submit', text: 'Create account and join', 'data-busy': 'Creating account…' });
+    const form = h('form', { novalidate: true, id: 'invite-signup' },
+      h('div', { class: 'field' }, h('label', { for: 'inv-email', text: 'Email' }), h('input', { type: 'email', id: 'inv-email', value: inv.email, readOnly: true, autocomplete: 'username' })),
+      h('div', { class: 'field' }, h('label', { for: 'inv-pw', text: 'Choose a password' }), pw.el, h('div', { class: 'hint', text: 'At least 8 characters.' })),
+      err, btn);
+    const signinHref = '/dashboard/sign-in?next=' + enc('/dashboard/invite') + '&email=' + enc(inv.email);
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      err.replaceChildren();
+      if (pw.input.value.length < 8) { mount(err, errorBox({ message: 'Your password needs at least 8 characters' })); pw.input.focus(); return; }
+      busy(btn, async function () {
+        let r;
+        try { r = await request('/strata/v1/invitations/signup', { method: 'POST', body: { token: token, password: pw.input.value } }); }
+        catch (e) {
+          if (e.status === 409 && e.details && e.details.signin_required) {
+            mount(err, h('div', { class: 'notice info', role: 'alert' }, h('strong', { text: 'You already have a Strata account' }),
+              h('p', { class: 'small' }, 'Sign in as ', h('span', { style: { fontWeight: '600' }, text: inv.email }), ' to accept.'), h('a', { class: 'btn btn-sm btn-primary', href: signinHref, text: 'Sign in' })));
+            return;
+          }
+          throw e;
+        }
+        clearAll();
+        setSession(r.session, r.account);
+        joined(r);
+      }, err);
+    });
+    mount(card, head, h('h2', { class: 'mt', text: 'New to Strata?' }), form,
+      h('p', { class: 'auth-alt' }, 'Already have an account? ', h('a', { href: signinHref, id: 'invite-signin', text: 'Sign in as ' + inv.email }),
+        h('br'), h('span', { class: 'small muted', text: 'GitHub, Google and passkeys work too, if their email is ' + inv.email + '.' })));
+  }
+
   // ---------------------------------------------------------------- organizations
   const AUDIENCE =[['personal', 'Personal'], ['company', 'Company'], ['agency', 'Agency'], ['education', 'Education'], ['other', 'Other']];
   const BUILDING = [['ai-agent', 'AI agent or assistant'], ['saas', 'SaaS application'], ['internal-tool', 'Internal tool'], ['mobile-web-app', 'Mobile or web app'],
@@ -1384,7 +1711,8 @@
     const body = h('div', { class: 'container' },
       h('div', { class: 'page-head' },
         h('div', null, h('h1', { text: 'Projects' }), h('p', { class: 'muted', text: org.name + ' · ' + (org.plan === 'pro' ? 'Pro plan (pay as you go)' : 'Free plan') + ' · ' + org.region })),
-        h('div', { class: 'row' }, h('a', { class: 'btn', href: '/dashboard/org/' + enc(org.id) + '/settings' }, icon('settings'), h('span', { text: 'Settings' })), newBtn)),
+        h('div', { class: 'row' }, h('a', { class: 'btn', href: '/dashboard/org/' + enc(org.id) + '/team', id: 'org-team' }, icon('users'), h('span', { text: 'Team' })),
+          h('a', { class: 'btn', href: '/dashboard/org/' + enc(org.id) + '/settings' }, icon('settings'), h('span', { text: 'Settings' })), newBtn)),
       list);
     appPage(me, org, null, body);
 
@@ -6499,7 +6827,7 @@
     try { st = await cp(ctx.orgId, path); }
     catch (e) { if (e instanceof Halt) throw e; if (host.isConnected) mount(host, h('h2', { text: 'Integrations · GitHub' }), errorBox(e, "We couldn't load the GitHub integration")); return; }
     if (!host.isConnected) return;
-    const owner = ctx.org.role === 'owner';
+    const owner = orgManager(ctx.org);
     const conn = st.connection;
     const reload = function () { mount(host, h('h2', { text: 'Integrations · GitHub' }), loading()); githubCard(ctx, host); };
     const head = h('div', { class: 'row between' }, h('h2', { class: 'row' }, icon('github', 'h-ic'), h('span', { text: 'Integrations · GitHub' })), conn ? ghBadge(GH_CONN, conn.status) : null);
@@ -7069,7 +7397,7 @@
     try { st = await cp(ctx.orgId, path); }
     catch (e) { if (e instanceof Halt) throw e; if (host.isConnected) mount(host, title(), errorBox(e, "We couldn't load the AWS integration")); return; }
     if (!host.isConnected) return;
-    const owner = ctx.org.role === 'owner';
+    const owner = orgManager(ctx.org);
     const c = st.connection;
     const reload = function () { mount(host, title(), loading()); awsCard(ctx, host); };
     const head = h('div', { class: 'row between' }, title(), c ? ghBadge(AWS_STATUS, c.status) : null);

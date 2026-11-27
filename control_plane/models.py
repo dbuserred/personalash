@@ -983,6 +983,25 @@ class StrataMembership(TimestampMixin, Base):
     profile: Mapped[dict] = mapped_column(JSON, default=dict)
 
 
+class StrataInvitation(TimestampMixin, Base):
+    """An invitation to join an organization (strata/team.py): one address, one role, a
+    single-use link (its token stored as SHA-256 only) that expires after 7 days. Kept after it is
+    accepted or revoked, for the record."""
+    __tablename__ = "strata_invitations"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("inv"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    email: Mapped[str] = mapped_column(String(200), index=True)  # lower case
+    role: Mapped[str] = mapped_column(String(16))  # owner | admin | developer | read_only
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    invited_by: Mapped[str] = mapped_column(String(32))  # account id
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    last_sent_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    sends: Mapped[int] = mapped_column(Integer, default=1)
+    accepted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    accepted_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
 class StrataProjectKey(TimestampMixin, Base):
     """A project's API-key signing secret (held in the regional secret store, by reference)."""
     __tablename__ = "strata_project_keys"
