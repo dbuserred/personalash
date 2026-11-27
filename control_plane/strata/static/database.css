@@ -1,0 +1,87 @@
+/* Strata dashboard: the Database pages (database.js). Uses strata.css's tokens, so light and dark follow them. */
+.db-layout { display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 20px; align-items: start; }
+.db-side { position: sticky; top: 80px; }
+.db-nav { display: flex; flex-direction: column; gap: 1px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 6px 8px 10px; max-height: calc(100vh - 100px); overflow-y: auto; }
+.db-nav-section { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); padding: 12px 8px 4px; }
+.db-nav-link { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: var(--radius-sm); color: var(--text-2); font-size: 13.5px; }
+.db-nav-link:hover { background: var(--surface-2); color: var(--text); text-decoration: none; }
+.db-nav-link.active { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+.db-nav-ext { width: 13px; height: 13px; color: var(--muted); }
+.db-nav-toggle { display: none; width: 100%; justify-content: flex-start; }
+.db-main { min-width: 0; }
+.db-head { display: flex; align-items: flex-start; gap: 16px; justify-content: space-between; margin-bottom: 16px; flex-wrap: wrap; }
+.db-head h1 { font-size: 22px; margin-bottom: 4px; }
+.db-head p { margin: 0; max-width: 720px; }
+.db-head > .row { justify-content: flex-end; }
+.db-schema-wrap { gap: 6px; margin: 0; }
+.db-schema-wrap select { width: auto; min-width: 120px; max-width: 220px; }
+.db-search { width: 200px; }
+.db-grid { max-height: none; }
+.db-grid td { vertical-align: middle; overflow-wrap: anywhere; }
+.db-grid td .mono { word-break: break-word; }
+.db-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.nowrap-row { flex-wrap: nowrap; }
+.db-args { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.db-arg-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 6px; width: 100%; }
+.db-cols { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.db-advice { margin-bottom: 16px; }
+.db-advice-list { list-style: none; margin: 0; padding: 0; }
+.db-advice-list li { display: flex; gap: 12px; align-items: flex-start; padding: 10px 0; border-top: 1px solid var(--border); }
+.db-advice-list li:first-child { border-top: 0; }
+.db-advice-list p { margin: 2px 0 4px; }
+.db-pol-card h2 { font-size: 16px; margin: 0; }
+.db-pols { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+.db-pol { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; background: var(--surface-2); min-width: 0; }
+.db-pol code { overflow-wrap: anywhere; }
+.db-main > .card + .card, .db-main .card + .card { margin-top: 16px; }
+
+/* the schema diagram */
+.erd-wrap { position: relative; overflow: hidden; padding: 0; }
+.erd { display: block; width: 100%; height: min(70vh, 720px); min-height: 380px; touch-action: none; cursor: grab; background:
+  radial-gradient(circle, var(--border) 1px, transparent 1.2px) 0 0 / 18px 18px, var(--surface-2); }
+.erd:active { cursor: grabbing; }
+.erd-tools { position: absolute; top: 10px; right: 10px; z-index: 2; display: flex; gap: 6px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 4px; box-shadow: var(--shadow); }
+.erd-node { cursor: pointer; }
+.erd-node:focus-visible .erd-box { stroke: var(--accent); stroke-width: 2; }
+.erd-node:hover .erd-box { stroke: var(--accent); }
+.erd-box { fill: var(--surface); stroke: var(--border-strong); stroke-width: 1; }
+.erd-headbg { fill: var(--accent-soft); }
+.erd-title { fill: var(--accent-text); font: 600 13px var(--mono); }
+.erd-kind { fill: var(--muted); font: 600 10px var(--font); letter-spacing: .04em; }
+.erd-col { fill: var(--text); font: 12px var(--mono); }
+.erd-col.notnull { font-weight: 600; }
+.erd-type { fill: var(--muted); font: 11px var(--mono); }
+.erd-key { font: 700 9.5px var(--font); }
+.erd-key.pk, .erd-k.pk { fill: var(--warn); color: var(--warn); }
+.erd-key.fk, .erd-k.fk { fill: var(--info); color: var(--info); }
+.erd-k { font-weight: 700; font-size: 11px; }
+.erd-edge { fill: none; stroke: var(--info); stroke-width: 1.6; opacity: .8; }
+.erd-edge.ext { stroke-dasharray: 3 3; }
+.erd-dot { fill: var(--info); }
+.erd-ext { fill: var(--muted); font: 11px var(--mono); }
+.erd-legend { margin-top: 8px; }
+
+@media (max-width: 900px) {
+  .db-layout { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .db-side { position: static; }
+  .db-nav-toggle { display: flex; }
+  .db-nav { display: none; margin-top: 6px; max-height: none; }
+  .db-nav.open { display: flex; }
+}
+@media (max-width: 620px) {
+  .db-head > .row { width: 100%; justify-content: flex-start; }
+  .db-search { width: 100%; }
+  .db-schema-wrap select { max-width: none; }
+  .erd { height: 60vh; min-height: 320px; }
+  .db-grid { border: 0; background: none; overflow: visible; }
+  .db-grid table.grid, .db-grid tbody, .db-grid tr, .db-grid td { display: block; }
+  .db-grid thead { display: none; }
+  .db-grid tr { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 12px; background: var(--surface); }
+  .db-grid tr + tr { margin-top: 10px; }
+  .db-grid td { display: flex; justify-content: space-between; align-items: center; gap: 12px; border: 0 !important; padding: 4px 0 !important; max-width: none; text-align: right; overflow-wrap: anywhere; }
+  .db-grid td::before { content: attr(data-label); font-size: 12px; font-weight: 600; color: var(--muted); text-align: left; flex: none; }
+  .db-grid td[data-label=""]::before { content: none; }
+  .db-grid tbody tr:hover td { background: none; }
+  .db-arg-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .db-arg-row input:first-child { grid-column: 1 / -1; }
+}

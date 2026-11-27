@@ -412,6 +412,9 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     app.include_router(oauth_server_endpoints.router)
     app.include_router(oauth_server_metadata.router)
     app.add_middleware(StrataCORS)  # CORS for /p/<project>/... (not /pg): strata/oauth_server/cors.py
+    from .strata.dbadmin import router as strata_dbadmin  # the Database pages (strata/dbadmin)
+
+    app.include_router(strata_dbadmin)
     app.include_router(strata_dataplane.router)
     app.include_router(strata_site.router)
     return app

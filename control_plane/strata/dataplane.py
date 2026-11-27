@@ -98,12 +98,28 @@ class ProjectDB:
                     from .oauth_server.verify import check_session
 
                     check_session(conn, claims)
+            if role in ("anon", "authenticated"):
+                # Timeouts set on the Database page's Settings (strata/dbadmin), at most the caps.
+                for name, value in self.role_settings(conn).get(db_role, ()):
+                    conn.execute("SELECT set_config(%s, %s, true)", (name, value))
             conn.execute(f'SET LOCAL ROLE "{db_role}"')
             conn.execute("SELECT set_config('request.jwt.claims', %s, true)", (json.dumps(claims),))
         except Exception:
             conn.close()
             raise
         return conn
+
+    role_settings_cache = None
+
+    def role_settings(self, conn) -> dict:
+        """The anon and authenticated roles' timeouts (ALTER ROLE ... IN DATABASE ... SET, made by the
+        Database page's Settings, strata/dbadmin/settings.py), read once per cached ProjectDB.
+        SET ROLE doesn't apply a role's settings, so they are applied here, with SET LOCAL."""
+        if self.role_settings_cache is None:
+            from .dbadmin.settings import api_role_settings
+
+            self.role_settings_cache = api_role_settings(conn, (self.anon, self.authenticated))
+        return self.role_settings_cache
 
     def db_role(self, role: str) -> str:
         return {"service_role": self.owner, "authenticated": self.authenticated, "anon": self.anon,
