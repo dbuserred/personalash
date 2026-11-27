@@ -278,7 +278,8 @@ def test_send_test_reaches_only_that_channel_and_a_test_ticket_is_resolved(clien
     run()
     assert len(vendors.on("slack")) == 1
     (inc,) = vendors.incidents.values()
-    assert inc["short_description"] == "[CRITICAL] Test alert" and inc["state"] == "6"
+    # A test is severity info (and resolves itself once delivered).
+    assert inc["short_description"] == "[INFO] Test alert" and inc["state"] == "6"
     full = alert(client, owner, r.json()["alert_id"])
     assert full["state"] == "resolved" and full["tickets"][0]["state"] == "resolved"
 

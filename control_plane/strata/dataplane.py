@@ -352,8 +352,32 @@ def _wake(request: Request, db, ep: Resource) -> None:
                      tenant_id=ep.tenant_id)
     out = connect(ConnectIn(endpoint_id=ep.id, user=ep.outputs["user"], password=pw), request, db)
     if isinstance(out, JSONResponse):  # resuming, or not available yet
+        # Logged as a wake wait (not an error), under the caller's real role: the key or token is
+        # checked here because the handler that would check it never runs (strata/obs.py).
+        obs.note(outcome=obs.WAKING)
+        if not obs.noted().get("role"):
+            obs.note(role=_peek_role(request, db, ep))
         raise errors.Unavailable("the project's database is waking up", retry_after=2,
                                  next_step="Retry in a couple of seconds.")
+
+
+def _peek_role(request: Request, db, ep: Resource) -> str | None:
+    """The role the request's API key (and user token) would be served as, for its log entry;
+    None when it carries none, or none that is valid. Never raises."""
+    from types import SimpleNamespace
+
+    try:
+        if not (request.headers.get("apikey") or request.headers.get("authorization")):
+            return None
+        proj = db.get(Project, ep.project_id)
+        row, secret = project_secret(db, request.app.state.platform, proj, create=False)
+        if row is None or not secret:
+            return None
+        who = _caller(SimpleNamespace(secret=secret, project=proj, generation=row.generation),
+                      request.headers.get("apikey"), request.headers.get("authorization"), False)
+        return who.role
+    except Exception:  # noqa: BLE001 - only for the log entry: an invalid key is simply not a role
+        return None
 
 
 _sleep = time.sleep  # tests replace it to run the controller while a client waits
@@ -645,6 +669,11 @@ Key = Annotated[str | None, Header(alias="apikey")]
 Auth = Annotated[str | None, Header()]
 
 
+class UndefinedTable(errors.ControlPlaneError):
+    """SQLSTATE 42P01 (relation does not exist)."""
+    status_code, code = 400, "undefined_table"
+
+
 def _pg_error(exc) -> errors.ControlPlaneError:
     import psycopg
 
@@ -656,7 +685,10 @@ def _pg_error(exc) -> errors.ControlPlaneError:
     if code == "57014":
         return errors.InvalidRequest(f"the statement took longer than {STATEMENT_TIMEOUT} and was cancelled",
                                      pg_code=code)
-    if code in ("42P01", "42883"):
+    if code == "42P01":
+        # A missing relation in a submitted query is a bad request, not a missing endpoint.
+        return UndefinedTable(msg, next_step="Check the table's name and schema.", pg_code=code)
+    if code == "42883":
         return errors.NotFound(msg, pg_code=code)
     if code.startswith("23"):
         return errors.Conflict(msg, pg_code=code)
