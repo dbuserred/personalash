@@ -457,6 +457,13 @@ def claim_unconfirmed(conn, user_id) -> None:
     conn.execute("UPDATE auth.refresh_tokens SET revoked = true WHERE user_id = %s AND NOT revoked", (user_id,))
 
 
+def signs_in_with_sso(conn, user_id) -> bool:
+    """The user has a SAML identity (strata/saml/routes.py)."""
+    if conn.execute("SELECT to_regclass('auth.saml_identities')").fetchone()[0] is None:
+        return False
+    return conn.execute("SELECT 1 FROM auth.saml_identities WHERE user_id = %s LIMIT 1", (user_id,)).fetchone() is not None
+
+
 def _identity_data(prof: P.Profile) -> dict:
     d = {"sub": prof.subject, "email": prof.email, "email_verified": prof.email_verified, "name": prof.name,
          "full_name": prof.name, "avatar_url": prof.avatar, "picture": prof.avatar, "provider_id": prof.subject,
@@ -483,6 +490,12 @@ def link_user(conn, settings, provider: str, prof: P.Profile) -> dict:
     email = prof.email if prof.email_verified else None
     if email:
         user = _fetch_user(conn, "email = %s", email)
+        if user is not None and signs_in_with_sso(conn, user["id"]):
+            # TM-IDENTITY-3: a user of the company's identity provider (SAML) keeps signing in there; a
+            # provider's verified email (perhaps kept after offboarding) would skip the IdP's MFA and
+            # offboarding. The same rule as magic links (strata/oauth/otp.py).
+            raise SignInRefused("sso_required", "this account signs in with single sign-on: sign in through "
+                                                "your organization's identity provider")
         if user is not None:
             conn.execute("SELECT 1 FROM auth.users WHERE id = %s FOR UPDATE", (user["id"],))
             if user.get("email_confirmed_at") is None:

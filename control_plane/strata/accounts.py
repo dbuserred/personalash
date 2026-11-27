@@ -69,6 +69,39 @@ def _link_base(request: Request, *, mailed: bool) -> str | None:
     return public or str(request.base_url).rstrip("/")
 
 
+# ---- console social sign-in: bound to the browser that started it -------------------------------
+
+def _binding_cookie(request: Request, kind: str) -> str:
+    # __Host-: only this host sets it, over https, for the whole site (no cookie tossing from a
+    # sibling subdomain). Plain http (local development, tests) can't carry the prefix.
+    return ("__Host-" if request.url.scheme == "https" else "") + f"strata-signin-{kind}"
+
+
+def _binding_value(request: Request, kind: str, state: str) -> str:
+    import hmac
+
+    key = _p(request).vault.derive("strata-signin-binding")
+    return hmac.new(key.encode(), f"{kind}:{state}".encode(), "sha256").hexdigest()
+
+
+def bind_signin(request: Request, response, kind: str, state: str, max_age: int) -> None:
+    """Tie a console sign-in through Google or GitHub to this browser (TM-IDENTITY-2): an HttpOnly
+    cookie holding an HMAC of its state under a platform key. A state and code someone got for
+    their own account, opened in another browser (login CSRF), find no cookie for that state and
+    sign no one in."""
+    response.set_cookie(_binding_cookie(request, kind), _binding_value(request, kind, state), max_age=max_age,
+                        httponly=True, secure=request.url.scheme == "https", samesite="lax", path="/")
+
+
+def check_signin_binding(request: Request, response, kind: str, state: str) -> None:
+    got = request.cookies.get(_binding_cookie(request, kind)) or ""
+    if not got or not secrets.compare_digest(got, _binding_value(request, kind, state)):
+        raise errors.Unauthorized("this sign-in was started in another browser",
+                                  next_step="Start signing in again from this browser.")
+    response.delete_cookie(_binding_cookie(request, kind), path="/", secure=request.url.scheme == "https",
+                           httponly=True, samesite="lax")
+
+
 # ---- sessions ------------------------------------------------------------------------------------
 
 def _new_session(db, account: StrataAccount) -> str:
@@ -700,27 +733,25 @@ def mfa_status(db: DB, authorization: Auth = None):
             "methods": (["totp"] if f else []) + (["webauthn"] if pk else []), "two_factor": f is not None or pk}
 
 
-class PasswordIn(BaseModel):
+class EnrollIn(BaseModel):
     password: str = Field(max_length=200)
+    code: str = Field(default="", max_length=40)
 
 
 @router.post("/mfa/totp")
-def mfa_enroll(body: PasswordIn, request: Request, db: DB, authorization: Auth = None):
+def mfa_enroll(body: EnrollIn, request: Request, db: DB, authorization: Auth = None):
     """Start adding an authenticator app (with the password: a stolen session alone can't add a
-    factor and lock the owner out). The secret is shown here, once, as an otpauth:// URI, a QR
-    code (SVG) and text for manual entry; it is stored encrypted, and turns on only when a code
-    from the app is confirmed (POST /mfa/totp/confirm)."""
+    factor and lock the owner out; and, when a passkey already protects the account, a passkey
+    re-authentication `pkr_` code too, as for adding a passkey: TM-IDENTITY-1). The secret is shown
+    here, once, as an otpauth:// URI, a QR code (SVG) and text for manual entry; it is stored
+    encrypted, and turns on only when a code from the app is confirmed (POST /mfa/totp/confirm)."""
     from . import qr
 
     acc = current_account(db, authorization)
     if totp_enabled(db, acc.id):
         raise errors.Conflict("two-factor authentication is already on",
                               next_step="Turn it off first to move to a new authenticator app.")
-    if _locked(acc):
-        raise _paused()
-    if not check_password(body.password, acc.password_hash):
-        _record_failure(db, acc.id)
-        raise errors.Forbidden("wrong password", next_step="Enter your current password.")
+    _reauth(db, request, acc, body.password, body.code, recovery=False)
     secret = mfa.new_secret()
     f = db.get(StrataMfaFactor, acc.id)
     enc = _p(request).vault.encrypt_str(secret)
