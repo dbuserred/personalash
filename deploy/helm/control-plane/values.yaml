@@ -37,6 +37,16 @@ controller:
     limits: {memory: 1Gi}
   pdb:
     minAvailable: 1
+  # Pipelines to a customer's S3 bucket run in the controller and assume the customer's role: with
+  # this, the controller uses the API pods' service account (and so its IRSA role) too.
+  useApiIdentity: false
+
+# A project's public Postgres endpoint (docs/strata.md, "Connect with a Postgres client"): with it,
+# the controller may get and patch the two PgBouncer Poolers deploy.sh makes (nothing else), to
+# write the projects' allow-lists, and mounts its service-account token for that.
+pgEndpoint:
+  enabled: false
+  poolers: [engine-pooler-tx, engine-pooler-session]
 
 # Spread every component across zones and hosts (HA-02).
 topologySpread:
@@ -61,6 +71,9 @@ config:
   # GitHub Enterprise Server only:
   # CP_GITHUB_OAUTH_URL: https://ghe.example.com
   # CP_GITHUB_API_URL: https://ghe.example.com/api/v3
+  # Strata's Vercel integration (docs/strata.md, "Vercel"); its client secret is below. Unset: hidden.
+  # CP_VERCEL_CLIENT_ID: oac_...
+  # CP_VERCEL_INTEGRATION_SLUG: strata-yourcompany
 
 # Credentials. Point at an existing Secret (recommended) or let the chart create one.
 secrets:
@@ -72,6 +85,9 @@ secrets:
   #     -----BEGIN RSA PRIVATE KEY-----
   #     (never commit a real key)
   #   CP_GITHUB_WEBHOOK_SECRET: "<openssl rand -hex 32>"
+  # and, for Strata's Vercel integration, CP_VERCEL_CLIENT_SECRET (the integration's client secret,
+  # which also signs its webhooks):
+  #   CP_VERCEL_CLIENT_SECRET: "<from Vercel's Integrations Console; never commit it>"
   values: {}
 
 # Backup artifacts, sealed data and analytics sessions. Every pod must see the same files, so the

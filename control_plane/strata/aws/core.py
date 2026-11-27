@@ -115,11 +115,16 @@ def trust_policy(principal: str, external_id: str, project_id: str) -> dict:
     }
 
 
-PRESETS = {"readonly": "ReadOnlyAccess", "poweruser": "PowerUserAccess"}
+PRESETS = {"readonly": "ReadOnlyAccess", "poweruser": "PowerUserAccess",
+           # Functions: read-only, plus (functions=True) strata/functions' execution role and
+           # permissions on this project's strata-<short>-* Lambda functions only.
+           "functions": "ReadOnlyAccess"}
+# The template's optional PermissionsBoundary parameter: empty, or a managed policy's ARN.
+BOUNDARY_PATTERN = r"^$|^arn:aws(-us-gov|-cn)?:iam::(aws|\d{12}):policy/[A-Za-z0-9+=,.@_/-]{1,512}$"
 
 
 def template(principal: str, external_id: str, project_id: str, project_name: str, preset: str,
-             custom_policy: str | None) -> dict:
+             custom_policy: str | None, functions: bool = False) -> dict:
     """A CloudFormation template (JSON) that creates the role: named StrataAccess-<project>, the
     trust policy above, and the permissions the customer picked."""
     suffix = re.sub(r"[^A-Za-z0-9+=,.@_-]", "-", project_name or project_id)[:51] or project_id[:51]
@@ -131,6 +136,9 @@ def template(principal: str, external_id: str, project_id: str, project_name: st
             "MaxSessionDuration": 3600,
             "AssumeRolePolicyDocument": trust_policy(principal, external_id, project_id),
             "Tags": [{"Key": "strata-project", "Value": project_id}],
+            # Optional: the customer's own permissions boundary caps the role whatever it is given.
+            "PermissionsBoundary": {"Fn::If": ["HasPermissionsBoundary", {"Ref": "PermissionsBoundary"},
+                                               {"Ref": "AWS::NoValue"}]},
         },
     }
     if preset in PRESETS:
@@ -138,15 +146,27 @@ def template(principal: str, external_id: str, project_id: str, project_name: st
     else:
         role["Properties"]["Policies"] = [{"PolicyName": "StrataAccess", "PolicyDocument": json.loads(custom_policy or
                                            '{"Version": "2012-10-17", "Statement": []}')}]
-    return {
+    doc = {
         "AWSTemplateFormatVersion": "2010-09-09",
         "Description": f"A role Strata may assume for project {project_id}, only with its ExternalId.",
         "Parameters": {"RoleNameSuffix": {"Type": "String", "Default": suffix, "AllowedPattern": "[A-Za-z0-9+=,.@_-]{1,51}",
-                                          "Description": "The role is named StrataAccess-<this>."}},
+                                          "Description": "The role is named StrataAccess-<this>."},
+                       "PermissionsBoundary": {
+                           "Type": "String", "Default": "",
+                           "AllowedPattern": BOUNDARY_PATTERN,
+                           "Description": "Optional: the ARN of your own managed policy to set as the role's "
+                                          "permissions boundary. Strata can then never do more than it allows, "
+                                          "whatever the role's policies say."}},
+        "Conditions": {"HasPermissionsBoundary": {"Fn::Not": [{"Fn::Equals": [{"Ref": "PermissionsBoundary"}, ""]}]}},
         "Resources": {"StrataAccessRole": role},
         "Outputs": {"RoleArn": {"Description": "Paste this into Strata (Settings, Integrations, AWS).",
                                 "Value": {"Fn::GetAtt": ["StrataAccessRole", "Arn"]}}},
     }
+    if functions or preset == "functions":
+        from ..functions.core import add_to_template
+
+        add_to_template(doc, project_id)
+    return doc
 
 
 # ---- clients (tests replace these two) ---------------------------------------------------------------

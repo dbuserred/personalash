@@ -108,9 +108,24 @@ class Settings:
     github_app_private_key: str = field(default="", repr=False)
     github_webhook_secret: str = field(default="", repr=False)
     github_allow_private: bool = False
+    # Strata transformations (control_plane/strata/dbt): the Python that has dbt-core and
+    # dbt-postgres (the `dbt` extra; default: this one), how runs are isolated ("auto": user, network,
+    # mount and PID namespaces when the kernel allows them, else separate processes with limits;
+    # "namespace": namespaces or refuse; "process": no namespaces), where each run's temporary
+    # directory goes (default: the system's), and a run's wall-clock limit per command.
+    dbt_python: str = ""
+    dbt_sandbox: str = "auto"
+    dbt_work_dir: str = ""
+    dbt_timeout_s: int = 900
     # "Continue with Google" for Strata console accounts (strata/oauth/console.py); hidden when unset.
     google_client_id: str = ""
     google_client_secret: str = field(default="", repr=False)
+    # Strata's Vercel integration (control_plane/strata/vercel): the integration's client ID, client
+    # secret (from the deployment's secret, never logged; it also signs Vercel's webhooks) and URL
+    # slug. Unset, the integration is hidden.
+    vercel_client_id: str = ""
+    vercel_client_secret: str = field(default="", repr=False)
+    vercel_integration_slug: str = ""
     # Strata's AWS integration (control_plane/strata/aws): the API pods' own AWS identity (an IRSA
     # role that may only assume roles named StrataAccess-*), which customers' roles trust. Unset,
     # the integration is off. Partitions other than `aws` (aws-us-gov, aws-cn) are an operator's
@@ -121,6 +136,22 @@ class Settings:
     # Strata phone sign-in through the operator's own AWS SNS (projects without their own SMS
     # provider credentials or AWS role). Unset: off.
     strata_sms_sns_region: str = ""
+    # A project's direct Postgres connection (strata/pipelines/endpoint.py). Unset mode: off.
+    #   "pooler": through PgBouncer (CloudNativePG Poolers named in pg_endpoint_poolers, in
+    #             pg_endpoint_namespace), whose per-project allow-list the controller writes;
+    #   "direct": straight to the engine (local development, kind and tests): the same roles and
+    #             grants, the allow-list rendered to <data_dir>/pg-endpoint/pg_hba.conf only.
+    # Hosts and ports are what customers are told: the transaction pooler and the session pooler.
+    pg_endpoint_mode: str = ""
+    pg_endpoint_host: str = ""
+    pg_endpoint_port: int = 5432
+    pg_endpoint_session_host: str = ""
+    pg_endpoint_session_port: int = 5432
+    pg_endpoint_poolers: tuple[str, ...] = ("engine-pooler-tx", "engine-pooler-session")
+    pg_endpoint_namespace: str = "cp"
+    # Pipelines may write to a directory on this server (destination kind `local`): development,
+    # kind and tests only. Unset: off.
+    pipelines_local_dir: str = ""
     session_token_ttl_s: int = 12 * 3600
     # Encryption in transit (CMP-01): the API serves TLS when given a certificate and key, and
     # every Postgres connection (metadata, replica, directory, Mercury) can be required to use TLS.
@@ -205,12 +236,29 @@ class Settings:
             github_app_private_key=e("CP_GITHUB_APP_PRIVATE_KEY", "").replace("\\n", "\n").strip(),
             github_webhook_secret=e("CP_GITHUB_WEBHOOK_SECRET", "").strip(),
             github_allow_private=_bool(e("CP_GITHUB_ALLOW_PRIVATE", "0")),
+            dbt_python=e("CP_DBT_PYTHON", "").strip(),
+            dbt_sandbox=e("CP_DBT_SANDBOX", "auto").strip().lower() or "auto",
+            dbt_work_dir=e("CP_DBT_WORK_DIR", "").strip(),
+            dbt_timeout_s=int(e("CP_DBT_TIMEOUT_S", "900") or 900),
             google_client_id=e("CP_GOOGLE_CLIENT_ID", "").strip(),
             google_client_secret=e("CP_GOOGLE_CLIENT_SECRET", "").strip(),
+            vercel_client_id=e("CP_VERCEL_CLIENT_ID", "").strip(),
+            vercel_client_secret=e("CP_VERCEL_CLIENT_SECRET", "").strip(),
+            vercel_integration_slug=e("CP_VERCEL_INTEGRATION_SLUG", "").strip(),
             aws_trust_principal_arn=e("CP_AWS_TRUST_PRINCIPAL_ARN", "").strip(),
             aws_partitions=tuple(p.strip() for p in e("CP_AWS_PARTITIONS", "aws").split(",") if p.strip()) or ("aws",),
             aws_sts_region=e("CP_AWS_STS_REGION", "").strip(),
             strata_sms_sns_region=e("CP_STRATA_SMS_SNS_REGION", "").strip(),
+            pg_endpoint_mode=e("CP_PG_ENDPOINT_MODE", "").strip().lower(),
+            pg_endpoint_host=e("CP_PG_ENDPOINT_HOST", "").strip(),
+            pg_endpoint_port=int(e("CP_PG_ENDPOINT_PORT", "5432")),
+            pg_endpoint_session_host=e("CP_PG_ENDPOINT_SESSION_HOST", "").strip(),
+            pg_endpoint_session_port=int(e("CP_PG_ENDPOINT_SESSION_PORT", "5432")),
+            pg_endpoint_poolers=tuple(p.strip() for p in e("CP_PG_ENDPOINT_POOLERS",
+                                                          "engine-pooler-tx,engine-pooler-session").split(",")
+                                      if p.strip()),
+            pg_endpoint_namespace=e("CP_PG_ENDPOINT_NAMESPACE", "cp").strip(),
+            pipelines_local_dir=e("CP_PIPELINES_LOCAL_DIR", "").strip(),
             tls_cert_file=e("CP_TLS_CERT", ""),
             tls_key_file=e("CP_TLS_KEY", ""),
             require_db_tls=_bool(e("CP_REQUIRE_DB_TLS", "0")),

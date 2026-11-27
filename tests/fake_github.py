@@ -21,7 +21,14 @@ from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-HOSTS = ("github.com", "api.github.com")
+HOSTS = ("github.com", "api.github.com", "codeload.github.com")
+
+
+class Raw:
+    """A non-JSON answer (a tarball download, a redirect)."""
+
+    def __init__(self, body: bytes = b"", headers: dict | None = None, content_type: str = "application/octet-stream"):
+        self.body, self.headers, self.content_type = body, headers or {}, content_type
 
 
 def new_app_key() -> tuple[str, object]:
@@ -48,6 +55,8 @@ class FakeGitHub:
         self.tokens: dict[str, dict] = {}           # installation token -> {installation, repository_ids, permissions}
         self.pats: dict[str, int] = {}              # fine-grained token -> repository id (Issues channel)
         self.fail: list[int] = []                   # statuses the next API requests answer
+        self.tarballs: dict[str, bytes] = {}        # commit -> a tarball to serve instead of the commit's tree
+        self.downloads: dict[str, tuple] = {}       # one-time download token -> (repository, commit)
         self.seq = itertools.count(1000)
         outer = self
 
@@ -78,6 +87,15 @@ class FakeGitHub:
                 if outer.fail and host == "api.github.com":
                     return self._answer(outer.fail.pop(0), {"message": "unavailable"})
                 code, out = outer.handle(req)
+                if isinstance(out, Raw):
+                    self.send_response(code)
+                    self.send_header("Content-Type", out.content_type)
+                    self.send_header("Content-Length", str(len(out.body)))
+                    for k, v in out.headers.items():
+                        self.send_header(k, v)
+                    self.end_headers()
+                    self.wfile.write(out.body)
+                    return None
                 return self._answer(code, out)
 
             do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _handle  # noqa: N815
@@ -126,6 +144,24 @@ class FakeGitHub:
             r["branches"][branch] = sha
         return sha
 
+    def tarball(self, full_name: str, sha: str) -> bytes:
+        """The commit's tree as GitHub's tarball: `<owner>-<repo>-<sha7>/<path>`, gzipped."""
+        import io
+        import tarfile
+
+        if sha in self.tarballs:
+            return self.tarballs[sha]
+        tree = self.repo(full_name)["commits"][sha]
+        top = full_name.replace("/", "-") + "-" + sha[:7]
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for path, bsha in sorted(tree.items()):
+                data = self.blobs[bsha]
+                info = tarfile.TarInfo(f"{top}/{path}")
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+        return buf.getvalue()
+
     def open_pr(self, full_name: str, number: int, head_sha: str, *, fork_repo_id: int | None = None,
                 title: str = "Add orders") -> dict:
         r = self.repo(full_name)
@@ -164,6 +200,11 @@ class FakeGitHub:
         m, p, host, auth = req["method"], req["path"], req["host"], req["headers"].get("authorization", "")
         bearer = auth[7:] if auth.lower().startswith("bearer ") else ""
         body = req["json"] or {}
+        if host == "codeload.github.com":
+            got = self.downloads.pop(req["query"].get("token", ""), None)
+            if got is None:
+                return 404, {}
+            return 200, Raw(self.tarball(*got), content_type="application/x-gzip")
         if host == "github.com":
             if m == "POST" and p == "/login/oauth/access_token":
                 c = self.codes.pop(body.get("code"), None)
@@ -259,6 +300,13 @@ class FakeGitHub:
                                         "size": len(self.blobs[bsha])})
                 entries += [{"type": "dir", "name": d, "path": f"{path}/{d}"} for d in sorted(dirs)]
                 return (200, entries) if entries else (404, {"message": "Not Found"})
+            if m == "GET" and rest[:1] == ["tarball"] and len(rest) == 2:
+                if rest[1] not in r["commits"] and rest[1] not in self.tarballs:
+                    return 404, {"message": "Not Found"}
+                tok = secrets.token_hex(8)
+                self.downloads[tok] = (full, rest[1])
+                return 302, Raw(headers={"Location": f"https://codeload.github.com/{full}/legacy.tar.gz/{rest[1]}"
+                                                     f"?token={tok}"})
             if m == "GET" and rest[:2] == ["git", "blobs"]:
                 data = self.blobs.get(rest[2])
                 if data is None:

@@ -3,7 +3,7 @@ FROM python:3.13-slim-trixie AS build
 WORKDIR /src
 COPY pyproject.toml README.md LICENSE ./
 COPY control_plane ./control_plane
-RUN pip wheel --no-cache-dir --wheel-dir /wheels '.[postgres,datasets]'
+RUN pip wheel --no-cache-dir --wheel-dir /wheels '.[postgres,datasets,dbt]'
 
 FROM python:3.13-slim-trixie
 # pg_dump / pg_restore for Mercury backups and sealing (a client at least as new as the server).
@@ -25,7 +25,10 @@ RUN pip install --no-cache-dir /wheels/* && rm -rf /wheels \
 ENV CP_DUCKDB_EXTENSION_DIR=/opt/duckdb/extensions
 RUN python -c "import duckdb, os; c = duckdb.connect(config={'extension_directory': os.environ['CP_DUCKDB_EXTENSION_DIR']}); \
 [c.install_extension(e) for e in ('tpch', 'tpcds')]; [c.load_extension(e) for e in ('tpch', 'tpcds')]" \
-    && python -c "import pyiceberg.catalog.sql, pyarrow.fs"
+    && python -c "import pyiceberg.catalog.sql, pyarrow.fs" \
+    && python -c "import dbt.cli.main, dbt.adapters.postgres"
+# dbt runs (strata/dbt/sandbox.py) use util-linux's `unshare` for user, network, mount and PID
+# namespaces where the runtime allows them (CP_DBT_SANDBOX=auto falls back to plain processes).
 USER 10001
 ENV CP_DATA_DIR=/data PYTHONUNBUFFERED=1 CP_HOST=0.0.0.0 CP_PORT=8080
 EXPOSE 8080

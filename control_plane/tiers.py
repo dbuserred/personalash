@@ -79,6 +79,19 @@ STORES: dict[str, StoreTier] = {
     # redirect URIs and scopes, and the keys that sign the tokens they get. Access, so Tier 0.
     "strata_oauth_servers": _t0("strata"), "strata_oauth_clients": _t0("strata"),
     "strata_oauth_keys": _t0("strata"),
+    # Invitations to an organization (strata/team.py): a link that, once accepted, makes someone a
+    # member with a role. Access, so Tier 0: a revoked or used invitation must stay so after a failover.
+    "strata_invitations": _t0("strata"),
+    # A project's direct Postgres connection (strata/pipelines/endpoint.py): its IP allow-list and
+    # login role decide who may connect to the project's database from the internet. Losing or
+    # rolling it back could reopen an address the owner removed. Access, so Tier 0.
+    "strata_pg_endpoints": _t0("strata"),
+    # IAM (control_plane/iam): policies, attachments, guardrails, tags and AWS trust bindings decide
+    # who may do what; a sign-in nonce must stay used after a failover, and a token's context (its
+    # AWS principal, its MFA) is part of the credential. Access, so Tier 0.
+    "iam_policies": _t0("identity"), "iam_attachments": _t0("identity"), "iam_tags": _t0("identity"),
+    "iam_trust_bindings": _t0("identity"), "iam_org_state": _t0("identity"), "iam_nonces": _t0("identity"),
+    "iam_token_contexts": _t0("identity"),
     # Tier 1: shipped asynchronously, at most 1 minute behind
     "audit_events": StoreTier(1, "audit", "asynchronous shipping", "test_tier1_shipping_within_rpo", "id", 60),
     "alerts": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo", "updated_at", 60),
@@ -118,6 +131,18 @@ STORES: dict[str, StoreTier] = {
                                     "updated_at", 60),
     "strata_github_deliveries": StoreTier(1, "strata", "asynchronous shipping",
                                           "test_tier1_shipping_within_rpo", "received_at", 60),
+    # Transformations (strata/dbt): the set-up (with an uploaded .zip), jobs and the dbt Cloud
+    # connection (its token is in the secret store, by reference) are configuration; runs are history
+    # (a run in flight at a failover has a lease that expires: it is failed as interrupted, never
+    # run twice at once).
+    "strata_dbt_projects": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                     "updated_at", 60),
+    "strata_dbt_jobs": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                 "updated_at", 60),
+    "strata_dbt_runs": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                 "updated_at", 60),
+    "strata_dbt_cloud": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                  "updated_at", 60),
     # The assistant's conversations (strata/assistant.py): the conversation rows change (title,
     # state); their turns are append-only, so shipping orders them by when they were written.
     "strata_ai_conversations": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
@@ -130,9 +155,25 @@ STORES: dict[str, StoreTier] = {
     # Episodic records extracted from idle conversations (append-only).
     "strata_ai_events": StoreTier(1, "strata", "asynchronous shipping (append-only)",
                                   "test_tier1_shipping_within_rpo", "created_at", 60),
+    # Pipelines (strata/pipelines): configuration, schedule, lease and committed cursors; a cursor
+    # rolled back by a failover means at most one interval of rows is sent again (destinations take
+    # repeats: full refreshes replace, incremental appends carry the run). Runs are history.
+    "strata_pipelines": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                  "updated_at", 60),
+    "strata_pipeline_runs": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                      "updated_at", 60),
+    # The project's Fivetran account (its API key and the roles' passwords are in the secret store,
+    # by reference) and what Strata made there: configuration, like the Teradata cloud account.
+    "strata_fivetran": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                 "updated_at", 60),
     # AWS resources linked by ARN (no secrets: credentials are assumed per use, in memory only).
     "strata_aws_resources": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
                                       "updated_at", 60),
+    # Functions (strata/functions): what each function should be and what was last made in the
+    # customer's AWS account (its custom environment is in the vault, by reference). Configuration:
+    # a deploy reconciles AWS to it, so a row a minute behind is at worst deployed again.
+    "strata_functions": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                  "updated_at", 60),
     # Terminal scripts and their (non-secret) variables: configuration.
     "strata_terminal_scripts": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
                                          "updated_at", 60),
@@ -182,7 +223,22 @@ STORES: dict[str, StoreTier] = {
                                       "failover restarts", "n/a"),
     "strata_oauth_states": StoreTier("control", "strata", "local only: an end user's provider sign-in in flight "
                                      "during failover restarts", "n/a"),
+    # Vercel (strata/vercel): an install in flight during failover restarts.
+    "strata_vercel_states": StoreTier("control", "strata", "local only: a Vercel install in flight during "
+                                      "failover restarts", "n/a"),
 }
+
+# Vercel (strata/vercel): installations (the token is in the secret store, by reference) and links
+# are configuration; deliveries dedupe webhooks (a replay inside the shipping window is handled
+# again, and every handler is idempotent).
+STORES.update({
+    "strata_vercel_installations": StoreTier(1, "strata", "asynchronous shipping",
+                                             "test_tier1_shipping_within_rpo", "updated_at", 60),
+    "strata_vercel_links": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                     "updated_at", 60),
+    "strata_vercel_deliveries": StoreTier(1, "strata", "asynchronous shipping",
+                                          "test_tier1_shipping_within_rpo", "received_at", 60),
+})
 
 TIER0 = frozenset(t for t, s in STORES.items() if s.tier == 0)
 SHIPPED = {t: s for t, s in STORES.items() if s.tier in (1, 2) and s.watermark}

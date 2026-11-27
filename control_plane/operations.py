@@ -77,6 +77,11 @@ class Workflow:
 
 
 WORKFLOWS: dict[str, Workflow] = {}
+# Workflow types the controller leaves alone: their steps need something only the API processes
+# have (Strata's AWS identity, for strata/functions: TM-AWS-2 gives the controller none). The API
+# runs them itself, right after accepting them and when they are retried (type -> runner(platform,
+# operation id)); the operation is recorded, visible and retryable like any other.
+API_RUN: dict[str, Callable[[Any, str], None]] = {}
 
 
 def workflow(type: str, *steps: Step, on_fail=None, on_cancel=None, plan=None, resolve=None,
@@ -318,6 +323,7 @@ class Engine:
         self.batch = batch
         self.worker_id = f"{socket.gethostname()}:{uuid.uuid4().hex[:8]}"
         self.fault_hook: Callable[[Operation, str], None] | None = None
+        self.api_runner = False  # True: an API process's engine for API_RUN operations
 
     # -- scheduling
     def runnable(self) -> list[str]:
@@ -332,6 +338,7 @@ class Engine:
                     Operation.state.in_(("accepted", "running")),
                     or_(Operation.next_attempt_at.is_(None), Operation.next_attempt_at <= now),
                     or_(Operation.lease_until.is_(None), Operation.lease_until < now),
+                    *([Operation.type.notin_(list(API_RUN))] if API_RUN and not self.api_runner else []),
                 ).order_by(Operation.created_at).limit(self.batch * 20)).all()
             by_tenant: dict[str | None, list[str]] = {}
             served = None

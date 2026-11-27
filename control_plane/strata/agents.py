@@ -252,6 +252,34 @@ def _agent(db, ref: str, authorization: str | None) -> tuple[StrataAgentToken, P
     return t, proj
 
 
+def _iam_agent(request: Request, db, ref: str, raw: str):
+    """An AWS IAM sign-in's token (strata/iam: POST /strata/v1/iam/login) at the MCP server: read
+    tools with view access to the project, apply_migration with edit access; the organization's
+    IAM policies decide each call (as for agent tokens)."""
+    from types import SimpleNamespace
+
+    from ..authz import EDITOR, VIEWER, authenticate, effective_level
+    from ..iam.enforce import token_context
+
+    p = request.app.state.platform
+    ctx = authenticate(db, p.signer, raw, admin_token=p.settings.admin_token, client="mcp",
+                       request_id=getattr(request.state, "request_id", ""), correlation_id=None)
+    tc = token_context(db, ctx.credential_id)
+    proj = db.get(Project, ref)
+    if not tc or tc.get("source") != "iam" or proj is None or proj.deleted_at or proj.tenant_id != ctx.tenant_id:
+        raise errors.Unauthorized("invalid token for this project's MCP server")
+    import dataclasses
+
+    ctx = dataclasses.replace(ctx, source_ip=getattr(request.state, "client_ip", None))
+    level, _ = effective_level(db, ctx, proj.tenant_id, proj.workspace_id, proj.id)
+    if level < VIEWER:
+        raise errors.Unauthorized("this AWS identity can't view the project")
+    t = SimpleNamespace(id=None, mode="read_write" if level >= EDITOR else "read_only", agent_id=ctx.principal_id,
+                        tenant_id=proj.tenant_id, person_id=None, delegation_id=None, name=f"aws:{tc.get('arn')}"[:100],
+                        calls=0, last_used_at=None, project_id=proj.id, ctx=ctx, level=level)
+    return t, proj
+
+
 @mcp_router.post("/p/{ref}/mcp")
 async def mcp(ref: str, request: Request, authorization: Annotated[str | None, Header()] = None):
     try:
@@ -265,7 +293,10 @@ async def mcp(ref: str, request: Request, authorization: Annotated[str | None, H
         if oauth_keys.looks_issued(raw):  # an end user's OAuth token (strata/oauth_server/mcp.py)
             return await oauth_mcp.handle(request, db, ref, raw, msg)
         try:
-            t, proj = await run_in_threadpool(_agent, db, ref, authorization)
+            if raw.startswith("cpk_"):  # an AWS IAM sign-in's token (strata/iam)
+                t, proj = await run_in_threadpool(_iam_agent, request, db, ref, raw)
+            else:
+                t, proj = await run_in_threadpool(_agent, db, ref, authorization)
         except errors.ControlPlaneError as exc:
             obs.note(error=exc.message)
             # MCP authorization: where to get a token (RFC 9728 protected-resource metadata).
@@ -358,9 +389,11 @@ async def _handle(request: Request, db, t: StrataAgentToken, proj: Project, msg:
         from ..authz import Ctx, audit
         from .dataplane import project_db_waiting
 
-        actor = Ctx(principal_id=t.agent_id, kind="agent", tenant_id=t.tenant_id, person_id=t.person_id,
-                    agent_id=t.agent_id, delegation_id=t.delegation_id, via="strata-mcp", client="mcp",
-                    request_id=getattr(request.state, "request_id", ""))
+        actor = getattr(t, "ctx", None) or Ctx(
+            principal_id=t.agent_id, kind="agent", tenant_id=t.tenant_id, person_id=t.person_id,
+            agent_id=t.agent_id, delegation_id=t.delegation_id, via="strata-mcp", client="mcp",
+            request_id=getattr(request.state, "request_id", ""),
+            source_ip=getattr(request.state, "client_ip", None))
         t.last_used_at, t.calls = clock.now(), (t.calls or 0) + 1
         # A migration's SQL is kept in the control plane's audit (hash and excerpt): the project's
         # own strata.migrations is the tenant's to edit (TM-AI-4).
@@ -370,6 +403,10 @@ async def _handle(request: Request, db, t: StrataAgentToken, proj: Project, msg:
         try:
             # The project's Postgres (a waking database is waited for, not an error); the
             # teradata_* tools don't use it.
+            from ..iam.enforce import tool_check
+
+            # The organization's IAM policies, if any, decide each tool call (strata:ExecuteSql, ...).
+            tool_check(db, actor, name, tenant_id=proj.tenant_id, project_id=proj.id, level=getattr(t, "level", 2))
             pdb = None if name.startswith(("teradata_", EM.PREFIX)) else project_db_waiting(request, db, proj.id)
             result = call_tool(request, db, pdb, proj, name, args, mode=t.mode, actor=f"agent:{t.name}")
             audit(db, actor, f"mcp.{name}", tenant_id=proj.tenant_id, project_id=proj.id, result="ok",

@@ -87,6 +87,9 @@ def check(platform, project, generation: int, token: str, *, resource: str) -> d
         raise bad()
     if claims["role"] == "authenticated" and not (claims.get("sub") and claims.get("sid")):
         raise bad()
+    from ...iam.enforce import oauth_cap
+
+    oauth_cap(platform, project, claims, resource)  # the org's guardrails and the app's IAM cap, if any
     return claims
 
 

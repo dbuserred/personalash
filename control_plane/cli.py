@@ -5,6 +5,7 @@ the operation another client started (API-02, CX-01).
     cpctl signup --email me@example.com --name Me
     cpctl projects create --name shop
     cpctl ops wait <operation-id>
+    cpctl iam login --org <org-id>     # sign in with your AWS IAM identity (no Strata secret stored)
 """
 from __future__ import annotations
 
@@ -80,7 +81,63 @@ def build_parser() -> argparse.ArgumentParser:
     op.add_parser("cancel").add_argument("operation_id")
 
     sub.add_parser("limits")
+
+    iam = sub.add_parser("iam").add_subparsers(dest="action", required=True)
+    il = iam.add_parser("login", help="sign in with the AWS credentials in your environment (a role)")
+    il.add_argument("--org", required=True, help="the Strata organization ID")
+    il.add_argument("--region", help="sign for a regional STS endpoint (sts.<region>.amazonaws.com)")
+    il.add_argument("--profile", help="the AWS profile to sign with")
+    il.add_argument("--ttl", type=int, help="seconds, at most 3600 (and the binding's maximum)")
+    il.add_argument("--print-token", action="store_true", help="print the token instead of saving it")
     return p
+
+
+def signed_identity_request(credentials, nonce: str, region: str | None = None) -> dict:
+    """An sts:GetCallerIdentity request signed (SigV4) with `credentials` (botocore's), with the
+    Strata nonce among the signed headers: what POST /v1/iam/login takes. The AWS credentials never
+    leave this process; only the signature does."""
+    import base64
+
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+
+    host = f"sts.{region}.amazonaws.com" if region else "sts.amazonaws.com"
+    body = "Action=GetCallerIdentity&Version=2011-06-15"
+    req = AWSRequest(method="POST", url=f"https://{host}/", data=body,
+                     headers={"Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+                              "X-Strata-IAM-Nonce": nonce})
+    SigV4Auth(credentials, "sts", region or "us-east-1").add_auth(req)
+    return {"method": "POST", "url": f"https://{host}/", "headers": dict(req.headers.items()),
+            "body": base64.b64encode(body.encode()).decode()}
+
+
+def _iam_login(client, a, cfg: dict, headers: dict, url: str | None, out) -> int:
+    import botocore.session
+
+    session = botocore.session.Session(profile=a.profile) if a.profile else botocore.session.Session()
+    creds = session.get_credentials()
+    if creds is None:
+        print("no AWS credentials found (environment, profile, SSO or instance role)", file=sys.stderr)
+        return 1
+    r = client.post("/v1/iam/nonce", json={"org_id": a.org}, headers=headers)
+    if r.status_code >= 400:
+        print(json.dumps(r.json(), indent=2), file=out)
+        return 1
+    signed = signed_identity_request(creds.get_frozen_credentials(), r.json()["nonce"], a.region)
+    r = client.post("/v1/iam/login", json={"org_id": a.org, **signed, **({"ttl_s": a.ttl} if a.ttl else {})},
+                    headers=headers)
+    body = r.json()
+    if r.status_code >= 400:
+        print(json.dumps(body, indent=2), file=out)
+        return 1
+    if a.print_token:
+        print(body["token"], file=out)
+    else:
+        _save({**cfg, "token": body["token"], "tenant_id": a.org, "url": url or cfg.get("url"),
+               "token_expires_in_s": body["expires_in_s"]})
+        print(json.dumps({"signed_in_as": body["principal"]["arn"], "org_id": a.org,
+                          "expires_in_s": body["expires_in_s"], "identity": body["identity"]}, indent=2), file=out)
+    return 0
 
 
 def run(argv: list[str], client: httpx.Client | None = None, out=sys.stdout) -> int:
@@ -114,6 +171,8 @@ def run(argv: list[str], client: httpx.Client | None = None, out=sys.stdout) -> 
             _save({**cfg, "token": body["token"], "tenant_id": body["tenant"]["id"],
                    "workspace_id": body["workspace"]["id"], "url": args.url or cfg.get("url")})
         return show(r)
+    if a.cmd == "iam":
+        return _iam_login(client, a, cfg, {"X-Client": "cli"}, args.url, out)
     if a.cmd == "whoami":
         return show(client.get("/v1/whoami", headers=headers))
     if a.cmd == "limits":

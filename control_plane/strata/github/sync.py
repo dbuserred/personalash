@@ -832,3 +832,7 @@ def report(w: W, run: StrataGithubRun) -> None:
     if run.kind in ("preview", "close") and run.status != "superseded" and \
             not (run.status == "skipped" and run.details.get("fork")):
         _comment(w, proj, conn, run, repo, updating=False)
+    if run.kind == "preview" and run.status == "succeeded":
+        from ..dbt.jobs import on_preview_ready
+
+        on_preview_ready(w, run)  # a dbt build on the preview branch, when the project asked for one

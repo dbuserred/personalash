@@ -130,6 +130,10 @@ pause() {
       # The load balancer is made by Kubernetes, not Terraform: delete it while its controller runs.
       kubectl delete ingress -n "$NS" --all --ignore-not-found --wait=true --timeout=5m >/dev/null 2>&1 \
         || warn "$slot: couldn't delete the ingress; check the load balancers in $r"
+      # The Postgres endpoint's poolers own Network Load Balancers (deploy.sh pg_endpoint): they go
+      # too, and the next deploy makes them again (the controller rewrites the allow-lists).
+      kubectl delete pooler.postgresql.cnpg.io -n "$NS" --all --ignore-not-found --wait=true --timeout=5m >/dev/null 2>&1 \
+        || warn "$slot: couldn't delete the Postgres endpoint's poolers; check the load balancers in $r"
     else
       warn "$slot: cluster unreachable; skipping Kubernetes"
     fi
@@ -176,6 +180,7 @@ k8s_cleanup() {  # k8s_cleanup <slot>
   use_cluster "$slot" || { warn "$slot: cluster unreachable; Kubernetes-made resources are checked afterwards"; return 0; }
   log "$slot: deleting load balancers (ingress)"
   kubectl delete ingress -n "$NS" --all --ignore-not-found --wait=true --timeout=10m >/dev/null 2>&1 || true
+  kubectl delete pooler.postgresql.cnpg.io -n "$NS" --all --ignore-not-found --wait=true --timeout=10m >/dev/null 2>&1 || true
   log "$slot: deleting the control plane, the engine and their disks"
   helm uninstall cp -n "$NS" --wait --timeout 10m >/dev/null 2>&1 || true
   kubectl delete cluster.postgresql.cnpg.io -n "$NS" --all --ignore-not-found --wait=true --timeout=10m >/dev/null 2>&1 || true

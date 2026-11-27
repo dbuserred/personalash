@@ -98,12 +98,28 @@ class ProjectDB:
                     from .oauth_server.verify import check_session
 
                     check_session(conn, claims)
+            if role in ("anon", "authenticated"):
+                # Timeouts set on the Database page's Settings (strata/dbadmin), at most the caps.
+                for name, value in self.role_settings(conn).get(db_role, ()):
+                    conn.execute("SELECT set_config(%s, %s, true)", (name, value))
             conn.execute(f'SET LOCAL ROLE "{db_role}"')
             conn.execute("SELECT set_config('request.jwt.claims', %s, true)", (json.dumps(claims),))
         except Exception:
             conn.close()
             raise
         return conn
+
+    role_settings_cache = None
+
+    def role_settings(self, conn) -> dict:
+        """The anon and authenticated roles' timeouts (ALTER ROLE ... IN DATABASE ... SET, made by the
+        Database page's Settings, strata/dbadmin/settings.py), read once per cached ProjectDB.
+        SET ROLE doesn't apply a role's settings, so they are applied here, with SET LOCAL."""
+        if self.role_settings_cache is None:
+            from .dbadmin.settings import api_role_settings
+
+            self.role_settings_cache = api_role_settings(conn, (self.anon, self.authenticated))
+        return self.role_settings_cache
 
     def db_role(self, role: str) -> str:
         return {"service_role": self.owner, "authenticated": self.authenticated, "anon": self.anon,
@@ -1640,10 +1656,16 @@ def purge(db, platform, proj: Project) -> None:
     from .github.sync import purge as purge_github
 
     purge_github(db, proj.id)  # its GitHub connection, pull requests, runs and deliveries
+    from .vercel.sync import purge as purge_vercel
+
+    purge_vercel(db, platform, proj)  # its Vercel links: their variables are removed by an operation
     from .aws.routes import remove as remove_aws
     from .terminal.routes import purge as purge_terminal
 
     remove_aws(db, proj.id)  # its AWS connection (a role ARN and ExternalId) and linked resources
+    from .functions.service import remove as remove_functions
+
+    remove_functions(db, proj.id)  # its functions' rows and environment secrets (Lambda keeps the functions)
     purge_terminal(db, proj.id)  # terminal scripts, variables and history
     from .oauth.config import purge as purge_providers
 
@@ -1651,6 +1673,18 @@ def purge(db, platform, proj: Project) -> None:
     from .oauth_server.console import purge as purge_oauth_server
 
     purge_oauth_server(db, proj.id)  # OAuth apps, settings and signing keys (and their secrets)
+    from .fivetran.core import purge as purge_fivetran
+    from .pipelines.core import purge as purge_pipelines
+    from .pipelines.endpoint import purge as purge_endpoint
+
+    purge_pipelines(db, proj.id)  # pipelines and their runs (what they wrote stays in the customer's bucket)
+    purge_endpoint(db, platform, proj.id)  # the Postgres endpoint's row (its logins go with the owner role)
+    purge_fivetran(db, proj.id)  # the Fivetran account's row and secrets
+    from .dbt.cloud import remove as remove_dbt_cloud
+    from .dbt.jobs import purge as purge_dbt
+
+    remove_dbt_cloud(db, proj.id)  # its dbt Cloud account (and the token's secret)
+    purge_dbt(db, proj.id)  # its dbt set-up (and stored .zip), jobs and runs
     shutil.rmtree(Path(platform.settings.data_dir) / "strata" / proj.id, ignore_errors=True)
 
 
@@ -1722,6 +1756,9 @@ def rotate_api_keys(project_id: str, request: Request, db: DB, ctx: CTX):
     row.secret_ref, row.generation = secret_ref(sec), row.generation + 1
     audit(db, ctx, "resource.rotate_credentials", tenant_id=proj.tenant_id, project_id=proj.id, result="ok",
           what="api-keys")
+    from .vercel.sync import keys_rotated
+
+    keys_rotated(db, request.app.state.platform, proj)  # linked Vercel projects get the new keys
     db.commit()
     for k in [k for k in _cache(request) if k[0] == proj.id]:
         _cache(request).pop(k, None)

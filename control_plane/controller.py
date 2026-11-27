@@ -108,7 +108,10 @@ class Controller:
             n += self.sweep()
             n += self.engine.run_once()
             n += self.refresh_dashboards()
+            n += self.pipelines_pass()
             n += self.assistant_pass()
+            n += self.vercel_pass()
+            n += self.dbt_pass()
             self._deliver()
             self._ship()
             from .gateway import sync as sync_gateway
@@ -180,6 +183,39 @@ class Controller:
             log.exception("dashboard refresh pass failed")
             return 0
 
+    def pipelines_pass(self) -> int:
+        """Strata's data out (strata/pipelines): due pipeline runs started (never waking a sleeping
+        database), and the public pooler's allow-list kept in step with the projects'. Never fails
+        the pass."""
+        n = 0
+        mine = None if self.cells is None else self._mine
+        try:
+            from .strata.pipelines.core import scheduled_pass
+
+            n += scheduled_pass(self.p, mine)
+        except Exception:  # noqa: BLE001
+            log.exception("pipelines pass failed")
+        try:
+            from .strata.pipelines.pooler import State, sync_pass
+
+            if not hasattr(self, "_pooler"):
+                self._pooler = State()
+            sync_pass(self.p, self._pooler, mine)  # bookkeeping: not counted as work done
+        except Exception:  # noqa: BLE001
+            log.exception("pooler sync failed")
+        return n
+
+    def dbt_pass(self) -> int:
+        """Strata transformations (strata/dbt/jobs.py): queue the dbt jobs whose schedule is due.
+        Never fails the pass."""
+        try:
+            from .strata.dbt.jobs import scheduled_pass as dbt_scheduled
+
+            return dbt_scheduled(self.p, (lambda db, tid: True) if self.cells is None else self._mine)
+        except Exception:  # noqa: BLE001
+            log.exception("dbt pass failed")
+            return 0
+
     def assistant_pass(self) -> int:
         """Strata's assistant (strata/assistant.py): summaries of conversations that went idle, and
         retention of memories, events and old conversations. Never fails the pass."""
@@ -189,6 +225,17 @@ class Controller:
             return controller_pass(self.p, None if self.cells is None else self._mine)
         except Exception:  # noqa: BLE001
             log.exception("assistant pass failed")
+            return 0
+
+    def vercel_pass(self) -> int:
+        """Strata's Vercel links (strata/vercel/sync.py): a sync for any whose variables are out of
+        date (a new public URL, rotated keys or password). Never fails the pass."""
+        try:
+            from .strata.vercel.sync import drift_pass
+
+            return drift_pass(self.p, None if self.cells is None else self._mine)
+        except Exception:  # noqa: BLE001
+            log.exception("Vercel drift pass failed")
             return 0
 
     def _ship(self) -> None:

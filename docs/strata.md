@@ -8,11 +8,11 @@ projects, the Mercury engine and the secret store), so it doubles as an end-to-e
 | | Where |
 |---|---|
 | Website | `/` |
-| Dashboard | `/dashboard` (sign up, organizations, projects, engines, analytics, AI agents, table editor, SQL editor, terminal, Teradata SQL, auth, storage, API docs, logs, reports, alerts, operations) |
+| Dashboard | `/dashboard` (sign up, organizations, projects, engines, analytics, AI agents, table editor, SQL editor, terminal, Teradata SQL, auth, storage, functions, API docs, logs, reports, alerts, operations) |
 | Account API | `/strata/v1` |
 | Each project's API | `/p/<project id>/rest/v1`, `/auth/v1`, `/storage/v1` |
 | Code | [`control_plane/strata/`](../control_plane/strata) |
-| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_mfa.py`](../tests/test_strata_mfa.py) and [`test_strata_email_verify.py`](../tests/test_strata_email_verify.py) (two-factor sign-in and email confirmation), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver), [`test_strata_teradata_emcp.py`](../tests/test_strata_teradata_emcp.py) (Teradata Enterprise MCP, with a fake server), [`test_strata_github.py`](../tests/test_strata_github.py) (GitHub integration, with a fake GitHub), [`test_strata_terminal.py`](../tests/test_strata_terminal.py) (the terminal), [`test_strata_aws.py`](../tests/test_strata_aws.py) (AWS integration, with botocore's Stubber) |
+| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_mfa.py`](../tests/test_strata_mfa.py) and [`test_strata_email_verify.py`](../tests/test_strata_email_verify.py) (two-factor sign-in and email confirmation), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver), [`test_strata_teradata_emcp.py`](../tests/test_strata_teradata_emcp.py) (Teradata Enterprise MCP, with a fake server), [`test_strata_github.py`](../tests/test_strata_github.py) (GitHub integration, with a fake GitHub), [`test_strata_terminal.py`](../tests/test_strata_terminal.py) (the terminal), [`test_strata_aws.py`](../tests/test_strata_aws.py) (AWS integration, with botocore's Stubber), [`test_strata_functions.py`](../tests/test_strata_functions.py) (Functions on AWS Lambda, with botocore's Stubber), [`test_strata_iam.py`](../tests/test_strata_iam.py) and [`test_iam_policy_engine.py`](../tests/test_iam_policy_engine.py) (AWS IAM: sign-in and policies) |
 
 ## The journey
 
@@ -154,6 +154,156 @@ step, the timeline (`/v1/operations/{id}/events`), and Retry from a failed step.
     `GET /v1/projects/{id}/services` lists them as for any tenant.)
 - **Header:** a suspended project shows **Database sleeping** ("Wakes on the next request"), with
   **· Analytics active** when an analytics session is running.
+
+## Database management
+
+The **Database** page in a project's sidebar manages the schema of the project's Postgres (its
+`main` branch) without writing SQL, like Supabase's. A second sidebar groups its pages (on a phone
+it folds into a **Database:** menu button):
+
+| Group | Page | What it is for |
+|---|---|---|
+| Database management | **Schema Visualizer** | A diagram of a schema's tables: columns, types, primary keys (PK), foreign keys (FK, drawn as lines) and `*` for NOT NULL. Drag tables to arrange them (remembered in this browser), scroll or use **+ / −** to zoom, drag the background to pan, **Auto layout** to start again. Click a table to open it in the Table editor. |
+| | **Tables** | The Table editor you already know (link). |
+| | **Functions** | Every function with its arguments, return type, language and volatility; **SECURITY DEFINER** ones are flagged. View the definition, create or edit one with a form, delete. |
+| | **Triggers** | Triggers per table (when they fire, for which events, which function, on or off). Create one, switch it off and on, delete. |
+| | **Enumerated Types** | `CREATE TYPE ... AS ENUM` types with their values. Create, add a value (at a position), rename a value, delete (refused while a column uses it). |
+| | **Extensions** | What Postgres offers here. Enable or disable the extensions on Strata's allow-list; they go into the `extensions` schema. |
+| | **Indexes** | Every index with its size, how often it was used, and **unused**, **duplicate** and **invalid** flags, plus the advisor's suggestions with a **Create** button. |
+| | **Publications** | Which tables' changes logical replication streams out (Pipelines use them). |
+| Access control | **Policies** | Row-level security per table: on or off, its policies, and the security advisor's warnings. Write policies from templates. |
+| | **Roles** | The roles your API runs as, and custom roles for role-based policies. |
+| Configuration | **Settings** | Statement timeouts, work memory, the database's size, connections and version, and how to connect. |
+| Platform | **Pipelines** | Shows "Coming soon" until Pipelines is available. |
+| | **Backups** | The Backups page (link). |
+| | **Migrations** | Every schema change Strata applied, from any source. |
+
+### Your first five minutes
+
+1. **See your schema.** Open **Database**. The Schema Visualizer shows `public`; pick another
+   schema at the top. Platform schemas (`auth`, `storage`, `strata`, `extensions`) are shown
+   read-only.
+2. **Protect a table.** Open **Policies**. The advisor lists tables with row-level security off.
+   Click **Enable RLS** on one: from then on, the anon key and signed-in users see no rows until a
+   policy allows them (the service key always can).
+3. **Add a policy from a template.** Click **New policy**, pick a template, and save:
+   - *Users can only reach their own rows*: `(select auth.uid()) = user_id`, for signed-in users,
+     on every command. The table needs a `uuid` column such as `user_id default auth.uid()`.
+   - *Signed-in users can read* and *Everyone can read, including anon*: `true` for SELECT.
+   - *Require two-factor sign-in (aal2) for changes*: a **restrictive** policy
+     `auth.aal() = 'aal2'`, which must pass in addition to the others.
+   - *An OAuth app needs a scope to read*: `auth.has_scope('<table>:read')`, when your project's
+     OAuth server is set up.
+4. **Speed up a lookup.** Open **Indexes**. Under **Suggestions**, click **Create** next to
+   "Foreign key without an index". The index is built `CONCURRENTLY`, so your app keeps reading
+   and writing while it builds.
+5. **Check what changed.** Open **Migrations**: each change is there, with who made it and its SQL.
+
+Every form has **Preview SQL**, which shows the exact statement before anything runs.
+
+### Functions, safely
+
+The form writes `CREATE [OR REPLACE] FUNCTION` from its fields: schema, name, arguments (name and
+type), return type (`void`, a type, `setof <type>` or `trigger`), language (`sql` or `plpgsql`),
+volatility, and the body. Functions in `public` can be called over REST at `/rest/v1/rpc/<name>`.
+
+**SECURITY DEFINER** makes a function run with the database owner's rights, past row-level
+security. Use it only when a function must do something its caller can't (for example, read one
+column of a protected table), and check its arguments inside. When you tick it, the page asks for a
+`search_path` (the schemas it may use without qualifying names; leave it empty to require
+qualified names). Strata adds `pg_temp` last, so a temporary object can't impersonate a table, and
+lets only signed-in users execute it unless you tick **Let anon call it too**.
+
+### Indexes and `CREATE INDEX CONCURRENTLY`
+
+A normal `CREATE INDEX` blocks writes to the table while it builds. **Build CONCURRENTLY** (on by
+default) doesn't: reads and writes carry on. In exchange it waits for transactions already running
+on the table to finish. Strata gives it 5 seconds of waiting and the usual 15-second statement
+limit; if that's not enough, it stops, drops the unfinished index, and tells you to try again
+when the table is quieter (or to build without CONCURRENTLY). If the unfinished index can't be
+dropped right away (whatever blocked the build blocks that too), it is listed as **invalid**
+(Postgres doesn't use it): delete it from the page. Deleting an index is also done concurrently.
+
+A **partial index** ("Only rows where") takes one expression on the table's columns, such as
+`status = 'active'`; Postgres checks it before anything runs. `hnsw` and `ivfflat` appear when
+vector search is on, for one `vector` column with the distance your queries use.
+
+### Extensions
+
+Strata offers trusted extensions that are safe on a shared server: `pg_trgm`, `pgcrypto`,
+`citext`, `hstore`, `uuid-ossp`, `btree_gin`, `btree_gist`, `fuzzystrmatch`, `unaccent`, `ltree`,
+`intarray`, `tablefunc`, `cube`, `seg`, `isn`, `tsm_system_rows`, `tsm_system_time`, `dict_int`.
+They are installed into the `extensions` schema, so call them qualified:
+`select extensions.similarity('strata', 'stratum')`, or for an index operator class,
+`extensions.gin_trgm_ops`. **pgvector** is managed by the **Vector** engine (Engines page).
+Extensions that reach the server's files, other databases or the network (`adminpack`,
+`file_fdw`, `dblink`, `postgres_fdw`, untrusted languages...) are shown as not allowed.
+
+### Roles and role-based policies
+
+The roles your API runs as are listed with their attributes and memberships: `service_role` (the
+database owner: the service key and the SQL editor), `anon`, `authenticated` and `readonly` (the
+AI tools'). They are the platform's: their passwords and attributes are never shown or changed.
+
+A **custom role** is a named group for policies. Create `editors`, granted to `authenticated`;
+then, in the SQL editor, give it table rights (`grant select on public.reports to ...`) and on
+**Policies** write a policy *to* `editors`. A custom role can't sign in and has no attributes
+(no SUPERUSER, BYPASSRLS, CREATEROLE...): Strata refuses them. Delete a role once no policy or
+grant names it.
+
+### Settings
+
+| Setting | Default | Your plan's cap | What it does |
+|---|---|---|---|
+| Statement timeout for anon | 15 s | 15 s | Stops slow public queries early. |
+| Statement timeout for authenticated | 15 s | 15 s | The same, for signed-in users. |
+| Idle in transaction timeout | off | Free 60 s, Pay as you go 5 min, Committed 10 min | Ends sessions left open inside a transaction. |
+| Default `work_mem` | server default | Free 16 MB, Pay as you go 64 MB, Committed 256 MB | Memory per sort or hash before it spills to disk. |
+
+The API's own 20-second deadline always applies on top. The page also shows the Postgres version,
+the database's size, open connections, the replication level, and the connection details (host,
+port, database, user; never the password).
+
+### Migrations: one history
+
+**Migrations** lists every schema change Strata applied, newest first, merged from three records:
+
+- the project's `strata.migrations` table: changes from these Database pages, AI agents' and the
+  assistant's `apply_migration`, with the full SQL;
+- the project's `strata.schema_migrations` table: files the GitHub integration applied, with their
+  commit;
+- the control plane's audit trail, which keeps each change's SQL SHA-256 and first 200 characters,
+  and who made it.
+
+The two tables live in your database, so anyone with the service key could edit them; the audit
+trail can't be edited. An entry whose SHA-256 is in the audit is marked **audited**; one that
+isn't says **not in the audit trail** (made before auditing, or added to the table by hand).
+Changes made with the SQL editor itself aren't recorded here: use these pages, `apply_migration`
+or GitHub migrations for changes you want in the history.
+
+### How it works
+
+- **API:** `/strata/v1/projects/{id}/dbadmin/*` with the organization token (`strata/dbadmin/`).
+  Viewers can read the structure; function bodies and the migration history need editor; every
+  change needs editor and the production scope (an identity bound to another environment is
+  refused).
+- **Reads** run on the project's `main` database as the read-only tools' role, or as the owner in
+  a READ ONLY transaction, under the SQL editor's statement timeout and 20-second deadline; each
+  list is capped (300 tables in a diagram, 500 rows in a list) and says when it was cut.
+- **Changes** are DDL that the server builds from validated names, choices and checked expressions,
+  never SQL sent by the page. Each runs as the owner through the same path as `apply_migration`:
+  one transaction inside a DO block (no `COMMIT` can sneak in), recorded in `strata.migrations`,
+  and audited as `strata.dbadmin.<what>` with the SQL's SHA-256. `CREATE/DROP INDEX CONCURRENTLY`
+  can't run in a transaction, so it runs alone with the same timeouts and is audited before and
+  after. Custom roles and settings need the engine's administrator; those statements are built only
+  from names Strata chose and validated numbers.
+- **Platform objects** are refused: the schemas `auth`, `storage`, `strata`, `extensions`, `_cp_*`
+  and `pg_*`; the platform's roles; point-in-time restore's `_cp_` triggers; publications named
+  `_cp_*` or `strata_*` (Pipelines' own).
+- **Pipelines** reuses `strata/dbadmin/publications.py` (`create_publication`, `set_publication`,
+  `drop_publication`, `list_publications`).
+- Threat-model rows **TM-DBADMIN-1..7** in [`threat-model.md`](threat-model.md); tests in
+  `tests/test_strata_dbadmin.py`.
 
 ## Sample datasets and getting started
 
@@ -1123,6 +1273,7 @@ todo-app@dev$ tables
 | `ai <question>` | The assistant. It only reads; a change comes back as SQL for you to review and run with `sql`. `ai --new` starts over | editor |
 | `keys [--reveal]` | The anon key. `--reveal` also prints the service_role key, and is audited | editor |
 | `aws ...` | Your AWS account: see [AWS integration](#aws-integration) | editor |
+| `functions list\|deploy <name> [--template t]\|invoke <name> '<json>'\|logs <name> [--tail]\|delete <name> --yes` | Functions (AWS Lambda): see [Functions](#functions-aws-lambda) | viewer to list, editor otherwise |
 | `script ls\|new\|edit\|show\|rm <name>`, `run <name> [NAME=value]`, `run --file` | Saved scripts | viewer to list and run (each line needs its own permission), editor to change |
 | `var ls\|set NAME value\|rm NAME` | Script variables | viewer / editor |
 | `echo`, `sleep`, `history [n]`, `clear` | | |
@@ -1288,6 +1439,689 @@ in a new tab; it's a credential, so it isn't logged or kept.
   `CP_AWS_TRUST_PRINCIPAL_ARN`: see [`deploy/aws/README.md`](../deploy/aws/README.md). Other partitions
   (`aws-us-gov`, `aws-cn`): `CP_AWS_PARTITIONS`, operators only.
 - **Security:** TM-AWS-1 to TM-AWS-9 in the [threat model](threat-model.md).
+- **Functions:** the Functions preset (or **Allow Functions**) adds an execution role and permissions on
+  this project's `strata-*` Lambda functions only: see [Functions (AWS Lambda)](#functions-aws-lambda).
+
+## Functions (AWS Lambda)
+
+**Functions** run your own server-side code (Node.js 22 or Python 3.13) next to your project: a
+webhook receiver, a scheduled job, an API endpoint that does something the REST API can't. Each
+function is an **AWS Lambda function in your own AWS account**, in the region you pick, and Strata
+gives it your project's URL and anon key. Strata creates, updates, tests and deletes it for you
+through the [AWS integration](#aws-integration)'s role; you never handle AWS keys. Code:
+[`control_plane/strata/functions/`](../control_plane/strata/functions); tests:
+[`tests/test_strata_functions.py`](../tests/test_strata_functions.py) (botocore's Stubber: no real AWS).
+
+> Compared with Supabase Edge Functions: those run on Supabase's servers in Deno/TypeScript; Strata's
+> run in **your** AWS account (your bill, your limits, your VPCs and services within reach), in any
+> region you pick, in Node.js or Python.
+
+The **Functions** page (in the sidebar, after Storage) shows three steps until you've done them:
+connect AWS, create your first function, invoke it.
+
+### 1. Connect AWS, with the Functions permissions (project owner, once)
+
+1. Open **Settings**, card **Integrations · AWS**. Under **Choose what Strata may do**, pick
+   **Functions (read-only, plus Strata functions)**, or keep another preset and tick **Allow
+   Functions (AWS Lambda)**. Choose **Start connecting** (or **Update the template**).
+2. **Download the CloudFormation template**, **Open CloudFormation**, **Create stack**, **Upload a
+   template file**, tick the IAM acknowledgement and create it (one upload, no typing).
+3. Paste the stack's **RoleArn** output and choose **Connect**.
+
+What the Functions option adds to the template, and nothing more:
+
+- a role **`StrataFunctionsExecution-<project>`** that your functions run as. Only Lambda can use
+  it; it has AWS's `AWSLambdaBasicExecutionRole` (writing its own logs) and may read one secret,
+  `strata/<project id>/service_role`, which exists only if an owner turns the service_role key on;
+- on the `StrataAccess-*` role, an inline policy `StrataFunctions`: `lambda:*` on functions named
+  `strata-<project short id>-*` only, `iam:PassRole` on that execution role only (and only to
+  Lambda), CloudWatch Logs reads on `/aws/lambda/strata-<project short id>-*`, EventBridge rules
+  `strata-<project short id>-*` (schedules), and that one Secrets Manager secret.
+
+**Already connected?** Your role keeps working as it is. Tick **Allow Functions**, choose **Update
+the template**, download it, and in CloudFormation choose your stack, **Update**, **Replace existing
+template**, upload it. Until then a deploy fails with "the project's AWS role may not ... Update your
+stack": the Functions page links you to the AWS settings, and **Retry** on the Operations page (or
+**Deploy again**) picks up where it stopped once the stack is updated.
+
+### 2. Create a function from a template
+
+**New function**: give it a name (`hello`; in AWS it becomes `strata-<project short id>-hello`), pick
+a template and a runtime, look at the code (edit it if you like) and **Create and deploy**.
+
+| Template | What it does |
+|---|---|
+| Hello | Answers `{"message": "Hello, <name>!"}`: the smallest function, to see it work |
+| Query my database via REST | Reads rows from a table (`todos`; change `TABLE`) through your REST API **as the caller**: it passes the caller's JWT on, so row-level security decides what they see |
+| Webhook receiver | Receives a POST, checks an `X-Signature-256: sha256=<HMAC>` header if you set `WEBHOOK_SECRET`, answers 200 |
+| Scheduled job | Runs on a schedule (EventBridge), e.g. `rate(1 hour)` or `cron(0 3 * * ? *)` (UTC) |
+
+Strata zips the file in memory (one file, at most 256 KB of code), creates the Lambda function
+(arm64, 128 MB, 10 s by default; change them in **Settings**) and sets its environment:
+
+| Variable | Value |
+|---|---|
+| `STRATA_URL` | your project's API, `https://…/p/<project id>` |
+| `STRATA_ANON_KEY` | the anon key (public, like in your web app) |
+| `STRATA_SERVICE_ROLE_SECRET` | only if an owner turned the service_role key on: the **name** of the Secrets Manager secret, never the key |
+| yours | custom variables from **Settings, Environment variables** (stored encrypted; values are never shown again) |
+
+Every deploy, change and delete is an **operation** (`strata.function.deploy`, `…delete`) that you see
+on the Operations page, with its steps (secret, code, URL, schedule). Deploying the same code again
+changes nothing in AWS: Strata compares the zip's SHA-256 with Lambda's.
+
+**The service_role key** bypasses row-level security, so only an owner can give it to a function
+(the Scheduled job template uses it if it's there). Strata puts it in your AWS Secrets Manager as
+`strata/<project id>/service_role`; the function reads it at run time with the AWS SDK the runtime
+already has. After rotating your API keys, deploy the function again.
+
+### 3. Test it
+
+Open the function, **Test**, edit the JSON payload (it's the `event` your handler gets) and **Test**.
+You see the status, the response, the last 4 KB of its log output, and what the run cost: duration,
+billed duration and memory used. Payloads up to 256 KB; responses are cut at 1 MB.
+
+### 4. Get a URL, and call it from your app
+
+In **Settings**, **Function URL**:
+
+- **URL, signed requests only (AWS_IAM)**, the default when you ask for a URL: only callers with
+  AWS credentials (another AWS service, or [API Gateway](https://docs.aws.amazon.com/apigateway/)
+  in front of it with your own authorizer) can call it.
+- **Public URL (NONE)**, owners only: anyone with the URL can call it, so the function must check
+  who's calling. The REST template does: it sends the caller's JWT on to your API, where row-level
+  security applies. Every call is billed to your AWS account.
+
+Copy the URL, then from your web app, as the signed-in user:
+
+```js
+const res = await fetch('https://<id>.lambda-url.<region>.on.aws/', {
+  method: 'POST',
+  headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ hello: 'world' }),
+});
+const rows = await res.json();
+```
+
+### Logs
+
+**Logs** shows the function's CloudWatch Logs (`/aws/lambda/strata-…`) for the last 15 minutes to
+24 hours, 200 lines a page (**Load more** for the next). Log text is shown as plain text.
+
+### In the terminal and with Ask AI
+
+```
+todo-app$ functions deploy hello --template hello
+Deployed hello as strata-5b35e9b2f0-hello (Node.js 22, us-east-1).
+todo-app$ functions invoke hello '{"name": "Ada"}'
+status 200
+{ "statusCode": 200, "body": "{\"message\":\"Hello, Ada!\"}" }
+duration ms 2.71, billed ms 3, memory mb 128, max memory used mb 64
+todo-app$ functions logs hello --tail
+todo-app$ functions list
+todo-app$ functions delete hello --yes
+```
+
+`functions deploy <name> [--template hello|rest|webhook|scheduled] [--runtime node|python]` creates
+the function, or deploys an existing one again. **Ask AI** can list your functions and read their
+logs (`list_functions`, `get_function_logs`); invoking or deploying one (`invoke_function`,
+`deploy_function`) waits for your approval, like any change.
+
+### Costs
+
+Functions run in your AWS account, so AWS bills you directly. Lambda's free tier covers 1 million
+requests and 400,000 GB-seconds a month (a 128 MB function that runs 100 ms uses 0.0125 GB-seconds);
+CloudWatch Logs, Secrets Manager ($0.40 a secret a month) and EventBridge have their own prices. To
+keep a mistake from running up your bill, Strata allows per project 30 test invocations a minute, 60
+deploys an hour and 25 functions; a public URL is your choice, and a schedule runs only as often as
+you set it.
+
+### Details
+
+- **Who may do what:** viewers see the functions and their code; editors create, deploy, test, read
+  logs and delete; owners alone turn on the service_role key or a public URL (both audited).
+  Identities bound to a non-production environment can't use Functions.
+- **Names and ownership:** Strata only touches functions named `strata-<project short id>-*` in the
+  connected account that carry the tag `strata-project=<project id>`; a function of that name
+  that isn't tagged for the project is left alone.
+- **Where operations run:** in the API, which has Strata's AWS identity (the controller has none). A
+  step that waits for AWS (throttling, IAM propagation) continues the next time the Functions page
+  loads, or with **Retry**.
+- **Deleting** a function removes its Lambda function, URL, schedule (and the service_role secret,
+  after 7 days, if no other function uses it); its CloudWatch logs stay. Deleting the project leaves
+  the Lambda functions in your account (like the role): delete them there.
+- **API** (organization token): `GET|POST /strata/v1/projects/{id}/functions`,
+  `GET|PATCH|DELETE .../functions/{name}`, `POST .../functions/{name}:deploy`,
+  `POST .../functions/{name}:invoke`, `GET .../functions/{name}/logs?minutes=&limit=&next_token=`.
+- **Security:** TM-FN-1 to TM-FN-8 in the [threat model](threat-model.md).
+
+## Vercel
+
+Connect your Vercel teams to an organization, then link Strata projects to Vercel projects. Strata
+sets your project's URL and anon key as environment variables in each linked Vercel project and
+keeps them up to date: when you rotate the API keys, when the server's public URL changes, and when
+you link another project. One Strata project can feed several Vercel projects (a site and an admin
+app, say). What Vercel documents and what Strata assumes: [vercel.md](vercel.md). Threats:
+TM-VERCEL-* in [threat-model.md](threat-model.md).
+
+### 1. Create the Vercel integration (operator, once)
+
+In Vercel: **Integrations Console** (your team's **Settings → Integrations → Integrations
+Console**, or `vercel.com/dashboard/integrations/console`) → **Create**. With
+`https://strata.example.com` as your `CP_PUBLIC_URL`:
+
+| Field | Value |
+|---|---|
+| Name and URL slug | e.g. `Strata (yourcompany)`; the slug becomes `CP_VERCEL_INTEGRATION_SLUG` |
+| Redirect URL | `https://strata.example.com/dashboard/vercel/callback` |
+| Webhook URL | `https://strata.example.com/strata/v1/vercel/webhook`, with the events **Integration configuration removed** and **Project removed** |
+| API scopes | (as the console names them) **Projects: Read**, **Project environment variables: Read and write**, **Teams: Read**. Nothing else. |
+
+Then note the integration's **Client (Integration) ID** and **Client Secret**. The client secret
+also signs Vercel's webhooks, so there is no separate webhook secret.
+
+### 2. Configure the server (operator)
+
+| Setting | What |
+|---|---|
+| `CP_VERCEL_CLIENT_ID` | The integration's client ID |
+| `CP_VERCEL_CLIENT_SECRET` | The client secret (secret: in the deployment's secret, never in plain config; never logged) |
+| `CP_VERCEL_INTEGRATION_SLUG` | The slug in `vercel.com/integrations/<slug>` |
+| `CP_PUBLIC_URL` | Should be set: it is the URL Vercel projects get (`<CP_PUBLIC_URL>/p/<project>`). Changing it later (a CloudFront domain, say) re-syncs every link. |
+
+With any of the three unset, nothing about Vercel appears in the dashboard. On AWS: a `cp-vercel`
+secret that deploys carry over (`deploy/aws/README.md`); with Helm: `config` for the ID and slug,
+`secrets` for the client secret.
+
+### 3. Install it (organization owner)
+
+**Organization settings → Integrations · Vercel → Install Vercel integration.** Vercel asks which
+team (or your personal account) and which projects the integration may see; then it sends you back
+to Strata, which lists the team as **Connected**. Install it on as many teams as you like.
+
+If Vercel doesn't pass Strata's security check back (it sometimes leaves it out), Strata asks you
+to confirm the team by name: confirm only if you just installed it yourself.
+
+**Uninstall** stops every link through that team and asks Vercel to remove the integration (Vercel
+then removes the variables the integration created). Removing the integration in Vercel's own
+dashboard does the same in Strata, through the webhook.
+
+### 4. Link a Vercel project (organization owner)
+
+On the Strata project: **Settings → Integrations · Vercel → Link Vercel project**. Pick the team,
+search and tick one or more Vercel projects, choose the environments (Production, Preview,
+Development) and the variable names, then **Link**. A sync runs as an operation (it is on the
+**Operations** page, with Retry if it fails); each link shows **Synced** or **Failed** with the
+reason. **Sync now** runs it again; **Unlink** removes exactly the variables Strata created there.
+
+Strata never overwrites a variable you set yourself: if, say, `STRATA_URL` is already in the Vercel
+project, the link fails saying so. Remove yours in Vercel (or keep it and unlink), then **Sync now**.
+
+### What appears in Vercel
+
+| Variable | Value | Type | Environments |
+|---|---|---|---|
+| `NEXT_PUBLIC_STRATA_URL`, `STRATA_URL` | `https://strata.example.com/p/<project>` | encrypted | the ones you chose |
+| `NEXT_PUBLIC_STRATA_ANON_KEY`, `STRATA_ANON_KEY` | the anon key (safe in browsers: row-level security applies) | encrypted | the ones you chose |
+| With **Supabase names**: `NEXT_PUBLIC_SUPABASE_URL`, `SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `SUPABASE_ANON_KEY` | the same URL and anon key | encrypted | the ones you chose |
+| Only if you tick **Also share the service_role key**: `STRATA_SERVICE_ROLE_KEY` (or `SUPABASE_SERVICE_ROLE_KEY`) | the service_role key: bypasses row-level security, server code only | sensitive | production and preview only |
+| Only if you tick **Also share the database URL**: `STRATA_DATABASE_URL` (or `POSTGRES_URL`) | `postgresql://…` of the main database (or the branch below) | sensitive | production and preview only |
+| With a Strata branch mapped: `STRATA_BRANCH` | e.g. `pr-123` | encrypted | that git branch's previews |
+
+Secrets never get a `NEXT_PUBLIC_` name (Next.js puts those in the JavaScript sent to browsers).
+Sharing them is recorded in the audit log. New values reach your app at its next deployment:
+redeploy in Vercel after rotating keys.
+
+**One git branch's previews.** Under **Preview deployments of one git branch**, give a git branch
+(e.g. `feature/login`): the variables are set for that branch's preview deployments only (Vercel's
+`gitBranch`). Optionally name a Strata branch too, such as a pull request's `pr-123` from the
+GitHub integration: `STRATA_BRANCH` is set, and the database URL (if shared) is that branch's.
+The REST and auth API always serve `main`.
+
+### Using them in Next.js
+
+With supabase-js (tick **Supabase names**, or pass Strata's names):
+
+```js
+// lib/supabase.js
+import { createClient } from '@supabase/supabase-js';
+
+export const supabase = createClient(
+  process.env.NEXT_PUBLIC_SUPABASE_URL,      // or NEXT_PUBLIC_STRATA_URL
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY, // or NEXT_PUBLIC_STRATA_ANON_KEY
+);
+
+// in a page or component
+const { data, error } = await supabase.from('todos').select('*');
+```
+
+With `fetch`, in a server component or route handler:
+
+```js
+// app/todos/page.js
+export default async function Todos() {
+  const res = await fetch(`${process.env.STRATA_URL}/rest/v1/todos?select=*`, {
+    headers: { apikey: process.env.STRATA_ANON_KEY },
+    cache: 'no-store',
+  });
+  const todos = await res.json();
+  return <ul>{todos.map((t) => <li key={t.id}>{t.title}</li>)}</ul>;
+}
+```
+
+Server-only code that must bypass row-level security (an admin job, a webhook handler) reads
+`process.env.STRATA_SERVICE_ROLE_KEY`, if you shared it; never import it into a client component.
+To run locally, `vercel env pull .env.local` fetches the Development variables (sensitive ones are
+not pulled).
+
+### How it works
+
+- Installing is Vercel's install flow (`vercel.com/integrations/<slug>/new`) with a state bound to
+  the organization and the owner (single use, 10 minutes); Strata exchanges Vercel's code for the
+  installation's access token (`POST /v2/oauth/access_token`) and keeps it in the secret store,
+  write-only. Every call goes to `https://api.vercel.com` only.
+- Variables are written with `POST /v10/projects/<id>/env?upsert=true`; Strata records the IDs
+  Vercel returns, and only those are ever updated or deleted.
+- A sync (`strata.vercel.sync`) and an unlink (`strata.vercel.unlink`) are durable operations:
+  transient Vercel errors wait and retry; anything else fails the operation, and **Retry** on the
+  Operations page runs it again. Rotating the API keys queues a sync at once; the controller
+  re-syncs any link whose keys, URL, password or options changed since its last sync.
+- The webhook (`/strata/v1/vercel/webhook`) checks Vercel's signature before reading the body,
+  handles each event once, and acts only on **integration configuration removed** (the
+  installation and its links stop) and **project removed** (that project's links go).
+- Deleting a Strata project unlinks its Vercel projects (their Strata variables are removed).
+
+## Connect with a Postgres client
+
+Your project's API is one way in. The other is Postgres itself: psql, a BI tool (Metabase,
+Tableau), an ORM's migrations, or Fivetran. Open the **Pipelines** page and click **Connect**.
+
+### 1. Turn it on (project owner)
+
+**Turn on direct connections** creates a database login for this project only. It can reach this
+project's main database and nothing else on the server. It works like the SQL editor: it owns your
+tables, so row-level security doesn't apply to it. Keep it for your own tools and servers, never in
+a browser or a mobile app (use the API keys there).
+
+### 2. Copy the password, once
+
+Click **Reveal password**. Strata shows it once and then forgets it: copy it into your password
+manager or your app's secrets. Lost it? **Rotate password** makes a new one (connections using the
+old one are closed) and shows that one once.
+
+### 3. Say who may connect
+
+The endpoint starts **closed**: nothing reaches your database until you list the addresses that
+may connect, under **Who may connect**:
+
+  * your office or home address (`203.0.113.7`), or a range (`203.0.113.0/24`);
+  * your app's servers (their outbound addresses);
+  * a preset, such as **Fivetran**'s published addresses for its region.
+
+`0.0.0.0/0` ("everyone") is never accepted, nor are private ranges (`10.x`, `192.168.x`): the
+endpoint is on the internet. Everyone not on the list is refused before a password is even tried.
+
+### 4. Connect
+
+Two connection strings are shown:
+
+  * **Transaction pooler**: for apps and serverless functions that open many short connections.
+    Each transaction may run on a different server connection, so session state (prepared
+    statements across transactions, `LISTEN`, advisory locks held across statements, `SET` without
+    `LOCAL`) doesn't carry over.
+  * **Session pooler**: one server connection for as long as you stay connected. Use it for psql,
+    migrations, BI tools and Fivetran.
+
+```sh
+psql "postgresql://o_..._direct:YOUR-PASSWORD@<host>:5432/b_...?sslmode=require"
+```
+
+TLS is required (`sslmode=require`); plaintext connections are refused. Each login has a connection
+limit set by your plan (Free 10, Pro 60). Direct connections count as activity: a project with
+connected clients isn't scaled to zero, and a sleeping one wakes when a client connects.
+
+**Turn off** removes the login and closes every direct connection (Fivetran's too). Your data stays.
+
+How it works: PgBouncer (in front of the shared engine) answers only for these per-project logins,
+never for a superuser or a replication role, and lets each in only to its own database, from its own
+project's addresses, over TLS. On a development server (no pooler) the same login works straight
+against the engine and the allow-list is recorded but not enforced; the dialog says so.
+docs/threat-model.md, TM-PGEP-*, has the details.
+
+## Pipelines
+
+A pipeline sends tables from your project to an external destination for analytics: your data
+lake, your warehouse. The Pipelines page shows your primary database (with its region) and an arrow
+to each destination; **Search pipelines** filters the list below.
+
+### Add a pipeline (project owner)
+
+**Add pipeline** asks three things:
+
+  1. **Destination.**
+     * **Amazon S3**: Apache Iceberg tables or Parquet files in your own bucket. First connect your
+       AWS account and link the bucket (Settings, Integrations, AWS): Strata writes with your
+       project's role, and S3 refuses the write if the bucket isn't in that account. The role needs
+       `s3:PutObject` and `s3:GetObject` on the prefix.
+     * **Fivetran**: see "Fivetran" below (it creates the pipeline for you).
+     * Webhooks and Kafka are not offered yet.
+  2. **Tables.** Each needs a primary key. Choose the mode:
+     * **Full refresh**: every row, every run; the destination's copy is replaced.
+     * **Incremental**: only rows whose cursor column (an `updated_at` timestamp, or an increasing
+       id) moved past the last run. Inserts and updates are seen, deletes are not (run a full
+       refresh now and then if you delete rows). Keep `updated_at` current with a trigger.
+  3. **Schedule.** Every 15 minutes, hourly, daily, or manual only. Free: one pipeline, at most
+     daily. Pro: up to 20, as often as every 15 minutes.
+
+### What lands in the bucket
+
+Under the prefix you chose (by default `strata/<project>/<pipeline>/`):
+
+  * **Iceberg**: a catalog (`_strata/catalog.db`, SQLite) and one table per source table, namespace
+    = schema. Read it with DuckDB (`iceberg_scan('<metadata.json>')`, the path is in the run's
+    details), Spark or Trino with a SQL catalog, or register the metadata file in Snowflake or
+    Athena.
+  * **Parquet**: `<schema>.<table>/run=<run id>/part-00000.parquet` and a
+    `<schema>.<table>/_strata_manifest.json` listing the files to read: the latest run for a full
+    refresh, every run for incremental. Older full-refresh runs stay until a lifecycle rule on the
+    bucket removes them.
+
+Every row gets two extra columns: `_strata_synced_at` and `_strata_run_id`. With incremental runs a
+row updated twice is there twice; the newest `_strata_synced_at` per primary key is its current
+version.
+
+### Runs
+
+**Run now** starts a run immediately (and wakes a sleeping database). Scheduled runs never wake a
+sleeping database: the pipeline shows *Paused* and catches up once the database is awake. A
+pipeline runs one run at a time. Click a pipeline to see its runs: rows, size, tables done, and why a
+run failed (S3's error code, never a key or a value). A failed run can be retried from the
+Operations page; it continues from the step that failed.
+
+### Why not change data capture (logical replication)
+
+Tailing the write-ahead log needs a replication slot and a role with the REPLICATION attribute. On
+Strata's shared engine both are cross-tenant risks: a slot nobody reads keeps WAL until the
+engine's disk is full (for every project on it), and a REPLICATION role can stream every tenant's
+changes. No per-pipeline cap removes that, so pipelines read with ordinary queries instead. It may
+come for dedicated engines.
+
+## Fivetran
+
+Fivetran moves data between hundreds of apps and warehouses. Strata works with it both ways. First,
+on the Pipelines page, **Connect Fivetran** with an API key and secret (in Fivetran: Settings, API
+Config). Strata checks them, keeps them write-only, and calls only `api.fivetran.com`. Both ways use
+the Postgres endpoint, so turn that on first (Connect).
+
+### Load data into Strata (Strata as a Fivetran destination)
+
+**Use Strata as a Fivetran destination** does three things:
+
+  1. creates a loader login that can create schemas of its own and temporary tables in your
+     database, and nothing else (it can't read your tables);
+  2. adds Fivetran's addresses for its region to your allow-list;
+  3. creates a Fivetran destination (and its group) pointing at your project, and runs Fivetran's
+     setup tests. Their results are shown; **Run setup tests** runs them again.
+
+Then add connectors in Fivetran (Salesforce, HubSpot, Stripe...) to that destination: each lands in
+a schema of its own in your project, which you can query from the SQL editor. **Remove** deletes
+the destination in Fivetran and the loader login; the loaded data stays in your project.
+
+### Replicate to your warehouse (Strata as a Fivetran source)
+
+You need a warehouse already set up as a destination in Fivetran. **Replicate tables with Fivetran**:
+choose that destination, the tables, and how often. Strata creates a read-only login that can read
+exactly those tables, adds Fivetran's addresses to the allow-list, and creates a Fivetran PostgreSQL
+connection that finds new and changed rows with queries (Fivetran's query-based method, `xmin`), not
+logical replication. The connection appears as a node on the Pipelines canvas with its last sync;
+**Sync now** asks Fivetran to sync and waits for it. Changing the pipeline's tables changes what the
+login can read.
+
+Rotating either login's password updates Fivetran too. Fivetran's addresses come from Fivetran's
+documentation and can change: compare them with your destination's connection page in Fivetran
+(Edit connection, IPs / Host Names) and add any that differ under Connect. Fivetran's dbt
+transformations are not part of this integration.
+
+- **Your guardrails on Strata** (the card's *What bounds Strata in your AWS account*): what Strata
+  can do in your account is the role's policies ∩ its **permissions boundary** (the template's
+  optional `PermissionsBoundary` parameter: the ARN of a managed policy of yours) ∩ your AWS
+  Organizations **SCPs** (and **RCPs** on your resources) ∩ the **session policy** Strata passes on
+  every AssumeRole. The card shows the session policy in use, checks a stricter one as AWS IAM JSON
+  (at most 2,048 characters, AWS's limit; `POST /strata/v1/iam/validate-aws-session-policy`), reads
+  the role's attached and inline policies and boundary through the role itself if it may
+  (`iam:GetRole`, `iam:ListAttachedRolePolicies`, `iam:ListRolePolicies`: read-only;
+  `POST .../aws/role:inspect`), and links **IAM Access Analyzer**'s findings. An SCP that keeps
+  every `StrataAccess-*` role read-only:
+
+  ```json
+  {"Version": "2012-10-17", "Statement": [{"Sid": "StrataReadOnlyEverywhere", "Effect": "Deny",
+    "NotAction": ["s3:Get*", "s3:List*", "lambda:InvokeFunction", "sts:GetCallerIdentity"], "Resource": "*",
+    "Condition": {"ArnLike": {"aws:PrincipalArn": "arn:aws:iam::*:role/StrataAccess-*"}}}]}
+  ```
+
+## AWS IAM
+
+Two things, both in **Organization settings, Access** (`/dashboard/org/<id>/access`):
+
+- **Sign in to Strata with your AWS IAM role**: CI jobs, Lambda functions, EC2 instances and people
+  with `aws sso login` use the AWS credentials they already have. No Strata key to store.
+- **IAM policies on Strata**: the same JSON policy language and evaluation logic as AWS IAM, with
+  `strata:` actions, to say who may do what: read-only for one project, no deletes outside business
+  hours, keys only with two-factor sign-in, only from the office network. Plus organization-wide
+  **guardrails** (like AWS Organizations SCPs) and a **policy simulator**.
+
+Code: [`control_plane/iam/`](../control_plane/iam) (the engine, the action catalog, enforcement,
+federation) and [`control_plane/strata/iam/`](../control_plane/strata/iam) (the console's API);
+tests: [`tests/test_iam_policy_engine.py`](../tests/test_iam_policy_engine.py),
+[`tests/test_strata_iam.py`](../tests/test_strata_iam.py). Every action: [iam-actions.md](iam-actions.md).
+
+### Sign in with your AWS role, in 3 steps
+
+1. **In Strata** (an organization owner): *Access*, *IAM trust bindings*, *Add a binding*: your AWS
+   account ID, the role(s) that may sign in (`arn:aws:iam::123456789012:role/StrataDeploy`, or
+   `…:role/ci-*`), what they get (viewer, editor or owner of one project or of every project in the
+   default workspace; or no role, only policies) and the longest session (≤ 1 hour).
+2. **Where the AWS credentials are**:
+
+   ```bash
+   cpctl --url https://strata.example.com iam login --org <org-id>
+   ```
+
+   It uses the standard AWS credential chain (environment, `--profile`, SSO, an instance or task
+   role), saves a Strata token of at most an hour in `~/.config/cpctl.json`, and prints who you are.
+   `--print-token` prints the token instead.
+3. **Use the token** as a Bearer token: `/v1`, `/strata/v1`, and a project's MCP server
+   (`/p/<project>/mcp`: read tools with view access, `apply_migration` with edit access).
+
+How it works, and why it's safe: the CLI asks Strata for a **nonce** (single use, 5 minutes, for
+your organization), signs an `sts:GetCallerIdentity` request with your AWS credentials with the
+nonce as a **signed header** (`X-Strata-IAM-Nonce`), and sends Strata only the signed request.
+Strata checks it (only `sts.amazonaws.com` or `sts.<region>.amazonaws.com`, only that action, the
+nonce signed and unused, signed within 5 minutes), sends it to AWS STS, and STS answers who signed
+it. Your AWS keys never leave your machine, and the signed request can't be reused.
+
+Without the CLI, in Python (botocore):
+
+```python
+import base64, botocore.session, httpx
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
+
+STRATA, ORG = "https://strata.example.com", "<org-id>"
+nonce = httpx.post(f"{STRATA}/v1/iam/nonce", json={"org_id": ORG}).json()["nonce"]
+body = "Action=GetCallerIdentity&Version=2011-06-15"
+req = AWSRequest(method="POST", url="https://sts.amazonaws.com/", data=body,
+                 headers={"Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+                          "X-Strata-IAM-Nonce": nonce})
+SigV4Auth(botocore.session.Session().get_credentials(), "sts", "us-east-1").add_auth(req)
+token = httpx.post(f"{STRATA}/v1/iam/login", json={
+    "org_id": ORG, "method": "POST", "url": "https://sts.amazonaws.com/",
+    "headers": dict(req.headers.items()), "body": base64.b64encode(body.encode()).decode()}).json()["token"]
+```
+
+In JavaScript (AWS SDK v3's signer):
+
+```js
+import { SignatureV4 } from "@smithy/signature-v4";
+import { Sha256 } from "@aws-crypto/sha256-js";
+import { defaultProvider } from "@aws-sdk/credential-provider-node";
+
+const { nonce } = await (await fetch(`${STRATA}/v1/iam/nonce`, { method: "POST",
+  headers: { "content-type": "application/json" }, body: JSON.stringify({ org_id: ORG }) })).json();
+const body = "Action=GetCallerIdentity&Version=2011-06-15";
+const signer = new SignatureV4({ service: "sts", region: "us-east-1", credentials: defaultProvider(), sha256: Sha256 });
+const signed = await signer.sign({ method: "POST", protocol: "https:", hostname: "sts.amazonaws.com", path: "/", body,
+  headers: { host: "sts.amazonaws.com", "content-type": "application/x-www-form-urlencoded; charset=utf-8",
+             "x-strata-iam-nonce": nonce } });
+const { token } = await (await fetch(`${STRATA}/v1/iam/login`, { method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ org_id: ORG, method: "POST", url: "https://sts.amazonaws.com/",
+                         headers: signed.headers, body: btoa(body) }) })).json();
+```
+
+What a binding can check, and its limits:
+
+- **Who**: `aws:PrincipalArn` (the role ARN, normalized from the assumed-role session; no path,
+  because GetCallerIdentity doesn't say it, so write role patterns without one), `aws:PrincipalAccount`,
+  `aws:userid` (`AROA…:<session name>`), `aws:username` (the session name). Optional binding
+  **conditions** use these plus `aws:SourceIp` and `aws:CurrentTime` (an IAM `Condition` block).
+- **Session tags and MFA**: GetCallerIdentity returns neither, so Strata can't check an AWS
+  session's tags or whether it used MFA. Put those requirements in the role's **trust policy** in
+  AWS (`aws:RequestTag/…`, `aws:MultiFactorAuthPresent` on `sts:AssumeRole`), so only sessions that
+  meet them exist; and set **Strata tags** on the binding (`strata:PrincipalTag/<key>`) for policies.
+- **IAM users** (long-lived keys) only when the binding says so; the root user and federated-user
+  sessions never.
+- **Postgres**: there is no Postgres wire endpoint in Strata yet (projects are reached through the
+  REST API, `/pg/v1/query` and MCP), so there's no IAM database auth token like RDS's. When a wire
+  endpoint exists, the same exchange can mint a 15-minute password for a role mapped from the binding.
+
+### Write a policy
+
+*Access*, *Policies*, *Create policy*. The editor numbers lines, and *Validate* shows each problem
+on its line, as IAM Access Analyzer would: unknown actions, condition keys or operators, resource
+ARNs Strata doesn't have, wrong value types, size. Then **Attach** it to a member, an agent token,
+an IAM trust binding (permissions or permissions boundary) or an OAuth app (a cap).
+
+- **Actions**: `strata:<Verb><Noun>`, e.g. `strata:GetProject`, `strata:DeleteProject`,
+  `strata:ExecuteSql`, `strata:RevealKeys`, `strata:RestoreBackup`, `strata:ManageMembers`; wildcards
+  (`strata:Get*`). The full list, and which check each one is: [iam-actions.md](iam-actions.md)
+  (also `GET /v1/iam/actions`).
+- **Resources**: `arn:strata:<region>:<org-id>:project/<project-id>`, `…:workspace/<id>`,
+  `…:organization/<org-id>`, wildcards. Nothing finer than a project: no check in Strata names a
+  table, branch or bucket (row-level security is how a project limits its own end users).
+- **Conditions** (all of them listed in [iam-actions.md](iam-actions.md)): every IAM operator (`StringEquals`, `StringLike`, `ArnLike`, `NumericLessThan`,
+  `DateGreaterThan`, `Bool`, `IpAddress`, `NotIpAddress`, `Null`, …, `…IfExists`, `ForAllValues:` and
+  `ForAnyValue:`), on the keys Strata evaluates: `aws:SourceIp` (the real client address, behind the
+  load balancer and CloudFront), `aws:CurrentTime`, `aws:SecureTransport`,
+  `aws:MultiFactorAuthPresent` and `strata:MfaAge` (members: did their sign-in use two-factor
+  authentication, and how long ago), `aws:PrincipalArn` / `aws:PrincipalAccount` (AWS sign-ins),
+  `strata:PrincipalType` (`member`, `agent`, `iam`, `service`), `strata:PrincipalTag/<key>`,
+  `strata:Environment`, `strata:ProjectPlan`, `strata:RequestedRegion`, `strata:ProjectId`,
+  `strata:Client`. Variables: `${strata:PrincipalId}`, `${aws:username}`, `${strata:PrincipalTag/project}`, …
+- **Limits**: 6,144 characters (spaces not counted), 50 statements, 10 policies per identity.
+
+Examples:
+
+```json
+{"Version": "2012-10-17", "Statement": [{"Sid": "ReadOnlyShop", "Effect": "Allow",
+  "Action": ["strata:Get*", "strata:List*", "strata:Describe*"],
+  "Resource": "arn:strata:*:<org-id>:project/<project-id>"}]}
+```
+
+```json
+{"Version": "2012-10-17", "Statement": [
+  {"Sid": "NoDeletesBefore9", "Effect": "Deny", "Action": "strata:Delete*", "Resource": "*",
+   "Condition": {"NumericLessThan": {"strata:CurrentHour": "9"}}},
+  {"Sid": "NoDeletesFrom18", "Effect": "Deny", "Action": "strata:Delete*", "Resource": "*",
+   "Condition": {"NumericGreaterThanEquals": {"strata:CurrentHour": "18"}}},
+  {"Sid": "NoDeletesAtWeekends", "Effect": "Deny", "Action": "strata:Delete*", "Resource": "*",
+   "Condition": {"StringEquals": {"strata:DayOfWeek": ["Sat", "Sun"]}}}]}
+```
+
+(Hours are UTC. AWS itself has no time-of-day key, only `aws:CurrentTime`, a full date and time;
+`strata:CurrentHour` and `strata:DayOfWeek` are Strata's own. A date window works as in AWS:
+`DateGreaterThan` / `DateLessThan` on `aws:CurrentTime`.)
+
+```json
+{"Version": "2012-10-17", "Statement": [{"Sid": "KeysNeedMfa", "Effect": "Deny",
+  "Action": "strata:RevealKeys", "Resource": "*",
+  "Condition": {"BoolIfExists": {"aws:MultiFactorAuthPresent": "false"}}}]}
+```
+
+```json
+{"Version": "2012-10-17", "Statement": [{"Sid": "OfficeOnly", "Effect": "Deny", "Action": "*",
+  "Resource": "*", "Condition": {"NotIpAddress": {"aws:SourceIp": ["203.0.113.0/24"]}}}]}
+```
+
+**Import an AWS policy**: *Import an AWS IAM policy* shows which statements apply to Strata
+(`strata:` actions), warns about AWS actions (`s3:`, `ec2:`, …) that never apply, and turns the
+rest into a Strata policy.
+
+### How a request is decided
+
+Exactly AWS's logic. A request is denied unless something allows it; an explicit **Deny** anywhere
+wins; then:
+
+1. **Guardrails** (*Access, Guardrails*): if the organization has any, one must Allow the action.
+   They bind everyone, owners included, on every path (API, console, MCP, the assistant, the
+   terminal, OAuth apps). A guardrail grants nothing by itself: start from `"strata:*"` and Deny
+   what you don't want. Owners can always see and turn off guardrails and use the simulator (no
+   lock-out).
+2. **Identity**: the principal's **role** counts as its managed policy (`StrataOwnerAccess`,
+   `StrataAdministratorAccess`, `StrataDeveloperAccess`, `StrataReadOnlyAccess`), decided exactly as
+   before; policies attached to it add Allows (for the actions they name, on the resources they
+   name) and Denies.
+3. **Permissions boundary**: if attached, it must Allow too.
+4. **Caps**: an agent token's policies (it never gets more than the person who made it: the
+   person's own policies can only narrow), an OAuth app's cap.
+
+With no policy attached anywhere in the organization, nothing changes: roles decide alone. Changes
+take effect on the **next request**. Denials are in the audit log with the deciding policy and
+statement (`iam:explicit-deny:<policy>/<Sid>`), and under *Access, Activity*.
+
+The **policy simulator** (*Access, Policy simulator*) answers Allow or Deny for a member, agent token
+or IAM binding, an action, a resource and a context you set (time, IP, MFA, tags…), with the
+statement that decided, and can try a draft policy before you save it.
+
+Guardrail examples:
+
+```json
+{"Version": "2012-10-17", "Statement": [
+  {"Sid": "Everything", "Effect": "Allow", "Action": "strata:*", "Resource": "*"},
+  {"Sid": "NoDeletes", "Effect": "Deny", "Action": ["strata:DeleteProject", "strata:DeleteOrganization"], "Resource": "*"}]}
+```
+
+```json
+{"Version": "2012-10-17", "Statement": [
+  {"Sid": "Everything", "Effect": "Allow", "Action": "strata:*", "Resource": "*"},
+  {"Sid": "NoMachineMigrations", "Effect": "Deny", "Action": ["strata:ApplyMigration", "strata:ExecuteTeradataStatement"],
+   "Resource": "*", "Condition": {"StringEquals": {"strata:PrincipalType": ["agent", "iam"]}}}]}
+```
+
+### Where each action is enforced, and the limits
+
+- **The API** (`/v1`, `/strata/v1`, so the console and the CLI): every `authorize` and tenant-admin
+  check goes through the IAM enforcement point.
+- **MCP** (agent tokens and AWS sign-ins), **the assistant** and **the terminal**: each tool call or
+  `sql` command is checked (`strata:ExecuteSql`, `strata:ListTables`, `strata:ApplyMigration`, …);
+  opening the terminal is `strata:UseTerminal`.
+- **OAuth apps' tokens** on a project's REST API, storage and MCP: `strata:CallDataApi` and
+  `strata:CallMcpServer` (guardrails and the app's cap; keys: `strata:OAuthClientId`,
+  `strata:OAuthScopes`, time).
+- **Not covered**: the dashboard's SQL editor and table editor, and your own servers, use the
+  project's **API keys**, which are bearer secrets, not identities: control who can get them with
+  `strata:RevealKeys` (and `strata:RotateKeys`). A few read checks are role lookups that don't name
+  an action (whether a member can see the organization's billing, the project list's filter): a
+  policy that grants an action doesn't add a project to someone's list; a Deny still refuses each
+  request. Platform operators' time-limited grants aren't subject to customer policies.
+- **Who manages it**: owners (administrators can read). Nobody changes their own attachments,
+  boundary or tags, or a policy attached to them. Security: TM-IAM-1 to TM-IAM-11 in the
+  [threat model](threat-model.md).
+- **API**: `GET /strata/v1/orgs/{id}/iam`, `POST …/iam/policies`, `PATCH|DELETE …/iam/policies/{pid}`,
+  `POST …/iam/validate` (`mode`: identity, guardrail, import, aws-session), `POST|DELETE …/iam/attachments`,
+  `PUT …/iam/tags/{type}/{id}`, `POST|PATCH|DELETE …/iam/bindings`, `POST …/iam/simulate`,
+  `GET …/iam/decisions`; `POST /v1/iam/nonce`, `POST /v1/iam/login` (also under `/strata/v1/iam/`),
+  `GET /v1/iam/actions`.
 
 ## Dashboards
 
@@ -1369,6 +2203,117 @@ names its columns' types, and the grids right-align numeric columns. Importing a
 analytics keeps `numeric(p,s)` columns as `DECIMAL(p,s)`. The REST API is unchanged: JSON numbers,
 as PostgREST returns them.
 
+## Transformations (dbt)
+
+Your app writes raw tables (`orders`, `customers`...). For reporting you usually want cleaned-up,
+combined tables: "orders per day", "revenue per customer". **dbt** is the standard tool for that:
+you write each table as a `SELECT` (a *model*), dbt figures out the order to build them in, builds
+them in your database and tests them. The **Transformations** page (after Dashboards in the
+sidebar) runs dbt for you, in your project's own database, by hand or on a schedule.
+
+### 1. Get a dbt project
+
+Pick one on **Transformations → Set-up**:
+
+- **Starter project** (quickest). Strata looks at your tables and writes a small project: a
+  *staging* view per table (`stg_orders`: every column, one row per row) and a few *marts*
+  (`orders_per_day`, `table_row_counts`), with `unique` and `not_null` tests on primary keys.
+  **Download the .zip** to edit it.
+- **Your GitHub repository.** Connect the repository first (Settings → GitHub). Put the dbt
+  project in a `dbt/` folder (the folder is a setting) on the production branch:
+
+  ```
+  dbt/
+    dbt_project.yml          name: shop, profile: shop, model-paths: [models]
+    models/
+      staging/stg_orders.sql select id, total, created_at from {{ source('app', 'orders') }}
+      staging/_sources.yml   sources: [{name: app, schema: public, tables: [{name: orders}]}]
+      marts/orders_per_day.sql
+  ```
+
+  You don't need a `profiles.yml`: Strata writes its own (any in the repository is ignored).
+- **Upload a .zip** of the project folder (5 MB at most).
+
+Two things are different from running dbt on your laptop: dbt here has **no internet**, so
+packages (`dbt_utils`...) must be committed (run `dbt deps` locally and commit `dbt_packages/`, or
+use `local:` packages); and **Python models** aren't supported (Postgres builds SQL models).
+
+### 2. Run it
+
+Press **Run dbt build**. The run's log streams in; afterwards each model and test shows its status
+and time, and failures are listed at the top. Models build in the **`analytics`** schema (the
+*target schema*, a setting), and models with a custom schema in `analytics_<name>` (the starter's
+go to `analytics_staging` and `analytics_marts`). Query them anywhere:
+
+```sql
+select * from analytics_marts.orders_per_day order by day desc;
+```
+
+From the terminal: `dbt build`, `dbt run --select orders_per_day+`, `dbt test`, `dbt runs`,
+`dbt logs <run>`, `dbt run --job nightly --wait`. The assistant can list jobs, explain the last
+run and a model's lineage, and start a run after you approve it.
+
+### 3. Schedule it
+
+**Jobs** → **New job**: a name, the commands (one per line, run in order, stopping at the first
+failure: e.g. `dbt seed` then `dbt build --select tag:daily`) and a schedule: hourly, daily (03:00
+UTC) or a cron expression in UTC (`30 6 * * 1-5`: 06:30 on weekdays; at most every 15 minutes).
+One run at a time per project; a scheduled run never wakes a sleeping database (it is recorded as
+skipped). A failed run is logged (Logs, source "Transformations") and raises an alert
+(`transformation_failed`) your alert rules and channels can route.
+
+### 4. See the lineage
+
+**Lineage** draws the graph from the last run: sources on the left, the models built from them to
+the right, exposures last. Click a node for its compiled SQL, columns, tests and last status, and
+**Query it in the SQL editor**.
+
+### 5. Use the results in Dashboards
+
+dbt's tables are ordinary tables in your database, readable by the dashboards' read-only role:
+create a dashboard **From a query** with `select day, row_count from analytics_marts.orders_per_day`
+and set its refresh to run after your dbt job.
+
+### Pull requests
+
+With the GitHub source, turn on **Build pull requests**: when a pull request's preview branch is
+ready (docs: GitHub integration), Strata runs `dbt build` on it and reports a GitHub check "Strata
+dbt build". Pull requests from forks don't get one unless you also allow that.
+
+### Row-level security and what dbt can reach
+
+dbt runs as its own database role, `<owner>_dbt`: it reads the **source schemas** you choose
+(default `public`) and writes only its own `analytics*` schemas; it can never read `auth`,
+`storage` or `strata`, and it is not a superuser. Row-level security applies to it: a table with RLS
+on shows dbt **no rows** until you click **Allow dbt to read all rows** for it under Set-up, which
+adds a visible policy (`strata_dbt_read`, read-only, for the dbt role only; your app's users are
+unaffected). Each run gets a password that works for that run only, in a separate process with no
+network but the database and no secrets in its environment (`env_var()` sees only dbt's own
+settings). Details: docs/dbt.md; threats: TM-DBT-* in docs/threat-model.md.
+
+### dbt Cloud instead
+
+Already use dbt Cloud? **dbt Cloud** tab: your account's access URL (e.g. `ab123.us1.dbt.com`, or
+`cloud.getdbt.com`), account ID and a **service token** (Job Admin, or Job Runner and Job Viewer).
+The token is checked, stored encrypted and never shown again. You see the account's jobs, start one
+and follow its runs; dbt Cloud does the building, against whatever connection it is configured
+with.
+
+### API
+
+| Route (`/strata/v1/projects/{id}/dbt...`) | |
+|---|---|
+| `GET` / `PUT` | Set-up: `{source: github\|upload\|starter, directory, target_schema, source_schemas, threads, pr_builds, pr_forks}` (owners) |
+| `POST /upload` (body: the .zip), `POST /starter`, `GET /archive` | The stored project |
+| `GET/POST /jobs`, `PATCH/DELETE /jobs/{id}` | Jobs: `{name, commands, schedule, target_schema?}` |
+| `POST /runs` `{job}` or `{commands, select?}`; `GET /runs[/{id}]`; `POST /runs/{id}:cancel` | Runs (202, an operation) |
+| `GET /lineage[?run=]` | The graph |
+| `GET/POST/DELETE /rls` | RLS on source tables, and the `strata_dbt_read` policy |
+| `PUT/DELETE /cloud`, `GET /cloud/jobs`, `GET /cloud/runs[/{id}]`, `POST /cloud/jobs/{id}:run` | dbt Cloud |
+
+Operators: install the control plane with the `dbt` extra (the image does); `CP_DBT_SANDBOX`
+(`auto`, `namespace`, `process`), `CP_DBT_TIMEOUT_S` (900), `CP_DBT_WORK_DIR`, `CP_DBT_PYTHON`.
+
 ## Two-factor sign-in and email
 
 This part is about **your own Strata account**: the one you use to sign in to the dashboard.
@@ -1438,6 +2383,100 @@ Endpoints (all under `/strata/v1`, with the session): `GET /mfa`, `POST /mfa/tot
   up to 5 an hour. It answers the same for every address.
 - **Changing your email** (Settings: Security): we send a link to the **new** address, and a
   notice to the current one. Nothing changes until the link is opened (with your password).
+
+## Team members and invitations
+
+An organization can have more than one person in it. Each person signs in with their **own**
+Strata account, and has a **role** in the organization. You manage them on the **Team** page: open
+the organization (its projects page) and press **Team**.
+
+### Roles
+
+| Role | What it can do |
+|---|---|
+| **Owner** | Everything. Only owners can change the organization's settings (such as "Require two-factor authentication"), delete the organization, and make, demote or remove owners. |
+| **Administrator** | Everything in every project (create and delete projects, API keys, AI agent tokens, GitHub and AWS integrations), usage and billing, the audit log, and managing the team: inviting people, changing roles, removing members. An administrator can **never** do anything about owners: not invite an owner, not make anyone an owner (themselves included), not change or remove an owner. |
+| **Developer** | Create projects and work in them: SQL, tables, storage, API keys, AI agent tokens. Can't delete projects or manage the team. |
+| **Read-only** | See the projects and their data. Changes nothing. AI agent tokens need someone who can edit, so a read-only member's agent tokens don't work. |
+
+Every organization keeps **at least one owner**: the last owner can't be demoted, removed, or
+leave. Make someone else an owner first.
+
+### Invite people
+
+1. On the Team page, press **Invite members**.
+2. Type one or more email addresses, separated by commas or new lines (up to 50 at a time).
+3. Choose the role they get, and press **Send invitations**.
+
+Each person gets an email with a link. The link:
+
+- works **once**, and for **7 days**;
+- works **only for the address it was sent to**. Whoever opens it must sign in (or create an
+  account) with that exact email; capital letters don't matter.
+
+Invitations not yet accepted are listed under **Pending invitations**, with **Resend** (a new link;
+the old one stops working, and the 7 days start again) and **Revoke** (the link stops working).
+
+On a server without email set up (demo mode, `CP_STRATA_SHOW_LINKS`), the links are shown to you
+instead, with a **Copy** button: send each one to the person it is for.
+
+Limits, to stop invitations being used for spam: 50 addresses per invitation, 200 pending
+invitations per organization, 200 invitation emails per organization per day, and a resend at most
+once a minute, five times per invitation.
+
+### Accept an invitation
+
+Open the link from the email. You see which organization invited you, who sent it, and the role.
+
+- **No Strata account yet?** Choose a password and press **Create account and join**. You don't
+  need to confirm your email separately: the link already proves the address is yours.
+- **Already have an account?** Press **Sign in as you@example.com**. Signing in with GitHub,
+  Google or a passkey works too, as long as the account's email is the invited address. You come
+  back to the invitation, and press **Accept invitation**.
+- **Signed in as someone else?** The page says who is signed in and offers **Sign out and
+  continue**. It never switches accounts by itself.
+
+If the organization requires two-factor authentication, you're asked to set it up before you can
+open its projects (see "Two-factor sign-in and email" above).
+
+### Change a role, remove someone, leave
+
+- **Change a role:** pick a new one in the person's **Role** list. It applies at once; any extra
+  access given to them on a single project is reset to what the role allows.
+- **Remove a member:** press **Remove** on their row. Their access ends **at once**: their
+  organization tokens stop working, AI agent tokens they made for its projects are revoked, and
+  invitations they sent that are still pending are revoked. Their Strata account stays (it is
+  theirs, and may be in other organizations). Project **API keys** they have seen keep working
+  until you rotate them (the project's **Settings, API keys**): rotate them if that matters.
+- **Leave team:** press **Leave team** at the top of the page. To come back, someone must invite
+  you again.
+
+Use the filters above the table to find people: by email, by **MFA status** (whether they sign in
+with an authenticator app or a passkey), or by **role**.
+
+### For developers: the API
+
+All under `/strata/v1`, with the session (`Authorization: Bearer sts_...`):
+
+| | |
+|---|---|
+| `GET /orgs/{id}/members` | Members: email, role, `mfa`, `you`. Any member. |
+| `PATCH /orgs/{id}/members/{account_id}` | `{"role": "owner" \| "admin" \| "developer" \| "read_only"}`. Owners and administrators. |
+| `DELETE /orgs/{id}/members/{account_id}` | Remove a member. |
+| `POST /orgs/{id}/leave` | Leave. |
+| `GET /orgs/{id}/invitations` | Pending (and expired) invitations. |
+| `POST /orgs/{id}/invitations` | `{"emails": "a@x.com, b@y.com", "role": "developer"}`: one result per address, `invited`, `already_invited` or `already_member`. |
+| `POST /orgs/{id}/invitations/{inv}/resend`, `DELETE /orgs/{id}/invitations/{inv}` | Resend, revoke. |
+| `POST /invitations/lookup` | `{"token"}`: what the link is for (no session needed; with one, who is signed in). |
+| `POST /invitations/accept` | `{"token"}`, with the session of the invited address. |
+| `POST /invitations/signup` | `{"token", "password"}`: a new account for the invited address, joined and signed in. |
+
+How roles map onto the control plane: an owner holds the tenant role `owner`, an administrator
+`admin`; a developer and a read-only member hold `member`, plus `editor` or `viewer` on the
+organization's workspace. Audit events: `team.invite`, `team.invite_resend`, `team.invite_revoke`,
+`team.invite_accept`, `team.role_change`, `team.member_remove`, `team.leave`. Invitations are
+stored in `strata_invitations` (Tier 0), with the link's token as SHA-256 only. The threat model's
+rows TM-TEAM-1..8 cover the design.
 
 ## End users: confirmation emails and MFA
 

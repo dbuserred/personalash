@@ -32,7 +32,8 @@ MAX_FILE = 5 * 1024 ** 2         # an uploaded or downloaded file
 SCRIPT_MAX_BYTES = 64 * 1024
 SCRIPT_MAX_LINES = 1000          # lines one `run` executes, nested scripts included
 SCRIPT_MAX_DEPTH = 3
-DEADLINES = {"default": 60.0, "ai": 150.0, "run": 600.0, "logs": 600.0, "branch": 180.0, "aws": 90.0}
+DEADLINES = {"default": 60.0, "ai": 150.0, "run": 600.0, "dbt": 900.0, "logs": 600.0, "branch": 180.0, "aws": 90.0,
+             "functions": 120.0}
 TAIL_EVERY_S = 2.0
 
 Emit = Callable[[dict], Awaitable[None]]
@@ -102,10 +103,14 @@ HELP = [
     ("tdmcp tools [--refresh] | call <tool> '<json args>' [--write] | prompts | prompt <name> [json] | test",
      "the Teradata Enterprise MCP server's tools and prompts"),
     ("dashboards [list] / dashboards refresh <id>", "dashboards"),
+    ("dbt run|build|test [--select ...] [--job name] [--wait] / dbt jobs / dbt runs / dbt logs <run>",
+     "Transformations: run dbt, list jobs and runs, a run's log"),
     ("ai <question> [--new]", "ask the assistant (it only reads; changes come back as SQL to review)"),
     ("keys [--reveal]", "the anon key; --reveal also shows the service_role key (audited)"),
     ("aws <service> <operation> [--param value] [--region r] [--output table]", "AWS, as your project's role"),
     ("aws status | verify | resources | link <arn> | unlink <arn> | console [page]", "the AWS connection"),
+    ("functions list | deploy <name> [--template t] [--runtime node|python]", "functions (AWS Lambda in your account)"),
+    ("functions invoke <name> '<json>' | logs <name> [--tail] | delete <name> --yes", "test, logs, delete a function"),
     ("script ls | new <name> | edit <name> | show <name> | rm <name>", "saved scripts"),
     ("run <script> [NAME=value ...] / run --file", "run a saved script, or one from a file"),
     ("var ls | set <NAME> <value> | rm <NAME>", "the project's script variables (not secrets)"),
@@ -114,19 +119,21 @@ HELP = [
     ("history [n] / clear", "your recent commands here / clear the screen"),
 ]
 COMMANDS = ["help", "whoami", "project", "branch", "sql", "\\x", "tables", "describe", "rest", "auth", "storage",
-            "logs", "ops", "analytics", "teradata", "tdmcp", "dashboards", "ai", "keys", "aws", "script", "run", "var", "env",
-            "echo", "sleep", "history", "clear", "exit"]
+            "logs", "ops", "analytics", "teradata", "tdmcp", "dashboards", "dbt", "ai", "keys", "aws", "functions", "script", "run", "var",
+            "env", "echo", "sleep", "history", "clear", "exit"]
 SUBCOMMANDS = {"branch": ["list", "create", "use", "delete"], "rest": ["get", "post", "patch", "delete"],
                "auth": ["users"], "storage": ["ls", "put", "get"], "analytics": ["sql", "sessions"],
-               "teradata": ["sql", "env"], "tdmcp": ["tools", "call", "prompts", "prompt", "test"], "dashboards": ["list", "refresh"], "script": ["ls", "new", "edit", "show", "rm"],
+               "teradata": ["sql", "env"], "tdmcp": ["tools", "call", "prompts", "prompt", "test"], "dashboards": ["list", "refresh"], "dbt": ["run", "build", "test", "seed", "snapshot", "jobs", "runs", "logs"], "script": ["ls", "new", "edit", "show", "rm"],
                "var": ["ls", "set", "rm"], "sql": ["import"],
+               "functions": ["list", "deploy", "invoke", "logs", "delete"],
                "aws": ["status", "verify", "resources", "link", "unlink", "console", "sts", "s3", "ec2", "rds",
                        "lambda", "cloudwatch", "logs", "secretsmanager", "dynamodb", "iam"]}
 # Commands whose effect is a change: each gets a terminal.command audit event (besides whatever the
 # API route it calls records).
 # (sql, keys --reveal, teradata --write and AWS operations are decided in Session._mutating.)
 MUTATING = {("branch", "create"), ("branch", "delete"), ("rest", "post"), ("rest", "patch"), ("rest", "delete"),
-            ("storage", "put"), ("dashboards", "refresh"), ("script", "rm"), ("var", "set"), ("var", "rm"),
+            ("storage", "put"), ("dashboards", "refresh"), ("dbt", "run"), ("dbt", "build"), ("dbt", "test"),
+            ("dbt", "seed"), ("dbt", "snapshot"), ("script", "rm"), ("var", "set"), ("var", "rm"),
             ("analytics", "sql")}
 VAR_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
 SCRIPT_NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
@@ -258,6 +265,7 @@ class Session:
         audited = self._mutating(name, sub, rest)
         try:
             limit = DEADLINES.get(name, DEADLINES["default"])
+            await self._iam_gate(name)
             await asyncio.wait_for(fn(rest, out, file=file), timeout=limit)
             ok, reason = True, None
         except asyncio.TimeoutError:
@@ -277,6 +285,29 @@ class Session:
             await self.audit(name, sub, rest, ok, reason)
         return ok
 
+    async def _iam_gate(self, name: str) -> None:
+        """Commands that reach data without an API route of their own (sql runs on the project's
+        key): the organization's IAM policies decide them too (strata:ExecuteSql). Other commands
+        call API routes, which check for themselves."""
+        if name != "sql":
+            return
+        from dataclasses import replace
+
+        from fastapi.concurrency import run_in_threadpool
+
+        def go():
+            from ...authz import authenticate
+            from ...iam.enforce import check
+
+            p = self.app.state.platform
+            with p.sessions() as db:
+                ctx = authenticate(db, p.signer, self.token, admin_token=p.settings.admin_token, client="terminal",
+                                   request_id=uuid.uuid4().hex, correlation_id=None)
+                check(db, replace(ctx, source_ip=self.client_ip), "terminal.sql", tenant_id=self.tenant_id,
+                      project_id=self.pid)
+
+        await run_in_threadpool(go)
+
     def _mutating(self, name: str, sub: str | None, rest: str) -> bool:
         words = rest.split()
         if name == "keys":
@@ -289,6 +320,8 @@ class Session:
             return True  # any statement may change something: each one is audited (its SHA-256 and an excerpt)
         if name == "aws":
             return sub not in (None, "status", "resources", "verify")
+        if name == "functions":
+            return sub in ("deploy", "invoke", "delete")
         return (name, sub) in MUTATING
 
     async def audit(self, name: str, sub: str | None, rest: str, ok: bool, reason: str | None) -> None:
@@ -917,6 +950,70 @@ class Session:
             return
         raise CommandError("usage: dashboards [list] | dashboards refresh <id>")
 
+    async def cmd_dbt(self, rest, out, **_):
+        """Transformations (strata/dbt): queue a run (a job, or a command with --select), list jobs
+        and runs, print a run's log. --wait follows the run until it finishes."""
+        w = T.split(rest)
+        sub = w[0] if w else "runs"
+        base = f"/strata/v1/projects/{self.pid}/dbt"
+        usage = "usage: dbt run|build|test|seed|snapshot [--select ...] [--job name] [--wait] | dbt jobs | dbt runs | dbt logs <run>"
+        if sub == "jobs":
+            r = await self.api("GET", f"{base}/jobs")
+            items = r.get("items", [])
+            await out(T.table(["name", "commands", "schedule", "next run", "last"],
+                              [[j["name"], "; ".join(j["commands"])[:60], j["schedule"], (j.get("next_run_at") or "")[:16],
+                                j.get("last_status") or ""] for j in items]) if items else "No dbt jobs.")
+            return
+        if sub == "runs":
+            r = await self.api("GET", f"{base}/runs", params={"limit": 10})
+            items = r.get("items", [])
+            await out(T.table(["id", "status", "target", "commands", "started"],
+                              [[x["id"], x["status"], x["target"], "; ".join(x["commands"])[:50],
+                                (x.get("started_at") or x.get("created_at") or "")[:19]] for x in items])
+                      if items else "No dbt runs yet.")
+            return
+        if sub == "logs":
+            if len(w) < 2:
+                raise CommandError("usage: dbt logs <run id>")
+            r = await self.api("GET", f"{base}/runs/{_enc_path(w[1])}")
+            await out(r.get("log") or "(no log yet)")
+            await out(f"{r['status']}: {r.get('summary') or ''}", "ok" if r["status"] == "succeeded" else
+                      "err" if r["status"] == "failed" else "dim")
+            return
+        if sub in ("run", "build", "test", "seed", "snapshot"):
+            args, job, wait, i = [], None, False, 1
+            while i < len(w):
+                if w[i] == "--job" and i + 1 < len(w):
+                    job, i = w[i + 1], i + 2
+                elif w[i] == "--wait":
+                    wait, i = True, i + 1
+                else:
+                    args.append(w[i])
+                    i += 1
+            import shlex
+
+            body = {"job": job} if job else {"commands": ["dbt " + " ".join(shlex.quote(a) for a in [sub, *args])]}
+            r = await self.api("POST", f"{base}/runs", body=body)
+            await out(f"Queued dbt run {r['id']} ({'; '.join(r['commands'])[:120]}). `dbt logs {r['id']}` shows its log.",
+                      "ok")
+            if wait:
+                import asyncio
+
+                shown = 0
+                while True:
+                    await asyncio.sleep(TAIL_EVERY_S)
+                    cur = await self.api("GET", f"{base}/runs/{r['id']}")
+                    lines = (cur.get("log") or "").split("\n") if cur.get("log") else []
+                    for line in lines[shown:]:
+                        await out(line)
+                    shown = len(lines)
+                    if cur["status"] in ("succeeded", "failed", "skipped", "cancelled"):
+                        await out(f"{cur['status']}: {cur.get('summary') or ''}",
+                                  "ok" if cur["status"] == "succeeded" else "err")
+                        return
+            return
+        raise CommandError(usage)
+
     async def cmd_ai(self, rest, out, **_):
         q = rest.strip()
         if q.startswith("--new"):
@@ -1067,6 +1164,11 @@ class Session:
         await out("\n".join(f"{i + 1:>5}  {c}" for i, c in enumerate(items)) if items else "No history yet.")
 
     # -- AWS
+    async def cmd_functions(self, rest, out, **_):
+        from ..functions import terminal as FT
+
+        await FT.run(self, rest, out)
+
     async def cmd_aws(self, rest, out, *, file=None, **_):
         w = T.split(rest)
         if not w:

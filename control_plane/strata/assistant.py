@@ -121,11 +121,16 @@ EXECUTE_SQL = ("execute_sql", "Run one SQL statement and get up to 200 rows. Rea
                {"query": {"type": "string", "description": "One SQL statement."}}, ["query"])
 APPLY = (WRITE_TOOLS[0][0], WRITE_TOOLS[0][1] + " Pauses for the person's approval before it runs.",
          WRITE_TOOLS[0][2], WRITE_TOOLS[0][3])
+# Transformations (strata/dbt/ai.py): reads at once; starting a run waits for the person.
+from .dbt import ai as DBT_AI  # noqa: E402
+
+DBT_TOOLS = DBT_AI.READ + [(n, d + " Pauses for the person's approval before it runs.", p, r)
+                           for n, d, p, r in DBT_AI.WRITE]
 ASSISTANT_TOOLS = [EXECUTE_SQL if t[0] == "execute_sql" else t for t in READ_TOOLS if t[0] != "get_project_info"] \
-    + [APPLY, PROPOSE]
+    + [APPLY, PROPOSE] + DBT_TOOLS
 ASSISTANT_NAMES = frozenset(t[0] for t in ASSISTANT_TOOLS)  # what the model may call, nothing else
 # What changes data: these never run without the person's approval.
-APPROVAL_TOOLS = frozenset({"apply_migration", "teradata_execute_statement"})
+APPROVAL_TOOLS = frozenset({"apply_migration", "teradata_execute_statement", "dbt_trigger_run"})
 TERADATA = """
 
 This project's Elastic Compute is a Teradata Database system, reached with the teradata_* tools. \
@@ -166,7 +171,21 @@ def _emcp_specs(emcp_tools) -> list[dict]:
     return out
 
 
-def _anthropic_tools(teradata: str = "off", emcp_tools=None) -> list[dict]:
+def _fn_specs(functions: bool) -> list[dict]:
+    """The Functions tools (strata/functions/ai.py), when the project's AWS role is verified."""
+    if not functions:
+        return []
+    from .functions import ai as FN
+
+    out = []
+    for name, desc, props, required in FN.SPECS:
+        out.append({"name": name, "description": desc,
+                    "input_schema": {"type": "object", "properties": props, "required": required,
+                                     "additionalProperties": False}})
+    return out
+
+
+def _anthropic_tools(teradata: str = "off", emcp_tools=None, functions: bool = False) -> list[dict]:
     """The request's `tools`, in a fixed order: they open the prompt, so the same project always
     sends the same bytes and the cached prefix holds across turns."""
     out = []
@@ -177,12 +196,14 @@ def _anthropic_tools(teradata: str = "off", emcp_tools=None) -> list[dict]:
         if set(required) == set(props):
             tool["strict"] = True  # every field required: the input is guaranteed to match
         out.append(tool)
-    return out + _emcp_specs(emcp_tools) + [dict(M.TOOL)]
+    return out + _emcp_specs(emcp_tools) + _fn_specs(functions) + [dict(M.TOOL)]
 
 
 def _no_pdb(name: str) -> bool:
     """Tools that don't use the project's Postgres (so it isn't woken for them)."""
-    return name.startswith(("teradata_", "tdmcp_"))
+    from .functions.ai import NAMES as FN_NAMES
+
+    return name.startswith(("teradata_", "tdmcp_", "dbt_")) or name in FN_NAMES
 
 
 class _Limiter:
@@ -663,6 +684,12 @@ def _proposal(name: str, args: dict) -> dict:
         return {"title": f"Apply migration {str(args.get('name') or '')[:80]}", "detail": str(args.get("query") or "")}
     if name == "teradata_execute_statement":
         return {"title": "Run a Teradata statement", "detail": str(args.get("sql") or "")}
+    from .functions import ai as FN
+
+    if name in FN.WRITE:
+        return FN.proposal(name, args)
+    if name == "dbt_trigger_run":
+        return DBT_AI.proposal(args)
     if name.startswith("tdmcp_"):
         return {"title": f"Run the Enterprise MCP tool {name[len('tdmcp_'):][:80]}",
                 "detail": json.dumps(args, indent=2, default=str)[:20000], "language": "json"}
@@ -704,10 +731,16 @@ class _Run:
         from .agents import emcp_tools
 
         self.emcp = emcp_tools(request, db, proj, write=True)
-        self.tools = _anthropic_tools(self.td, self.emcp)
-        self.names = frozenset(t[0] for t in _tools(self.td)) | {M.TOOL["name"]} | {t.name for t in self.emcp}
-        self.approval = APPROVAL_TOOLS | {t.name for t in self.emcp if not t.read_only}
-        self.system = SYSTEM + (TERADATA if self.td == "on" else "") + (EMCP if self.emcp else "")
+        # Functions (strata/functions/ai.py): reads at once, invoke and deploy with approval.
+        from .functions import ai as FN
+
+        self.fn = FN.availability(db, proj.id)
+        self.tools = _anthropic_tools(self.td, self.emcp, functions=self.fn)
+        self.names = frozenset(t[0] for t in _tools(self.td)) | {M.TOOL["name"]} | {t.name for t in self.emcp} \
+            | (FN.NAMES if self.fn else frozenset())
+        self.approval = APPROVAL_TOOLS | {t.name for t in self.emcp if not t.read_only} | FN.WRITE
+        self.system = SYSTEM + (TERADATA if self.td == "on" else "") + (EMCP if self.emcp else "") \
+            + (FN.SYSTEM if self.fn else "")
         self.model = request.app.state.platform.settings.strata_assistant_model
         self.steps, self.proposals, self.reply = [], [], ""
         self.usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0}
@@ -797,12 +830,22 @@ class _Run:
         try:
             if name not in self.names:
                 raise errors.NotFound(f"unknown tool {name}")
+            from ..iam.enforce import tool_check
+
+            # The organization's IAM policies, if any, decide each tool call (strata:ExecuteSql, ...).
+            tool_check(db, self.ctx, name, tenant_id=self.proj.tenant_id, project_id=self.proj.id)
             if name == "memory":
                 out = self._memory(call)
             elif name == "propose_sql":
                 sql, title = str(args.get("sql") or ""), str(args.get("title") or "Proposed change")
                 self.proposals.append({"title": title[:200], "sql": sql})
                 out = {"proposed": True, "note": "Shown to the person to review and run."}
+            elif name in self.fn_names():
+                from .functions import ai as FN
+
+                out = FN.call(self.request, db, self.ctx, self.proj, name, args, write=False)
+            elif name.startswith("dbt_"):
+                out = DBT_AI.call(self.request, db, self.ctx, self.proj, name, args)
             else:
                 out = call_tool(self.request, db, None if _no_pdb(name) else self.pdb(),
                                 self.proj, name, args, mode="read_only", actor="assistant",
@@ -919,6 +962,11 @@ class _Run:
             _append(db, self.conv, "user", results)
         return True
 
+    def fn_names(self) -> frozenset:
+        from .functions.ai import NAMES
+
+        return NAMES if getattr(self, "fn", False) else frozenset()
+
     def _mine(self, c: Call) -> bool:
         return c.id in getattr(self, "_running", set())
 
@@ -939,12 +987,21 @@ class _Run:
         args = c.input or {}
         what = sql_digest(str(args.get("query") or args.get("sql") or ""))
         try:
+            from ..iam.enforce import tool_check
+
+            tool_check(db, self.ctx, c.name, tenant_id=self.proj.tenant_id, project_id=self.proj.id)
             if c.name == "execute_sql":
                 from . import tools as T
 
                 out = T.run_sql(self.pdb(), str(args.get("query") or ""), read_only=False)
             elif c.name == "memory":
                 out = self._memory(c)
+            elif c.name in self.fn_names():
+                from .functions import ai as FN
+
+                out = FN.call(self.request, db, self.ctx, self.proj, c.name, args, write=True)
+            elif c.name.startswith("dbt_"):
+                out = DBT_AI.call(self.request, db, self.ctx, self.proj, c.name, args)
             else:
                 out = call_tool(self.request, db, None if _no_pdb(c.name) else self.pdb(), self.proj,
                                 c.name, args, mode="read_write", actor="assistant",

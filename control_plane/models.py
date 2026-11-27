@@ -983,6 +983,25 @@ class StrataMembership(TimestampMixin, Base):
     profile: Mapped[dict] = mapped_column(JSON, default=dict)
 
 
+class StrataInvitation(TimestampMixin, Base):
+    """An invitation to join an organization (strata/team.py): one address, one role, a
+    single-use link (its token stored as SHA-256 only) that expires after 7 days. Kept after it is
+    accepted or revoked, for the record."""
+    __tablename__ = "strata_invitations"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("inv"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    email: Mapped[str] = mapped_column(String(200), index=True)  # lower case
+    role: Mapped[str] = mapped_column(String(16))  # owner | admin | developer | read_only
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    invited_by: Mapped[str] = mapped_column(String(32))  # account id
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    last_sent_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    sends: Mapped[int] = mapped_column(Integer, default=1)
+    accepted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    accepted_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
 class StrataProjectKey(TimestampMixin, Base):
     """A project's API-key signing secret (held in the regional secret store, by reference)."""
     __tablename__ = "strata_project_keys"
@@ -1401,6 +1420,9 @@ class StrataAwsConnection(TimestampMixin, Base):
     custom_policy: Mapped[str | None] = mapped_column(Text, nullable=True)  # for the template only
     session_policy: Mapped[str | None] = mapped_column(Text, nullable=True)  # can only restrict
     widened: Mapped[bool] = mapped_column(Boolean, default=False)  # any operation the role allows
+    # The CloudFormation template also makes the Functions resources (strata/functions): an execution
+    # role, and StrataAccess permissions on this project's strata-<project>-* Lambda functions only.
+    functions: Mapped[bool] = mapped_column(Boolean, default=False)
     status: Mapped[str] = mapped_column(String(16), default="pending")
     status_detail: Mapped[str | None] = mapped_column(String(300), nullable=True)
     verified_role_arn: Mapped[str | None] = mapped_column(String(200), nullable=True)
@@ -1608,3 +1630,400 @@ class StrataOauthKey(TimestampMixin, Base):
     secret_ref: Mapped[str] = mapped_column(String(200))
     status: Mapped[str] = mapped_column(String(16), default="active")  # active | retired
     retired_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+# ---- Strata's Vercel integration (control_plane/strata/vercel) ---------------------------------------
+
+class StrataVercelState(Base):
+    """One "Install Vercel integration" round trip in progress: single use, ten minutes, bound to
+    the organization and to the signed-in owner (account and principal) who started it. Only the
+    state's SHA-256 is kept."""
+    __tablename__ = "strata_vercel_states"
+    state_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32))
+    account_id: Mapped[str] = mapped_column(String(32))
+    principal_id: Mapped[str] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    consumed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StrataVercelInstallation(TimestampMixin, Base):
+    """The Vercel integration installed on a Vercel team (or personal account) for one organization.
+    Its access token is in the secret store, by reference (write-only: never returned or logged).
+    status: confirm (an owner must confirm which Vercel team this is, because Vercel didn't send
+    Strata's state back) | active | removed (uninstalled here or on Vercel)."""
+    __tablename__ = "strata_vercel_installations"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("vci"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    configuration_id: Mapped[str] = mapped_column(String(64), unique=True)
+    team_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    user_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    team_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    team_slug: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    secret_ref: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="active")
+    installed_by: Mapped[str | None] = mapped_column(String(32), nullable=True)  # principal
+    account_id: Mapped[str | None] = mapped_column(String(32), nullable=True)    # Strata account
+    removed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StrataVercelLink(TimestampMixin, Base):
+    """A Strata project linked to one Vercel project (optionally only for one git branch's preview
+    deployments): which environment variables Strata keeps there, and the IDs of those it created
+    (only those are ever changed or removed). status: pending | synced | failed | removing |
+    removed (the installation or the Vercel project went away)."""
+    __tablename__ = "strata_vercel_links"
+    __table_args__ = (UniqueConstraint("installation_id", "vercel_project_id", "git_branch",
+                                       name="uq_strata_vercel_link"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("vcl"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    installation_id: Mapped[str] = mapped_column(String(32), index=True)
+    vercel_project_id: Mapped[str] = mapped_column(String(64), index=True)
+    vercel_project_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    git_branch: Mapped[str] = mapped_column(String(200), default="")  # "" = not branch-specific
+    strata_branch: Mapped[str | None] = mapped_column(String(63), nullable=True)
+    targets: Mapped[list] = mapped_column(JSON, default=list)
+    # names (strata and/or supabase), service_role (opt-in), database_url (opt-in)
+    options: Mapped[dict] = mapped_column(JSON, default=dict)
+    env: Mapped[list] = mapped_column(JSON, default=list)  # [{id, key}] that Strata created
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)  # what was last synced
+    synced_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    operation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class StrataVercelDelivery(Base):
+    """A Vercel webhook event already handled (by its `id`): a replay of it does nothing."""
+    __tablename__ = "strata_vercel_deliveries"
+    event_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    type: Mapped[str] = mapped_column(String(64))
+    configuration_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    outcome: Mapped[str] = mapped_column(String(200))
+    received_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, index=True)
+
+
+class StrataFunction(TimestampMixin, Base):
+    """A project's function (strata/functions): an AWS Lambda function in the project's connected
+    AWS account, named strata-<project short>-<name>, deployed by Strata operations. What Strata
+    wants (source, settings, url_auth, schedule) and what it last made in AWS (arn, url,
+    deployed_sha256, schedule_rule_arn) are both kept, so every deploy reconciles one to the other.
+    Custom environment variables are one vault secret, by reference (their names alone are here);
+    the service_role key is never stored here or in Lambda's environment: it goes to the customer's
+    Secrets Manager. status: pending | deploying | active | failed | deleting."""
+    __tablename__ = "strata_functions"
+    __table_args__ = (UniqueConstraint("project_id", "name", name="uq_strata_function"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("fn"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    name: Mapped[str] = mapped_column(String(40))
+    aws_name: Mapped[str] = mapped_column(String(64))
+    runtime: Mapped[str] = mapped_column(String(16))
+    template: Mapped[str] = mapped_column(String(16))
+    handler: Mapped[str] = mapped_column(String(64))
+    source: Mapped[str] = mapped_column(Text)
+    code_sha256: Mapped[str] = mapped_column(String(64))
+    region: Mapped[str] = mapped_column(String(32))
+    memory_mb: Mapped[int] = mapped_column(Integer, default=128)
+    timeout_s: Mapped[int] = mapped_column(Integer, default=10)
+    env_secret_ref: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    env_names: Mapped[list] = mapped_column(JSON, default=list)
+    service_role: Mapped[bool] = mapped_column(Boolean, default=False)
+    url_auth: Mapped[str | None] = mapped_column(String(16), nullable=True)       # AWS_IAM | NONE | none
+    url: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    url_auth_live: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    schedule: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    schedule_rule_arn: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    arn: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    status_detail: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    generation: Mapped[int] = mapped_column(Integer, default=0)
+    deployed_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_operation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_invoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+# ---- Strata: the Postgres endpoint, pipelines and Fivetran (strata/pipelines, strata/fivetran) ---------------
+
+class StrataPgEndpoint(TimestampMixin, Base):
+    """A project's direct Postgres connection (strata/pipelines/endpoint.py): its login role (on the
+    engine, CONNECT to the project's main database only), the IP allow-list that decides who may
+    reach it through the pooler (CIDRs and named presets; empty = closed), and the plan's connection
+    limit. The password is not kept: a new one is stored by reference (`reveal_ref`) only until it
+    is revealed once, then retired. status: off | on | error."""
+    __tablename__ = "strata_pg_endpoints"
+    project_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    login_role: Mapped[str] = mapped_column(String(63))
+    database: Mapped[str] = mapped_column(String(63))
+    cidrs: Mapped[list] = mapped_column(JSON, default=list)      # [{"cidr": ..., "label": ...}]
+    presets: Mapped[list] = mapped_column(JSON, default=list)    # ["fivetran:GCP_US_EAST4", ...]
+    conn_limit: Mapped[int] = mapped_column(Integer, default=10)
+    reveal_ref: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    password_set_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    revealed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="off")
+    status_detail: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class StrataPipeline(TimestampMixin, Base):
+    """A pipeline (strata/pipelines/core.py): chosen tables of the project's main database sent to
+    an external destination (`s3`: Parquet or Iceberg in the customer's bucket through the project's
+    AWS role; `fivetran`: the project's Fivetran connection; `local`: a directory, development and
+    tests only), as a full refresh or incrementally by a cursor column, on a schedule. Runs are
+    operations; the lease makes sure one runs at a time. state: active | paused."""
+    __tablename__ = "strata_pipelines"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("ppl"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    name: Mapped[str] = mapped_column(String(100))
+    destination_kind: Mapped[str] = mapped_column(String(16))   # s3 | fivetran | local
+    destination: Mapped[dict] = mapped_column(JSON, default=dict)
+    tables: Mapped[list] = mapped_column(JSON, default=list)    # [{"schema", "name", "cursor", "key"}]
+    mode: Mapped[str] = mapped_column(String(16), default="full")  # full | incremental
+    schedule: Mapped[str] = mapped_column(String(16), default="daily")  # off | 15m | hourly | daily
+    state: Mapped[str] = mapped_column(String(16), default="active")
+    next_run_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True, index=True)
+    lease_owner: Mapped[str | None] = mapped_column(String(64), nullable=True)  # the run holding it
+    lease_until: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    cursors: Mapped[dict] = mapped_column(JSON, default=dict)   # per table: the last committed cursor
+    last_run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    last_run_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    last_note: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class StrataPipelineRun(TimestampMixin, Base):
+    """One run of a pipeline: its operation, progress (rows, bytes, per-table checkpoints) and
+    outcome. status: queued | running | succeeded | failed | skipped."""
+    __tablename__ = "strata_pipeline_runs"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("prn"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    pipeline_id: Mapped[str] = mapped_column(String(32), index=True)
+    operation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    trigger: Mapped[str] = mapped_column(String(16), default="schedule")  # schedule | manual
+    status: Mapped[str] = mapped_column(String(16), default="queued")
+    rows: Mapped[int] = mapped_column(BigInteger, default=0)
+    bytes: Mapped[int] = mapped_column(BigInteger, default=0)
+    progress: Mapped[dict] = mapped_column(JSON, default=dict)
+    error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StrataFivetran(TimestampMixin, Base):
+    """A project's Fivetran account (strata/fivetran): the API key and secret, by reference to the
+    secret store (write-only), and what Strata made in the account: `destination` (Strata as a
+    Fivetran destination: the group and destination IDs, the loader role, setup test results) and
+    `source` (Strata as a Fivetran source: the connection ID, the reader role, the tables, the last
+    status seen). The roles' passwords are in the secret store too. status: ok | error."""
+    __tablename__ = "strata_fivetran"
+    project_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    api_key_hint: Mapped[str] = mapped_column(String(16))  # the key's last four characters
+    secret_ref: Mapped[str] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(16), default="ok")
+    status_detail: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    checked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    destination: Mapped[dict] = mapped_column(JSON, default=dict)
+    source: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+# ---- Strata transformations (dbt): control_plane/strata/dbt ----------------------------------------
+
+from sqlalchemy import LargeBinary  # noqa: E402 - kept with the dbt models it serves
+
+
+class StrataDbtProject(TimestampMixin, Base):
+    """A project's dbt setup: where the dbt project comes from (the connected GitHub repository's
+    directory, an uploaded .zip or the generated starter, kept here as a capped .zip), the schemas
+    dbt builds into and reads from, and the project-wide run lease (one dbt run at a time)."""
+    __tablename__ = "strata_dbt_projects"
+    project_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    source: Mapped[str] = mapped_column(String(16), default="none")  # none | github | upload | starter
+    directory: Mapped[str] = mapped_column(String(200), default="dbt")
+    target_schema: Mapped[str] = mapped_column(String(63), default="analytics")
+    source_schemas: Mapped[list] = mapped_column(JSON, default=list)
+    threads: Mapped[int] = mapped_column(Integer, default=4)
+    pr_builds: Mapped[bool] = mapped_column(Boolean, default=False)
+    pr_forks: Mapped[bool] = mapped_column(Boolean, default=False)
+    archive: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    archive_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    archive_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    lease_owner: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class StrataDbtJob(TimestampMixin, Base):
+    """A named dbt job: its commands (each `dbt <build|run|test|seed|snapshot|docs generate> ...`),
+    its schedule (off, hourly, daily or a five-field cron expression, UTC) and when it is next due."""
+    __tablename__ = "strata_dbt_jobs"
+    __table_args__ = (UniqueConstraint("project_id", "name", name="uq_strata_dbt_job_name"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("dbj"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    name: Mapped[str] = mapped_column(String(64))
+    commands: Mapped[list] = mapped_column(JSON, default=list)
+    schedule: Mapped[str] = mapped_column(String(100), default="off")
+    target_schema: Mapped[str | None] = mapped_column(String(63), nullable=True)
+    next_run_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True, index=True)
+    last_run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class StrataDbtRun(TimestampMixin, Base):
+    """One dbt run: its commands, where it ran (main or a pull request's preview branch), the
+    capped and redacted log, per-node results from run_results.json, and the lineage from
+    manifest.json (both capped). The work is an operation (strata.dbt.run)."""
+    __tablename__ = "strata_dbt_runs"
+    __table_args__ = (Index("ix_strata_dbt_runs_project_created", "project_id", "created_at"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("dbr"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32))
+    job_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    trigger: Mapped[str] = mapped_column(String(16), default="manual")  # manual | schedule | pr | assistant
+    commands: Mapped[list] = mapped_column(JSON, default=list)
+    target: Mapped[str] = mapped_column(String(63), default="main")
+    target_schema: Mapped[str] = mapped_column(String(63), default="analytics")
+    pr_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    head_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # queued | running | succeeded | failed | skipped | cancelled
+    status: Mapped[str] = mapped_column(String(16), default="queued")
+    summary: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    log: Mapped[str | None] = mapped_column(Text, nullable=True)
+    results: Mapped[list] = mapped_column(JSON, default=list)
+    lineage: Mapped[dict] = mapped_column(JSON, default=dict)
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
+    operation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    check_run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    requested_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    lease_owner: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StrataDbtCloud(TimestampMixin, Base):
+    """A project's dbt Cloud account: its access URL (an allow-listed dbt Cloud host), account ID,
+    and the service token by reference to the secret store (write-only: never returned)."""
+    __tablename__ = "strata_dbt_cloud"
+    project_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    host: Mapped[str] = mapped_column(String(200))
+    account_id: Mapped[str] = mapped_column(String(20))
+    secret_ref: Mapped[str] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(16), default="ok")
+    status_detail: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    checked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+# ---- IAM: AWS IAM-style policies on Strata, and signing in with AWS IAM identities (control_plane/iam) ----
+
+class IamPolicy(TimestampMixin, Base):
+    """A customer policy (AWS IAM JSON grammar) an owner wrote for the organization. Managed
+    policies (StrataOwnerAccess, ...) aren't rows: they are generated from the action catalog."""
+    __tablename__ = "iam_policies"
+    __table_args__ = (UniqueConstraint("tenant_id", "name", name="uq_iam_policy_name"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("pol"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    name: Mapped[str] = mapped_column(String(128))
+    description: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    document: Mapped[dict] = mapped_column(JSON, default=dict)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class IamAttachment(TimestampMixin, Base):
+    """A policy (a customer policy's id, or `managed:<name>`) attached to a target for a purpose:
+    identity (members, agent tokens, IAM trust bindings), boundary (the same targets), cap (agent
+    tokens, OAuth apps), guardrail (target_type `org`)."""
+    __tablename__ = "iam_attachments"
+    __table_args__ = (UniqueConstraint("policy_id", "target_type", "target_id", "purpose", name="uq_iam_attachment"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("att"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    policy_id: Mapped[str] = mapped_column(String(64), index=True)
+    target_type: Mapped[str] = mapped_column(String(16))  # org | member | agent | oauth_client | binding
+    target_id: Mapped[str] = mapped_column(String(64), index=True)
+    purpose: Mapped[str] = mapped_column(String(16))  # identity | boundary | cap | guardrail
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class IamTag(TimestampMixin, Base):
+    """Tags an owner sets on a member, an agent token or a trust binding (strata:PrincipalTag/<key>)."""
+    __tablename__ = "iam_tags"
+    __table_args__ = (UniqueConstraint("tenant_id", "target_type", "target_id", name="uq_iam_tags"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("tag"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    target_type: Mapped[str] = mapped_column(String(16))
+    target_id: Mapped[str] = mapped_column(String(64))
+    tags: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class IamTrustBinding(TimestampMixin, Base):
+    """Which AWS IAM principals may sign in to the organization, as which Strata identity: an AWS
+    account, principal ARN patterns (roles; users only with allow_users), the identity's role and
+    optional project, its longest session, and extra conditions on the sign-in."""
+    __tablename__ = "iam_trust_bindings"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("iamb"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    name: Mapped[str] = mapped_column(String(64))
+    account_id: Mapped[str] = mapped_column(String(12))
+    principal_patterns: Mapped[list] = mapped_column(JSON, default=list)
+    allow_users: Mapped[bool] = mapped_column(Boolean, default=False)
+    principal_id: Mapped[str] = mapped_column(String(32))  # the Strata identity (a service principal)
+    role: Mapped[str] = mapped_column(String(16), default="viewer")  # none | viewer | editor | owner
+    project_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    max_session_s: Mapped[int] = mapped_column(Integer, default=3600)
+    conditions: Mapped[dict] = mapped_column(JSON, default=dict)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class IamOrgState(TimestampMixin, Base):
+    """Whether IAM policies are in force for the organization, and a generation number every change
+    bumps (each decision reads it, so a change applies to the very next request)."""
+    __tablename__ = "iam_org_state"
+    tenant_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    generation: Mapped[int] = mapped_column(Integer, default=1)
+    active: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class IamNonce(Base):
+    """A sign-in nonce for AWS IAM federation: for one organization, five minutes, used once."""
+    __tablename__ = "iam_nonces"
+    nonce_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, index=True)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class IamTokenContext(Base):
+    """What a short-lived token was issued on: an AWS IAM sign-in (the principal's ARN, account and
+    user ID, through which binding) or a member's dashboard sign-in (when two-factor sign-in was
+    passed). Read by the condition keys aws:PrincipalArn, aws:MultiFactorAuthPresent, ..."""
+    __tablename__ = "iam_token_contexts"
+    credential_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    source: Mapped[str] = mapped_column(String(16))  # iam | member
+    binding_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    arn: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    account: Mapped[str | None] = mapped_column(String(12), nullable=True)
+    userid: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    username: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    mfa_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)

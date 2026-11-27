@@ -345,6 +345,9 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     from .strata import dataplane as strata_dataplane, site as strata_site
 
     app.include_router(strata_accounts.router)
+    from .strata import team as strata_team  # members, roles and invitations (the Team page)
+
+    app.include_router(strata_team.router)
     app.include_router(strata_dataplane.manage)
     app.include_router(strata_agents.manage)
     app.include_router(strata_agents.mcp_router)
@@ -382,11 +385,26 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     from .strata.github import routes as strata_github  # also registers the strata.github.sync workflow
 
     app.include_router(strata_github.router)
+    from .strata.dbt import routes as strata_dbt  # also registers the strata.dbt.run workflow
+
+    app.include_router(strata_dbt.router)
     from .strata.aws import routes as strata_aws
     from .strata.terminal import routes as strata_terminal
 
     app.include_router(strata_aws.router)
     app.include_router(strata_terminal.router)
+    from .strata.vercel import routes as strata_vercel  # also registers the strata.vercel.* workflows
+
+    app.include_router(strata_vercel.router)
+    from .strata.functions import routes as strata_functions  # also registers the strata.function.* workflows
+
+    app.include_router(strata_functions.router)
+    # The Postgres endpoint, pipelines (registers strata.pipeline.run) and Fivetran
+    from .strata.fivetran import routes as strata_fivetran
+    from .strata.pipelines import routes as strata_pipelines
+
+    app.include_router(strata_pipelines.router)
+    app.include_router(strata_fivetran.router)
     from .strata.oauth import config as strata_oauth_config, console as strata_oauth_console
     from .strata.oauth import flow as strata_oauth_flow, otp as strata_oauth_otp
 
@@ -403,6 +421,16 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     app.include_router(oauth_server_endpoints.router)
     app.include_router(oauth_server_metadata.router)
     app.add_middleware(StrataCORS)  # CORS for /p/<project>/... (not /pg): strata/oauth_server/cors.py
+    from .strata.dbadmin import router as strata_dbadmin  # the Database pages (strata/dbadmin)
+
+    app.include_router(strata_dbadmin)
+    # AWS IAM: policies on Strata, signing in with AWS IAM identities (iam/, strata/iam/)
+    from .iam import routes as iam_routes
+    from .strata.iam import aws as strata_iam_aws, routes as strata_iam
+
+    app.include_router(iam_routes.router)
+    app.include_router(strata_iam.router)
+    app.include_router(strata_iam_aws.router)
     app.include_router(strata_dataplane.router)
     app.include_router(strata_site.router)
     return app

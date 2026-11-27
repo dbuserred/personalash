@@ -109,7 +109,7 @@ def _conn(db, proj, *, verified: bool = True) -> StrataAwsConnection:
 def _view(request: Request, db, proj, c: StrataAwsConnection | None) -> dict:
     s = _settings(request)
     out = {"configured": bool(s.aws_trust_principal_arn), "principal": s.aws_trust_principal_arn or None,
-           "partitions": list(s.aws_partitions), "presets": ["readonly", "poweruser", "custom"],
+           "partitions": list(s.aws_partitions), "presets": ["readonly", "poweruser", "functions", "custom"],
            "regions": list(catalog.regions(c.partition if c else (s.aws_partitions or ("aws",))[0])),
            "console_pages": list(catalog.CONSOLE_PAGES), "connection": None, "resources": [],
            "allowed": {k: sorted(v) for k, v in catalog.DEFAULT_ALLOWED.items()}}
@@ -119,6 +119,7 @@ def _view(request: Request, db, proj, c: StrataAwsConnection | None) -> dict:
         "external_id": c.external_id, "role_arn": c.role_arn, "account_id": c.account_id, "partition": c.partition,
         "regions": c.regions or [], "default_region": c.default_region, "preset": c.preset,
         "custom_policy": c.custom_policy, "session_policy": c.session_policy, "widened": c.widened,
+        "functions": bool(c.functions or c.preset == "functions"),
         "status": c.status, "status_detail": c.status_detail,
         "verified_at": c.verified_at.isoformat() if c.verified_at else None,
         "role_name_prefix": core.ROLE_PREFIX,
@@ -146,7 +147,8 @@ def get_aws(project_id: str, request: Request, db: DB, ctx: CTX):
 
 
 class SetupIn(BaseModel):
-    preset: str = Field(default="readonly", pattern=r"^(readonly|poweruser|custom)$")
+    preset: str = Field(default="readonly", pattern=r"^(readonly|poweruser|functions|custom)$")
+    functions: bool | None = None  # the template also makes the Functions resources (strata/functions)
     custom_policy: str | None = Field(default=None, max_length=20_000)
     default_region: str = "us-east-1"
     regions: list[str] | None = None
@@ -187,6 +189,8 @@ def setup_aws(project_id: str, body: SetupIn, request: Request, db: DB, ctx: CTX
     c.partition, c.preset, c.custom_policy, c.default_region = body.partition, body.preset, custom, region
     if body.regions is not None:
         c.regions = _regions(body.regions, body.partition)
+    if body.functions is not None or body.preset == "functions":
+        c.functions = bool(body.functions) or body.preset == "functions"
     audit(db, ctx, "aws.setup", tenant_id=proj.tenant_id, project_id=proj.id, result="ok", preset=body.preset,
           partition=body.partition)
     db.commit()
@@ -202,7 +206,7 @@ def aws_template(project_id: str, request: Request, db: DB, ctx: CTX):
     proj = _project(db, ctx, project_id, OWNER, "project.update")
     c = _conn(db, proj, verified=False)
     doc = core.template(_settings(request).aws_trust_principal_arn, c.external_id, proj.id, proj.name, c.preset,
-                        c.custom_policy)
+                        c.custom_policy, functions=bool(c.functions))
     return Response(json.dumps(doc, indent=2), media_type="application/json",
                     headers={"Content-Disposition": f'attachment; filename="strata-aws-{proj.id}.json"',
                              "X-Content-Type-Options": "nosniff"})
@@ -258,6 +262,9 @@ def connect_aws(project_id: str, body: ConnectIn, request: Request, db: DB, ctx:
             c.role_arn, c.account_id, changed = body.role_arn.strip(), acct, True
     if body.session_policy is not None:
         pol = core.check_policy(body.session_policy, core.SESSION_POLICY_CHARS, "session policy")
+        from ..iam.aws import validate_session_policy
+
+        validate_session_policy(pol)  # the AWS IAM grammar, strictly (control_plane/iam/policy.py)
         if pol != c.session_policy:
             c.session_policy, changed = pol, True
     if body.default_region is not None:
