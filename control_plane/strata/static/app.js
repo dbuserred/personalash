@@ -2876,6 +2876,8 @@
     const pager = h('div', { class: 'pager' });
     const settingsHost = h('div', { class: 'card' }, loading('Loading sign-up settings…'));
     const providersHost = h('div', { class: 'card', id: 'providers' }, loading('Loading sign-in providers…'));
+    const oauthHost = h('div', { class: 'card', id: 'oauth-apps' }, loading('Loading OAuth apps…'));
+    const originsHost = h('div', { class: 'card', id: 'allowed-origins' }, loading('Loading allowed origins…'));
     let page = 1;
     const PER = 50;
     mount(el,
@@ -2887,6 +2889,8 @@
       h('div', { class: 'card flush' }, list, pager),
       settingsHost,
       providersHost,
+      oauthHost,
+      originsHost,
       h('div', { class: 'card' },
         h('h2', { text: 'Protect data with policies' }),
         h('p', { class: 'small' }, 'When a signed-in user calls your API, their access token identifies them, and ', h('code', { text: 'auth.uid()' }),
@@ -2929,6 +2933,7 @@
     }
     loadSettings();
     providersCard(ctx, providersHost);
+    oauthCard(ctx, oauthHost, originsHost);
 
     async function load() {
       mount(list, loading('Loading users…'));
@@ -2996,6 +3001,208 @@
     }
     load();
   };
+
+  // ---------------------------------------------------------------- authentication: OAuth apps and allowed origins
+  // The project as an OAuth 2.1 authorization server: apps (and MCP clients) that ask the project's users
+  // to sign in. A client secret is shown once, when it is made or rotated; the server keeps only its hash.
+  // Allowed origins: who may call the project's API from a browser (CORS).
+  async function oauthCard(ctx, host, originsHost) {
+    const path = '/strata/v1/projects/' + enc(ctx.pid) + '/oauth';
+    let v;
+    try { v = await cp(ctx.orgId, path); }
+    catch (e) {
+      if (e instanceof Halt) throw e;
+      if (host.isConnected) { mount(host, h('h2', { text: 'OAuth apps' }), errorBox(e)); mount(originsHost, h('h2', { text: 'Allowed origins' }), errorBox(e)); }
+      return;
+    }
+    if (!host.isConnected) return;
+    draw(v);
+
+    async function save(body, msg) {
+      try { draw(await cp(ctx.orgId, path, { method: 'PATCH', body: body })); toast(msg || 'Saved'); }
+      catch (e) { if (e instanceof Halt) return; toast(errText(e), 'error'); draw(v); }
+    }
+    function urlLine(id, label, value) {
+      return h('div', { class: 'field' }, h('label', { for: id, text: label }),
+        h('div', { class: 'copy-line' }, h('input', { type: 'text', id: id, class: 'mono', readOnly: true, value: value, spellcheck: 'false' }), copyBtn(value, label)));
+    }
+    function showSecret(c, title) {
+      const m = modal({ title: title, body: h('div', null,
+        h('p', { class: 'small', text: 'Copy the client secret now: it is shown once. Keep it on your server, never in a browser or mobile app. If you lose it, rotate it.' }),
+        urlLine('oc-new-id', 'Client ID', c.client_id),
+        h('div', { class: 'secret' }, h('div', { class: 'secret-box' }, h('code', { text: c.client_secret })), h('div', { class: 'secret-actions' }, copyBtn(c.client_secret, 'Client secret')))),
+      foot: [h('button', { class: 'btn btn-primary', type: 'button', text: 'I saved it', onclick: function () { m.close(); } })] });
+    }
+    function keyRow(k) {
+      const remove = async function () {
+        const ok = await confirmBox({ title: 'Remove this key?', message: 'Tokens it signed stop working at once.', confirmText: 'Remove key', danger: true });
+        if (!ok) return;
+        try { draw(await cp(ctx.orgId, path + '/keys/' + enc(k.kid), { method: 'DELETE' })); toast('Key removed'); }
+        catch (e) { if (!(e instanceof Halt)) toast(errText(e), 'error'); }
+      };
+      return h('div', { class: 'prov-row', role: 'listitem' },
+        h('div', { class: 'prov-name' }, h('strong', { class: 'mono', text: k.kid }), h('span', { class: 'small muted', text: k.alg + ' · ' + fmtDate(k.created_at) })),
+        h('span', { class: 'badge ' + (k.status === 'active' ? 'ok' : 'plain'), text: k.status === 'active' ? 'Active' : 'Retired' }),
+        k.status === 'retired' ? h('button', { class: 'btn btn-sm danger-text', type: 'button', text: 'Remove', onclick: remove }) : h('span'));
+    }
+    async function rotateKey() {
+      try { draw(await cp(ctx.orgId, path + '/keys/rotate', { method: 'POST' })); toast('New signing key'); }
+      catch (e) { if (!(e instanceof Halt)) toast(errText(e), 'error'); }
+    }
+    function draw(nv) {
+      v = nv;
+      const lim = v.client_limit || {};
+      const full = lim.limit != null && lim.used >= lim.limit;
+      const on = h('input', { type: 'checkbox', id: 'oauth-enabled', checked: !!v.enabled });
+      on.addEventListener('change', function () { save({ enabled: on.checked }, on.checked ? 'OAuth server on' : 'OAuth server off'); });
+      const dcr = h('input', { type: 'checkbox', id: 'oauth-dcr', checked: !!v.dynamic_registration });
+      dcr.addEventListener('change', function () { save({ dynamic_registration: dcr.checked }); });
+      const login = h('input', { type: 'text', inputmode: 'url', id: 'oauth-login', value: v.login_url || '', placeholder: 'https://app.example.com/oauth/consent (optional)', autocomplete: 'off', spellcheck: 'false' });
+      const scopes = h('textarea', { id: 'oauth-scopes', rows: '3', class: 'mono', placeholder: 'notes:read Read your notes\nnotes:write Add and change your notes', spellcheck: 'false', autocapitalize: 'off' });
+      scopes.value = (v.custom_scopes || []).map(function (s) { return s.name + ' ' + (s.description || ''); }).join('\n');
+      const err = h('div', { class: 'form-error' });
+      const saveBtn = h('button', { class: 'btn btn-primary btn-sm', type: 'submit', text: 'Save', 'data-busy': 'Saving…' });
+      const form = h('form', { novalidate: true },
+        h('div', { class: 'field' }, h('label', { for: 'oauth-login', text: 'Sign-in page' }), login,
+          h('div', { class: 'hint', text: 'Leave empty to use Strata\'s hosted sign-in and consent page. Or send users to your own page (on your site URL or the redirect allow-list): it gets ?authorization_id= and answers with the user\'s session.' })),
+        h('div', { class: 'field' }, h('label', { for: 'oauth-scopes', text: 'Custom scopes' }), scopes,
+          h('div', { class: 'hint', text: 'One per line: the name, a space, and what users see on the consent screen. Check them in policies with auth.has_scope(\'notes:read\').' })),
+        err, saveBtn);
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        busy(saveBtn, async function () {
+          const list = scopes.value.split('\n').map(function (l) { return l.trim(); }).filter(Boolean).map(function (l) {
+            const i = l.search(/\s/);
+            return i < 0 ? { name: l, description: '' } : { name: l.slice(0, i), description: l.slice(i + 1).trim() };
+          });
+          draw(await cp(ctx.orgId, path, { method: 'PATCH', body: { login_url: login.value.trim(), custom_scopes: list } }));
+          toast('OAuth settings saved');
+        }, err);
+      });
+      mount(host,
+        h('h2', { text: 'OAuth apps' }),
+        h('p', { class: 'small muted', text: 'Let other apps and AI agents (MCP clients) sign your users in with this project, with their consent. Apps get tokens that work with your API and row-level security, like your own app\'s.' }),
+        h('label', { class: 'check', for: 'oauth-enabled' }, on, h('span', { text: 'Turn on the OAuth server' })),
+        v.enabled ? h('div', { class: 'stack mt' },
+          urlLine('oauth-authorize', 'Authorize URL', v.urls.authorize),
+          urlLine('oauth-token', 'Token URL', v.urls.token),
+          urlLine('oauth-metadata', 'Discovery URL', v.urls.metadata)) : null,
+        h('h3', { class: 'mt', text: 'Apps' }),
+        h('p', { class: 'small muted', text: lim.limit != null ? lim.used + ' of ' + lim.limit + ' apps used on the ' + lim.plan + ' plan' + (full ? ': upgrade to Pro for more.' : '.') : 'Unlimited apps on your plan.' }),
+        v.clients.length ? h('div', { class: 'prov-list', role: 'list', 'aria-label': 'OAuth apps' }, v.clients.map(row)) : h('p', { class: 'small muted', text: 'No apps yet.' }),
+        h('button', { class: 'btn btn-sm', type: 'button', id: 'oauth-add', disabled: full, onclick: function () { editor(null); } }, icon('plus'), h('span', { text: 'Register an app' })),
+        h('h3', { class: 'mt', text: 'Settings' }),
+        h('label', { class: 'check', for: 'oauth-dcr' }, dcr, h('span', { text: 'Allow dynamic client registration' })),
+        h('p', { class: 'small muted mt-s mb', text: 'Off by default. On: MCP clients and other apps can register themselves (public clients with PKCE, built-in scopes only, rate-limited). They show here as Dynamic and Unverified until you review them, and users see a warning on the consent screen.' }),
+        form,
+        h('h3', { class: 'mt', text: 'Signing keys' }),
+        h('p', { class: 'small muted', text: 'Tokens for apps are signed with an ES256 key, published at the JWKS URL. Rotate to start a new key; the old one keeps verifying until you remove it.' }),
+        (v.keys || []).length ? h('div', { class: 'prov-list', role: 'list', 'aria-label': 'Signing keys' }, v.keys.map(keyRow)) : h('p', { class: 'small muted', text: 'Made when the first token is signed.' }),
+        h('button', { class: 'btn btn-sm mt-s', type: 'button', onclick: rotateKey }, icon('refresh'), h('span', { text: 'Rotate signing key' })));
+      drawOrigins();
+    }
+    function row(c) {
+      return h('div', { class: 'prov-row', role: 'listitem' },
+        h('div', { class: 'prov-name' }, h('strong', { text: c.name }), h('span', { class: 'small muted mono', text: c.client_id })),
+        h('span', { class: 'row' },
+          h('span', { class: 'badge plain', text: c.client_type === 'public' ? 'Public' : 'Confidential' }),
+          c.dynamic ? h('span', { class: 'badge warn', text: 'Dynamic' }) : null,
+          c.verified ? null : h('span', { class: 'badge warn', text: 'Unverified' })),
+        h('button', { class: 'btn btn-sm', type: 'button', 'aria-label': 'Edit ' + c.name, text: 'Edit', onclick: function () { editor(c); } }));
+    }
+    function editor(c) {
+      const isNew = !c;
+      const err = h('div', { class: 'form-error' });
+      const name = h('input', { type: 'text', id: 'oc-name', value: c ? c.name : '', maxlength: '100', autocomplete: 'off' });
+      const logo = h('input', { type: 'text', inputmode: 'url', id: 'oc-logo', value: (c && c.logo_url) || '', placeholder: 'https://app.example.com/logo.png', autocomplete: 'off', spellcheck: 'false' });
+      const type = h('select', { id: 'oc-type', disabled: !isNew },
+        h('option', { value: 'confidential', text: 'Confidential: a server that can keep a secret', selected: !c || c.client_type === 'confidential' }),
+        h('option', { value: 'public', text: 'Public: a browser, mobile or desktop app (PKCE, no secret)', selected: !!c && c.client_type === 'public' }));
+      const uris = h('textarea', { id: 'oc-uris', rows: '3', class: 'mono', placeholder: 'https://app.example.com/oauth/callback', spellcheck: 'false', autocapitalize: 'off' });
+      uris.value = c ? c.redirect_uris.join('\n') : '';
+      const chosen = new Set(c ? c.scopes : ['openid', 'email', 'profile']);
+      const boxes = v.scopes.map(function (s) {
+        const b = h('input', { type: 'checkbox', id: 'oc-sc-' + s.name.replace(/[^a-z0-9]/g, '-'), checked: chosen.has(s.name) });
+        return { s: s, b: b, el: h('label', { class: 'check', for: b.id }, b, h('span', null, h('code', { text: s.name }), ' ', h('span', { class: 'small muted', text: s.description }))) };
+      });
+      const access = h('input', { type: 'number', id: 'oc-access', min: '300', max: '86400', value: String(c ? c.access_ttl_s : 3600) });
+      const refresh = h('input', { type: 'number', id: 'oc-refresh', min: '3600', max: '31536000', value: String(c ? c.refresh_ttl_s : 2592000) });
+      const verified = c && !c.verified ? h('input', { type: 'checkbox', id: 'oc-verified' }) : null;
+      const saveBtn = h('button', { class: 'btn btn-primary', type: 'submit', text: isNew ? 'Register app' : 'Save', 'data-busy': 'Saving…' });
+      const del = c ? h('button', { class: 'btn btn-ghost danger-text', type: 'button', text: 'Remove' }) : null;
+      const rotate = c && c.client_type === 'confidential' ? h('button', { class: 'btn', type: 'button', text: 'Rotate secret' }) : null;
+      const form = h('form', { novalidate: true, class: 'stack' },
+        c ? urlLine('oc-id', 'Client ID', c.client_id) : null,
+        c && c.dynamic ? h('div', { class: 'notice warn' }, h('strong', { text: 'This app registered itself' }), h('p', { class: 'small', text: 'Users see it as unverified. Check its name and redirect URIs before marking it reviewed.' })) : null,
+        h('div', { class: 'field' }, h('label', { for: 'oc-name', text: 'Name' }), name, h('div', { class: 'hint', text: 'Shown to users on the consent screen.' })),
+        h('div', { class: 'field' }, h('label', { for: 'oc-logo', text: 'Logo URL (optional)' }), logo, h('div', { class: 'hint', text: 'An https image, shown on the consent screen for verified apps.' })),
+        h('div', { class: 'field' }, h('label', { for: 'oc-type', text: 'Type' }), type),
+        h('div', { class: 'field' }, h('label', { for: 'oc-uris', text: 'Redirect URIs' }), uris, h('div', { class: 'hint', text: 'One per line, matched exactly. https, http://localhost for development, or an app scheme like com.example.app:/callback.' })),
+        h('fieldset', { class: 'field' }, h('legend', { text: 'Scopes the app may ask for' }), boxes.map(function (x) { return x.el; })),
+        h('div', { class: 'field' }, h('label', { for: 'oc-access', text: 'Access token lifetime (seconds)' }), access),
+        h('div', { class: 'field' }, h('label', { for: 'oc-refresh', text: 'Refresh token lifetime (seconds)' }), refresh),
+        verified ? h('label', { class: 'check', for: 'oc-verified' }, verified, h('span', { text: 'Reviewed: show it as verified' })) : null,
+        err);
+      const m = modal({ title: isNew ? 'Register an OAuth app' : c.name, body: form, wide: true,
+        foot: [del, rotate, h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: function () { m.close(); } }), saveBtn] });
+      async function submit(e) {
+        if (e) e.preventDefault();
+        busy(saveBtn, async function () {
+          const body = { name: name.value.trim(), logo_url: logo.value.trim(),
+            redirect_uris: uris.value.split(/\s+/).map(function (x) { return x.trim(); }).filter(Boolean),
+            scopes: boxes.filter(function (x) { return x.b.checked; }).map(function (x) { return x.s.name; }),
+            access_ttl_s: parseInt(access.value, 10), refresh_ttl_s: parseInt(refresh.value, 10) };
+          if (isNew) body.client_type = type.value;
+          if (verified && verified.checked) body.verified = true;
+          const out = await cp(ctx.orgId, path + '/clients' + (isNew ? '' : '/' + enc(c.client_id)), { method: isNew ? 'POST' : 'PATCH', body: body });
+          m.close();
+          if (out.client_secret) showSecret(out, 'App registered'); else toast(isNew ? 'App registered' : 'App saved');
+          draw(await cp(ctx.orgId, path));
+        }, err);
+      }
+      form.addEventListener('submit', submit);
+      saveBtn.addEventListener('click', submit);
+      if (rotate) rotate.addEventListener('click', async function () {
+        const ok = await confirmBox({ title: 'Rotate the client secret?', message: 'The current secret stops working at once. Update your server with the new one.', confirmText: 'Rotate secret', danger: true });
+        if (!ok) return;
+        try { const out = await cp(ctx.orgId, path + '/clients/' + enc(c.client_id) + '/secret', { method: 'POST' }); m.close(); showSecret(out, 'New client secret'); }
+        catch (e2) { if (!(e2 instanceof Halt)) toast(errText(e2), 'error'); }
+      });
+      if (del) del.addEventListener('click', async function () {
+        const ok = await confirmBox({ title: 'Remove ' + c.name + '?', message: 'Its tokens stop working and every user\'s grant to it is revoked.', confirmText: 'Remove app', danger: true });
+        if (!ok) return;
+        try { await cp(ctx.orgId, path + '/clients/' + enc(c.client_id), { method: 'DELETE' }); m.close(); toast('App removed'); draw(await cp(ctx.orgId, path)); }
+        catch (e2) { if (!(e2 instanceof Halt)) toast(errText(e2), 'error'); }
+      });
+    }
+    function drawOrigins() {
+      if (!originsHost.isConnected) return;
+      const extra = h('textarea', { id: 'cors-origins', rows: '3', class: 'mono', placeholder: 'https://partner.example.org', spellcheck: 'false', autocapitalize: 'off' });
+      extra.value = (v.cors_origins || []).join('\n');
+      const pub = h('input', { type: 'checkbox', id: 'cors-public', checked: !!v.cors_public_read });
+      const err = h('div', { class: 'form-error' });
+      const saveBtn = h('button', { class: 'btn btn-primary btn-sm', type: 'submit', text: 'Save origins', 'data-busy': 'Saving…' });
+      const form = h('form', { novalidate: true },
+        h('div', { class: 'field' }, h('label', { for: 'cors-origins', text: 'Extra allowed origins' }), extra,
+          h('div', { class: 'hint', text: 'Your site URL and redirect allow-list are always allowed. Add other origins here, one per line (scheme, host and port must match exactly).' })),
+        h('label', { class: 'check', for: 'cors-public' }, pub, h('span', { text: 'Allow any origin for public reads' })),
+        h('p', { class: 'small muted mt-s mb', text: 'Only GET requests to the REST API and public storage files, made with the anon key and no user token, get Access-Control-Allow-Origin: *. Never the service_role key, never writes. Leave it off unless the data is meant to be public.' }),
+        err, saveBtn);
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        busy(saveBtn, async function () {
+          const list = extra.value.split(/[\s,]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+          draw(await cp(ctx.orgId, path, { method: 'PATCH', body: { cors_origins: list, cors_public_read: pub.checked } }));
+          toast('Allowed origins saved');
+        }, err);
+      });
+      mount(originsHost,
+        h('h2', { text: 'Allowed origins' }),
+        h('p', { class: 'small muted', text: 'Browsers on these origins may call your project\'s API (CORS). Requests use the apikey and Authorization headers, never cookies. The SQL endpoint (/pg) is never open to browsers.' }),
+        h('div', { class: 'prov-badges mb' }, (v.cors_allowed || []).length ? v.cors_allowed.map(function (o) { return h('span', { class: 'badge plain mono', text: o }); }) : h('span', { class: 'small muted', text: 'None yet: set a site URL above.' })),
+        form);
+    }
+  }
 
   // ---------------------------------------------------------------- authentication: sign-in providers
   // Built-in providers (with setup help from the server), custom OAuth 2.0 / OIDC providers, and the

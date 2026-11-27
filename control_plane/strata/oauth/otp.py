@@ -52,33 +52,13 @@ def _code_hash(secret: str, email: str, code: str) -> str:
     return hmac.new(secret.encode(), f"otp:{email}:{code}".encode(), hashlib.sha256).hexdigest()
 
 
-@router.post("/auth/v1/otp")
-async def otp_request(ref: str, request: Request, db: DB):
-    from ..dataplane import _anon_limit, _body_json, _owner, _run, caller, project_db
-    from ..endusers import _link_base, check_redirect, settings_for
+def send_sign_in(request: Request, pdb, st, *, email: str, create: bool, data: dict, redirect_to: str | None,
+                 challenge: str | None) -> dict:
+    """Issue and deliver a magic link and code, within the address's quota. What the reply may carry
+    (only in show-links mode); never whether anything was sent. Also the OAuth server's hosted sign-in."""
+    from ..dataplane import _owner, _run
+    from ..endusers import _link_base
 
-    _anon_limit(request)
-    pdb = project_db(request, db, ref)
-    caller(pdb, request.headers.get("apikey"), request.headers.get("authorization"))
-    body = await _body_json(request)
-    if not isinstance(body, dict):
-        raise errors.InvalidRequest("send the email")
-    opts = body.get("options") if isinstance(body.get("options"), dict) else {}
-    email = str(body.get("email") or "").strip().lower()
-    if not EMAIL.match(email) or len(email) > 320:
-        raise errors.InvalidRequest("a valid email is required")
-    create = body.get("create_user", opts.get("should_create_user", opts.get("shouldCreateUser", True)))
-    create = create is not False
-    data = body.get("data") if isinstance(body.get("data"), dict) else opts.get("data")
-    data = data if isinstance(data, dict) and len(json.dumps(data)) <= 4000 else {}
-    st = settings_for(db, pdb.project)
-    redirect_to = check_redirect(st, request.query_params.get("redirect_to") or body.get("redirect_to")
-                                 or opts.get("email_redirect_to") or opts.get("emailRedirectTo"))
-    challenge = body.get("code_challenge")
-    if challenge is not None:
-        challenge = str(challenge)
-        if str(body.get("code_challenge_method") or "s256").lower() != "s256" or not (43 <= len(challenge) <= 128):
-            raise errors.InvalidRequest("code_challenge must be an S256 challenge")
     s = request.app.state.platform.settings
     mailed = bool(s.smtp_host)
     base = _link_base(request, mailed=mailed)
@@ -122,7 +102,38 @@ async def otp_request(ref: str, request: Request, db: DB):
             log.exception("end-user sign-in email failed")
         return {}
 
-    delivery = _run(pdb, _owner(pdb), go)
+    return _run(pdb, _owner(pdb), go)
+
+
+@router.post("/auth/v1/otp")
+async def otp_request(ref: str, request: Request, db: DB):
+    from ..dataplane import _anon_limit, _body_json, caller, project_db
+    from ..endusers import check_redirect, settings_for
+
+    _anon_limit(request)
+    pdb = project_db(request, db, ref)
+    caller(pdb, request.headers.get("apikey"), request.headers.get("authorization"))
+    body = await _body_json(request)
+    if not isinstance(body, dict):
+        raise errors.InvalidRequest("send the email")
+    opts = body.get("options") if isinstance(body.get("options"), dict) else {}
+    email = str(body.get("email") or "").strip().lower()
+    if not EMAIL.match(email) or len(email) > 320:
+        raise errors.InvalidRequest("a valid email is required")
+    create = body.get("create_user", opts.get("should_create_user", opts.get("shouldCreateUser", True)))
+    create = create is not False
+    data = body.get("data") if isinstance(body.get("data"), dict) else opts.get("data")
+    data = data if isinstance(data, dict) and len(json.dumps(data)) <= 4000 else {}
+    st = settings_for(db, pdb.project)
+    redirect_to = check_redirect(st, request.query_params.get("redirect_to") or body.get("redirect_to")
+                                 or opts.get("email_redirect_to") or opts.get("emailRedirectTo"), request)
+    challenge = body.get("code_challenge")
+    if challenge is not None:
+        challenge = str(challenge)
+        if str(body.get("code_challenge_method") or "s256").lower() != "s256" or not (43 <= len(challenge) <= 128):
+            raise errors.InvalidRequest("code_challenge must be an S256 challenge")
+    delivery = send_sign_in(request, pdb, st, email=email, create=create, data=data, redirect_to=redirect_to,
+                            challenge=challenge)
     out = {"message": MESSAGE}
     if delivery:
         out["delivery"] = delivery
@@ -243,7 +254,7 @@ def landing_page(ref: str, db, token: str):
 
 def _landing_post(ref: str, request: Request, db, token: str):
     from ..dataplane import _owner, _run, _session, project_db
-    from ..endusers import _page, allowed_origins, origin, settings_for
+    from ..endusers import _page, origin, redirect_allowed, settings_for
 
     pdb = project_db(request, db, ref)
     st = settings_for(db, pdb.project)
@@ -255,7 +266,7 @@ def _landing_post(ref: str, request: Request, db, token: str):
         row = _by_link(conn, token, consume=False)
         if row is None:
             return None
-        target = row["redirect_to"] if row["redirect_to"] and origin(row["redirect_to"]) in allowed_origins(st) else \
+        target = row["redirect_to"] if redirect_allowed(st, row["redirect_to"], request) else \
             (st.site_url if st.site_url and origin(st.site_url) else None)
         if target is None:
             return ("page", None)

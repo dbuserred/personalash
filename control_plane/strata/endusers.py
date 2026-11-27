@@ -95,12 +95,25 @@ def allowed_origins(st: StrataAuthSettings) -> set[str]:
     return out
 
 
-def check_redirect(st: StrataAuthSettings, redirect_to: str | None) -> str | None:
+def redirect_allowed(st: StrataAuthSettings, url: str | None, request: Request | None = None) -> bool:
+    """Whether `url` may be a redirect target now: its origin is the site URL's or on the allow-list,
+    or (with `request`) it is exactly the OAuth server's hosted sign-in return for this project
+    (strata/oauth_server/authorize.py)."""
+    if not url:
+        return False
+    if origin(url) in allowed_origins(st):
+        return True
+    from .oauth_server.authorize import is_return_url
+
+    return request is not None and is_return_url(request, st.project_id, url)
+
+
+def check_redirect(st: StrataAuthSettings, redirect_to: str | None, request: Request | None = None) -> str | None:
     """`redirect_to` if its origin is exactly the site URL's or one on the allow-list; refused
     otherwise (no open redirect). None when none was asked for."""
     if not redirect_to:
         return None
-    if len(redirect_to) > 2000 or origin(redirect_to) not in allowed_origins(st):
+    if len(redirect_to) > 2000 or not redirect_allowed(st, redirect_to, request):
         raise errors.InvalidRequest("redirect_to isn't allowed for this project",
                                     next_step="Add its origin to the redirect allow-list on the project's "
                                               "Authentication page, or leave it out.")

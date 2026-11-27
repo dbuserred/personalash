@@ -9,7 +9,9 @@ Served under /p/{project_id}:
 Keys. Every request carries an API key (`apikey` header, or `Authorization: Bearer`). Keys are
 JWTs signed with the project's secret: `anon` (safe in a browser) and `service_role` (a server's,
 bypasses row-level security). A signed-in end user also sends their access token as
-`Authorization: Bearer`, and acts as `authenticated` with `auth.uid()` = their ID.
+`Authorization: Bearer`, and acts as `authenticated` with `auth.uid()` = their ID. So does an
+access token the project's OAuth server issued to another app for that user (ES256, checked by
+strata/oauth_server/verify.py; it needs no API key).
 
 Roles. Requests run on the project's read-write endpoint login, as one of three database roles:
   * service_role  -> the database owner role (owns the tables; row-level security doesn't apply)
@@ -92,6 +94,10 @@ class ProjectDB:
                                    (str(claims.get("sub") or "00000000-0000-0000-0000-000000000000"),)).fetchone()
                 if row is None or (row[0] is not None and int(claims.get("iat") or 0) < int(row[0])):
                     raise errors.Unauthorized("this session has ended", next_step="Sign in again.")
+                if claims.get("client_id"):  # an app's OAuth token: its grant must still be live
+                    from .oauth_server.verify import check_session
+
+                    check_session(conn, claims)
             conn.execute(f'SET LOCAL ROLE "{db_role}"')
             conn.execute("SELECT set_config('request.jwt.claims', %s, true)", (json.dumps(claims),))
         except Exception:
@@ -453,6 +459,7 @@ def reach(platform, backend, db, proj: Project, ep: Resource, branch: str | None
     pdb = ProjectDB(proj, dsn, owner, ep, secret, tenant_plan(db.get(Tenant, proj.tenant_id)).name,
                     Path(platform.settings.data_dir))
     pdb.generation = row.generation
+    pdb.platform = platform  # the OAuth server's keys and clients (strata/oauth_server/verify.py)
     pdb.endpoint_id = ep.id  # plain: the cached object outlives the session that loaded `ep`
     key = (ep.outputs["database"], ep.outputs["user"], owner)
     if key not in ready:
@@ -479,6 +486,9 @@ def bootstrap(backend, database: str, owner: str, login: str) -> None:
     from .oauth.flow import bootstrap as oauth_bootstrap
 
     oauth_bootstrap(backend, database, owner)  # identities, PKCE codes, email one-time codes (strata/oauth)
+    from .oauth_server.schema import bootstrap as oauth_server_bootstrap
+
+    oauth_server_bootstrap(backend, database, owner)  # the OAuth server's grants and codes (strata/oauth_server)
 
 
 BOOTSTRAP_SQL = r"""
@@ -648,6 +658,11 @@ def caller(pdb: ProjectDB, apikey: str | None, authorization: str | None, *, all
 
 def _caller(pdb: ProjectDB, apikey: str | None, authorization: str | None, allow_keyless: bool) -> Caller:
     bearer = authorization[7:].strip() if (authorization or "").lower().startswith("bearer ") else None
+    from .oauth_server.verify import caller as oauth_caller
+
+    oauth = oauth_caller(pdb, apikey, bearer)  # an access token from the project's OAuth server
+    if oauth is not None:
+        return oauth
     key = apikey or bearer
     if not key:
         if allow_keyless:
@@ -1132,6 +1147,43 @@ def _credentials(body) -> tuple[str, str]:
     return email, password
 
 
+def password_user(conn, email: str, password: str):
+    """The user with this email and password, or the error to answer (committed first: a failure is
+    counted). Failed passwords are counted per email, known or not (so the lockout says nothing about
+    who has an account), in the project's own auth.sign_in_attempts: every API process shares the
+    count, and a restart doesn't reset it (TM-DATAPLANE-4). Also the OAuth server's hosted sign-in."""
+    from .endusers import EmailNotConfirmed
+
+    email = email.strip().lower()[:320]
+    locked = errors.Throttled("too many failed sign-ins for this email", retry_after=900,
+                              next_step="Wait 15 minutes, then try again.")
+    row = conn.execute("SELECT locked_until > now() FROM auth.sign_in_attempts WHERE email = %s",
+                       (email,)).fetchone()
+    if row and row[0]:
+        return locked
+    user = _fetch_user(conn, "email = %s", email)
+    if not tokens.check_password(password, user["encrypted_password"] if user else None):
+        conn.execute(f"""INSERT INTO auth.sign_in_attempts AS a (email, failures) VALUES (%s, 1)
+            ON CONFLICT (email) DO UPDATE SET
+              failures = CASE WHEN a.first_failure_at < now() - interval '{SIGN_IN_WINDOW}' THEN 1 ELSE a.failures + 1 END,
+              first_failure_at = CASE WHEN a.first_failure_at < now() - interval '{SIGN_IN_WINDOW}' THEN now()
+                                      ELSE a.first_failure_at END,
+              locked_until = CASE WHEN a.first_failure_at >= now() - interval '{SIGN_IN_WINDOW}'
+                                   AND a.failures + 1 >= {SIGN_IN_FAILURES}
+                                  THEN now() + interval '{SIGN_IN_WINDOW}' END""", (email,))
+        conn.execute("DELETE FROM auth.sign_in_attempts WHERE first_failure_at < now() - interval '1 day' "
+                     "AND (locked_until IS NULL OR locked_until < now())")
+        return errors.Unauthorized("invalid email or password")
+    conn.execute("DELETE FROM auth.sign_in_attempts WHERE email = %s", (email,))
+    if user.get("email_confirmed_at") is None:
+        # Said only after the right password, so it tells nothing to someone who lacks it.
+        return EmailNotConfirmed("confirm your email first",
+                                 next_step="Open the link we emailed you, or ask for another with "
+                                           "POST /auth/v1/resend.")
+    conn.execute("UPDATE auth.users SET last_sign_in_at = now() WHERE id = %s", (user["id"],))
+    return user
+
+
 @router.post("/auth/v1/token")
 async def auth_token(ref: str, request: Request, db: DB, grant_type: str = "password", apikey: Key = None,
                      authorization: Auth = None):
@@ -1139,38 +1191,11 @@ async def auth_token(ref: str, request: Request, db: DB, grant_type: str = "pass
     pdb = project_db(request, db, ref)
     caller(pdb, apikey, authorization)
     body = await _body_json(request)
-    locked = errors.Throttled("too many failed sign-ins for this email", retry_after=900,
-                              next_step="Wait 15 minutes, then try again.")
 
     def password_grant(conn):
-        # Failed passwords are counted per email, known or not (so the lockout says nothing about
-        # who has an account), in the project's own auth.sign_in_attempts: every API process
-        # shares the count, and a restart doesn't reset it (TM-DATAPLANE-4).
-        email, password = str(body.get("email") or "").strip().lower()[:320], str(body.get("password") or "")
-        row = conn.execute("SELECT locked_until > now() FROM auth.sign_in_attempts WHERE email = %s",
-                           (email,)).fetchone()
-        if row and row[0]:
-            return locked
-        user = _fetch_user(conn, "email = %s", email)
-        if not tokens.check_password(password, user["encrypted_password"] if user else None):
-            conn.execute(f"""INSERT INTO auth.sign_in_attempts AS a (email, failures) VALUES (%s, 1)
-                ON CONFLICT (email) DO UPDATE SET
-                  failures = CASE WHEN a.first_failure_at < now() - interval '{SIGN_IN_WINDOW}' THEN 1 ELSE a.failures + 1 END,
-                  first_failure_at = CASE WHEN a.first_failure_at < now() - interval '{SIGN_IN_WINDOW}' THEN now()
-                                          ELSE a.first_failure_at END,
-                  locked_until = CASE WHEN a.first_failure_at >= now() - interval '{SIGN_IN_WINDOW}'
-                                       AND a.failures + 1 >= {SIGN_IN_FAILURES}
-                                      THEN now() + interval '{SIGN_IN_WINDOW}' END""", (email,))
-            conn.execute("DELETE FROM auth.sign_in_attempts WHERE first_failure_at < now() - interval '1 day' "
-                         "AND (locked_until IS NULL OR locked_until < now())")
-            return errors.Unauthorized("invalid email or password")  # committed, then raised
-        conn.execute("DELETE FROM auth.sign_in_attempts WHERE email = %s", (email,))
-        if user.get("email_confirmed_at") is None:
-            # Said only after the right password, so it tells nothing to someone who lacks it.
-            return EmailNotConfirmed("confirm your email first",
-                                     next_step="Open the link we emailed you, or ask for another with "
-                                               "POST /auth/v1/resend.")
-        conn.execute("UPDATE auth.users SET last_sign_in_at = now() WHERE id = %s", (user["id"],))
+        user = password_user(conn, str(body.get("email") or ""), str(body.get("password") or ""))
+        if isinstance(user, errors.ControlPlaneError):
+            return user  # committed (the failure is counted), then raised
         return _session(pdb, conn, user)
 
     def refresh_grant(conn):
@@ -1205,7 +1230,7 @@ async def auth_token(ref: str, request: Request, db: DB, grant_type: str = "pass
             amr = [m for m in amr if isinstance(m, dict) and m.get("method") != "totp"] or None
         return _session(pdb, conn, user, aal=aal, amr=amr)
 
-    from .endusers import EmailNotConfirmed, has_verified_factor
+    from .endusers import has_verified_factor
 
     from .oauth.flow import pkce_grant
 
@@ -1223,6 +1248,11 @@ def _signed_in(pdb, apikey, authorization) -> Caller:
     who = caller(pdb, apikey, authorization)
     if who.role != "authenticated":
         raise errors.Unauthorized("sign in first", next_step="Send the user's access token as Authorization: Bearer.")
+    if who.claims.get("client_id"):
+        # An app's OAuth token acts on the user's data, never on the account itself (factors,
+        # sign-out, grants): TM-OAUTHSRV-13.
+        raise errors.Forbidden("this needs the user's own session, not an app's OAuth token",
+                               next_step="Sign in to the project's own app.")
     return who
 
 
@@ -1604,6 +1634,9 @@ def purge(db, platform, proj: Project) -> None:
     from .oauth.config import purge as purge_providers
 
     purge_providers(db, proj.id)  # sign-in providers (and their secrets) and sign-ins in flight
+    from .oauth_server.console import purge as purge_oauth_server
+
+    purge_oauth_server(db, proj.id)  # OAuth apps, settings and signing keys (and their secrets)
     shutil.rmtree(Path(platform.settings.data_dir) / "strata" / proj.id, ignore_errors=True)
 
 

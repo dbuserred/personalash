@@ -1,0 +1,161 @@
+"""The project's MCP server (/p/<ref>/mcp) for an end user's OAuth access token (MCP authorization).
+
+An MCP client finds the authorization server from the 401's `WWW-Authenticate: Bearer
+resource_metadata="…/p/<ref>/.well-known/oauth-protected-resource"` (RFC 9728), registers (dynamic
+registration, when the project allows it) or uses a registered client ID, runs the code + PKCE flow
+with `resource=<base>/p/<ref>/mcp` (RFC 8707) and the `mcp` scope, and sends the access token.
+
+The token must be this project's, for the MCP resource (its `aud`), with the `mcp` scope, for a user
+(client_credentials tokens have no user and are refused). The user gets what they could do through
+the REST API, read-only: every tool runs as `authenticated` with the token's claims, so row-level
+security decides what they see, inside a READ ONLY transaction, one statement, bounded results
+(TM-OAUTHSRV-15). Never the read-only tools' role (which reads past RLS) and never service_role:
+the agent-token tools (migrations, logs, advisors, keys) are for the project's own people only.
+Agent tokens (`sat_…`) keep working as before (strata/agents.py).
+"""
+from __future__ import annotations
+
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse, Response
+
+from ... import errors
+from .. import obs
+from .common import base_url, split_scope
+from .metadata import prm_url
+from .verify import check
+
+TOOLS = [
+    ("whoami", "Who you are signed in as in this app: your user ID, the app (client) and its scopes.", {}, []),
+    ("list_tables", "The tables in the public schema you can read, with their columns. What rows you see in them is "
+                    "decided by the app's row-level security policies.", {}, []),
+    ("execute_sql", "Run one read-only SQL statement (SELECT, WITH, EXPLAIN) as you, the signed-in user: row-level "
+                    "security applies, writes fail, up to 200 rows.",
+     {"query": {"type": "string", "description": "One SQL statement."}}, ["query"]),
+]
+LOCK_TIMEOUT = "2s"
+
+
+def unauthorized(request, ref: str, *, error: str | None = None, desc: str | None = None, status: int = 401,
+                 scope: str | None = "mcp") -> JSONResponse:
+    parts = [f'resource_metadata="{prm_url(base_url(request), ref)}"']
+    if scope:
+        parts.append(f'scope="{scope}"')
+    if error:
+        parts += [f'error="{error}"', f'error_description="{(desc or "")[:200]}"']
+    return JSONResponse({"error": error or "invalid_token", "error_description": desc or "an access token is required"},
+                        status_code=status, headers={"WWW-Authenticate": "Bearer " + ", ".join(parts)})
+
+
+def specs() -> list[dict]:
+    return [{"name": n, "description": d,
+             "inputSchema": {"type": "object", "properties": p, "required": r, "additionalProperties": False},
+             "annotations": {"readOnlyHint": True, "destructiveHint": False}} for n, d, p, r in TOOLS]
+
+
+def _as_user(pdb, claims: dict, fn):
+    import psycopg
+
+    from ..dataplane import _pg_error, deadline
+
+    try:
+        conn = pdb.connect("authenticated", claims)  # the grant and the user are checked here
+    except psycopg.OperationalError as exc:
+        raise errors.Unavailable("the project's database can't be reached", retry_after=2) from exc
+    try:
+        with deadline(conn), conn:
+            conn.execute("SET TRANSACTION READ ONLY")
+            conn.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
+            return fn(conn)
+    except psycopg.Error as exc:
+        raise _pg_error(exc) from None
+    finally:
+        conn.close()
+
+
+def call(pdb, claims: dict, name: str, args: dict) -> dict:
+    from ..dataplane import stream_result
+    from ..tools import ROW_LIMIT
+
+    scopes = split_scope(claims.get("scope"))
+    if name == "whoami":
+        out = {"user_id": claims["sub"], "client_id": claims.get("client_id"), "scopes": scopes,
+               "aal": claims.get("aal"), "project": pdb.project.name}
+        if claims.get("email"):
+            out["email"] = claims["email"]
+        return out
+    if name == "list_tables":
+        def go(conn):
+            rows = conn.execute(
+                "SELECT c.relname, c.relrowsecurity, coalesce((SELECT json_agg(json_build_object('name', a.attname, "
+                "'type', format_type(a.atttypid, a.atttypmod)) ORDER BY a.attnum) FROM pg_attribute a WHERE "
+                "a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped), '[]'::json) FROM pg_class c JOIN "
+                "pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind IN "
+                "('r','v','m','p','f') AND has_table_privilege(c.oid, 'SELECT') ORDER BY c.relname").fetchall()
+            return {"tables": [{"name": r[0], "row_level_security": r[1], "columns": r[2]} for r in rows]}
+        return _as_user(pdb, claims, go)
+    if name == "execute_sql":
+        q = args.get("query")
+        if not isinstance(q, str) or not q.strip() or len(q) > 100_000:
+            raise errors.InvalidRequest("query must be one SQL statement")
+        return _as_user(pdb, claims, lambda conn: stream_result(conn, q, single=True, max_rows=ROW_LIMIT,
+                                                                stop_early=True))
+    raise errors.NotFound(f"unknown tool {name}")
+
+
+async def handle(request, db, ref: str, token: str, msg) -> Response:
+    from ..dataplane import project_db_waiting
+    from ..tools import clip, clip_structured
+
+    try:
+        pdb = await run_in_threadpool(project_db_waiting, request, db, ref)
+    except errors.NotFound:
+        return unauthorized(request, ref, error="invalid_token", desc="no such project")
+    except errors.ControlPlaneError as exc:
+        return JSONResponse({"error": "temporarily_unavailable", "error_description": exc.message}, status_code=503)
+    try:
+        claims = await run_in_threadpool(check, request.app.state.platform, pdb.project, pdb.generation, token,
+                                         resource="mcp")
+    except errors.Unauthorized as exc:
+        obs.note(error=exc.message)
+        return unauthorized(request, ref, error="invalid_token", desc=exc.message)
+    if "mcp" not in split_scope(claims.get("scope")) or claims.get("role") != "authenticated":
+        return unauthorized(request, ref, error="insufficient_scope", status=403,
+                            desc="this MCP server needs a user's token with the mcp scope")
+    obs.note(role="authenticated")
+
+    async def one(m: dict) -> dict:
+        from ..agents import PROTOCOL_VERSION, _rpc
+
+        id_, method, params = m.get("id"), m.get("method"), m.get("params") or {}
+        if method == "initialize":
+            return _rpc(id_, {"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {"listChanged": False}},
+                              "serverInfo": {"name": f"strata-{pdb.project.name}", "version": "1.0"},
+                              "instructions": f"Read-only tools for your own data in {pdb.project.name}, as you: the "
+                                              "app's row-level security decides what you can see."})
+        if method == "ping":
+            return _rpc(id_, {})
+        if method == "tools/list":
+            return _rpc(id_, {"tools": specs()})
+        if method in ("resources/list", "resources/templates/list"):
+            return _rpc(id_, {"resources": []} if method == "resources/list" else {"resourceTemplates": []})
+        if method != "tools/call":
+            return _rpc(id_, error={"code": -32601, "message": f"method not found: {method}"})
+        name = (params or {}).get("name") if isinstance(params, dict) else None
+        if name not in {t[0] for t in TOOLS}:
+            return _rpc(id_, error={"code": -32602, "message": f"unknown tool {name}"})
+        obs.note(tool=str(name)[:64])
+        try:
+            result = await run_in_threadpool(call, pdb, claims, name, dict(params.get("arguments") or {}))
+            return _rpc(id_, {"content": [{"type": "text", "text": clip(result)}],
+                              "structuredContent": clip_structured(result), "isError": False})
+        except errors.Unauthorized as exc:
+            return _rpc(id_, error={"code": -32001, "message": exc.message})
+        except errors.ControlPlaneError as exc:
+            obs.note(error=exc.message)
+            return _rpc(id_, {"content": [{"type": "text", "text": f"Error: {exc.message}"}], "isError": True})
+
+    if isinstance(msg, list):
+        return JSONResponse([await one(m) for m in msg if isinstance(m, dict)])
+    if not isinstance(msg, dict) or "id" not in msg:
+        return Response(status_code=202)
+    return JSONResponse(await one(msg))
