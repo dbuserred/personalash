@@ -291,7 +291,21 @@ def environment(ws: Path) -> dict:
             "DO_NOT_TRACK": "1", "DBT_USE_COLORS": "false", "DBT_USE_COLORS_FILE": "false",
             "DBT_PARTIAL_PARSE": "false", "DBT_VERSION_CHECK": "false", "DBT_PRINTER_WIDTH": "100",
             "DBT_LOG_FORMAT": "text", "DBT_WRITE_JSON": "true", "DBT_INVOCATION_ENV": "strata",
-            "DBT_STATIC_PARSER": "true", "DBT_CACHE_SELECTED_ONLY": "false"}
+            "DBT_STATIC_PARSER": "true", "DBT_CACHE_SELECTED_ONLY": "false",
+            # The environment wins over a project's `flags:`: the "v2 parser" is a program dbt runs.
+            "DBT_ENGINE_USE_V2_PARSER": "false", "DBT_ENGINE_V2_PARSER": "dbt-core-experimental-parser parse"}
+
+
+# Folders where a pod's own credentials are mounted (Kubernetes service account tokens, EKS's web
+# identity token for the API pods' AWS role, Docker/Compose secrets): hidden in the sandbox too.
+CREDENTIAL_DIRS = ("/run/secrets", "/var/run/secrets")
+
+
+def hidden_paths(settings) -> list[str]:
+    """What the sandbox covers with empty tmpfs (namespace mode): the data directory, home
+    directories and the pod's credential folders."""
+    return sorted({p for p in (getattr(settings, "data_dir", None), os.path.expanduser("~"), "/root", "/home",
+                               *CREDENTIAL_DIRS) if p})
 
 
 def _read_json(path: Path) -> dict | None:
