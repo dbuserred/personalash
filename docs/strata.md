@@ -2368,7 +2368,8 @@ How it works, for the curious:
 | Sign-in | `POST /strata/v1/signin` answers `{"mfa_required": true, "challenge": "smc_..."}` instead of a session; `POST /strata/v1/signin/mfa` with `{"challenge", "code"}` returns the session. The challenge is single-use and lasts 5 minutes. |
 | Audit | `account.mfa_enroll`, `account.mfa_disable`, `account.mfa_failed`, `account.mfa_recovery_code_used`, `account.mfa_recovery_codes_regenerate`, `account.email_change_requested`, `account.email_change`, `org.require_mfa`. |
 
-Endpoints (all under `/strata/v1`, with the session): `GET /mfa`, `POST /mfa/totp` (password),
+Endpoints (all under `/strata/v1`, with the session): `GET /mfa`, `POST /mfa/totp` (password,
+and a passkey `pkr_` code when a passkey is on),
 `POST /mfa/totp/confirm` (code), `POST /mfa/disable` (password and code),
 `POST /mfa/recovery-codes` (code), `POST /account/password`, `POST /account/email`,
 `GET|PATCH /orgs/{id}/settings`.
@@ -2687,6 +2688,8 @@ Also set the project's **Site URL** and **Redirect allow-list** (under **Sign-up
    password user gets the provider added). A user still waiting for email confirmation is
    *claimed*: confirmed, its password removed and its pending links voided, because whoever typed
    that password may not own the address. Otherwise a new user is made, already confirmed.
+   A user who signs in with SAML SSO is never reached this way (`error_code=sso_required`): they
+   keep signing in through their organization's identity provider.
 3. An email the provider does **not** vouch for never reaches an existing user (the app gets
    `error_code=email_exists`), and with **Confirm email** on it doesn't make a user either
    (`error_code=provider_email_not_verified`).

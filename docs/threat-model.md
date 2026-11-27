@@ -9,8 +9,8 @@ plane itself.
 - **Evidence:** a finding counts as confirmed only if it was reproduced against the running code.
 - **Fixes:** every confirmed finding got a regression test before its fix. Each such test was run
   against the unfixed code and failed there.
-- **Test files:** `tests/test_threat_model_engine.py`, `_analytics.py`, `_accounts.py` and
-  `_dataplane.py`; Elastic Compute's Teradata rows (TM-EC-1..6) in `tests/test_strata_ec_teradata.py`
+- **Test files:** `tests/test_threat_model_engine.py`, `_analytics.py`, `_accounts.py`,
+  `_dataplane.py` and `_identity.py` (TM-IDENTITY-*); Elastic Compute's Teradata rows (TM-EC-1..6) in `tests/test_strata_ec_teradata.py`
   and its Teradata cloud rows (TM-EC-7..12) in `tests/test_strata_teradata_cloud.py`;
   its Teradata Enterprise MCP rows (TM-EC-13..19) in `tests/test_strata_teradata_emcp.py`;
   two-factor sign-in and email confirmation (TM-ACCOUNTS-6..15) in `tests/test_strata_mfa.py` and
@@ -62,6 +62,9 @@ plane itself.
 | Dashboards (new) | Widgets run tenant SQL on a schedule from the controller, which could write, lock, hold large results in the control plane, wake sleeping databases, or run twice across replicas. | Widgets use the TM-AI-3 path (`<owner>_readonly`, `READ ONLY`, one statement, lock and statement timeouts, the wall-clock deadline) or a read-only DuckDB connection. Results are capped at 2,000 rows and 1 MB. Each refresh is leased with a conditional `UPDATE`, and passes are bounded. Sleeping databases are skipped. Environment-bound identities are refused (TM-AI-2). |
 | TM-SANDBOX-7 | **Shared sample datasets in the sandbox (design review).** Making the read-only catalog (NYC taxi, TPC-H, TPC-DS) queryable from analytics sessions risked giving tenants files, the network or credentials. On DuckDB 2.0, `allowed_directories` also allows writes and ATTACH, `allowed_paths` lets `COPY ... (USE_TMP_FILE false)` overwrite the files it names (also through `EXPLAIN ANALYZE` and `PREPARE`), and once any secret exists a tenant can create their own (an S3 endpoint or HTTP proxy of their choosing). | The runner gets no network, no extensions and no secrets: a trusted Job mirrors the catalog's current snapshot onto the region's volume, read-only. Before external access is turned off and locked, `allowed_paths` names exactly the data files of the datasets a query uses, as views in in-memory catalogs over `system.main.read_parquet`. COPY, EXPORT, ATTACH, DETACH, LOAD and INSTALL statements are refused before any tenant SQL runs, bare or wrapped in `PREPARE` or `EXPLAIN`. Copies into Postgres run on a trusted path, capped at 100,000 rows, into a new table with row-level security on. `tests/test_datasets.py` tries every escape. |
 | TM-SANDBOX-3 | Analytics sessions had no disk quota. | Per-plan size caps (Free 1 GiB, Pro 10 GiB), and compaction after a stopped query. Concurrent runners are capped. |
+| TM-IDENTITY-1 | **Adding an authenticator app skipped the passkey.** On a console account whose only second factor was a passkey, `POST /mfa/totp` needed just the password: a stolen session plus the password added the thief's own app, which then passed every re-authentication (removing the owner's passkey, changing the email). | Enrolment re-authenticates like adding a passkey (TM-PASSKEY-5): the password and, when two-factor sign-in is on, a passkey `pkr_` code; the Security page asks for it. `test_tm_identity_1_adding_totp_to_a_passkey_account_needs_a_second_factor`. |
+| TM-IDENTITY-2 | **Login CSRF on console Google and GitHub sign-in.** The state wasn't tied to a browser: an attacker's own state and code, opened in a victim's browser as `/dashboard/google/callback?state=…&code=…` (or GitHub's), signed the victim into the attacker's account, silently replacing their session. | `/google/signin` and `/github/signin` set an HttpOnly, SameSite=Lax cookie (`__Host-` on https) holding an HMAC of the state under a platform key; the callback refuses a state without it (401) before the state is used. `test_tm_identity_2_console_google_callback_needs_the_browser_that_started_it`, `test_tm_identity_2_console_github_callback_needs_the_browser_that_started_it`, `test_tm_identity_2_the_binding_cookie_is_httponly_and_not_the_state`. |
+| TM-IDENTITY-3 | **Social sign-in reached SSO users.** A provider's verified email linked to a project end user who signs in with SAML, skipping the company's IdP (its MFA and offboarding; GitHub, for one, keeps an email verified after the mailbox is gone). | Linking by email refuses a user with a SAML identity (`error_code=sso_required`), as magic links already did. `test_tm_identity_3_a_social_identity_cant_take_over_an_sso_user`. |
 
 ### Low
 
@@ -555,7 +558,7 @@ and `MailError` never carries the relay's reply.
 - **Passkeys: attestation "none".** Any authenticator model is accepted; its AAGUID is kept for display.
 - **SMS per-address buckets are partly per process** (the shared count in the project database is exact).
 - **Magic links or password resets** (another module) could sign in an SSO-only user by email; they
-  must skip users that have only an SSO identity.
+  must skip users that have only an SSO identity. Magic links and social sign-in do (TM-IDENTITY-3).
 
 ## Dependencies and images
 

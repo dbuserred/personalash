@@ -15,7 +15,7 @@ second step as after a password (accounts.mfa_challenge).
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select, update
 
@@ -49,10 +49,11 @@ def google_config(request: Request):
 
 
 @router.post("/google/signin")
-def google_signin(request: Request, db: DB):
+def google_signin(request: Request, response: Response, db: DB):
     from urllib.parse import urlencode
 
     from ...sso import STATE_TTL_S, _new_state
+    from ..accounts import bind_signin
 
     s = _settings(request)
     if not configured(s):
@@ -60,6 +61,7 @@ def google_signin(request: Request, db: DB):
                                  next_step="Sign in with your email and password.")
     st, challenge = _new_state(db, kind=KIND, tenant_id=None, redirect_uri=_callback_url(request))
     db.commit()
+    bind_signin(request, response, "google", st.state, STATE_TTL_S)
     q = {"response_type": "code", "client_id": s.google_client_id, "redirect_uri": st.redirect_uri,
          "scope": "openid email profile", "state": st.state, "nonce": st.nonce, "code_challenge": challenge,
          "code_challenge_method": "S256", "prompt": "select_account"}
@@ -127,13 +129,14 @@ def _account(db, claims: dict) -> StrataAccount:
 
 
 @router.post("/google/callback")
-def google_callback(body: CallbackIn, request: Request, db: DB):
+def google_callback(body: CallbackIn, request: Request, response: Response, db: DB):
     from ...sso import consume_state
-    from ..accounts import _account_view, _new_session
+    from ..accounts import _account_view, _new_session, check_signin_binding
     from ..github.routes import mfa_gate
 
     if not configured(_settings(request)):
         raise errors.Unsupported("signing in with Google isn't set up on this server")
+    check_signin_binding(request, response, "google", body.state)  # TM-IDENTITY-2: no login CSRF
     st = consume_state(db, body.state, KIND)
     db.commit()  # the state is used up whatever happens next
     if not body.code:
