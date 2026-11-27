@@ -124,7 +124,8 @@ def enqueue(db: Session, alert: Alert, event: str = "raised", *, channel_id: str
             continue
         if not channel_id and c.alert_kinds and alert.kind not in c.alert_kinds:
             continue
-        if SEVERITY.get(alert.severity, 0) < SEVERITY.get(c.min_severity, 0):
+        # A test for one channel reaches it whatever its minimum severity (a test is severity info).
+        if not channel_id and SEVERITY.get(alert.severity, 0) < SEVERITY.get(c.min_severity, 0):
             continue
         if c.project_id and c.project_id != alert.project_id:
             continue
@@ -151,6 +152,31 @@ def payload(alert: Alert, event: str, delivery_id: str) -> dict:
         "href": f"/v1/alerts/{alert.id}"}}
 
 
+def resolve(alert: Alert, event: str = "cleared", **note) -> bool:
+    """Resolve an alert that isn't already resolved, with a history entry. True if it changed."""
+    if alert.state == "resolved":
+        return False
+    alert.state = "resolved"
+    alert.history = [*alert.history, {"at": clock.now().isoformat(), "event": event, "by": "system", **note}]
+    return True
+
+
+def finish_test(db: Session, alert: Alert | None, note: str, n: Notification) -> bool:
+    """A test alert resolves itself as soon as its delivery is done (delivered, failed or skipped),
+    so it never stays open. True when this resolved it."""
+    return alert is not None and alert.kind == "test" and n.event == "raised" and resolve(alert, note=note)
+
+
+def resolved_at(alert: Alert) -> str | None:
+    """When the alert was resolved (its last clearing or resolving event), if it is."""
+    if alert.state != "resolved":
+        return None
+    for ev in reversed(alert.history or []):
+        if ev.get("event") in ("cleared", "resolve"):
+            return ev.get("at")
+    return alert.updated_at.isoformat() if alert.updated_at else None
+
+
 # ---- delivery ---------------------------------------------------------------------------------------------
 
 class Notifier:
@@ -172,6 +198,7 @@ class Notifier:
             alert, channel = db.get(Alert, n.alert_id), db.get(NotificationChannel, n.channel_id)
             if alert is None or channel is None or channel.deleted_at is not None or not channel.enabled:
                 n.state, n.last_error = "failed", "channel removed or disabled"
+                finish_test(db, alert, "test complete: channel removed or disabled", n)
                 continue
             if channel.id not in recent:
                 recent[channel.id] = db.scalar(select(func.count()).select_from(Notification).where(
@@ -194,11 +221,13 @@ class Notifier:
                 n.last_status = getattr(exc, "status", None) or n.last_status
                 if n.attempts >= MAX_ATTEMPTS:
                     n.state = "failed"
+                    finish_test(db, alert, "test complete: delivery failed", n)
                 else:
                     n.next_attempt_at = now + timedelta(seconds=BACKOFF_S * 2 ** (n.attempts - 1))
                 continue
             if skipped:
                 n.state, n.last_error = "skipped", skipped[:500]
+                finish_test(db, alert, "test complete: delivery skipped", n)
                 continue
             recent[channel.id] += 1
             n.state, n.delivered_at, n.last_error = "delivered", clock.now(), None
@@ -206,11 +235,8 @@ class Notifier:
             alert.history = [*alert.history, {"at": n.delivered_at.isoformat(), "event": "notified",
                                               "by": "system", "channel_id": channel.id, "kind": channel.kind}]
             sent += 1
-            if alert.kind == "test" and channel.kind in TICKETING and n.event == "raised":
+            if finish_test(db, alert, "test complete", n) and channel.kind in TICKETING:
                 # A test ticket is opened and then resolved, so it doesn't linger in the queue.
-                alert.state = "resolved"
-                alert.history = [*alert.history, {"at": clock.now().isoformat(), "event": "cleared", "by": "system",
-                                                  "note": "test complete"}]
                 enqueue(db, alert, "resolved", channel_id=channel.id)
                 due.extend(db.scalars(select(Notification).where(  # in this same pass
                     Notification.alert_id == alert.id, Notification.channel_id == channel.id,
@@ -308,8 +334,32 @@ def metric_value(db: Session, rule: AlertRule) -> float:
     return float(sum(r.current_cu for r in rows))
 
 
+def rule_key_prefix(rule_id: str) -> str:
+    """Alerts a rule raised carry the dedupe key rule:<rule id>:<breach number>."""
+    return f"rule:{rule_id}:"
+
+
+def open_rule_alerts(db: Session, rule: AlertRule) -> list[Alert]:
+    """The rule's alerts that are not resolved (open or acknowledged), from any breach."""
+    return list(db.scalars(select(Alert).where(Alert.tenant_id == rule.tenant_id,
+                                               Alert.dedupe_key.startswith(rule_key_prefix(rule.id), autoescape=True),
+                                               Alert.state != "resolved")))
+
+
+def resolve_rule_alerts(db: Session, rule: AlertRule, **note) -> int:
+    """Resolve every alert the rule still has open, telling the channels (auto-resolve)."""
+    n = 0
+    for a in open_rule_alerts(db, rule):
+        if resolve(a, **note):
+            enqueue(db, a, "resolved")
+            n += 1
+    return n
+
+
 def evaluate_rules(db: Session, mine=lambda tenant_id: True) -> int:
-    """Raise an alert when a rule starts breaching; clear it when it stops."""
+    """Raise an alert when a rule starts breaching; resolve its alerts when it stops. The rule's
+    state and its alerts agree: firing while any alert it raised is open, and every one of them
+    resolved (with the time) once the metric recovers, whichever breach raised it."""
     from .observability import raise_alert
 
     fired = 0
@@ -322,7 +372,13 @@ def evaluate_rules(db: Session, mine=lambda tenant_id: True) -> int:
         value = metric_value(db, rule)
         rule.last_value, rule.last_evaluated_at = value, clock.now()
         breaching = COMPARATORS[rule.comparator](value, rule.threshold)
-        if breaching and rule.state == "ok":
+        if not breaching:
+            resolve_rule_alerts(db, rule, value=value)
+            rule.state = "ok"
+            continue
+        if rule.state == "ok" and open_rule_alerts(db, rule):
+            rule.state = "firing"  # still breaching with its alert open: that alert stands
+        elif rule.state == "ok":
             rule.state, rule.breaches = "firing", rule.breaches + 1
             if raise_alert(db, tenant_id=rule.tenant_id, project_id=rule.project_id, kind="metric",
                            severity=rule.severity,
@@ -332,20 +388,21 @@ def evaluate_rules(db: Session, mine=lambda tenant_id: True) -> int:
                            action_required="Investigate the project; the alert clears when the metric recovers.",
                            dedupe_key=f"rule:{rule.id}:{rule.breaches}"):
                 fired += 1
-        elif not breaching and rule.state == "firing":
-            rule.state = "ok"
-            a = db.scalars(select(Alert).where(Alert.dedupe_key == f"rule:{rule.id}:{rule.breaches}")).first()
-            if a is not None and a.state != "resolved":
-                a.state = "resolved"
-                a.history = [*a.history, {"at": clock.now().isoformat(), "event": "cleared", "by": "system",
-                                          "value": value}]
-                enqueue(db, a, "resolved")
     return fired
 
 
-def rule_view(r: AlertRule) -> dict:
+def rule_view(r: AlertRule, open_alerts: list[str] | None = None) -> dict:
+    """`open_alerts`: the IDs of its unresolved alerts; any makes the rule firing, whatever the
+    last evaluation said, so the Rules list and History never disagree."""
+    open_alerts = list(open_alerts or [])
     return {"id": r.id, "project_id": r.project_id, "environment_id": r.environment_id, "name": r.name,
             "metric": r.metric, "comparator": r.comparator, "threshold": r.threshold, "severity": r.severity,
             "window_minutes": (r.window_minutes or DEFAULT_WINDOW_MIN) if r.metric in WINDOWED else None,
-            "state": r.state, "last_value": r.last_value,
+            "state": "firing" if open_alerts else r.state, "open_alerts": open_alerts, "last_value": r.last_value,
             "last_evaluated_at": r.last_evaluated_at.isoformat() if r.last_evaluated_at else None}
+
+
+def rule_id_of(alert: Alert) -> str | None:
+    """The rule that raised this alert, if a rule did."""
+    k = alert.dedupe_key or ""
+    return k.split(":")[1] if alert.kind == "metric" and k.startswith("rule:") and k.count(":") == 2 else None

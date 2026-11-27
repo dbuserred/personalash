@@ -7,7 +7,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from .. import clock, errors
@@ -1005,9 +1005,11 @@ def get_operation(op_id: str, db: DB, ctx: CTX):
 
 @router.get("/projects/{project_id}/operations", tags=["operations"])
 def list_operations(project_id: str, db: DB, ctx: CTX, limit: int = 50, state: str | None = None,
-                    type: str | None = None):
+                    type: str | None = None, automatic: bool = True):
     """Newest first. `state` (e.g. failed) and `type` (e.g. backup.create) narrow it; several
-    values are comma-separated."""
+    values are comma-separated. `automatic=false` leaves out what scale-to-zero does by itself
+    (the controller pausing an idle database, a request waking it), counted in
+    `automatic_hidden`; each item says whether it is `automatic`."""
     proj = _project_for(db, ctx, project_id, VIEWER, "operation.list")
     stmt = select(Operation).where(Operation.project_id == proj.id)
     if state:
@@ -1017,8 +1019,23 @@ def list_operations(project_id: str, db: DB, ctx: CTX, limit: int = 50, state: s
     if ctx.environment_id:
         stmt = stmt.where(Operation.resource_id.in_(
             select(Resource.id).where(Resource.environment_id == ctx.environment_id)))
+    is_auto = Operation.type.in_(AUTOMATIC_OPERATIONS) & (Operation.requester_id == SYSTEM.principal_id)
+    hidden = 0
+    if not automatic:
+        hidden = db.scalar(select(func.count()).select_from(stmt.where(is_auto).subquery())) or 0
+        stmt = stmt.where(~is_auto)
     ops = db.scalars(stmt.order_by(Operation.created_at.desc()).limit(min(limit, 200)))
-    return {"items": [operation_view(db, o) for o in ops]}
+    items = []
+    for o in ops:
+        v = operation_view(db, o)
+        v["automatic"] = o.type in AUTOMATIC_OPERATIONS and o.requester_id == SYSTEM.principal_id
+        items.append(v)
+    return {"items": items, "automatic_hidden": hidden}
+
+
+# What scale-to-zero does by itself: pausing an idle database (or one at a cap) and waking it for a
+# request. Hidden from the Operations page unless asked for, when the system started them.
+AUTOMATIC_OPERATIONS = ("resource.suspend", "resource.resume")
 
 
 @router.post("/operations/{op_id}:cancel", tags=["operations"])
@@ -1369,13 +1386,21 @@ def list_alerts(tenant_id: str, db: DB, ctx: CTX, project_id: str | None = None,
     tickets = links_for(db, [a["id"] for a in items])
     for a in items:
         a["tickets"] = tickets.get(a["id"], [])
-    return {"items": items}
+    # Totals by state, test alerts (from "Send a test") left out: they say nothing about the project.
+    totals = {"open": 0, "acknowledged": 0, "resolved": 0}
+    for a in items:
+        if not a["test"]:
+            totals[a["state"]] = totals.get(a["state"], 0) + 1
+    return {"items": items, "totals": totals, "tests": sum(1 for a in items if a["test"])}
 
 
 def _alert_view(a) -> dict:
+    from ..notify import resolved_at, rule_id_of
+
     return {"id": a.id, "kind": a.kind, "severity": a.severity, "reason": a.reason,
             "action_required": a.action_required, "project_id": a.project_id, "resource_id": a.resource_id,
-            "state": a.state, "assignee_id": a.assignee_id, "history": a.history, "created_at": a.created_at.isoformat()}
+            "state": a.state, "assignee_id": a.assignee_id, "history": a.history, "created_at": a.created_at.isoformat(),
+            "test": a.kind == "test", "rule_id": rule_id_of(a), "resolved_at": resolved_at(a)}
 
 
 class AlertAction(BaseModel):

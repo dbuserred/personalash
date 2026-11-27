@@ -23,6 +23,12 @@ batch dropped; the user's request has already been answered.
 
 Series: `strata.requests` (all sources) and `strata.<source>`, one point per project and minute;
 a point's errors are the 5xx answers. Client errors (4xx) are in the logs, as level warn.
+
+A 503 answered while the project's database wakes from scale-to-zero ("waking up") is not an
+error: the client retries in a couple of seconds and is served. It is logged with the outcome
+`waking` (as level `waking`, so the Logs page shows and filters it apart) and the caller's real
+role, and counted in `strata.waking` instead of the request series, so a sleeping project waking
+up moves neither the error rate, the alert rules that watch it, nor Reports.
 """
 from __future__ import annotations
 
@@ -55,6 +61,7 @@ MAX_BUFFER = 10_000
 MAX_PER_PROJECT = 2_000       # entries of one project in the buffer
 MAX_UNAUTHENTICATED = 1_000   # entries of requests refused before authentication, all projects
 UNAUTHENTICATED = "unauthenticated"
+WAKING = "waking"  # the outcome (and log level) of a 503 answered while the database wakes
 FLUSH_AT = 200       # entries
 FLUSH_EVERY_S = 2.0  # seconds
 
@@ -75,6 +82,11 @@ def begin() -> dict:
     d: dict = {}
     _note.set(d)
     return d
+
+
+def noted() -> dict:
+    """What handlers noted so far for this request ({} outside a recorded request)."""
+    return dict(_note.get() or {})
 
 
 def note(**kv) -> None:
@@ -145,10 +157,14 @@ class Recorder:
             # No handler accepted a credential: refused before authentication (or no route at all).
             role = DASHBOARD_ROLE if source in DASHBOARD and status != 401 else UNAUTHENTICATED
         error = info.get("error")
+        # Only the wake's own answer: a request that waited for the wake and then failed otherwise
+        # is that failure.
+        outcome = WAKING if info.get("outcome") == WAKING and status == 503 \
+            and (not error or "waking up" in error) else None
         entry = {"at": clock.now(), "project_id": project_id, "source": source, "method": method,
                  "path": clean_path(path), "status": status, "latency_ms": round(latency_ms, 3),
                  "role": role, "tool": info.get("tool"), "error": log_error(error) if error else None,
-                 "extra": dict(extra or {})}
+                 "outcome": outcome, "extra": dict(extra or {})}
         unauth = role == UNAUTHENTICATED
         with self._buf_lock:
             if len(self.buf) >= self.maxlen or self._counts.get(project_id, 0) >= self.per_project \
@@ -204,20 +220,23 @@ def write(platform, batch: list[dict], dropped: int = 0) -> None:
             if proj is None:
                 continue  # a path naming no project: nothing to file it under
             status = e["status"]
+            waking = e.get("outcome") == WAKING
             err = redact(e["error"] or "")[:300]
             attrs = {"source": e["source"], "method": e["method"], "path": e["path"], "status": status,
                      "latency_ms": e["latency_ms"], "role": e["role"], "tool": e["tool"], "error": err or None,
-                     **{k: v for k, v in (e.get("extra") or {}).items() if k not in ("source", "status")}}
+                     "outcome": e.get("outcome"),
+                     **{k: v for k, v in (e.get("extra") or {}).items() if k not in ("source", "status", "outcome")}}
+            level = WAKING if waking else "error" if status >= 500 else "warn" if status >= 400 else "info"
             db.add(LogEntry(tenant_id=proj.tenant_id, project_id=proj.id, region=proj.region,
-                            service=f"strata-{e['source']}", created_at=e["at"],
-                            level="error" if status >= 500 else ("warn" if status >= 400 else "info"),
+                            service=f"strata-{e['source']}", created_at=e["at"], level=level,
                             message=redact(f"{e['method']} {e['path']} -> {status}" + (f": {err}" if err else "")),
                             attrs=_redact_obj({k: v for k, v in attrs.items() if v is not None})))
             minute = e["at"].replace(second=0, microsecond=0)
-            for metric in ("strata.requests", f"strata.{e['source']}"):
+            # A wake wait isn't an answered request: counted apart, never as an error.
+            for metric in (("strata.waking",) if waking else ("strata.requests", f"strata.{e['source']}")):
                 s = series.setdefault((proj.id, metric, minute), {"tenant_id": proj.tenant_id, "lat": [], "errors": 0})
                 s["lat"].append(e["latency_ms"])
-                s["errors"] += 1 if status >= 500 else 0
+                s["errors"] += 1 if status >= 500 and not waking else 0
         for (pid, metric, minute), s in series.items():
             record(db, tenant_id=s["tenant_id"], project_id=pid, metric=metric, latencies_ms=s["lat"],
                    errors=s["errors"], at=minute)
