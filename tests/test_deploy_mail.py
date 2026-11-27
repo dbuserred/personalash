@@ -265,7 +265,7 @@ import base64, json, os, sys
 tool = os.path.basename(sys.argv[0])
 a = sys.argv[1:]
 state_path = os.environ["FAKE_STATE"]
-state = json.load(open(state_path)) if os.path.exists(state_path) else {}
+state = json.load(open(state_path)) if os.path.exists(state_path) and os.path.getsize(state_path) else {}
 entry = {"argv": [tool] + a}
 
 
@@ -336,7 +336,11 @@ elif tool == "dig":
         print(line)
 with open(os.environ["FAKE_LOG"], "a") as f:
     f.write(json.dumps(entry) + "\n")
-json.dump(state, open(state_path, "w"))
+# Atomic: deploy.sh pipes one call into another, so a reader must never see a half-written file.
+_tmp = f"{state_path}.{os.getpid()}"
+with open(_tmp, "w") as _f:
+    json.dump(state, _f)
+os.replace(_tmp, state_path)
 '''
 
 

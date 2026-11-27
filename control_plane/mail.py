@@ -54,7 +54,7 @@ def also_show_links(settings) -> bool:
 
 
 def _sender_domain(settings) -> str:
-    local, at, domain = parseaddr(settings.smtp_from or "")[1].rpartition("@")
+    local, at, domain = parseaddr(getattr(settings, "smtp_from", "") or "")[1].rpartition("@")
     return domain if at and local and re.fullmatch(r"[A-Za-z0-9.-]{1,253}", domain) else "localhost"
 
 
