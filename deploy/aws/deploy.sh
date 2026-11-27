@@ -324,6 +324,66 @@ wait_cluster() {
   kubectl wait -n "$NS" --for=condition=Ready "cluster/$1" --timeout=20m
 }
 
+# The public Postgres endpoint (docs/strata.md, "Connect with a Postgres client"; README, "Postgres
+# endpoint"): two PgBouncer Poolers on the engine, transaction and session mode, with Strata's own
+# auth_query and allow-list (deploy/aws/pg_endpoint.py). Opt-in: the deploy config's
+# pg_endpoint.enabled (staging; each pooler gets an AWS Network Load Balancer), or PG_ENDPOINT=1 for
+# a rehearsal (kind has no load balancer: the Services stay ClusterIP). Off, nothing is made, and an
+# existing endpoint is removed (its load balancers with it).
+pg_endpoint_on() {  # pg_endpoint_on <mode>: succeeds if the endpoint is wanted here
+  if [ "$1" = rehearsal ]; then [ "${PG_ENDPOINT:-0}" = 1 ]; else
+    [ "$(cfg "str(bool((c.get('pg_endpoint') or {}).get('enabled'))).lower()" 2>/dev/null)" = true ]; fi
+}
+
+pg_endpoint() {  # pg_endpoint <mode>
+  local mode=$1 kind=staging cidrs="" dir
+  if ! pg_endpoint_on "$mode"; then
+    if kubectl get pooler -n "$NS" engine-pooler-tx >/dev/null 2>&1; then
+      log "Postgres endpoint: off (removing the poolers and their load balancers)"
+      kubectl delete pooler -n "$NS" engine-pooler-tx engine-pooler-session --ignore-not-found --wait=true --timeout=5m >/dev/null
+      kubectl delete networkpolicy -n "$NS" engine-pooler --ignore-not-found >/dev/null
+    fi
+    return 0
+  fi
+  [ "$mode" = rehearsal ] && kind=rehearsal
+  [ "$mode" = rehearsal ] || cidrs="$(cfg "','.join((c.get('pg_endpoint') or {}).get('source_cidrs') or [])" 2>/dev/null || true)"
+  log "Postgres endpoint: poolers ($kind)"
+  # The auth_query user's password: made once, kept across deploys, never on a command line.
+  if ! kubectl get secret -n "$NS" engine-pooler-auth >/dev/null 2>&1; then
+    kubectl create secret generic engine-pooler-auth -n "$NS" --type=kubernetes.io/basic-auth \
+      --from-env-file=<(printf 'username=cp_pooler_auth\npassword=%s\n' "$(python3 -c "import secrets;print(secrets.token_urlsafe(32))")") \
+      --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  fi
+  # An existing pooler keeps the rules the controller wrote (the projects' allow-lists).
+  dir="$(mktemp -d)"
+  python3 - "$dir/hba.json" "$NS" <<'PY'
+import json, subprocess, sys
+out, ns = sys.argv[1], sys.argv[2]
+cur = {}
+for name in ("engine-pooler-tx", "engine-pooler-session"):
+    r = subprocess.run(["kubectl", "get", "pooler", "-n", ns, name, "-o", "json"], capture_output=True, text=True)
+    if r.returncode == 0:
+        hba = (json.loads(r.stdout).get("spec", {}).get("pgbouncer") or {}).get("pg_hba")
+        if hba:
+            cur[name] = hba
+json.dump(cur, open(out, "w"))
+PY
+  python3 "$HERE/pg_endpoint.py" manifests "$kind" "$dir/hba.json" "$cidrs" | kubectl apply -n "$NS" -f -
+  rm -rf "$dir"
+}
+
+pg_endpoint_hosts() {  # the NLBs' names, "tx session" ("" until AWS has made them)
+  local tx se dir
+  dir="$(mktemp -d)"
+  kubectl get service -n "$NS" engine-pooler-tx -o json >"$dir/tx.json" 2>/dev/null || echo '{}' >"$dir/tx.json"
+  kubectl get service -n "$NS" engine-pooler-session -o json >"$dir/se.json" 2>/dev/null || echo '{}' >"$dir/se.json"
+  tx="$(python3 "$HERE/pg_endpoint.py" host "$dir/tx.json")"
+  se="$(python3 "$HERE/pg_endpoint.py" host "$dir/se.json")"
+  rm -rf "$dir"
+  [ -n "$tx" ] && [ -n "$se" ] && printf '%s %s\n' "$tx" "$se"
+  true
+}
+
 secret_field() {  # secret_field <secret> <key>
   kubectl get secret -n "$NS" "$1" -o "jsonpath={.data.$2}" | base64 -d
 }
@@ -405,6 +465,9 @@ control_plane_secret() {
     v="$(secret_field cp-github "$k" 2>/dev/null || true)"
     [ -n "$v" ] && github+="$k=$(printf '%s' "$v" | awk 'BEGIN { ORS = "\\n" } 1' | sed 's/\\n$//')"$'\n'
   done
+  # The Postgres endpoint's auth_query user (pg_endpoint above): the control plane sets its password.
+  local pooler_auth
+  pooler_auth="$(secret_field engine-pooler-auth password 2>/dev/null || true)"
   env_file() {
     printf 'CP_ADMIN_TOKEN=%s\nCP_MASTER_KEY=%s\nCP_DATABASE_URL=%s\nCP_METRICS_TOKEN=%s\n' \
       "$admin" "$master" "$db" "$metrics"
@@ -414,6 +477,7 @@ control_plane_secret() {
     [ -n "$origin" ] && printf 'CP_ORIGIN_SECRET=%s\n' "$origin"
     [ -n "$anthropic" ] && printf 'ANTHROPIC_API_KEY=%s\n' "$anthropic"
     [ -n "$github" ] && printf '%s' "$github"
+    [ -n "$pooler_auth" ] && printf 'CP_PG_POOLER_AUTH_PASSWORD=%s\n' "$pooler_auth"
     true
   }
   kubectl create secret generic cp-secrets -n "$NS" --from-env-file=<(env_file) --dry-run=client -o yaml \
@@ -549,7 +613,26 @@ control_plane() {
     local aws_role
     aws_role="$(cfg "(c.get('aws_integration') or {}).get('role_arn') or ''")"
     [ -z "$aws_role" ] || sets+=(--set-string "config.CP_AWS_TRUST_PRINCIPAL_ARN=$aws_role"
-                                 --set-string "api.serviceAccount.roleArn=$aws_role")
+                                 --set-string "api.serviceAccount.roleArn=$aws_role"
+                                 --set controller.useApiIdentity=true)  # pipelines to S3 run in the controller
+  fi
+  if pg_endpoint_on "$mode"; then
+    # The controller writes the projects' allow-lists into the poolers (a Role on those two only).
+    local hosts="" tx_host se_host
+    if [ "$mode" = rehearsal ]; then
+      hosts="engine-pooler-tx.$NS.svc engine-pooler-session.$NS.svc"
+    else
+      log "waiting for the Postgres endpoint's load balancers"
+      for _ in $(seq 60); do hosts="$(pg_endpoint_hosts)"; [ -n "$hosts" ] && break; sleep 5; done
+    fi
+    if [ -n "$hosts" ]; then
+      tx_host="${hosts%% *}"; se_host="${hosts##* }"
+      sets+=(--set pgEndpoint.enabled=true --set-string "config.CP_PG_ENDPOINT_MODE=pooler"
+             --set-string "config.CP_PG_ENDPOINT_HOST=$tx_host" --set-string "config.CP_PG_ENDPOINT_SESSION_HOST=$se_host"
+             --set-string "config.CP_PG_ENDPOINT_NAMESPACE=$NS")
+    else
+      log "the Postgres endpoint's load balancers have no address yet: run the deploy again in a few minutes"
+    fi
   fi
   local ingress_file="" url=""
   if [ "$mode" != rehearsal ] && [ -n "$(lb_role "$mode")" ]; then
@@ -776,6 +859,7 @@ deploy() {
   if [ "$mode" != rehearsal ] && [ "$mode" = "$WRITER" ]; then
     engine_own_superuser
   fi
+  pg_endpoint "$mode"
   control_plane_secret "$mode"
   if [ "$mode" != rehearsal ] && [ "$mode" = "$WRITER" ]; then
     ensure_directory_db "$image"

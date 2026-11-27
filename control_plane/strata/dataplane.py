@@ -1651,6 +1651,13 @@ def purge(db, platform, proj: Project) -> None:
     from .oauth_server.console import purge as purge_oauth_server
 
     purge_oauth_server(db, proj.id)  # OAuth apps, settings and signing keys (and their secrets)
+    from .fivetran.core import purge as purge_fivetran
+    from .pipelines.core import purge as purge_pipelines
+    from .pipelines.endpoint import purge as purge_endpoint
+
+    purge_pipelines(db, proj.id)  # pipelines and their runs (what they wrote stays in the customer's bucket)
+    purge_endpoint(db, platform, proj.id)  # the Postgres endpoint's row (its logins go with the owner role)
+    purge_fivetran(db, proj.id)  # the Fivetran account's row and secrets
     shutil.rmtree(Path(platform.settings.data_dir) / "strata" / proj.id, ignore_errors=True)
 
 

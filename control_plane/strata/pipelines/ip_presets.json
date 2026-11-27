@@ -1,0 +1,32 @@
+{
+  "_comment": "Named IP allow-list presets for a project's Postgres endpoint (strata/pipelines/endpoint.py). Data, not code: update a range here when its publisher changes it, with the source and the date it was checked. `verified` false means the range was read from a search result or secondary copy of the page, not from the publisher's page itself: the console says so and asks the owner to compare it with the publisher's page (for Fivetran, the destination's connection page, Edit connection, IPs / Host Names, is authoritative for that account).",
+  "presets": {
+    "fivetran:GCP_US_EAST4": {
+      "label": "Fivetran, GCP us-east4 (N. Virginia), Fivetran's default region",
+      "provider": "fivetran",
+      "region": "GCP_US_EAST4",
+      "cidrs": ["35.234.176.144/29"],
+      "source": "https://fivetran.com/docs/using-fivetran/ips",
+      "checked": "2026-11-27",
+      "verified": false
+    },
+    "fivetran:AWS_US_WEST_2": {
+      "label": "Fivetran, AWS us-west-2 (Oregon)",
+      "provider": "fivetran",
+      "region": "AWS_US_WEST_2",
+      "cidrs": ["35.80.36.104/29"],
+      "source": "https://fivetran.com/docs/security-and-privacy/ips",
+      "checked": "2026-11-27",
+      "verified": false
+    },
+    "fivetran:AWS_EU_WEST_1": {
+      "label": "Fivetran, AWS eu-west-1 (Dublin)",
+      "provider": "fivetran",
+      "region": "AWS_EU_WEST_1",
+      "cidrs": ["3.251.214.192/29"],
+      "source": "https://fivetran.com/docs/security-and-privacy/ips",
+      "checked": "2026-11-27",
+      "verified": false
+    }
+  }
+}

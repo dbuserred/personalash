@@ -79,6 +79,10 @@ STORES: dict[str, StoreTier] = {
     # redirect URIs and scopes, and the keys that sign the tokens they get. Access, so Tier 0.
     "strata_oauth_servers": _t0("strata"), "strata_oauth_clients": _t0("strata"),
     "strata_oauth_keys": _t0("strata"),
+    # A project's direct Postgres connection (strata/pipelines/endpoint.py): its IP allow-list and
+    # login role decide who may connect to the project's database from the internet. Losing or
+    # rolling it back could reopen an address the owner removed. Access, so Tier 0.
+    "strata_pg_endpoints": _t0("strata"),
     # Tier 1: shipped asynchronously, at most 1 minute behind
     "audit_events": StoreTier(1, "audit", "asynchronous shipping", "test_tier1_shipping_within_rpo", "id", 60),
     "alerts": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo", "updated_at", 60),
@@ -130,6 +134,17 @@ STORES: dict[str, StoreTier] = {
     # Episodic records extracted from idle conversations (append-only).
     "strata_ai_events": StoreTier(1, "strata", "asynchronous shipping (append-only)",
                                   "test_tier1_shipping_within_rpo", "created_at", 60),
+    # Pipelines (strata/pipelines): configuration, schedule, lease and committed cursors; a cursor
+    # rolled back by a failover means at most one interval of rows is sent again (destinations take
+    # repeats: full refreshes replace, incremental appends carry the run). Runs are history.
+    "strata_pipelines": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                  "updated_at", 60),
+    "strata_pipeline_runs": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                      "updated_at", 60),
+    # The project's Fivetran account (its API key and the roles' passwords are in the secret store,
+    # by reference) and what Strata made there: configuration, like the Teradata cloud account.
+    "strata_fivetran": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                 "updated_at", 60),
     # AWS resources linked by ARN (no secrets: credentials are assumed per use, in memory only).
     "strata_aws_resources": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
                                       "updated_at", 60),

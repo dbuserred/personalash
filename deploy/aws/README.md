@@ -286,6 +286,68 @@ own `…elb.amazonaws.com` address, or, with `certificate_arn` (and `recovery_ce
 `public_hostname`, HTTPS with TLS 1.2+ on your name, redirecting HTTP. Point a CNAME for your name at
 the load balancer (`kubectl get ingress -n cp`).
 
+## Postgres endpoint
+
+Projects can offer a direct Postgres connection (docs/strata.md, "Connect with a Postgres client"),
+and Fivetran uses it. It is **off** until you turn it on here, and then each project is still closed
+until its owner lists addresses.
+
+What it adds, per region:
+
+- two PgBouncer poolers on the engine (CloudNativePG `Pooler`s `engine-pooler-tx`, transaction mode,
+  and `engine-pooler-session`, session mode; two instances each), with Strata's own auth_query (only
+  per-project logins, never `postgres` or a replication role) and the allow-list rules the
+  controller writes from the projects' settings;
+- **two internet-facing Network Load Balancers**, one per pooler, made by the AWS Load Balancer
+  Controller from the poolers' Services: TCP passthrough to the pods' IPs with **client IP
+  preservation**, so PgBouncer sees each client's address and applies the project's allow-list.
+  TLS is terminated by PgBouncer with the engine cluster's certificate (clients use
+  `sslmode=require`). It is deliberately **not** terminated on the load balancer with an ACM
+  certificate: that would hide the client's address from PgBouncer (which has no PROXY protocol
+  support) and leave the last hop in plaintext;
+- a Role letting the controller `get` and `patch` those two Poolers only, and a NetworkPolicy
+  allowing the poolers' port (5432) and, from inside the cluster, their metrics port.
+
+**Cost:** about **$16 a month per load balancer** (two: about $33), plus LCUs (about $6 per LCU-month;
+one LCU covers 800 new TCP connections a second, 100,000 active ones or 1 GB an hour, so light use
+stays near one LCU each), plus the poolers' small pods on the existing nodes.
+
+Turn it on:
+
+```sh
+cd deploy/aws/terraform/staging
+terraform apply -var enable_pg_endpoint=true
+# optional: only these addresses reach the load balancers at all (projects' lists still apply)
+#   -var 'pg_endpoint_source_cidrs=["203.0.113.0/24"]'
+cd - && deploy/aws/deploy.sh primary --image <tag>    # and recovery: each region gets its own
+```
+
+The deploy waits for the load balancers' names (a few minutes the first time) and gives them to the
+control plane (`CP_PG_ENDPOINT_MODE=pooler`, `CP_PG_ENDPOINT_HOST`, `CP_PG_ENDPOINT_SESSION_HOST`).
+If they aren't ready yet it says so: run the deploy again. `kubectl get svc -n cp
+engine-pooler-tx engine-pooler-session` shows them. A redeploy keeps the allow-lists the controller
+wrote; the controller also writes them again every five minutes.
+
+Certificates: the poolers present the engine cluster's own certificate (CloudNativePG's CA), so
+`sslmode=require` works and `verify-full` doesn't. For `verify-full`, give the poolers a
+certificate for a name you own (a cert-manager certificate in a secret, set as the Pooler's
+`spec.pgbouncer.clientTLSSecret`) and point that name (a CNAME) at the load balancer.
+
+Turn it off: `terraform apply -var enable_pg_endpoint=false`, then deploy: the poolers and their
+load balancers are deleted (every direct connection closes; projects' settings are kept). `shutdown.sh
+pause` and `destroy` delete the poolers (and so their load balancers) along with the Ingress's.
+
+Watch: PgBouncer logs every connection and refusal (`kubectl logs -n cp -l
+cnpg.io/poolerName=engine-pooler-tx`). There is no automatic lock-out of an address that keeps
+failing; if you see probing, narrow `pg_endpoint_source_cidrs`.
+
+On kind (`deploy.sh rehearsal`) the endpoint is off unless `PG_ENDPOINT=1`; then the poolers run
+with ClusterIP Services (kind has no load balancer).
+
+Pipelines to customers' S3 buckets run in the controller: when the AWS integration is set up
+(`aws_integration.tf`), deploy.sh gives the controller the API pods' service account (and so its
+IRSA role) too. Nothing else changes in AWS for pipelines.
+
 ## Stop paying for it
 
 [`shutdown.sh`](shutdown.sh) stops the bill. It works on both regions, and asks you to type a
@@ -523,8 +585,9 @@ images are deleted along with everything else.
 |---|---|
 | `terraform/bootstrap` | State bucket, GitHub OIDC provider, deploy role |
 | `terraform/modules/region` | One region: VPC, EKS, EFS, KMS, engine backup bucket and role, RDS store |
-| `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, the sample datasets bucket and its roles (`datasets.tf`), the API pods' role for Strata's AWS integration (`aws_integration.tf`), and CloudFront, WAF and your own domain's certificate and DNS (`cloudfront.tf`) |
+| `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, the sample datasets bucket and its roles (`datasets.tf`), the API pods' role for Strata's AWS integration (`aws_integration.tf`), CloudFront, WAF and your own domain's certificate and DNS (`cloudfront.tf`), and whether the Postgres endpoint is on (`pg_endpoint.tf`) |
 | `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project |
+| `pg_endpoint.py` | The Postgres endpoint's poolers, load balancer annotations and NetworkPolicy (`deploy.sh` renders them; off unless `enable_pg_endpoint`) |
 | `edge.py` | The public edge: the load balancer's annotations (CloudFront only, with the secret header), the public address, and pointing CloudFront's origin at the writer's load balancer |
 | `engine_purge.py` | `wipe-projects --purge-engine-backups`: one region's engine archive emptied of everything older than a fresh base backup |
 | `values-staging*.yaml`, `values-rehearsal.yaml` | Chart values for staging, its standby, and the CI rehearsal |

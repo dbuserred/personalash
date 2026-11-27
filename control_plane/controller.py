@@ -108,6 +108,7 @@ class Controller:
             n += self.sweep()
             n += self.engine.run_once()
             n += self.refresh_dashboards()
+            n += self.pipelines_pass()
             n += self.assistant_pass()
             self._deliver()
             self._ship()
@@ -179,6 +180,28 @@ class Controller:
         except Exception:  # noqa: BLE001
             log.exception("dashboard refresh pass failed")
             return 0
+
+    def pipelines_pass(self) -> int:
+        """Strata's data out (strata/pipelines): due pipeline runs started (never waking a sleeping
+        database), and the public pooler's allow-list kept in step with the projects'. Never fails
+        the pass."""
+        n = 0
+        mine = None if self.cells is None else self._mine
+        try:
+            from .strata.pipelines.core import scheduled_pass
+
+            n += scheduled_pass(self.p, mine)
+        except Exception:  # noqa: BLE001
+            log.exception("pipelines pass failed")
+        try:
+            from .strata.pipelines.pooler import State, sync_pass
+
+            if not hasattr(self, "_pooler"):
+                self._pooler = State()
+            sync_pass(self.p, self._pooler, mine)  # bookkeeping: not counted as work done
+        except Exception:  # noqa: BLE001
+            log.exception("pooler sync failed")
+        return n
 
     def assistant_pass(self) -> int:
         """Strata's assistant (strata/assistant.py): summaries of conversations that went idle, and

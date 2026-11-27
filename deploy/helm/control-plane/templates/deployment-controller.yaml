@@ -28,8 +28,9 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      serviceAccountName: {{ include "cp.serviceAccount" . }}
-      automountServiceAccountToken: false
+      serviceAccountName: {{ include "cp.controllerServiceAccount" . }}
+      # Only to patch the Postgres endpoint's Poolers (rbac-pg-endpoint.yaml); otherwise none.
+      automountServiceAccountToken: {{ .Values.pgEndpoint.enabled }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       # An operation a lost controller held is taken over when its lease lapses (30 s).

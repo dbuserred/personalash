@@ -78,6 +78,7 @@
     github: '<path d="M9 19c-4.3 1.4-4.3-2.5-6-3M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/>',
     terminal: '<rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="m7 9.5 3 2.5-3 2.5M12.5 15H17"/>',
     cloud: '<path d="M7 18.5h10.5a4 4 0 0 0 .6-7.95A6 6 0 0 0 6.6 9.1 4.75 4.75 0 0 0 7 18.5z"/>',
+    pipe: '<circle cx="5.5" cy="12" r="2.5"/><circle cx="18.5" cy="6" r="2.5"/><circle cx="18.5" cy="18" r="2.5"/><path d="M8 12h3.5c1.5 0 2-1 2.5-2.2L15 7.6M11.5 12c1.5 0 2 1 2.5 2.2l1 2.2"/>',
     grid: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="4" rx="1.5"/><rect x="13.5" y="10.5" width="7" height="10" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/>'
   };
   function icon(name, cls) {
@@ -1494,7 +1495,7 @@
   // ---------------------------------------------------------------- project shell
   // [key, label, icon]; an entry without an icon is a section heading.
   const TABS = [
-    ['overview', 'Overview', 'home'], ['engines', 'Engines', 'engine'], ['analytics', 'Analytics', 'chart'], ['dashboards', 'Dashboards', 'grid'], ['agents', 'AI agents', 'agent'],
+    ['overview', 'Overview', 'home'], ['engines', 'Engines', 'engine'], ['analytics', 'Analytics', 'chart'], ['dashboards', 'Dashboards', 'grid'], ['pipelines', 'Pipelines', 'pipe'], ['agents', 'AI agents', 'agent'],
     ['tables', 'Table editor', 'table'], ['sql', 'SQL editor', 'sql'], ['terminal', 'Terminal', 'terminal'], ['teradata', 'Teradata SQL', 'sql'], ['branches', 'Branches', 'branch'], ['backups', 'Backups', 'backup'],
     ['auth', 'Authentication', 'users'], ['storage', 'Storage', 'storage'], ['docs', 'API docs', 'docs'],
     ['-obs', 'Observability'], ['logs', 'Logs', 'list'], ['reports', 'Reports', 'gauge'], ['alerts', 'Alerts', 'bell'], ['operations', 'Operations', 'ops'],
@@ -6082,6 +6083,470 @@
     const k = RULE_KINDS.find(function (x) { return x[0] === r.metric; });
     return (k ? k[1] : r.metric) + ' ' + r.comparator + ' ' + fmtNum(r.threshold, 2) + (k ? (k[2] === '%' ? '%' : ' ' + k[2]) : '') + (r.window_minutes ? ' over ' + r.window_minutes + ' min' : '');
   }
+  // ---------------------------------------------------------------- pipelines, the Postgres endpoint, Fivetran
+  const PIPE_SCHEDULES = [['off', 'Manual only'], ['15m', 'Every 15 minutes'], ['hourly', 'Hourly'], ['daily', 'Daily']];
+  const PIPE_STATUS = { succeeded: ['ok', 'Succeeded'], failed: ['danger', 'Failed'], running: ['info', 'Running'], queued: ['info', 'Queued'],
+    skipped: ['warn', 'Skipped'], paused: ['warn', 'Paused'] };
+  function pipePath(ctx, rest) { return '/strata/v1/projects/' + enc(ctx.pid) + '/pipelines' + (rest || ''); }
+  function epPath(ctx, rest) { return '/strata/v1/projects/' + enc(ctx.pid) + '/pg-endpoint' + (rest || ''); }
+  function ftPath(ctx, rest) { return '/strata/v1/projects/' + enc(ctx.pid) + '/fivetran' + (rest || ''); }
+  function pipeSchedule(k) { const s = PIPE_SCHEDULES.find(function (x) { return x[0] === k; }); return s ? s[1] : k; }
+  // A country's flag from its ISO code (regional indicator letters), or nothing.
+  function flagOf(cc) {
+    if (!/^[A-Z]{2}$/.test(cc || '')) return null;
+    return h('span', { class: 'flag', role: 'img', 'aria-label': cc, text: String.fromCodePoint(0x1F1E6 + cc.charCodeAt(0) - 65, 0x1F1E6 + cc.charCodeAt(1) - 65) });
+  }
+  function pipeBadge(p) {
+    if (p.running) return h('span', { class: 'badge info', text: 'Running' });
+    if (p.state === 'paused') return h('span', { class: 'badge warn', text: 'Paused' });
+    const s = PIPE_STATUS[p.last_status];
+    return s ? h('span', { class: 'badge ' + s[0], text: s[1] }) : h('span', { class: 'badge', text: 'Not run yet' });
+  }
+  function destLabel(p) {
+    const d = p.destination || {};
+    if (p.destination_kind === 's3') return 'S3 · ' + (d.format === 'iceberg' ? 'Iceberg' : 'Parquet') + ' · s3://' + d.bucket + '/' + d.prefix;
+    if (p.destination_kind === 'local') return 'Folder · ' + (d.format === 'iceberg' ? 'Iceberg' : 'Parquet') + ' · ' + d.path;
+    if (p.destination_kind === 'fivetran') return 'Fivetran · connection ' + d.connection_id;
+    return p.destination_kind;
+  }
+  function destIcon(kind) { return kind === 'fivetran' ? 'bolt' : kind === 's3' ? 'cloud' : 'folder'; }
+
+  TAB_FN.pipelines = async function (ctx, el) {
+    mount(el, loading('Loading pipelines…'));
+    const st = await cp(ctx.orgId, pipePath(ctx));
+    if (!el.isConnected) return;
+    const owner = ctx.org.role === 'owner';
+    const reload = function () { return TAB_FN.pipelines(ctx, el); };
+    const connectBtn = h('button', { class: 'btn', type: 'button', id: 'pg-connect-open', onclick: function () { connectDialog(ctx, reload); } }, icon('link'), h('span', { text: 'Connect' }));
+    const addBtn = h('button', { class: 'btn btn-primary', type: 'button', id: 'pipe-add', disabled: !owner, title: owner ? null : 'Only organization owners add pipelines',
+      onclick: function () { addPipelineWizard(ctx, st, reload); } }, icon('plus'), h('span', { text: 'Add pipeline' }));
+    const head = h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Pipelines' }),
+      h('p', { class: 'muted', text: 'Send tables to an external destination for analytics workloads.' })), h('div', { class: 'row' }, connectBtn, addBtn));
+    const items = st.items || [];
+    const search = h('input', { type: 'search', id: 'pipe-search', placeholder: 'Search pipelines', 'aria-label': 'Search pipelines', autocomplete: 'off' });
+    const listHost = h('div', { class: 'pipe-list' });
+    const canvasHost = h('div');
+    function draw() {
+      const q = search.value.trim().toLowerCase();
+      const shown = items.filter(function (p) { return !q || (p.name + ' ' + destLabel(p) + ' ' + p.tables.map(function (t) { return t.schema + '.' + t.name; }).join(' ')).toLowerCase().indexOf(q) >= 0; });
+      mount(canvasHost, pipeCanvas(ctx, st, shown, reload, addBtn));
+      if (!items.length) { mount(listHost); return; }
+      if (!shown.length) { mount(listHost, h('p', { class: 'small muted', text: 'No pipeline matches “' + search.value + '”.' })); return; }
+      mount(listHost, h('div', { class: 'card flush' }, h('div', { class: 'grid-wrap' }, h('table', { class: 'grid compact pipe-table' },
+        h('thead', null, h('tr', null, ['Name', 'Destination', 'Tables', 'Schedule', 'Status', 'Last run', ''].map(function (t) { return h('th', { text: t }); }))),
+        h('tbody', null, shown.map(function (p) {
+          return h('tr', null,
+            h('td', null, h('button', { class: 'linklike', type: 'button', text: p.name, onclick: function () { pipelineDialog(ctx, p.id, reload); } })),
+            h('td', { class: 'small ellipsis pipe-dest', title: destLabel(p), text: destLabel(p) }),
+            h('td', { class: 'small', text: p.tables.length + (p.mode === 'incremental' ? ' · incremental' : ' · full') }),
+            h('td', { class: 'small', text: p.destination_kind === 'fivetran' ? pipeSchedule(p.schedule) + ' (Fivetran)' : pipeSchedule(p.schedule) }),
+            h('td', null, pipeBadge(p)),
+            h('td', { class: 'small muted', text: p.last_run_at ? fmtAgo(p.last_run_at) : '—' }),
+            h('td', null, runButton(ctx, p, reload)));
+        }))))));
+    }
+    search.addEventListener('input', draw);
+    mount(el, head,
+      canvasHost,
+      items.length ? h('div', { class: 'row between pipe-toolbar' }, h('div', { class: 'search-box' }, icon('list'), search), h('span', { class: 'small muted', text: items.length + ' of ' + st.limits.pipelines + ' pipeline' + (st.limits.pipelines === 1 ? '' : 's') + ' on the ' + (st.limits.plan === 'free' ? 'Free' : 'Pro') + ' plan' })) : null,
+      listHost,
+      fivetranCard(ctx, st, reload));
+    draw();
+  };
+
+  function runButton(ctx, p, reload) {
+    const b = h('button', { class: 'btn btn-sm', type: 'button', disabled: p.running, 'data-busy': 'Starting…' }, icon(p.destination_kind === 'fivetran' ? 'refresh' : 'play'), h('span', { text: p.destination_kind === 'fivetran' ? 'Sync now' : 'Run now' }));
+    b.addEventListener('click', function () {
+      busy(b, async function () {
+        await cp(ctx.orgId, pipePath(ctx, '/' + enc(p.id) + ':run'), { method: 'POST' });
+        toast(p.destination_kind === 'fivetran' ? 'Fivetran is syncing' : 'Run started');
+        await reload();
+      });
+    });
+    return b;
+  }
+
+  function pipeCanvas(ctx, st, items, reload, addBtn) {
+    const pr = st.primary || {};
+    const region = pr.region || {};
+    const ep = st.endpoint || {};
+    const primary = h('div', { class: 'pipe-node primary' },
+      h('div', { class: 'pipe-node-head' }, h('span', { class: 'pipe-node-ic' }, icon('engine')), h('div', null, h('div', { class: 'pipe-node-title', text: 'Primary Database' }), h('div', { class: 'small muted ellipsis', text: pr.name || '' }))),
+      h('div', { class: 'pipe-region' }, flagOf(region.country), h('span', { text: region.label || region.id || '' }), region.label && region.label !== region.id ? h('span', { class: 'mono small muted', text: region.id }) : null),
+      h('div', { class: 'small muted' }, ep.enabled ? h('span', { class: 'badge ok', text: 'Direct connections on' }) : h('span', { class: 'badge', text: 'Direct connections off' })));
+    const nodes = items.length ? items.map(function (p) {
+      const last = p.last_run;
+      return h('div', { class: 'pipe-branch' }, h('div', { class: 'pipe-edge', 'aria-hidden': 'true' }),
+        h('button', { class: 'pipe-node dest', type: 'button', onclick: function () { pipelineDialog(ctx, p.id, reload); }, 'aria-label': 'Pipeline ' + p.name },
+          h('div', { class: 'pipe-node-head' }, h('span', { class: 'pipe-node-ic' }, icon(destIcon(p.destination_kind))), h('div', { class: 'min0' }, h('div', { class: 'pipe-node-title ellipsis', text: p.name }), h('div', { class: 'small muted ellipsis', text: destLabel(p) }))),
+          h('div', { class: 'row between small' }, pipeBadge(p), h('span', { class: 'muted', text: p.destination_kind === 'fivetran' ? fivetranLine(st) : (last ? last.rows + ' rows · ' + fmtAgo(last.finished_at || last.created_at) : pipeSchedule(p.schedule)) }))));
+    }) : [h('div', { class: 'pipe-branch' }, h('div', { class: 'pipe-edge dashed', 'aria-hidden': 'true' }),
+      h('div', { class: 'pipe-node placeholder' }, h('div', { class: 'pipe-node-head' }, h('span', { class: 'pipe-node-ic' }, icon('send')), h('div', { class: 'pipe-node-title', text: 'No destinations yet' })),
+        h('p', { class: 'small muted', text: 'Send tables to an external destination for analytics workloads.' }),
+        h('button', { class: 'btn btn-primary btn-sm', type: 'button', disabled: addBtn.disabled, onclick: function () { addBtn.click(); } }, icon('plus'), h('span', { text: 'Add pipeline' }))))];
+    return h('div', { class: 'pipe-canvas card', role: 'group', 'aria-label': 'Pipelines canvas' }, h('div', { class: 'pipe-canvas-inner' }, h('div', { class: 'pipe-src' }, primary), h('div', { class: 'pipe-dests' }, nodes)));
+  }
+  function fivetranLine(st) {
+    const s = ((st.fivetran || {}).source || {}).status || {};
+    if (s.sync_state === 'syncing') return 'syncing';
+    if (s.succeeded_at) return 'last sync ' + fmtAgo(s.succeeded_at);
+    return s.setup_state ? 'setup: ' + s.setup_state : 'waiting for Fivetran';
+  }
+
+  // ---- the Connect dialog
+  async function connectDialog(ctx, onChange) {
+    const owner = ctx.org.role === 'owner';
+    const body = h('div', { class: 'stack connect-dialog' }, loading());
+    const m = modal({ title: 'Connect to your project', body: body, wide: true, onClose: function () { if (changed && onChange) onChange(); } });
+    let changed = false;
+    async function load() {
+      let st;
+      try { st = await cp(ctx.orgId, epPath(ctx)); } catch (e) { if (e instanceof Halt) throw e; mount(body, errorBox(e)); return; }
+      render(st);
+    }
+    function field(label, value) {
+      return h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: label }), h('div', { class: 'kv-v row' }, h('code', { class: 'mono ellipsis', text: String(value) }), copyBtn(String(value), label, 'btn-xs')));
+    }
+    function render(st) {
+      const err = h('div', { class: 'form-error' });
+      if (!st.available) {
+        mount(body, h('div', { class: 'notice' }, h('strong', { text: "Direct connections aren't offered on this server" }), h('p', { class: 'small', text: 'An operator turns them on (deploy/aws/README.md, "Postgres endpoint"). Your app can still use the project API.' })));
+        return;
+      }
+      if (!st.enabled) {
+        const on = h('button', { class: 'btn btn-primary', type: 'button', id: 'pg-enable', disabled: !owner, 'data-busy': 'Turning on…' }, icon('unlock'), h('span', { text: 'Turn on direct connections' }));
+        on.addEventListener('click', function () { busy(on, async function () { const s = await cp(ctx.orgId, epPath(ctx, ':enable'), { method: 'POST' }); changed = true; render(s); }, err); });
+        mount(body, h('p', { text: 'Connect with psql, a BI tool, an ORM or Fivetran: a Postgres login for this project only, through Strata\'s connection pooler, over TLS.' }),
+          h('ul', { class: 'small ticks' }, h('li', { text: 'Closed until you add the IP addresses that may connect.' }), h('li', { text: 'The password is shown once; rotate it any time.' }), h('li', { text: 'Connections per login are limited by your plan.' })),
+          owner ? null : h('p', { class: 'small muted', text: 'Only organization owners can turn this on.' }), err, h('div', { class: 'row' }, on));
+        return;
+      }
+      const c = st.connection || {};
+      const modeSel = h('div', { class: 'seg', role: 'tablist' });
+      const detail = h('div');
+      let mode = 'transaction';
+      function showMode() {
+        modeSel.querySelectorAll('button').forEach(function (b) { b.classList.toggle('active', b.dataset.mode === mode); b.setAttribute('aria-selected', String(b.dataset.mode === mode)); });
+        const x = c[mode] || {};
+        mount(detail,
+          h('p', { class: 'small muted', text: mode === 'transaction' ? 'Transaction pooler: best for apps and serverless functions that open many short connections. Session features (prepared statements across transactions, LISTEN, advisory locks held across statements) aren\'t kept between transactions.' : 'Session pooler: one server connection per client connection, for tools that need a whole session (migrations, psql, BI tools, Fivetran).' }),
+          h('div', { class: 'kv-list' }, field('Host', x.host), field('Port', x.port), field('Database', c.database), field('User', c.user), field('SSL mode', c.sslmode)),
+          h('div', { class: 'field mt-s' }, h('label', { text: 'Connection string' }), codeBlock(x.uri, 'Connection string')),
+          mode === 'session' ? h('div', { class: 'field' }, h('label', { text: 'psql' }), codeBlock(c.psql, 'psql command')) : null,
+          !c.pooled ? h('p', { class: 'small muted', text: 'This server connects you to the engine directly (development mode): the allow-list below is recorded but not enforced here.' }) : null);
+      }
+      [['transaction', 'Transaction pooler'], ['session', 'Session pooler']].forEach(function (x) { modeSel.appendChild(h('button', { type: 'button', role: 'tab', 'data-mode': x[0], text: x[1], onclick: function () { mode = x[0]; showMode(); } })); });
+      showMode();
+      // Password: revealed once, then only rotation.
+      const pwHost = h('div');
+      function pwView(state) {
+        const rev = h('button', { class: 'btn btn-primary btn-sm', type: 'button', id: 'pg-reveal', disabled: !owner || !state.password_available, 'data-busy': 'Revealing…' }, icon('eye'), h('span', { text: 'Reveal password' }));
+        rev.addEventListener('click', function () {
+          busy(rev, async function () {
+            const r = await cp(ctx.orgId, epPath(ctx, '/password:reveal'), { method: 'POST' });
+            mount(pwHost, h('div', { class: 'notice warn' }, h('strong', { text: 'Copy it now: it is shown once' }),
+              h('div', { class: 'kv-list' }, field('Password', r.password)),
+              h('div', { class: 'field mt-s' }, h('label', { text: 'Connection string with the password' }), codeBlock(r[mode + '_uri'] || r.session_uri, 'Connection string')),
+              h('p', { class: 'small', text: r.note })));
+          }, err);
+        });
+        const rot = h('button', { class: 'btn btn-sm', type: 'button', id: 'pg-rotate', disabled: !owner, 'data-busy': 'Rotating…' }, icon('refresh'), h('span', { text: 'Rotate password' }));
+        rot.addEventListener('click', async function () {
+          if (!await confirmBox({ title: 'Rotate the password?', message: 'Connections using the current password are closed, and the new password is shown once.', confirmText: 'Rotate' })) return;
+          busy(rot, async function () { const s = await cp(ctx.orgId, epPath(ctx, ':rotate'), { method: 'POST' }); mount(pwHost, pwView(s)); }, err);
+        });
+        return h('div', { class: 'row wrap' }, rev, rot, h('span', { class: 'small muted', text: state.password_available ? 'A new password is waiting to be revealed.' : 'Shown ' + (state.revealed_at ? fmtAgo(state.revealed_at) : 'already') + '. Strata doesn\'t keep it: rotate for a new one.' }));
+      }
+      mount(pwHost, pwView(st));
+      const off = h('button', { class: 'btn btn-danger btn-sm', type: 'button', disabled: !owner, 'data-busy': 'Turning off…' }, h('span', { text: 'Turn off' }));
+      off.addEventListener('click', async function () {
+        if (!await confirmBox({ title: 'Turn off direct connections?', message: 'The login is removed and every direct connection (Fivetran\'s too) is closed. Your data stays.', confirmText: 'Turn off', danger: true })) return;
+        busy(off, async function () { const s = await cp(ctx.orgId, epPath(ctx, ':disable'), { method: 'POST' }); changed = true; render(s); }, err);
+      });
+      mount(body, h('div', { class: 'row between' }, modeSel, st.open ? h('span', { class: 'badge ok', text: 'Open to your allow-list' }) : h('span', { class: 'badge warn', text: 'Closed: no addresses allowed yet' })),
+        detail, h('h3', { class: 'mt', text: 'Password' }), pwHost, h('h3', { class: 'mt', text: 'Who may connect' }), allowListEditor(ctx, st, owner, function (s) { changed = true; render(s); }), err,
+        h('div', { class: 'row between mt' }, h('span', { class: 'small muted', text: 'Login ' + c.user + ' · up to ' + st.connection_limit + ' connections' }), off));
+    }
+    load();
+    return m;
+  }
+
+  function allowListEditor(ctx, st, owner, done) {
+    const al = st.allow_list || { cidrs: [], presets: [] };
+    let cidrs = al.cidrs.slice();
+    const presets = new Set(al.presets);
+    const err = h('div', { class: 'form-error' });
+    const chips = h('div', { class: 'chips' });
+    function drawChips() {
+      mount(chips, cidrs.length ? cidrs.map(function (c, i) {
+        return h('span', { class: 'chip' }, h('code', { text: c.cidr }), c.label ? h('span', { class: 'muted', text: c.label }) : null,
+          owner ? h('button', { class: 'chip-x', type: 'button', 'aria-label': 'Remove ' + c.cidr, onclick: function () { cidrs.splice(i, 1); drawChips(); } }, icon('x')) : null);
+      }) : h('span', { class: 'small muted', text: 'No addresses: nothing can connect.' }));
+    }
+    drawChips();
+    const cidr = h('input', { type: 'text', id: 'pg-cidr', placeholder: '203.0.113.7 or 203.0.113.0/24', autocomplete: 'off', spellcheck: 'false', disabled: !owner });
+    const label = h('input', { type: 'text', id: 'pg-cidr-label', placeholder: 'Label (optional)', maxlength: '64', disabled: !owner });
+    const addB = h('button', { class: 'btn btn-sm', type: 'button', disabled: !owner, onclick: function () {
+      const v = cidr.value.trim();
+      if (!v) return;
+      cidrs.push({ cidr: v, label: label.value.trim() }); cidr.value = ''; label.value = ''; drawChips();
+    } }, icon('plus'), h('span', { text: 'Add' }));
+    const presetBoxes = (st.presets || []).map(function (p) {
+      const box = h('input', { type: 'checkbox', checked: presets.has(p.id), disabled: !owner, onchange: function () { if (box.checked) presets.add(p.id); else presets.delete(p.id); } });
+      return h('label', { class: 'check small preset' }, box, h('span', null, h('strong', { text: p.label }), ' ', h('code', { class: 'mono', text: p.cidrs.join(', ') }),
+        p.verified ? null : h('span', { class: 'muted' }, ' · check against ', h('a', { href: p.source, target: '_blank', rel: 'noopener noreferrer', text: 'the source' }), ' (and your Fivetran connection page)')));
+    });
+    const save = h('button', { class: 'btn btn-primary btn-sm', type: 'button', id: 'pg-allow-save', disabled: !owner, 'data-busy': 'Saving…' }, icon('check'), h('span', { text: 'Save allow-list' }));
+    save.addEventListener('click', function () {
+      busy(save, async function () {
+        const s = await cp(ctx.orgId, epPath(ctx, '/allow-list'), { method: 'PUT', body: { cidrs: cidrs, presets: Array.from(presets) } });
+        toast('Allow-list saved'); done(s);
+      }, err);
+    });
+    return h('div', { class: 'stack' }, h('p', { class: 'small muted', text: 'Only these addresses reach the pooler; everyone else is refused before a password is tried. 0.0.0.0/0 is never accepted.' }),
+      chips, h('div', { class: 'row wrap allow-add' }, cidr, label, addB),
+      presetBoxes.length ? h('div', { class: 'stack-s' }, h('div', { class: 'small strong', text: 'Presets' }), presetBoxes) : null, err, h('div', { class: 'row' }, save));
+  }
+
+  // ---- Add pipeline
+  async function addPipelineWizard(ctx, st, done) {
+    const dests = st.destinations || {};
+    const err = h('div', { class: 'form-error' });
+    const step = h('div', { class: 'wizard-body' });
+    const back = h('button', { class: 'btn', type: 'button', text: 'Back' });
+    const next = h('button', { class: 'btn btn-primary', type: 'button', id: 'pipe-next', text: 'Next', 'data-busy': 'Creating…' });
+    const m = modal({ title: 'Add pipeline', body: h('div', null, h('ol', { class: 'wizard-steps small' }, h('li', { text: 'Destination' }), h('li', { text: 'Tables' }), h('li', { text: 'Schedule' })), step, err), foot: [back, next], wide: true });
+    const S = { kind: dests.s3 && dests.s3.available ? 's3' : (dests.local && dests.local.available ? 'local' : 's3'), format: 'iceberg', bucket: (dests.s3 && dests.s3.buckets || [])[0] || '', prefix: '', path: 'lake',
+      tables: {}, cursors: {}, mode: 'full', schedule: st.limits && st.limits.plan === 'free' ? 'daily' : 'hourly', name: '' };
+    let at = 0, tableList = null;
+    function kindCard(kind, title, text, ok, why) {
+      const r = h('input', { type: 'radio', name: 'pipe-kind', value: kind, checked: S.kind === kind, disabled: !ok, onchange: function () { S.kind = kind; draw(); } });
+      return h('label', { class: 'kind-card' + (ok ? '' : ' disabled') }, r, h('span', { class: 'pipe-node-ic' }, icon(destIcon(kind))), h('span', null, h('strong', { text: title }), h('span', { class: 'small muted block', text: ok ? text : why })));
+    }
+    async function draw() {
+      mount(err);
+      m.box.querySelectorAll('.wizard-steps li').forEach(function (li, i) { li.classList.toggle('active', i === at); li.classList.toggle('done', i < at); });
+      back.hidden = at === 0; next.textContent = at === 2 ? 'Create pipeline' : 'Next';
+      if (at === 0) {
+        const kinds = h('div', { class: 'kind-grid' },
+          kindCard('s3', 'Amazon S3', 'Iceberg tables or Parquet files in your bucket, written with your project\'s AWS role.', dests.s3 && dests.s3.available, 'Connect your AWS account and link a bucket first (Settings, Integrations, AWS).'),
+          dests.local && dests.local.available ? kindCard('local', 'Local folder', 'A folder on this server (development only).', true, '') : null,
+          kindCard('fivetran', 'Fivetran', 'Replicate to your warehouse through Fivetran: set it up in the Fivetran section below.', false, 'Use the Fivetran section on this page: it creates the pipeline.'),
+          h('div', { class: 'kind-card disabled' }, h('span', { class: 'pipe-node-ic' }, icon('send')), h('span', null, h('strong', { text: 'Webhook or Kafka' }), h('span', { class: 'small muted block', text: 'Not offered yet.' }))));
+        const fmt = h('select', { id: 'pipe-format' }, h('option', { value: 'iceberg', text: 'Apache Iceberg tables' }), h('option', { value: 'parquet', text: 'Parquet files' }));
+        fmt.value = S.format; fmt.addEventListener('change', function () { S.format = fmt.value; });
+        let where;
+        if (S.kind === 's3') {
+          const b = h('select', { id: 'pipe-bucket' }, (dests.s3.buckets || []).map(function (x) { return h('option', { value: x, text: x }); }));
+          b.value = S.bucket; b.addEventListener('change', function () { S.bucket = b.value; });
+          const pre = h('input', { type: 'text', id: 'pipe-prefix', placeholder: 'strata/' + ctx.pid + '/…', value: S.prefix, oninput: function () { S.prefix = pre.value; } });
+          where = h('div', { class: 'form-grid' }, h('div', { class: 'field' }, h('label', { for: 'pipe-bucket', text: 'Bucket' }), b), h('div', { class: 'field' }, h('label', { for: 'pipe-prefix', text: 'Prefix (optional)' }), pre));
+        } else {
+          const p = h('input', { type: 'text', id: 'pipe-path', value: S.path, oninput: function () { S.path = p.value; } });
+          where = h('div', { class: 'field' }, h('label', { for: 'pipe-path', text: 'Folder' }), p);
+        }
+        mount(step, kinds, h('div', { class: 'form-grid mt' }, h('div', { class: 'field' }, h('label', { for: 'pipe-format', text: 'Format' }), fmt)), where);
+      } else if (at === 1) {
+        mount(step, loading('Loading tables…'));
+        if (!tableList) {
+          try { tableList = (await cp(ctx.orgId, pipePath(ctx, '/tables'))).items || []; } catch (e) { if (e instanceof Halt) throw e; mount(step, errorBox(e)); return; }
+        }
+        const modeSel = h('select', { id: 'pipe-mode' }, h('option', { value: 'full', text: 'Full refresh: every row, every run' }), h('option', { value: 'incremental', text: 'Incremental: new and changed rows by a cursor column' }));
+        modeSel.value = S.mode;
+        const rows = h('div', { class: 'pipe-tables' });
+        function drawRows() {
+          mount(rows, tableList.length ? tableList.map(function (t) {
+            const k = t.schema + '.' + t.name;
+            const ok = t.key.length > 0;
+            const box = h('input', { type: 'checkbox', checked: !!S.tables[k], disabled: !ok, onchange: function () { if (box.checked) S.tables[k] = t; else delete S.tables[k]; } });
+            let cur = null;
+            if (S.mode === 'incremental') {
+              cur = h('select', { 'aria-label': 'Cursor column of ' + k, disabled: !ok || !t.cursor_candidates.length }, h('option', { value: '', text: t.cursor_candidates.length ? 'Cursor column…' : 'No timestamp or integer column' }),
+                t.cursor_candidates.map(function (c) { return h('option', { value: c, text: c }); }));
+              cur.value = S.cursors[k] || (t.cursor_candidates.indexOf('updated_at') >= 0 ? 'updated_at' : '');
+              S.cursors[k] = cur.value;
+              cur.addEventListener('change', function () { S.cursors[k] = cur.value; });
+            }
+            return h('div', { class: 'pipe-table-row' + (ok ? '' : ' muted') }, h('label', { class: 'check' }, box, h('span', null, h('code', { text: k }), h('span', { class: 'small muted', text: ok ? ' · key ' + t.key.join(', ') + (t.estimated_rows > 0 ? ' · ~' + t.estimated_rows + ' rows' : '') : ' · no primary key' }))), cur);
+          }) : h('p', { class: 'small muted', text: 'No tables yet: create one in the Table editor first.' }));
+        }
+        modeSel.addEventListener('change', function () { S.mode = modeSel.value; drawRows(); });
+        drawRows();
+        mount(step, h('div', { class: 'field' }, h('label', { for: 'pipe-mode', text: 'Mode' }), modeSel), h('p', { class: 'small muted', text: 'Tables need a primary key. Incremental runs send rows whose cursor moved past the last run (inserts and updates; deletes need a full refresh).' }), rows);
+      } else {
+        const name = h('input', { type: 'text', id: 'pipe-name', maxlength: '100', value: S.name || (S.kind === 's3' ? 'To ' + S.bucket : 'To ' + S.path), oninput: function () { S.name = name.value; } });
+        S.name = name.value;
+        const sched = h('select', { id: 'pipe-schedule' }, PIPE_SCHEDULES.map(function (x) {
+          const tooOften = st.limits && st.limits.min_interval_s > 900 && (x[0] === '15m' || x[0] === 'hourly');
+          return h('option', { value: x[0], text: x[1] + (tooOften ? ' (Pro plan)' : ''), disabled: tooOften });
+        }));
+        sched.value = S.schedule; sched.addEventListener('change', function () { S.schedule = sched.value; });
+        mount(step, h('div', { class: 'form-grid' }, h('div', { class: 'field' }, h('label', { for: 'pipe-name', text: 'Name' }), name), h('div', { class: 'field' }, h('label', { for: 'pipe-schedule', text: 'Schedule' }), sched)),
+          h('p', { class: 'small muted', text: 'Scheduled runs never wake a sleeping database: they wait until it is awake. Run now always works.' }),
+          h('div', { class: 'kv-list' }, h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: 'Destination' }), h('div', { class: 'kv-v', text: S.kind === 's3' ? 's3://' + S.bucket + '/' + (S.prefix || '(default prefix)') + ' · ' + S.format : S.path + ' · ' + S.format })),
+            h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: 'Tables' }), h('div', { class: 'kv-v', text: Object.keys(S.tables).join(', ') || '—' }))));
+      }
+    }
+    back.addEventListener('click', function () { if (at > 0) { at--; draw(); } });
+    next.addEventListener('click', function () {
+      if (at === 0) {
+        if (S.kind === 's3' && !S.bucket) { mount(err, errorBox({ message: 'Choose a bucket', next_step: 'Link one in Settings, Integrations, AWS.' })); return; }
+        at = 1; draw(); return;
+      }
+      if (at === 1) {
+        const ks = Object.keys(S.tables);
+        if (!ks.length) { mount(err, errorBox({ message: 'Choose at least one table' })); return; }
+        if (S.mode === 'incremental' && ks.some(function (k) { return !S.cursors[k]; })) { mount(err, errorBox({ message: 'Choose the cursor column of every table' })); return; }
+        at = 2; draw(); return;
+      }
+      busy(next, async function () {
+        const dest = S.kind === 's3' ? { bucket: S.bucket, prefix: S.prefix || undefined, format: S.format } : { path: S.path, format: S.format };
+        const tables = Object.keys(S.tables).map(function (k) { const t = S.tables[k]; return { schema: t.schema, name: t.name, cursor: S.mode === 'incremental' ? S.cursors[k] : null }; });
+        await cp(ctx.orgId, pipePath(ctx), { method: 'POST', body: { name: S.name, destination_kind: S.kind, destination: dest, tables: tables, mode: S.mode, schedule: S.schedule } });
+        toast('Pipeline created'); m.close(); done();
+      }, err);
+    });
+    draw();
+  }
+
+  // ---- one pipeline: details and history
+  async function pipelineDialog(ctx, id, done) {
+    const owner = ctx.org.role === 'owner';
+    const body = h('div', null, loading());
+    const m = modal({ title: 'Pipeline', body: body, wide: true, onClose: function () { if (changed) done(); } });
+    let changed = false;
+    async function load() {
+      let r;
+      try { r = await cp(ctx.orgId, pipePath(ctx, '/' + enc(id))); } catch (e) { if (e instanceof Halt) throw e; mount(body, errorBox(e)); return; }
+      const p = r.pipeline;
+      m.box.querySelector('.modal-head h2').textContent = p.name;
+      const err = h('div', { class: 'form-error' });
+      const pause = h('button', { class: 'btn btn-sm', type: 'button', disabled: !owner, 'data-busy': 'Saving…' }, icon(p.state === 'paused' ? 'play' : 'pause'), h('span', { text: p.state === 'paused' ? 'Resume' : 'Pause' }));
+      pause.addEventListener('click', function () { busy(pause, async function () { await cp(ctx.orgId, pipePath(ctx, '/' + enc(id)), { method: 'PATCH', body: { state: p.state === 'paused' ? 'active' : 'paused' } }); changed = true; await load(); }, err); });
+      const del = p.destination_kind === 'fivetran' ? null : h('button', { class: 'btn btn-danger btn-sm', type: 'button', disabled: !owner, 'data-busy': 'Deleting…' }, icon('trash'), h('span', { text: 'Delete' }));
+      if (del) del.addEventListener('click', async function () {
+        if (!await confirmBox({ title: 'Delete ' + p.name + '?', message: 'Runs stop and the history goes. What it already wrote stays in the destination.', confirmText: 'Delete', danger: true })) return;
+        busy(del, async function () { await cp(ctx.orgId, pipePath(ctx, '/' + enc(id)), { method: 'DELETE' }); toast('Pipeline deleted'); changed = true; m.close(); }, err);
+      });
+      const refresh = h('button', { class: 'btn btn-sm', type: 'button', onclick: load }, icon('refresh'), h('span', { text: 'Refresh' }));
+      mount(body,
+        h('div', { class: 'row between' }, pipeBadge(p), h('div', { class: 'row' }, refresh, runButton(ctx, p, async function () { changed = true; await load(); }), pause, del)),
+        h('div', { class: 'kv-list mt-s' },
+          h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: 'Destination' }), h('div', { class: 'kv-v small', text: destLabel(p) })),
+          h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: 'Tables' }), h('div', { class: 'kv-v small' }, p.tables.map(function (t) { return h('code', { class: 'tag', text: t.schema + '.' + t.name + (t.cursor ? ' (' + t.cursor + ')' : '') }); }))),
+          h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: 'Mode · schedule' }), h('div', { class: 'kv-v small', text: (p.mode === 'incremental' ? 'Incremental' : 'Full refresh') + ' · ' + pipeSchedule(p.schedule) + (p.next_run_at ? ' · next ' + fmtDate(p.next_run_at, true) : '') })),
+          p.last_note ? h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: 'Last note' }), h('div', { class: 'kv-v small', text: p.last_note })) : null),
+        err, h('h3', { class: 'mt', text: 'Runs' }),
+        r.runs.length ? h('div', { class: 'grid-wrap' }, h('table', { class: 'grid compact' },
+          h('thead', null, h('tr', null, ['Started', 'Trigger', 'Status', 'Rows', 'Size', 'Tables', 'Detail'].map(function (t) { return h('th', { text: t }); }))),
+          h('tbody', null, r.runs.map(function (x) {
+            const s = PIPE_STATUS[x.status] || ['', cap(x.status)];
+            return h('tr', null, h('td', { class: 'small', text: fmtDate(x.started_at || x.created_at, true) }), h('td', { class: 'small', text: x.trigger }),
+              h('td', null, h('span', { class: 'badge ' + s[0], text: s[1] })), h('td', { class: 'small', text: String(x.rows) }), h('td', { class: 'small', text: fmtBytes(x.bytes) }),
+              h('td', { class: 'small', text: x.tables_done + ' / ' + x.tables }), h('td', { class: 'small wrap-any', text: x.error || x.note || '' }));
+          })))) : h('p', { class: 'small muted', text: 'No runs yet.' }));
+    }
+    load();
+  }
+
+  // ---- Fivetran
+  function fivetranCard(ctx, st, reload) {
+    const owner = ctx.org.role === 'owner';
+    const acct = st.fivetran;
+    const host = h('div', { class: 'card mt', id: 'fivetran-card' });
+    const err = h('div', { class: 'form-error' });
+    const title = h('div', { class: 'row between' }, h('h2', { class: 'row' }, icon('bolt', 'h-ic'), h('span', { text: 'Fivetran' })),
+      acct ? h('span', { class: 'badge ' + (acct.status === 'ok' ? 'ok' : 'danger'), text: acct.status === 'ok' ? 'Connected · key …' + acct.api_key_hint : 'Key refused' }) : null);
+    const intro = h('p', { class: 'small muted', text: 'Load data from hundreds of SaaS apps into this project, or replicate its tables to your warehouse. Fivetran connects through the Postgres endpoint (Connect), from Fivetran\'s published addresses.' });
+    if (!acct) {
+      const key = h('input', { type: 'text', id: 'ft-key', autocomplete: 'off', spellcheck: 'false', disabled: !owner });
+      const sec = h('input', { type: 'password', id: 'ft-secret', autocomplete: 'off', disabled: !owner });
+      const go_ = h('button', { class: 'btn btn-primary', type: 'button', disabled: !owner, 'data-busy': 'Checking…' }, icon('check'), h('span', { text: 'Connect Fivetran' }));
+      go_.addEventListener('click', function () { busy(go_, async function () { await cp(ctx.orgId, ftPath(ctx), { method: 'PUT', body: { api_key: key.value.trim(), api_secret: sec.value.trim() } }); toast('Fivetran connected'); reload(); }, err); });
+      mount(host, title, intro, h('div', { class: 'form-grid' }, h('div', { class: 'field' }, h('label', { for: 'ft-key', text: 'API key' }), key), h('div', { class: 'field' }, h('label', { for: 'ft-secret', text: 'API secret' }), sec)),
+        h('p', { class: 'small muted', text: 'In Fivetran: Settings, API Config. Strata keeps them write-only and calls only api.fivetran.com.' }), err, h('div', { class: 'row' }, go_));
+      return host;
+    }
+    const parts = [title, intro];
+    // Destination: SaaS data into Strata
+    const d = acct.destination;
+    const dBox = h('div', { class: 'ft-part' }, h('h3', { text: 'Load data into Strata' }));
+    if (d && d.destination_id) {
+      add(dBox, h('p', { class: 'small' }, 'Fivetran destination ', h('code', { text: d.destination_id }), ' writes as ', h('code', { text: d.role }), ' (it can create schemas of its own, nothing else).'), testsList(d.setup_tests));
+      const t = h('button', { class: 'btn btn-sm', type: 'button', disabled: !owner, 'data-busy': 'Testing…' }, icon('refresh'), h('span', { text: 'Run setup tests' }));
+      t.addEventListener('click', function () { busy(t, async function () { await cp(ctx.orgId, ftPath(ctx, '/destination:test'), { method: 'POST' }); reload(); }, err); });
+      const rm = h('button', { class: 'btn btn-sm btn-danger', type: 'button', disabled: !owner, 'data-busy': 'Removing…' }, h('span', { text: 'Remove' }));
+      rm.addEventListener('click', async function () { if (!await confirmBox({ title: 'Remove the Fivetran destination?', message: 'Fivetran stops loading into this project; the data it loaded stays.', confirmText: 'Remove', danger: true })) return; busy(rm, async function () { await cp(ctx.orgId, ftPath(ctx, '/destination'), { method: 'DELETE' }); reload(); }, err); });
+      add(dBox, h('div', { class: 'row' }, t, rm));
+    } else {
+      const go_ = h('button', { class: 'btn btn-sm btn-primary', type: 'button', id: 'ft-dest', disabled: !owner, 'data-busy': 'Setting up…' }, icon('plus'), h('span', { text: 'Use Strata as a Fivetran destination' }));
+      go_.addEventListener('click', function () { busy(go_, async function () { await cp(ctx.orgId, ftPath(ctx, '/destination'), { method: 'POST', body: {} }); toast('Fivetran destination ready'); reload(); }, err); });
+      add(dBox, h('p', { class: 'small muted', text: 'Creates a loader login and a Fivetran PostgreSQL destination pointing at this project, adds Fivetran\'s addresses to the allow-list, and runs Fivetran\'s setup tests.' }), h('div', { class: 'row' }, go_));
+    }
+    // Source: Strata into a warehouse
+    const s = acct.source;
+    const sBox = h('div', { class: 'ft-part' }, h('h3', { text: 'Replicate to your warehouse' }));
+    if (s && s.connection_id) {
+      const stt = s.status || {};
+      add(sBox, h('p', { class: 'small' }, 'Fivetran connection ', h('code', { text: s.connection_id }), ' reads as ', h('code', { text: s.role }), ' (query-based: new and changed rows by xmin).'),
+        h('div', { class: 'small muted', text: 'Setup: ' + (stt.setup_state || '—') + ' · sync: ' + (stt.sync_state || '—') + (stt.succeeded_at ? ' · last success ' + fmtAgo(stt.succeeded_at) : '') + (stt.failed_at ? ' · last failure ' + fmtAgo(stt.failed_at) : '') }));
+      const sync = h('button', { class: 'btn btn-sm btn-primary', type: 'button', 'data-busy': 'Starting…' }, icon('refresh'), h('span', { text: 'Sync now' }));
+      sync.addEventListener('click', function () { busy(sync, async function () { await cp(ctx.orgId, ftPath(ctx, '/source:sync'), { method: 'POST' }); toast('Fivetran is syncing'); reload(); }, err); });
+      const rm = h('button', { class: 'btn btn-sm btn-danger', type: 'button', disabled: !owner, 'data-busy': 'Removing…' }, h('span', { text: 'Remove replication' }));
+      rm.addEventListener('click', async function () { if (!await confirmBox({ title: 'Remove replication?', message: 'The Fivetran connection is deleted and its login removed. Data already in your warehouse stays.', confirmText: 'Remove', danger: true })) return; busy(rm, async function () { await cp(ctx.orgId, ftPath(ctx, '/source'), { method: 'DELETE' }); reload(); }, err); });
+      add(sBox, h('div', { class: 'row' }, sync, rm));
+    } else {
+      const go_ = h('button', { class: 'btn btn-sm btn-primary', type: 'button', id: 'ft-src', disabled: !owner }, icon('plus'), h('span', { text: 'Replicate tables with Fivetran' }));
+      go_.addEventListener('click', function () { fivetranSourceDialog(ctx, st, reload); });
+      add(sBox, h('p', { class: 'small muted', text: 'Choose a Fivetran destination (your warehouse) and tables: Strata creates a read-only login for exactly those tables and the Fivetran connection.' }), h('div', { class: 'row' }, go_));
+    }
+    parts.push(h('div', { class: 'ft-parts' }, dBox, sBox), err);
+    const forget = h('button', { class: 'btn btn-ghost btn-sm', type: 'button', disabled: !owner, 'data-busy': 'Disconnecting…' }, h('span', { text: 'Disconnect Fivetran' }));
+    forget.addEventListener('click', function () { busy(forget, async function () { await cp(ctx.orgId, ftPath(ctx), { method: 'DELETE' }); reload(); }, err); });
+    parts.push(h('div', { class: 'row end' }, forget));
+    mount(host, parts);
+    return host;
+  }
+  function testsList(tests) {
+    if (!tests || !tests.length) return null;
+    return h('ul', { class: 'ft-tests small' }, tests.map(function (t) {
+      const ok = /^(PASSED|SKIPPED|WARNING)$/i.test(t.status);
+      return h('li', { class: ok ? 'ok' : 'bad' }, icon(ok ? 'check' : 'x'), h('span', { text: t.title + (t.message ? ': ' + t.message : '') }));
+    }));
+  }
+  async function fivetranSourceDialog(ctx, st, done) {
+    const err = h('div', { class: 'form-error' });
+    const body = h('div', null, loading());
+    const go_ = h('button', { class: 'btn btn-primary', type: 'button', text: 'Create the Fivetran connection', 'data-busy': 'Creating…', disabled: true });
+    const m = modal({ title: 'Replicate to your warehouse', body: h('div', null, body, err), foot: [go_], wide: true });
+    let groups, tables;
+    try {
+      const r = await Promise.all([cp(ctx.orgId, ftPath(ctx, '/groups')), cp(ctx.orgId, pipePath(ctx, '/tables'))]);
+      groups = r[0].items || []; tables = r[1].items || [];
+    } catch (e) { if (e instanceof Halt) throw e; mount(body, errorBox(e)); return; }
+    const g = h('select', { id: 'ft-group' }, groups.map(function (x) { return h('option', { value: x.id, text: x.name + ' (' + x.id + ')' }); }));
+    const sched = h('select', { id: 'ft-schedule' }, PIPE_SCHEDULES.filter(function (x) { return x[0] !== 'off'; }).map(function (x) {
+      const tooOften = st.limits && st.limits.min_interval_s > 900 && x[0] !== 'daily';
+      return h('option', { value: x[0], text: x[1] + (tooOften ? ' (Pro plan)' : ''), disabled: tooOften });
+    }));
+    sched.value = 'daily';
+    const chosen = new Set();
+    const list = h('div', { class: 'pipe-tables' }, tables.map(function (t) {
+      const k = t.schema + '.' + t.name;
+      const b = h('input', { type: 'checkbox', onchange: function () { if (b.checked) chosen.add(k); else chosen.delete(k); go_.disabled = !chosen.size || !groups.length; } });
+      return h('label', { class: 'check pipe-table-row' }, b, h('code', { text: k }));
+    }));
+    mount(body, groups.length ? null : h('div', { class: 'notice warn' }, h('strong', { text: 'Your Fivetran account has no destinations yet' }), h('p', { class: 'small', text: 'Add your warehouse as a destination in Fivetran first, then come back.' })),
+      h('div', { class: 'form-grid' }, h('div', { class: 'field' }, h('label', { for: 'ft-group', text: 'Fivetran destination (group)' }), g), h('div', { class: 'field' }, h('label', { for: 'ft-schedule', text: 'Sync' }), sched)),
+      h('p', { class: 'small muted', text: 'Fivetran reads new and changed rows with queries (xmin), not logical replication: nothing on the shared engine holds WAL for it.' }), list);
+    go_.addEventListener('click', function () {
+      busy(go_, async function () {
+        await cp(ctx.orgId, ftPath(ctx, '/source'), { method: 'POST', body: { group_id: g.value, schedule: sched.value, tables: Array.from(chosen).map(function (k) { const i = k.indexOf('.'); return { schema: k.slice(0, i), name: k.slice(i + 1) }; }) } });
+        toast('Fivetran connection created'); m.close(); done();
+      }, err);
+    });
+  }
+
   TAB_FN.alerts = async function (ctx, el) {
     const rulesHost = h('div', null, loading('Loading rules…'));
     const histHost = h('div', null, loading('Loading alerts…'));

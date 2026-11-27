@@ -3,6 +3,7 @@
 {{- define "cp.secret" -}}{{ .Values.secrets.existingSecret | default (printf "%s-secrets" (include "cp.name" .)) }}{{- end -}}
 {{- define "cp.serviceAccount" -}}{{ .Values.serviceAccount.name | default (include "cp.name" .) }}{{- end -}}
 {{- define "cp.apiServiceAccount" -}}{{ if .Values.api.serviceAccount.roleArn }}{{ include "cp.name" . }}-api{{ else }}{{ include "cp.serviceAccount" . }}{{ end }}{{- end -}}
+{{- define "cp.controllerServiceAccount" -}}{{ if .Values.controller.useApiIdentity }}{{ include "cp.apiServiceAccount" . }}{{ else }}{{ include "cp.serviceAccount" . }}{{ end }}{{- end -}}
 {{- define "cp.labels" -}}
 app.kubernetes.io/name: control-plane
 app.kubernetes.io/instance: {{ .Release.Name }}
