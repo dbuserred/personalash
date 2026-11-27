@@ -47,6 +47,7 @@ include = ["control_plane*"]
 "control_plane" = ["static/*.html"]
 "control_plane.strata" = ["static/*.html", "static/*.js", "static/*.css", "static/*.svg"]
 "control_plane.strata.teradata" = ["syntax/*.md", "syntax/NOTICE"]
+"control_plane.strata.pipelines" = ["*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1731,6 +1731,157 @@ not pulled).
   installation and its links stop) and **project removed** (that project's links go).
 - Deleting a Strata project unlinks its Vercel projects (their Strata variables are removed).
 
+## Connect with a Postgres client
+
+Your project's API is one way in. The other is Postgres itself: psql, a BI tool (Metabase,
+Tableau), an ORM's migrations, or Fivetran. Open the **Pipelines** page and click **Connect**.
+
+### 1. Turn it on (project owner)
+
+**Turn on direct connections** creates a database login for this project only. It can reach this
+project's main database and nothing else on the server. It works like the SQL editor: it owns your
+tables, so row-level security doesn't apply to it. Keep it for your own tools and servers, never in
+a browser or a mobile app (use the API keys there).
+
+### 2. Copy the password, once
+
+Click **Reveal password**. Strata shows it once and then forgets it: copy it into your password
+manager or your app's secrets. Lost it? **Rotate password** makes a new one (connections using the
+old one are closed) and shows that one once.
+
+### 3. Say who may connect
+
+The endpoint starts **closed**: nothing reaches your database until you list the addresses that
+may connect, under **Who may connect**:
+
+  * your office or home address (`203.0.113.7`), or a range (`203.0.113.0/24`);
+  * your app's servers (their outbound addresses);
+  * a preset, such as **Fivetran**'s published addresses for its region.
+
+`0.0.0.0/0` ("everyone") is never accepted, nor are private ranges (`10.x`, `192.168.x`): the
+endpoint is on the internet. Everyone not on the list is refused before a password is even tried.
+
+### 4. Connect
+
+Two connection strings are shown:
+
+  * **Transaction pooler**: for apps and serverless functions that open many short connections.
+    Each transaction may run on a different server connection, so session state (prepared
+    statements across transactions, `LISTEN`, advisory locks held across statements, `SET` without
+    `LOCAL`) doesn't carry over.
+  * **Session pooler**: one server connection for as long as you stay connected. Use it for psql,
+    migrations, BI tools and Fivetran.
+
+```sh
+psql "postgresql://o_..._direct:YOUR-PASSWORD@<host>:5432/b_...?sslmode=require"
+```
+
+TLS is required (`sslmode=require`); plaintext connections are refused. Each login has a connection
+limit set by your plan (Free 10, Pro 60). Direct connections count as activity: a project with
+connected clients isn't scaled to zero, and a sleeping one wakes when a client connects.
+
+**Turn off** removes the login and closes every direct connection (Fivetran's too). Your data stays.
+
+How it works: PgBouncer (in front of the shared engine) answers only for these per-project logins,
+never for a superuser or a replication role, and lets each in only to its own database, from its own
+project's addresses, over TLS. On a development server (no pooler) the same login works straight
+against the engine and the allow-list is recorded but not enforced; the dialog says so.
+docs/threat-model.md, TM-PGEP-*, has the details.
+
+## Pipelines
+
+A pipeline sends tables from your project to an external destination for analytics: your data
+lake, your warehouse. The Pipelines page shows your primary database (with its region) and an arrow
+to each destination; **Search pipelines** filters the list below.
+
+### Add a pipeline (project owner)
+
+**Add pipeline** asks three things:
+
+  1. **Destination.**
+     * **Amazon S3**: Apache Iceberg tables or Parquet files in your own bucket. First connect your
+       AWS account and link the bucket (Settings, Integrations, AWS): Strata writes with your
+       project's role, and S3 refuses the write if the bucket isn't in that account. The role needs
+       `s3:PutObject` and `s3:GetObject` on the prefix.
+     * **Fivetran**: see "Fivetran" below (it creates the pipeline for you).
+     * Webhooks and Kafka are not offered yet.
+  2. **Tables.** Each needs a primary key. Choose the mode:
+     * **Full refresh**: every row, every run; the destination's copy is replaced.
+     * **Incremental**: only rows whose cursor column (an `updated_at` timestamp, or an increasing
+       id) moved past the last run. Inserts and updates are seen, deletes are not (run a full
+       refresh now and then if you delete rows). Keep `updated_at` current with a trigger.
+  3. **Schedule.** Every 15 minutes, hourly, daily, or manual only. Free: one pipeline, at most
+     daily. Pro: up to 20, as often as every 15 minutes.
+
+### What lands in the bucket
+
+Under the prefix you chose (by default `strata/<project>/<pipeline>/`):
+
+  * **Iceberg**: a catalog (`_strata/catalog.db`, SQLite) and one table per source table, namespace
+    = schema. Read it with DuckDB (`iceberg_scan('<metadata.json>')`, the path is in the run's
+    details), Spark or Trino with a SQL catalog, or register the metadata file in Snowflake or
+    Athena.
+  * **Parquet**: `<schema>.<table>/run=<run id>/part-00000.parquet` and a
+    `<schema>.<table>/_strata_manifest.json` listing the files to read: the latest run for a full
+    refresh, every run for incremental. Older full-refresh runs stay until a lifecycle rule on the
+    bucket removes them.
+
+Every row gets two extra columns: `_strata_synced_at` and `_strata_run_id`. With incremental runs a
+row updated twice is there twice; the newest `_strata_synced_at` per primary key is its current
+version.
+
+### Runs
+
+**Run now** starts a run immediately (and wakes a sleeping database). Scheduled runs never wake a
+sleeping database: the pipeline shows *Paused* and catches up once the database is awake. A
+pipeline runs one run at a time. Click a pipeline to see its runs: rows, size, tables done, and why a
+run failed (S3's error code, never a key or a value). A failed run can be retried from the
+Operations page; it continues from the step that failed.
+
+### Why not change data capture (logical replication)
+
+Tailing the write-ahead log needs a replication slot and a role with the REPLICATION attribute. On
+Strata's shared engine both are cross-tenant risks: a slot nobody reads keeps WAL until the
+engine's disk is full (for every project on it), and a REPLICATION role can stream every tenant's
+changes. No per-pipeline cap removes that, so pipelines read with ordinary queries instead. It may
+come for dedicated engines.
+
+## Fivetran
+
+Fivetran moves data between hundreds of apps and warehouses. Strata works with it both ways. First,
+on the Pipelines page, **Connect Fivetran** with an API key and secret (in Fivetran: Settings, API
+Config). Strata checks them, keeps them write-only, and calls only `api.fivetran.com`. Both ways use
+the Postgres endpoint, so turn that on first (Connect).
+
+### Load data into Strata (Strata as a Fivetran destination)
+
+**Use Strata as a Fivetran destination** does three things:
+
+  1. creates a loader login that can create schemas of its own and temporary tables in your
+     database, and nothing else (it can't read your tables);
+  2. adds Fivetran's addresses for its region to your allow-list;
+  3. creates a Fivetran destination (and its group) pointing at your project, and runs Fivetran's
+     setup tests. Their results are shown; **Run setup tests** runs them again.
+
+Then add connectors in Fivetran (Salesforce, HubSpot, Stripe...) to that destination: each lands in
+a schema of its own in your project, which you can query from the SQL editor. **Remove** deletes
+the destination in Fivetran and the loader login; the loaded data stays in your project.
+
+### Replicate to your warehouse (Strata as a Fivetran source)
+
+You need a warehouse already set up as a destination in Fivetran. **Replicate tables with Fivetran**:
+choose that destination, the tables, and how often. Strata creates a read-only login that can read
+exactly those tables, adds Fivetran's addresses to the allow-list, and creates a Fivetran PostgreSQL
+connection that finds new and changed rows with queries (Fivetran's query-based method, `xmin`), not
+logical replication. The connection appears as a node on the Pipelines canvas with its last sync;
+**Sync now** asks Fivetran to sync and waits for it. Changing the pipeline's tables changes what the
+login can read.
+
+Rotating either login's password updates Fivetran too. Fivetran's addresses come from Fivetran's
+documentation and can change: compare them with your destination's connection page in Fivetran
+(Edit connection, IPs / Host Names) and add any that differ under Connect. Fivetran's dbt
+transformations are not part of this integration.
+
 ## Dashboards
 
 The **Dashboards** page (right after Analytics in the sidebar) holds a project's dashboards: cards

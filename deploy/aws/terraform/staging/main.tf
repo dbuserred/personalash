@@ -255,6 +255,8 @@ locals {
     aws_integration = {
       role_arn = module.api_aws_irsa.iam_role_arn
     }
+    # The public Postgres endpoint (pg_endpoint.tf): deploy.sh makes its poolers and load balancers.
+    pg_endpoint = local.pg_endpoint_config
     regions = {
       primary = {
         region        = var.primary_region

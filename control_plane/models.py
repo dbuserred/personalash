@@ -1745,3 +1745,94 @@ class StrataFunction(TimestampMixin, Base):
     last_operation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     last_invoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+# ---- Strata: the Postgres endpoint, pipelines and Fivetran (strata/pipelines, strata/fivetran) ---------------
+
+class StrataPgEndpoint(TimestampMixin, Base):
+    """A project's direct Postgres connection (strata/pipelines/endpoint.py): its login role (on the
+    engine, CONNECT to the project's main database only), the IP allow-list that decides who may
+    reach it through the pooler (CIDRs and named presets; empty = closed), and the plan's connection
+    limit. The password is not kept: a new one is stored by reference (`reveal_ref`) only until it
+    is revealed once, then retired. status: off | on | error."""
+    __tablename__ = "strata_pg_endpoints"
+    project_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    login_role: Mapped[str] = mapped_column(String(63))
+    database: Mapped[str] = mapped_column(String(63))
+    cidrs: Mapped[list] = mapped_column(JSON, default=list)      # [{"cidr": ..., "label": ...}]
+    presets: Mapped[list] = mapped_column(JSON, default=list)    # ["fivetran:GCP_US_EAST4", ...]
+    conn_limit: Mapped[int] = mapped_column(Integer, default=10)
+    reveal_ref: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    password_set_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    revealed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="off")
+    status_detail: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class StrataPipeline(TimestampMixin, Base):
+    """A pipeline (strata/pipelines/core.py): chosen tables of the project's main database sent to
+    an external destination (`s3`: Parquet or Iceberg in the customer's bucket through the project's
+    AWS role; `fivetran`: the project's Fivetran connection; `local`: a directory, development and
+    tests only), as a full refresh or incrementally by a cursor column, on a schedule. Runs are
+    operations; the lease makes sure one runs at a time. state: active | paused."""
+    __tablename__ = "strata_pipelines"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("ppl"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    name: Mapped[str] = mapped_column(String(100))
+    destination_kind: Mapped[str] = mapped_column(String(16))   # s3 | fivetran | local
+    destination: Mapped[dict] = mapped_column(JSON, default=dict)
+    tables: Mapped[list] = mapped_column(JSON, default=list)    # [{"schema", "name", "cursor", "key"}]
+    mode: Mapped[str] = mapped_column(String(16), default="full")  # full | incremental
+    schedule: Mapped[str] = mapped_column(String(16), default="daily")  # off | 15m | hourly | daily
+    state: Mapped[str] = mapped_column(String(16), default="active")
+    next_run_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True, index=True)
+    lease_owner: Mapped[str | None] = mapped_column(String(64), nullable=True)  # the run holding it
+    lease_until: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    cursors: Mapped[dict] = mapped_column(JSON, default=dict)   # per table: the last committed cursor
+    last_run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    last_run_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    last_note: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class StrataPipelineRun(TimestampMixin, Base):
+    """One run of a pipeline: its operation, progress (rows, bytes, per-table checkpoints) and
+    outcome. status: queued | running | succeeded | failed | skipped."""
+    __tablename__ = "strata_pipeline_runs"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("prn"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    pipeline_id: Mapped[str] = mapped_column(String(32), index=True)
+    operation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    trigger: Mapped[str] = mapped_column(String(16), default="schedule")  # schedule | manual
+    status: Mapped[str] = mapped_column(String(16), default="queued")
+    rows: Mapped[int] = mapped_column(BigInteger, default=0)
+    bytes: Mapped[int] = mapped_column(BigInteger, default=0)
+    progress: Mapped[dict] = mapped_column(JSON, default=dict)
+    error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StrataFivetran(TimestampMixin, Base):
+    """A project's Fivetran account (strata/fivetran): the API key and secret, by reference to the
+    secret store (write-only), and what Strata made in the account: `destination` (Strata as a
+    Fivetran destination: the group and destination IDs, the loader role, setup test results) and
+    `source` (Strata as a Fivetran source: the connection ID, the reader role, the tables, the last
+    status seen). The roles' passwords are in the secret store too. status: ok | error."""
+    __tablename__ = "strata_fivetran"
+    project_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    api_key_hint: Mapped[str] = mapped_column(String(16))  # the key's last four characters
+    secret_ref: Mapped[str] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(16), default="ok")
+    status_detail: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    checked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    destination: Mapped[dict] = mapped_column(JSON, default=dict)
+    source: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)

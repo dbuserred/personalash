@@ -1,0 +1,31 @@
+{{- if .Values.pgEndpoint.enabled }}
+# The controller writes each project's Postgres allow-list into the PgBouncer Poolers' pg_hba
+# (control_plane/strata/pipelines/pooler.py): get and patch those Poolers, by name, and nothing else.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "cp.name" . }}-pg-endpoint
+  labels:
+    {{- include "cp.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["postgresql.cnpg.io"]
+    resources: ["poolers"]
+    resourceNames:
+      {{- toYaml .Values.pgEndpoint.poolers | nindent 6 }}
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "cp.name" . }}-pg-endpoint
+  labels:
+    {{- include "cp.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "cp.name" . }}-pg-endpoint
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "cp.controllerServiceAccount" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

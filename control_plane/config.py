@@ -127,6 +127,22 @@ class Settings:
     # Strata phone sign-in through the operator's own AWS SNS (projects without their own SMS
     # provider credentials or AWS role). Unset: off.
     strata_sms_sns_region: str = ""
+    # A project's direct Postgres connection (strata/pipelines/endpoint.py). Unset mode: off.
+    #   "pooler": through PgBouncer (CloudNativePG Poolers named in pg_endpoint_poolers, in
+    #             pg_endpoint_namespace), whose per-project allow-list the controller writes;
+    #   "direct": straight to the engine (local development, kind and tests): the same roles and
+    #             grants, the allow-list rendered to <data_dir>/pg-endpoint/pg_hba.conf only.
+    # Hosts and ports are what customers are told: the transaction pooler and the session pooler.
+    pg_endpoint_mode: str = ""
+    pg_endpoint_host: str = ""
+    pg_endpoint_port: int = 5432
+    pg_endpoint_session_host: str = ""
+    pg_endpoint_session_port: int = 5432
+    pg_endpoint_poolers: tuple[str, ...] = ("engine-pooler-tx", "engine-pooler-session")
+    pg_endpoint_namespace: str = "cp"
+    # Pipelines may write to a directory on this server (destination kind `local`): development,
+    # kind and tests only. Unset: off.
+    pipelines_local_dir: str = ""
     session_token_ttl_s: int = 12 * 3600
     # Encryption in transit (CMP-01): the API serves TLS when given a certificate and key, and
     # every Postgres connection (metadata, replica, directory, Mercury) can be required to use TLS.
@@ -220,6 +236,16 @@ class Settings:
             aws_partitions=tuple(p.strip() for p in e("CP_AWS_PARTITIONS", "aws").split(",") if p.strip()) or ("aws",),
             aws_sts_region=e("CP_AWS_STS_REGION", "").strip(),
             strata_sms_sns_region=e("CP_STRATA_SMS_SNS_REGION", "").strip(),
+            pg_endpoint_mode=e("CP_PG_ENDPOINT_MODE", "").strip().lower(),
+            pg_endpoint_host=e("CP_PG_ENDPOINT_HOST", "").strip(),
+            pg_endpoint_port=int(e("CP_PG_ENDPOINT_PORT", "5432")),
+            pg_endpoint_session_host=e("CP_PG_ENDPOINT_SESSION_HOST", "").strip(),
+            pg_endpoint_session_port=int(e("CP_PG_ENDPOINT_SESSION_PORT", "5432")),
+            pg_endpoint_poolers=tuple(p.strip() for p in e("CP_PG_ENDPOINT_POOLERS",
+                                                          "engine-pooler-tx,engine-pooler-session").split(",")
+                                      if p.strip()),
+            pg_endpoint_namespace=e("CP_PG_ENDPOINT_NAMESPACE", "cp").strip(),
+            pipelines_local_dir=e("CP_PIPELINES_LOCAL_DIR", "").strip(),
             tls_cert_file=e("CP_TLS_CERT", ""),
             tls_key_file=e("CP_TLS_KEY", ""),
             require_db_tls=_bool(e("CP_REQUIRE_DB_TLS", "0")),
