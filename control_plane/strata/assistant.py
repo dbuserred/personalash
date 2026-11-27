@@ -121,11 +121,16 @@ EXECUTE_SQL = ("execute_sql", "Run one SQL statement and get up to 200 rows. Rea
                {"query": {"type": "string", "description": "One SQL statement."}}, ["query"])
 APPLY = (WRITE_TOOLS[0][0], WRITE_TOOLS[0][1] + " Pauses for the person's approval before it runs.",
          WRITE_TOOLS[0][2], WRITE_TOOLS[0][3])
+# Transformations (strata/dbt/ai.py): reads at once; starting a run waits for the person.
+from .dbt import ai as DBT_AI  # noqa: E402
+
+DBT_TOOLS = DBT_AI.READ + [(n, d + " Pauses for the person's approval before it runs.", p, r)
+                           for n, d, p, r in DBT_AI.WRITE]
 ASSISTANT_TOOLS = [EXECUTE_SQL if t[0] == "execute_sql" else t for t in READ_TOOLS if t[0] != "get_project_info"] \
-    + [APPLY, PROPOSE]
+    + [APPLY, PROPOSE] + DBT_TOOLS
 ASSISTANT_NAMES = frozenset(t[0] for t in ASSISTANT_TOOLS)  # what the model may call, nothing else
 # What changes data: these never run without the person's approval.
-APPROVAL_TOOLS = frozenset({"apply_migration", "teradata_execute_statement"})
+APPROVAL_TOOLS = frozenset({"apply_migration", "teradata_execute_statement", "dbt_trigger_run"})
 TERADATA = """
 
 This project's Elastic Compute is a Teradata Database system, reached with the teradata_* tools. \
@@ -182,7 +187,7 @@ def _anthropic_tools(teradata: str = "off", emcp_tools=None) -> list[dict]:
 
 def _no_pdb(name: str) -> bool:
     """Tools that don't use the project's Postgres (so it isn't woken for them)."""
-    return name.startswith(("teradata_", "tdmcp_"))
+    return name.startswith(("teradata_", "tdmcp_", "dbt_"))
 
 
 class _Limiter:
@@ -663,6 +668,8 @@ def _proposal(name: str, args: dict) -> dict:
         return {"title": f"Apply migration {str(args.get('name') or '')[:80]}", "detail": str(args.get("query") or "")}
     if name == "teradata_execute_statement":
         return {"title": "Run a Teradata statement", "detail": str(args.get("sql") or "")}
+    if name == "dbt_trigger_run":
+        return DBT_AI.proposal(args)
     if name.startswith("tdmcp_"):
         return {"title": f"Run the Enterprise MCP tool {name[len('tdmcp_'):][:80]}",
                 "detail": json.dumps(args, indent=2, default=str)[:20000], "language": "json"}
@@ -803,6 +810,8 @@ class _Run:
                 sql, title = str(args.get("sql") or ""), str(args.get("title") or "Proposed change")
                 self.proposals.append({"title": title[:200], "sql": sql})
                 out = {"proposed": True, "note": "Shown to the person to review and run."}
+            elif name.startswith("dbt_"):
+                out = DBT_AI.call(self.request, db, self.ctx, self.proj, name, args)
             else:
                 out = call_tool(self.request, db, None if _no_pdb(name) else self.pdb(),
                                 self.proj, name, args, mode="read_only", actor="assistant",
@@ -945,6 +954,8 @@ class _Run:
                 out = T.run_sql(self.pdb(), str(args.get("query") or ""), read_only=False)
             elif c.name == "memory":
                 out = self._memory(c)
+            elif c.name.startswith("dbt_"):
+                out = DBT_AI.call(self.request, db, self.ctx, self.proj, c.name, args)
             else:
                 out = call_tool(self.request, db, None if _no_pdb(c.name) else self.pdb(), self.proj,
                                 c.name, args, mode="read_write", actor="assistant",

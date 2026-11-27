@@ -1651,6 +1651,11 @@ def purge(db, platform, proj: Project) -> None:
     from .oauth_server.console import purge as purge_oauth_server
 
     purge_oauth_server(db, proj.id)  # OAuth apps, settings and signing keys (and their secrets)
+    from .dbt.cloud import remove as remove_dbt_cloud
+    from .dbt.jobs import purge as purge_dbt
+
+    remove_dbt_cloud(db, proj.id)  # its dbt Cloud account (and the token's secret)
+    purge_dbt(db, proj.id)  # its dbt set-up (and stored .zip), jobs and runs
     shutil.rmtree(Path(platform.settings.data_dir) / "strata" / proj.id, ignore_errors=True)
 
 

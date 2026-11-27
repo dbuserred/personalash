@@ -1608,3 +1608,95 @@ class StrataOauthKey(TimestampMixin, Base):
     secret_ref: Mapped[str] = mapped_column(String(200))
     status: Mapped[str] = mapped_column(String(16), default="active")  # active | retired
     retired_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+# ---- Strata transformations (dbt): control_plane/strata/dbt ----------------------------------------
+
+from sqlalchemy import LargeBinary  # noqa: E402 - kept with the dbt models it serves
+
+
+class StrataDbtProject(TimestampMixin, Base):
+    """A project's dbt setup: where the dbt project comes from (the connected GitHub repository's
+    directory, an uploaded .zip or the generated starter, kept here as a capped .zip), the schemas
+    dbt builds into and reads from, and the project-wide run lease (one dbt run at a time)."""
+    __tablename__ = "strata_dbt_projects"
+    project_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    source: Mapped[str] = mapped_column(String(16), default="none")  # none | github | upload | starter
+    directory: Mapped[str] = mapped_column(String(200), default="dbt")
+    target_schema: Mapped[str] = mapped_column(String(63), default="analytics")
+    source_schemas: Mapped[list] = mapped_column(JSON, default=list)
+    threads: Mapped[int] = mapped_column(Integer, default=4)
+    pr_builds: Mapped[bool] = mapped_column(Boolean, default=False)
+    pr_forks: Mapped[bool] = mapped_column(Boolean, default=False)
+    archive: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    archive_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    archive_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    lease_owner: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class StrataDbtJob(TimestampMixin, Base):
+    """A named dbt job: its commands (each `dbt <build|run|test|seed|snapshot|docs generate> ...`),
+    its schedule (off, hourly, daily or a five-field cron expression, UTC) and when it is next due."""
+    __tablename__ = "strata_dbt_jobs"
+    __table_args__ = (UniqueConstraint("project_id", "name", name="uq_strata_dbt_job_name"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("dbj"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    name: Mapped[str] = mapped_column(String(64))
+    commands: Mapped[list] = mapped_column(JSON, default=list)
+    schedule: Mapped[str] = mapped_column(String(100), default="off")
+    target_schema: Mapped[str | None] = mapped_column(String(63), nullable=True)
+    next_run_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True, index=True)
+    last_run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class StrataDbtRun(TimestampMixin, Base):
+    """One dbt run: its commands, where it ran (main or a pull request's preview branch), the
+    capped and redacted log, per-node results from run_results.json, and the lineage from
+    manifest.json (both capped). The work is an operation (strata.dbt.run)."""
+    __tablename__ = "strata_dbt_runs"
+    __table_args__ = (Index("ix_strata_dbt_runs_project_created", "project_id", "created_at"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("dbr"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32))
+    job_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    trigger: Mapped[str] = mapped_column(String(16), default="manual")  # manual | schedule | pr | assistant
+    commands: Mapped[list] = mapped_column(JSON, default=list)
+    target: Mapped[str] = mapped_column(String(63), default="main")
+    target_schema: Mapped[str] = mapped_column(String(63), default="analytics")
+    pr_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    head_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # queued | running | succeeded | failed | skipped | cancelled
+    status: Mapped[str] = mapped_column(String(16), default="queued")
+    summary: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    log: Mapped[str | None] = mapped_column(Text, nullable=True)
+    results: Mapped[list] = mapped_column(JSON, default=list)
+    lineage: Mapped[dict] = mapped_column(JSON, default=dict)
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
+    operation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    check_run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    requested_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    lease_owner: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StrataDbtCloud(TimestampMixin, Base):
+    """A project's dbt Cloud account: its access URL (an allow-listed dbt Cloud host), account ID,
+    and the service token by reference to the secret store (write-only: never returned)."""
+    __tablename__ = "strata_dbt_cloud"
+    project_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    host: Mapped[str] = mapped_column(String(200))
+    account_id: Mapped[str] = mapped_column(String(20))
+    secret_ref: Mapped[str] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(16), default="ok")
+    status_detail: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    checked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)

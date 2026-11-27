@@ -629,6 +629,67 @@
     .qr-row { flex-direction: column; align-items: center; }
     .qr-row .stack { width: 100%; }
   }
+  /* transformations (dbt): transformations.js */
+  .tab-transformations .seg-scroll { margin-bottom: 12px; }
+  .tx-body > .card + .card { margin-top: 16px; }
+  .card-pad { padding: 14px 16px 6px; }
+  .card-pad h2 { margin: 0; }
+  .tx-runs td { max-width: 320px; }
+  tr.clickable { cursor: pointer; }
+  tr.clickable:hover td, tr.clickable:focus-visible td { background: var(--surface-2); }
+  .tx-run-head { gap: 10px; align-items: center; margin-bottom: 8px; }
+  .tx-run-head .mono { overflow-wrap: anywhere; }
+  .tx-log { background: var(--code-bg); color: var(--code-text); border-radius: var(--radius-sm); padding: 10px 12px; font-size: 12px; line-height: 1.45; max-height: 360px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+  .tx-fails { margin: 6px 0 0; padding-left: 18px; }
+  .tx-fails li { overflow-wrap: anywhere; }
+  .tx-results { margin: 10px 0; }
+  .tx-results summary { cursor: pointer; }
+  .tx-jobs { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
+  .tx-jobs > .tx-job.card { display: flex; flex-direction: column; gap: 8px; margin: 0; min-width: 0; }
+  .tx-job h2 { font-size: 16px; margin: 0; }
+  .tx-cmds { display: flex; flex-direction: column; gap: 4px; }
+  .tx-cmds code { background: var(--surface-2); border-radius: 4px; padding: 3px 6px; overflow-wrap: anywhere; }
+  .tx-choices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .tx-choices > .tx-choice.card { margin: 0; }
+  .tx-rls { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .tx-rls li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 0; border-top: 1px solid var(--border); }
+  .tx-rls-name { flex: 1 1 160px; overflow-wrap: anywhere; }
+  .tx-choice { display: flex; gap: 10px; align-items: flex-start; margin: 0; cursor: pointer; padding: 12px 14px; }
+  .tx-choice > span { display: flex; flex-direction: column; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
+  .tx-choice.disabled { opacity: .6; cursor: not-allowed; }
+  .tx-choice:has(input:checked) { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .tx-facts { margin: 0; padding-left: 18px; }
+  .tx-facts li + li { margin-top: 4px; }
+  .tx-dag-wrap { overflow: auto; max-height: 560px; padding: 0; margin: 10px 0 16px; background: var(--surface); }
+  .tx-dag { display: block; max-width: none; height: auto; }
+  .tx-edge { fill: none; stroke: var(--border-strong); stroke-width: 1.5; }
+  .tx-edge.hl { stroke: var(--accent); stroke-width: 2.2; }
+  .tx-n { cursor: pointer; outline: none; }
+  .tx-box { fill: var(--surface-2); stroke: var(--border-strong); stroke-width: 1; }
+  .tx-n:hover .tx-box, .tx-n:focus-visible .tx-box { stroke: var(--accent); }
+  .tx-n.sel .tx-box { stroke: var(--accent); stroke-width: 2; fill: var(--accent-soft); }
+  .tx-kind { font-size: 10.5px; fill: var(--muted); font-family: var(--font); }
+  .tx-name { font-size: 12.5px; fill: var(--text); font-family: var(--mono); }
+  .tx-bar { fill: var(--muted); }
+  .tx-k-source .tx-bar, .tx-leg.tx-k-source i { fill: var(--info); background: var(--info); }
+  .tx-k-model .tx-bar, .tx-leg.tx-k-model i { fill: var(--accent); background: var(--accent); }
+  .tx-k-seed .tx-bar, .tx-leg.tx-k-seed i { fill: var(--ok); background: var(--ok); }
+  .tx-k-snapshot .tx-bar, .tx-leg.tx-k-snapshot i { fill: var(--warn); background: var(--warn); }
+  .tx-k-exposure .tx-bar, .tx-leg.tx-k-exposure i { fill: var(--text-2); background: var(--text-2); }
+  .tx-legend { gap: 14px; }
+  .tx-leg { display: inline-flex; align-items: center; gap: 6px; }
+  .tx-leg i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+  .tx-dot { fill: none; stroke: none; }
+  .tx-dot.s-ok { fill: var(--ok); } .tx-dot.s-danger { fill: var(--danger); } .tx-dot.s-warn { fill: var(--warn); }
+  .tx-node h2 { margin: 2px 0 6px; font-size: 17px; overflow-wrap: anywhere; }
+  .tx-node .row { margin: 8px 0; }
+  .tx-tests { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 4px; }
+  @media (max-width: 760px) {
+    .tx-choices { grid-template-columns: minmax(0, 1fr); }
+    .tx-jobs { grid-template-columns: minmax(0, 1fr); }
+    .tab-transformations .page-head .row, .tab-transformations .page-head .btn { width: 100%; justify-content: center; }
+    .tx-dag-wrap { max-height: 420px; }
+  }
   /* dashboards */
   .s-c1 { stroke: #D9622B; fill: #D9622B; } .s-c2 { stroke: #2B6CB0; fill: #2B6CB0; }
   .s-c3 { stroke: #16936F; fill: #16936F; } .s-c4 { stroke: #9B4DCA; fill: #9B4DCA; }
@@ -852,6 +913,7 @@
 <body>
 <div id="app"><noscript>The Strata dashboard needs JavaScript.</noscript></div>
 <script src="/strata-static/auth-methods.js"></script>
+<script src="/strata-static/transformations.js"></script>
 <script src="/strata-static/app.js"></script>
 </body>
 </html>

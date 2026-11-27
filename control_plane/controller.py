@@ -109,6 +109,7 @@ class Controller:
             n += self.engine.run_once()
             n += self.refresh_dashboards()
             n += self.assistant_pass()
+            n += self.dbt_pass()
             self._deliver()
             self._ship()
             from .gateway import sync as sync_gateway
@@ -178,6 +179,17 @@ class Controller:
             return scheduled_pass(self.p, self._dash_owner, mine, self._dash_cache, self._dash_ready)
         except Exception:  # noqa: BLE001
             log.exception("dashboard refresh pass failed")
+            return 0
+
+    def dbt_pass(self) -> int:
+        """Strata transformations (strata/dbt/jobs.py): queue the dbt jobs whose schedule is due.
+        Never fails the pass."""
+        try:
+            from .strata.dbt.jobs import scheduled_pass as dbt_scheduled
+
+            return dbt_scheduled(self.p, (lambda db, tid: True) if self.cells is None else self._mine)
+        except Exception:  # noqa: BLE001
+            log.exception("dbt pass failed")
             return 0
 
     def assistant_pass(self) -> int:

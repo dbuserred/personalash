@@ -78,6 +78,7 @@
     github: '<path d="M9 19c-4.3 1.4-4.3-2.5-6-3M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/>',
     terminal: '<rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="m7 9.5 3 2.5-3 2.5M12.5 15H17"/>',
     cloud: '<path d="M7 18.5h10.5a4 4 0 0 0 .6-7.95A6 6 0 0 0 6.6 9.1 4.75 4.75 0 0 0 7 18.5z"/>',
+    flow: '<rect x="2.5" y="4" width="6" height="5" rx="1.2"/><rect x="2.5" y="15" width="6" height="5" rx="1.2"/><rect x="15.5" y="9.5" width="6" height="5" rx="1.2"/><path d="M8.5 6.5h2.5a2 2 0 0 1 2 2V10a2 2 0 0 0 2 2h.5M8.5 17.5h2.5a2 2 0 0 0 2-2V14a2 2 0 0 1 2-2"/>',
     grid: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="4" rx="1.5"/><rect x="13.5" y="10.5" width="7" height="10" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/>'
   };
   function icon(name, cls) {
@@ -1494,7 +1495,7 @@
   // ---------------------------------------------------------------- project shell
   // [key, label, icon]; an entry without an icon is a section heading.
   const TABS = [
-    ['overview', 'Overview', 'home'], ['engines', 'Engines', 'engine'], ['analytics', 'Analytics', 'chart'], ['dashboards', 'Dashboards', 'grid'], ['agents', 'AI agents', 'agent'],
+    ['overview', 'Overview', 'home'], ['engines', 'Engines', 'engine'], ['analytics', 'Analytics', 'chart'], ['dashboards', 'Dashboards', 'grid'], ['transformations', 'Transformations', 'flow'], ['agents', 'AI agents', 'agent'],
     ['tables', 'Table editor', 'table'], ['sql', 'SQL editor', 'sql'], ['terminal', 'Terminal', 'terminal'], ['teradata', 'Teradata SQL', 'sql'], ['branches', 'Branches', 'branch'], ['backups', 'Backups', 'backup'],
     ['auth', 'Authentication', 'users'], ['storage', 'Storage', 'storage'], ['docs', 'API docs', 'docs'],
     ['-obs', 'Observability'], ['logs', 'Logs', 'list'], ['reports', 'Reports', 'gauge'], ['alerts', 'Alerts', 'bell'], ['operations', 'Operations', 'ops'],
@@ -5331,7 +5332,7 @@
   const OBS_SOURCES = [['rest', 'REST'], ['auth', 'Auth'], ['storage', 'Storage'], ['sql', 'SQL'], ['mcp', 'MCP'], ['assistant', 'Assistant'], ['analytics', 'Analytics'], ['ec', 'Elastic Compute']];
   const OBS_SOURCE_NAME = {};
   // Logs also carry dashboard refreshes (background work: not counted as API requests in Reports).
-  const LOG_SOURCES = OBS_SOURCES.concat([['dashboard', 'Dashboards'], ['github', 'GitHub']]);
+  const LOG_SOURCES = OBS_SOURCES.concat([['dashboard', 'Dashboards'], ['github', 'GitHub'], ['dbt', 'Transformations']]);
   LOG_SOURCES.forEach(function (s) { OBS_SOURCE_NAME['strata-' + s[0]] = s[1]; });
   OBS_SOURCE_NAME['management-api'] = 'Management';
   OBS_SOURCE_NAME.mercury = 'Database';
@@ -5632,6 +5633,19 @@
       h('div', { class: 'card mt' }, h('div', { class: 'report-head' }, h('h2', { text: 'Database' }), h('span', { class: 'small muted', text: 'size and open connections per branch' })), dbHost));
     loadDb();
     await load();
+  };
+
+  // ---------------------------------------------------------------- tab: transformations (dbt)
+  // transformations.js (loaded before this file): jobs, runs, lineage, set-up and dbt Cloud.
+  let txModule = null;
+  TAB_FN.transformations = async function (ctx, el) {
+    if (!txModule && window.StrataTransformations) {
+      txModule = window.StrataTransformations({ h: h, mount: mount, icon: icon, enc: enc, cap: cap, cp: cp, parseDate: parseDate,
+        loading: loading, errorBox: errorBox, Halt: Halt, go: go, modal: modal, busy: busy, toast: toast, confirmBox: confirmBox,
+        fmtAgo: fmtAgo, fmtDate: fmtDate, fmtBytes: fmtBytes, sleep: sleep, qi: qi, local: local, session: session, codeBlock: codeBlock });
+    }
+    if (!txModule) { mount(el, errorBox({ message: "The Transformations page didn't load" }, 'Reload the page')); return; }
+    return txModule.render(ctx, el);
   };
 
   // ---------------------------------------------------------------- tab: dashboards
@@ -6912,7 +6926,7 @@
       T.hpos = -1;
     }
 
-    const LOCAL_COMMANDS = ['help', 'whoami', 'project', 'branch', 'sql', 'tables', 'describe', 'rest', 'auth', 'storage', 'logs', 'ops', 'analytics', 'teradata', 'dashboards', 'ai', 'keys', 'aws', 'script', 'run', 'var', 'env', 'echo', 'sleep', 'history', 'clear'];
+    const LOCAL_COMMANDS = ['help', 'whoami', 'project', 'branch', 'sql', 'tables', 'describe', 'rest', 'auth', 'storage', 'logs', 'ops', 'analytics', 'teradata', 'dashboards', 'dbt', 'ai', 'keys', 'aws', 'script', 'run', 'var', 'env', 'echo', 'sleep', 'history', 'clear'];
     function commonPrefix(items) {
       if (!items.length) return '';
       let p = items[0];
