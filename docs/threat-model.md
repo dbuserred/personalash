@@ -574,11 +574,16 @@ and `MailError` never carries the relay's reply.
 - **Our image:** applies Debian security updates and leaves out pip and setuptools.
 - **Upgraded past known critical CVEs:**
   - the engine image, now `cloudnative-pg/postgresql:17.12-system-trixie`;
-  - Prometheus 3.15.1;
-  - Alertmanager 0.34.2;
-  - kube-state-metrics 2.17.0;
+  - Prometheus 3.16.0 (3.15.1 had CVE-2026-42154 and golang.org/x/net CVE-2026-78661, both High);
+  - Alertmanager 0.35.0 (0.34.2 had CVE-2026-78661);
+  - kube-state-metrics 2.20.0 (2.17.0 was built with Go 1.24.6 and grpc 1.68.1: two Criticals,
+    CVE-2025-68121 in crypto/tls and CVE-2026-33186 in grpc, plus 49 Highs);
   - the staging test Vault 2.2.2.
 - **Mail relay images** (`deploy.sh mail`), pinned by tag and digest and scanned with the others:
-  Mailpit `axllent/mailpit:v1.33.1` and Postfix `boky/postfix:v5.2.1-debian` (a widely used,
+  Mailpit `axllent/mailpit:v1.33.1` and Postfix `boky/postfix:v5.2.1-alpine` (a widely used,
   maintained Postfix image with OpenDKIM built in; building our own from Debian's postfix would
-  add an image to patch for no gain).
+  add an image to patch for no gain). The Alpine build, not the Debian one: on 2026-11-27 Trivy
+  found 136 High/Critical in `v5.2.1-debian` (Debian 13.7, including CVE-2026-44172 in the MariaDB
+  client library it carries); the Alpine build has a much smaller base and is scanned by the same job.
+- **The engine image's** one High (CVE-2026-124851, libzstd) is fixed in Debian; the
+  `17.12-system-trixie` tag is rebuilt upstream, so the next engine rollout picks it up.
