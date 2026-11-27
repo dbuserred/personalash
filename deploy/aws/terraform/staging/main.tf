@@ -29,19 +29,20 @@ module "primary" {
   source    = "../modules/region"
   providers = { aws = aws.primary }
 
-  name                = "${local.name}-${var.primary_short}"
-  role                = "primary"
-  cidr                = var.primary_cidr
-  azs                 = var.primary_azs
-  peer_cidrs          = [var.recovery_cidr]
-  kubernetes_version  = var.kubernetes_version
-  api_allowed_cidrs   = var.api_allowed_cidrs
-  deployer_role_arn   = var.deployer_role_arn
-  node_instance_types = var.node_instance_types
-  single_nat_gateway  = var.single_nat_gateway
-  db_name             = "cp"
-  db_instance_class   = var.db_instance_class
-  deletion_protection = var.deletion_protection
+  name                  = "${local.name}-${var.primary_short}"
+  role                  = "primary"
+  cidr                  = var.primary_cidr
+  azs                   = var.primary_azs
+  peer_cidrs            = [var.recovery_cidr]
+  kubernetes_version    = var.kubernetes_version
+  api_allowed_cidrs     = var.api_allowed_cidrs
+  deployer_role_arn     = var.deployer_role_arn
+  node_instance_types   = var.node_instance_types
+  single_nat_gateway    = var.single_nat_gateway
+  db_name               = "cp"
+  db_instance_class     = var.db_instance_class
+  deletion_protection   = var.deletion_protection
+  enable_network_policy = var.enable_network_policy
 
   # After a failover the recovery region writes; to fail back, this region's engine follows the
   # recovery region's archive until it is promoted again (docs/runbooks/region-failover.md).
@@ -53,21 +54,22 @@ module "recovery" {
   source    = "../modules/region"
   providers = { aws = aws.recovery }
 
-  name                = "${local.name}-${var.recovery_short}"
-  role                = "recovery"
-  cidr                = var.recovery_cidr
-  azs                 = var.recovery_azs
-  peer_cidrs          = [var.primary_cidr]
-  kubernetes_version  = var.kubernetes_version
-  api_allowed_cidrs   = var.api_allowed_cidrs
-  deployer_role_arn   = var.deployer_role_arn
-  node_instance_types = var.node_instance_types
-  node_min_size       = 3
-  node_desired_size   = 3
-  single_nat_gateway  = var.single_nat_gateway
-  db_name             = "cp_replica"
-  db_instance_class   = var.db_instance_class
-  deletion_protection = var.deletion_protection
+  name                  = "${local.name}-${var.recovery_short}"
+  role                  = "recovery"
+  cidr                  = var.recovery_cidr
+  azs                   = var.recovery_azs
+  peer_cidrs            = [var.primary_cidr]
+  kubernetes_version    = var.kubernetes_version
+  api_allowed_cidrs     = var.api_allowed_cidrs
+  deployer_role_arn     = var.deployer_role_arn
+  node_instance_types   = var.node_instance_types
+  node_min_size         = 3
+  node_desired_size     = 3
+  single_nat_gateway    = var.single_nat_gateway
+  db_name               = "cp_replica"
+  db_instance_class     = var.db_instance_class
+  deletion_protection   = var.deletion_protection
+  enable_network_policy = var.enable_network_policy
 
   # Its engine runs as a replica of the primary's, restored from the primary's archive (and is
   # promoted in a failover).
@@ -257,6 +259,8 @@ locals {
     }
     # The public Postgres endpoint (pg_endpoint.tf): deploy.sh makes its poolers and load balancers.
     pg_endpoint = local.pg_endpoint_config
+    # Outbound email (mail.tf): deploy.sh mail <capture|relay|direct>. Names and public values only.
+    mail = local.mail_config
     regions = {
       primary = {
         region        = var.primary_region

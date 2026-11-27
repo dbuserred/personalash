@@ -80,6 +80,12 @@ variable "single_nat_gateway" {
   default     = true
 }
 
+variable "enable_network_policy" {
+  description = "Have the VPC CNI enforce Kubernetes NetworkPolicies (its network policy agent)."
+  type        = bool
+  default     = false
+}
+
 variable "db_name" {
   description = "Database created in the region's store."
   type        = string

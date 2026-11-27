@@ -239,7 +239,21 @@
   }
 
   function errText(e) { return cap(e && e.message ? e.message : String(e)); }
-  function errorBox(e, title) {
+  // The email banner on pages that send mail, from the server's mail mode (control_plane/mail.py):
+// none = no relay (a warning), capture = caught for testing (an info note), delivered = nothing.
+function mailNotice(mode) {
+  if (mode === 'capture') {
+    return h('div', { class: 'notice info mb' }, h('strong', { text: 'Email is captured for testing (not delivered)' }),
+      h('p', { class: 'small', text: 'This server sends every email to a test inbox only its administrator can open, never to the recipient. Confirmation links are also shown in the API reply here.' }));
+  }
+  if (mode === 'none') {
+    return h('div', { class: 'notice warn mb' }, h('strong', { text: "This server can't send email yet" }),
+      h('p', { class: 'small', text: 'With no mail relay configured, confirmation links are only shown in the API reply in demo mode. Ask your administrator to set up outbound mail before relying on this.' }));
+  }
+  return null;
+}
+
+function errorBox(e, title) {
     const next = e && e.next_step;
     return h('div', { class: 'notice danger', role: 'alert' },
       h('strong', { text: title || errText(e) }),
@@ -3349,8 +3363,7 @@
       const form = h('form', { novalidate: true },
         h('label', { class: 'check', for: 'as-confirm' }, confirm, h('span', { text: 'Confirm email' })),
         h('p', { class: 'small muted mt-s mb', text: 'New users must open a link we email them before they can sign in. Sign-up then answers the same for every address, so it never reveals who already has an account.' }),
-        st.mail_configured ? null : h('div', { class: 'notice warn mb' }, h('strong', { text: "This server can't send email yet" }),
-          h('p', { class: 'small', text: 'With no mail relay configured, confirmation links are only shown in the API reply in demo mode. Ask your administrator to set up outbound mail before relying on this.' })),
+        mailNotice(st.mail_mode || (st.mail_configured ? 'delivered' : 'none')),
         h('div', { class: 'field' }, h('label', { for: 'as-site', text: 'Site URL' }), site, h('div', { class: 'hint', text: 'Where a confirmed user is sent by default. Its origin is always allowed as a redirect.' })),
         h('div', { class: 'field' }, h('label', { for: 'as-urls', text: 'Redirect allow-list' }), urls,
           h('div', { class: 'hint', text: 'Other origins your app may pass as redirect_to, one per line (scheme, host and port must match exactly). Anything else is refused.' })),

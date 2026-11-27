@@ -171,3 +171,69 @@ variable "cloudfront_origin_read_timeout" {
     error_message = "cloudfront_origin_read_timeout must be between 1 and 180 seconds."
   }
 }
+
+variable "enable_network_policy" {
+  description = "Have the VPC CNI enforce Kubernetes NetworkPolicies (the mail relay's, the monitoring stack's, the API's). Without it EKS stores them but nothing enforces them."
+  type        = bool
+  default     = false
+}
+
+# ---- email (mail.tf) ------------------------------------------------------------------------------
+
+variable "mail_domain" {
+  description = "The domain Strata's emails come from (no-reply@<mail_domain>). Empty: public_hostname. With neither, only capture mode works."
+  type        = string
+  default     = ""
+}
+
+variable "mail_route53_zone_id" {
+  description = "The Route 53 hosted zone holding mail_domain, when it isn't route53_zone_id's. Empty: route53_zone_id. With neither, add the records from terraform output mail_dns_records at your registrar."
+  type        = string
+  default     = ""
+}
+
+variable "enable_ses" {
+  description = "Amazon SES for deploy.sh mail relay: the domain identity (Easy DKIM, custom MAIL FROM), an IAM user that may only send as it, and its SMTP credentials in Secrets Manager."
+  type        = bool
+  default     = false
+}
+
+variable "enable_direct_mail" {
+  description = "Advanced: deploy.sh mail direct (Postfix delivers to recipients' servers itself). A DKIM key in Secrets Manager, SPF with the NAT gateways' addresses, their reverse DNS. Needs AWS to lift the port 25 limit first (deploy/aws/README.md, Email)."
+  type        = bool
+  default     = false
+}
+
+variable "mail_from_subdomain" {
+  description = "SES's custom MAIL FROM (bounce) domain: <this>.<mail_domain>."
+  type        = string
+  default     = "mail"
+}
+
+variable "mail_hostname" {
+  description = "Direct mode: Postfix's name, which the NAT gateways' reverse DNS must give. Empty: smtp.<mail_domain>."
+  type        = string
+  default     = ""
+}
+
+variable "dkim_selector" {
+  description = "Direct mode: the DKIM selector (<selector>._domainkey.<mail_domain>)."
+  type        = string
+  default     = "strata"
+}
+
+variable "dmarc_policy" {
+  description = "DMARC policy for mail_domain: none (monitor only), quarantine or reject."
+  type        = string
+  default     = "quarantine"
+  validation {
+    condition     = contains(["none", "quarantine", "reject"], var.dmarc_policy)
+    error_message = "dmarc_policy must be none, quarantine or reject."
+  }
+}
+
+variable "dmarc_report_email" {
+  description = "Where receivers send DMARC aggregate reports (rua). Empty: no reports."
+  type        = string
+  default     = ""
+}

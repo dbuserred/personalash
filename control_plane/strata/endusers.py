@@ -123,7 +123,16 @@ def check_redirect(st: StrataAuthSettings, redirect_to: str | None, request: Req
 def _settings_view(st: StrataAuthSettings) -> dict:
     return {"confirm_email": bool(st.confirm_email), "site_url": st.site_url,
             "redirect_urls": list(st.redirect_urls or []),
-            "mail_configured": None}
+            "mail_configured": None, "mail_mode": None}
+
+
+def _mail_view(settings) -> dict:
+    """For the console's banner: none (no relay: a warning), capture (an info note: email is caught
+    for testing, not delivered) or delivered (nothing to say)."""
+    from ..mail import delivery_mode
+
+    mode = delivery_mode(settings)
+    return {"mail_configured": mode != "none", "mail_mode": mode}
 
 
 class AuthSettingsIn(BaseModel):
@@ -139,7 +148,7 @@ def get_auth_settings(project_id: str, request: Request, db: DB, ctx: CTX):
 
     proj = _project_for(db, ctx, project_id, VIEWER, "project.read")
     out = _settings_view(settings_for(db, proj))
-    out["mail_configured"] = bool(request.app.state.platform.settings.smtp_host)
+    out.update(_mail_view(request.app.state.platform.settings))
     return out
 
 
@@ -176,7 +185,7 @@ def update_auth_settings(project_id: str, body: AuthSettingsIn, request: Request
           confirm_email=row.confirm_email, site_url=row.site_url, redirect_urls=row.redirect_urls)
     db.commit()
     out = _settings_view(row)
-    out["mail_configured"] = bool(request.app.state.platform.settings.smtp_host)
+    out.update(_mail_view(request.app.state.platform.settings))
     return out
 
 
@@ -184,6 +193,21 @@ def update_auth_settings(project_id: str, body: AuthSettingsIn, request: Request
 
 def _sha(s: str) -> str:
     return hashlib.sha256(s.encode()).hexdigest()
+
+
+def project_email_allowed(conn, settings) -> bool:
+    """The project's end-user auth emails in the last 24 hours (confirmation links, magic links and
+    codes, counted from their tokens in the project's own database) are under its daily cap. Over
+    it nothing is sent, and the reply is the same as ever (no oracle)."""
+    cap = int(getattr(settings, "strata_project_emails_per_day", 0) or 0)
+    if cap <= 0:
+        return True
+    n = conn.execute("SELECT (SELECT count(*) FROM auth.email_tokens WHERE created_at > now() - interval '1 day') + "
+                     "(SELECT count(*) FROM auth.otp_tokens WHERE created_at > now() - interval '1 day')").fetchone()[0]
+    if n >= cap:
+        log.warning("end-user email not sent: the project sent its daily cap (%d emails in 24 hours)", cap)
+        return False
+    return True
 
 
 def _link_base(request: Request, *, mailed: bool) -> str | None:
@@ -212,6 +236,8 @@ def send_confirmation(request: Request, pdb, conn, user_id, email: str, password
     if not mailed and not s.strata_show_links:
         log.warning("end-user confirmation link not sent: email delivery isn't configured (CP_SMTP_HOST)")
         return {}
+    if mailed and not project_email_allowed(conn, s):
+        return {}
     token = secrets.token_urlsafe(32)
     conn.execute("INSERT INTO auth.email_tokens (token_hash, user_id, purpose, redirect_to, password_hash, expires_at) "
                  "VALUES (%s, %s, 'signup', %s, %s, now() + make_interval(secs => %s))",
@@ -220,18 +246,20 @@ def send_confirmation(request: Request, pdb, conn, user_id, email: str, password
     if not mailed:
         return {"link": link, "expires_in_s": LINK_TTL_S,
                 "reason": "email delivery isn't configured on this server, so the link is shown here (demo mode)"}
+    from ..mail import MailError, also_show_links, header_text, send
+
     msg = EmailMessage()
     msg["From"], msg["To"] = s.smtp_from, email
-    msg["Subject"] = f"Confirm your email for {pdb.project.name}"
+    msg["Subject"] = f"Confirm your email for {header_text(pdb.project.name)}"
     msg.set_content(f"Confirm your email to finish signing up for {pdb.project.name}:\n\n{link}\n\n"
                     f"This link confirms the sign-up made just now, with the password chosen then. It works once "
                     f"and expires in 24 hours. If you didn't sign up, ignore this email.")
-    from ..mail import MailError, send
-
     try:
         send(s, msg)
     except MailError:
         log.exception("end-user confirmation email failed")
+    if also_show_links(s):
+        return {"link": link, "expires_in_s": LINK_TTL_S, "reason": "email is only captured on this server (not delivered), so the link is also shown here (testing)"}
     return {}
 
 

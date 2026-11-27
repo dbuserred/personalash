@@ -274,8 +274,18 @@ class Notifier:
         a = body["alert"]
         msg = EmailMessage()
         msg["From"], msg["To"] = self.settings.smtp_from, channel.target
-        msg["Subject"] = f"[{a['severity'].upper()}] {a['kind']}: {a['reason']}"[:200]
+        from .mail import header_text
+
+        msg["Subject"] = header_text(f"[{a['severity'].upper()}] {a['kind']}: {a['reason']}", 200)
         msg["X-CP-Delivery"] = n.id
+        # Alerts are the one email someone may want to stop: the page where its channels are managed.
+        # (A link, not one-click: removing a channel is an owner's decision, made signed in.)
+        public = (self.settings.public_url or "").rstrip("/")
+        if public:
+            where = f"{public}/dashboard/org/{alert.tenant_id}"
+            if a.get("project_id"):
+                where += f"/project/{a['project_id']}/alerts"
+            msg["List-Unsubscribe"] = f"<{where}>"
         msg.set_content(f"{a['reason']}\n\nAction required: {a['action_required'] or 'none'}\n"
                         f"Project: {a['project_id'] or '-'}\nAlert: {a['id']} ({a['href']})\n"
                         f"Raised: {a['created_at']}\n")

@@ -57,7 +57,7 @@ def send_sign_in(request: Request, pdb, st, *, email: str, create: bool, data: d
     """Issue and deliver a magic link and code, within the address's quota. What the reply may carry
     (only in show-links mode); never whether anything was sent. Also the OAuth server's hosted sign-in."""
     from ..dataplane import _owner, _run
-    from ..endusers import _link_base
+    from ..endusers import _link_base, project_email_allowed
 
     s = request.app.state.platform.settings
     mailed = bool(s.smtp_host)
@@ -82,6 +82,8 @@ def send_sign_in(request: Request, pdb, st, *, email: str, create: bool, data: d
         if (mailed and base is None) or (not mailed and not s.strata_show_links):
             log.warning("end-user sign-in email not sent: email delivery isn't configured (CP_SMTP_HOST, CP_PUBLIC_URL)")
             return {}
+        if mailed and not project_email_allowed(conn, s):
+            return {}
         token, code = secrets.token_urlsafe(32), f"{secrets.randbelow(10 ** 6):06d}"
         # One live link and code per address: a new email retires the previous one.
         conn.execute("UPDATE auth.otp_tokens SET used_at = now() WHERE email = %s AND used_at IS NULL", (email,))
@@ -95,18 +97,22 @@ def send_sign_in(request: Request, pdb, st, *, email: str, create: bool, data: d
             return {"link": link, "code": code, "expires_in_s": TTL_S,
                     "reason": "email delivery isn't configured on this server, so the link and code are shown here "
                               "(demo mode)"}
+        from ...mail import MailError, also_show_links, header_text, send
+
         msg = EmailMessage()
         msg["From"], msg["To"] = s.smtp_from, email
-        msg["Subject"] = f"Your sign-in code for {pdb.project.name}: {code}"
+        msg["Subject"] = f"Your sign-in code for {header_text(pdb.project.name)}: {code}"
         msg.set_content(f"Sign in to {pdb.project.name}:\n\n{link}\n\nOr enter this code: {code}\n\n"
                         f"The link and code work once and expire in 10 minutes. If you didn't ask to sign in, "
                         f"ignore this email.")
-        from ...mail import MailError, send
-
         try:
             send(s, msg)
         except MailError:
             log.exception("end-user sign-in email failed")
+        if also_show_links(s):
+            return {"link": link, "code": code, "expires_in_s": TTL_S,
+                    "reason": "email is only captured on this server (not delivered), so the link and code are also "
+                              "shown here (testing)"}
         return {}
 
     return _run(pdb, _owner(pdb), go)

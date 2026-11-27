@@ -88,9 +88,15 @@ module "eks" {
   }
 
   cluster_addons = {
-    coredns                = {}
-    kube-proxy             = {}
-    vpc-cni                = { before_compute = true }
+    coredns    = {}
+    kube-proxy = {}
+    # With enable_network_policy, the VPC CNI's network policy agent enforces the NetworkPolicies
+    # deploy.sh and the chart make (the mail relay, the monitoring stack, the API). Without it,
+    # EKS accepts NetworkPolicies but doesn't enforce them.
+    vpc-cni = {
+      before_compute       = true
+      configuration_values = var.enable_network_policy ? jsonencode({ enableNetworkPolicy = "true" }) : null
+    }
     eks-pod-identity-agent = {}
     aws-ebs-csi-driver     = { service_account_role_arn = module.ebs_csi_irsa.iam_role_arn }
     aws-efs-csi-driver     = { service_account_role_arn = module.efs_csi_irsa.iam_role_arn }

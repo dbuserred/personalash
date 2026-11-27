@@ -10,6 +10,16 @@ output "private_route_table_ids" {
   value = module.vpc.private_route_table_ids
 }
 
+# The NAT gateways' Elastic IPs: every pod's outbound address (mail sent directly needs their
+# reverse DNS and SPF).
+output "nat_public_ips" {
+  value = module.vpc.nat_public_ips
+}
+
+output "nat_eip_allocation_ids" {
+  value = module.vpc.nat_ids
+}
+
 output "cluster_name" {
   value = module.eks.cluster_name
 }

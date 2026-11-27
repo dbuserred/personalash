@@ -284,6 +284,8 @@ jobs:
         run: |
           missing=0
           engine="$(sed -n 's/^ENGINE_IMAGE="\${ENGINE_IMAGE:-\(.*\)}".*/\1/p' deploy/aws/deploy.sh)"
+          # The mail relay's images (deploy.sh mail): MAILPIT_IMAGE and POSTFIX_IMAGE.
+          engine="$engine $(sed -n 's/^\(MAILPIT\|POSTFIX\)_IMAGE="\${[A-Z_]*:-\(.*\)}".*/\2/p' deploy/aws/deploy.sh)"
           monitoring="$(grep -rhoE 'image: [^ {]+' deploy/monitoring deploy/aws/k8s 2>/dev/null \
             | awk '{print $2}' | grep -v '__' | sort -u)"
           for img in $engine $monitoring; do
@@ -346,13 +348,14 @@ jobs:
           helm template cp $C -f deploy/aws/values-staging.yaml -f deploy/aws/values-rehearsal.yaml > /tmp/rehearsal.yaml
           grep -q 'CP_STANDBY' /tmp/standby.yaml && ! grep -q 'CP_STANDBY' /tmp/primary.yaml
           grep -q 'claimName: cp-control-plane-data' /tmp/primary.yaml
+          grep -q 'name: cp-mail-env' /tmp/primary.yaml  # the mail relay's settings (deploy/aws/mail.py)
       - name: Scripts and manifests parse
         run: |
           pip install -q pyyaml
           bash -n deploy/aws/deploy.sh
           python3 -c "import sys,yaml; [list(yaml.safe_load_all(open(f))) for f in sys.argv[1:]]" \
             deploy/aws/k8s/*.yaml deploy/monitoring/k8s/*.yaml deploy/monitoring/rules/*.yaml
-          python3 -m py_compile deploy/aws/k8s/canary.py
+          python3 -m py_compile deploy/aws/k8s/canary.py deploy/aws/mail.py
       - name: Alert rules (promtool) and Alertmanager config (amtool)
         run: |
           python3 deploy/monitoring/tests/generate.py /w/deploy/monitoring/rules > /tmp/rules_test.yaml

@@ -75,6 +75,13 @@ config:
   # CP_VERCEL_CLIENT_ID: oac_...
   # CP_VERCEL_INTEGRATION_SLUG: strata-yourcompany
 
+# Outbound email: the SMTP settings can also come from a ConfigMap (envFrom, after the secret), so
+# a mail relay can be switched without a new release. AWS staging's deploy.sh writes cp-mail-env
+# (deploy/aws/mail.py). checksum: a value that changes with that ConfigMap, to restart the pods.
+mail:
+  envConfigMap: ""
+  checksum: ""
+
 # Credentials. Point at an existing Secret (recommended) or let the chart create one.
 secrets:
   existingSecret: ""

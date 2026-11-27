@@ -13,7 +13,8 @@
 #   pause   ~ $215/month: the two EKS control planes and two NAT gateways keep charging (AWS has no
 #           "stop" for them), plus disks and backups. RDS starts itself again after 7 days: run
 #           pause again then, or destroy. CloudFront stays (it costs nothing idle; it answers 502
-#           until the next deploy), and so does WAF (~$10/month).
+#           until the next deploy), and so does WAF (~$10/month). The mail relay is scaled to zero
+#           (the next deploy starts it); an SES identity costs nothing.
 #   destroy ~ $0-2/month: the Terraform state bucket, its lock table and the CI role (bootstrap/),
 #           plus the backup buckets with --keep-backups. Recreate with terraform apply and the
 #           staging workflow (about 30 minutes). terraform destroy disables CloudFront, then
@@ -134,6 +135,9 @@ pause() {
       # too, and the next deploy makes them again (the controller rewrites the allow-lists).
       kubectl delete pooler.postgresql.cnpg.io -n "$NS" --all --ignore-not-found --wait=true --timeout=5m >/dev/null 2>&1 \
         || warn "$slot: couldn't delete the Postgres endpoint's poolers; check the load balancers in $r"
+      # The mail relay (deploy.sh mail) stays stopped until the next deploy starts it again; mail
+      # still waiting in Postfix's queue is lost with its pod.
+      kubectl scale deployment -n "$NS" -l app.kubernetes.io/part-of=cp-mail --replicas=0 >/dev/null 2>&1 || true
     else
       warn "$slot: cluster unreachable; skipping Kubernetes"
     fi
@@ -183,6 +187,11 @@ k8s_cleanup() {  # k8s_cleanup <slot>
   kubectl delete pooler.postgresql.cnpg.io -n "$NS" --all --ignore-not-found --wait=true --timeout=10m >/dev/null 2>&1 || true
   log "$slot: deleting the control plane, the engine and their disks"
   helm uninstall cp -n "$NS" --wait --timeout 10m >/dev/null 2>&1 || true
+  # The mail relay and its secrets (deploy.sh mail). The SES identity and its DNS records are
+  # Terraform's: terraform destroy below removes them (README, "Email").
+  kubectl delete deployment,service,networkpolicy,configmap -n "$NS" -l app.kubernetes.io/part-of=cp-mail \
+    --ignore-not-found --wait=true --timeout=5m >/dev/null 2>&1 || true
+  kubectl delete secret -n "$NS" cp-mail-relay cp-mail-dkim --ignore-not-found >/dev/null 2>&1 || true
   kubectl delete cluster.postgresql.cnpg.io -n "$NS" --all --ignore-not-found --wait=true --timeout=10m >/dev/null 2>&1 || true
   kubectl delete pvc -n "$NS" --all --ignore-not-found --wait=true --timeout=10m >/dev/null 2>&1 || true
   kubectl delete pvc -n cp-monitoring --all --ignore-not-found --wait=true --timeout=5m >/dev/null 2>&1 || true
@@ -265,5 +274,5 @@ case "$cmd" in
     load_config; have_config || die "no deploy config in SSM (/cp-$ENV_NAME/deploy-config, $CONFIG_REGION): nothing deployed?"
     "$cmd" ;;
   destroy) load_config; destroy ;;
-  *) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

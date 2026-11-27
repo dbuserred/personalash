@@ -318,8 +318,10 @@ python -m control_plane controller   # the controller alone
 | `CP_STANDBY` / `CP_WRITER_REGION` | off / this region | Run as the standby for a region; who writes it |
 | `CP_DIRECTORY_URL` | (none) | Global directory: placement, name uniqueness, deletion tombstones |
 | `CP_CELLS` | `cell-1` | Cells in this region |
-| `CP_SMTP_HOST` / `CP_SMTP_PORT` / `CP_SMTP_FROM` | (none) / `25` | SMTP relay for alert email |
+| `CP_SMTP_HOST` / `CP_SMTP_PORT` / `CP_SMTP_FROM` | (none) / `25` | SMTP relay for alert email and Strata's emails |
 | `CP_SMTP_TLS` | `auto` | STARTTLS: `required`, `auto` (when offered) or `off` |
+| `CP_MAIL_MODE` | (none) | What the relay does with mail, for the console's banner: `capture` (caught for testing, never delivered; with `CP_STRATA_SHOW_LINKS` links are also shown), `relay` or `direct` (delivered). AWS staging: `deploy/aws/deploy.sh mail` |
+| `CP_STRATA_PROJECT_EMAILS_PER_DAY` | `1000` | End-user auth emails (confirmation links, magic links and codes) a Strata project may send a day; `0`: no cap |
 | `CP_DATAPLANE_TOKEN` | (none) | The only token data-plane endpoints accept; unset, the operator token is (development) |
 | `CP_ANON_BURST` / `CP_ANON_REFILL` | `30` / `1.0` | Per-address limit on anonymous endpoints (sign-up, token exchange, sign-in) |
 | `CP_ALLOW_PRIVATE_WEBHOOKS` | off | Let webhooks, OTLP collectors, OIDC issuers and sign-in redirects use http and private addresses (development only) |
