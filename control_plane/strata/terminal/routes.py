@@ -174,7 +174,7 @@ async def terminal_ws(websocket: WebSocket, project_id: str):
         await websocket.close(code=4403)  # before accepting: the handshake is refused (403)
         return
     await websocket.accept()
-    ip = client_ip(websocket, platform.settings.trusted_proxy_cidrs)
+    ip = client_ip(websocket, platform.settings.trusted_proxy_cidrs, platform.settings.origin_secret)
     send_lock = asyncio.Lock()
 
     async def send(ev: dict):

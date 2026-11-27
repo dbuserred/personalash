@@ -32,7 +32,10 @@
 #                                   --purge-engine-backups then also empties the engine's S3 archives
 #                                   of older data (asks again: "purge backups staging")
 #   deploy/aws/deploy.sh assistant-key [both|remove]    set Strata's AI assistant key (asked for, hidden)
-#   deploy/aws/deploy.sh url       [primary|recovery]   the public address (the load balancer; default: the writer)
+#   deploy/aws/deploy.sh url       [primary|recovery]   the public address: https://<dXXXX>.cloudfront.net, your own
+#                                                       domain, or the load balancer's (default: the writer)
+#   deploy/aws/deploy.sh cloudfront                     point CloudFront at the writer's load balancer (every
+#                                                       deploy of the writer does this; to re-run by hand)
 #   deploy/aws/deploy.sh datasets  [--image <tag>]      build Strata's shared sample datasets (Iceberg, S3) once in
 #                                                       the region that writes, then mirror them in both regions
 #
@@ -349,7 +352,7 @@ pg_url() {  # pg_url <driver> <user> <password> <host> <db>
 
 # cp-secrets: the credentials each control plane gets. Which store URLs depends on its role.
 control_plane_secret() {
-  local mode=$1 eng_user eng_pw admin master metrics db replica="" directory=""
+  local mode=$1 eng_user eng_pw admin master metrics db replica="" directory="" origin=""
   eng_user="$(secret_field engine-superuser username)"
   eng_pw="$(secret_field engine-superuser password)"
   if [ "$mode" = rehearsal ]; then
@@ -375,6 +378,9 @@ control_plane_secret() {
     master="$(field CP_MASTER_KEY)"
     metrics="$(field CP_METRICS_TOKEN)"
     directory="$(field DIRECTORY_URL)"
+    # CloudFront's secret origin header (terraform/staging/cloudfront.tf): the load balancer
+    # requires it, and the API trusts CloudFront's viewer address only with it (clientip.py).
+    origin="$(printf '%s' "$creds" | python3 -c "import json,sys; print(json.load(sys.stdin).get('CP_ORIGIN_SECRET') or '')")"
     # Each region's control plane uses its own store; the writer also writes Tier 0 synchronously
     # to the standby's store, and ships it the rest.
     local own=PRIMARY_STORE_URL other=RECOVERY_STORE_URL
@@ -405,6 +411,7 @@ control_plane_secret() {
     printf 'CP_MERCURY_ADMIN_URL=%s\nCP_DATAPLANE_TOKEN=%s\n' "$engine_url" "$dataplane"
     [ -n "$replica" ] && printf 'CP_REPLICA_URL=%s\n' "$replica"
     [ -n "$directory" ] && printf 'CP_DIRECTORY_URL=%s\n' "$directory"
+    [ -n "$origin" ] && printf 'CP_ORIGIN_SECRET=%s\n' "$origin"
     [ -n "$anthropic" ] && printf 'ANTHROPIC_API_KEY=%s\n' "$anthropic"
     [ -n "$github" ] && printf '%s' "$github"
     true
@@ -468,51 +475,57 @@ lb_controller() {  # lb_controller <primary|recovery>
     || die "the load balancer controller didn't install; if chart $LBC_CHART_VERSION doesn't exist, set LBC_CHART_VERSION"
 }
 
-# Helm values for the Ingress, written to a file (annotation keys have dots, values have commas).
-ingress_values() {  # ingress_values <primary|recovery> <file>
-  python3 - "$CFG_FILE" "$1" "$2" <<'PY'
-import json, sys
-c = json.load(open(sys.argv[1])); slot, out = sys.argv[2], sys.argv[3]
-ing = c.get("ingress", {})
-cert = ing.get("certificate_arn") or ""
-a = {
-    "alb.ingress.kubernetes.io/scheme": "internet-facing",
-    "alb.ingress.kubernetes.io/target-type": "ip",
-    "alb.ingress.kubernetes.io/healthcheck-path": "/healthz",
-    "alb.ingress.kubernetes.io/success-codes": "200",
-    # The assistant can take up to two minutes; malformed headers are dropped, not forwarded.
-    "alb.ingress.kubernetes.io/load-balancer-attributes":
-        "idle_timeout.timeout_seconds=300,routing.http.drop_invalid_header_fields.enabled=true",
-    "alb.ingress.kubernetes.io/inbound-cidrs": ",".join(ing.get("cidrs") or ["0.0.0.0/0"]),
-    "alb.ingress.kubernetes.io/tags": f"cp-environment={c['environment']},cp-region-slot={slot}",
-}
-if cert:
-    a["alb.ingress.kubernetes.io/listen-ports"] = '[{"HTTP": 80}, {"HTTPS": 443}]'
-    a["alb.ingress.kubernetes.io/certificate-arn"] = cert
-    a["alb.ingress.kubernetes.io/ssl-redirect"] = "443"
-    a["alb.ingress.kubernetes.io/ssl-policy"] = "ELBSecurityPolicy-TLS13-1-2-2021-06"
-else:
-    a["alb.ingress.kubernetes.io/listen-ports"] = '[{"HTTP": 80}]'
-vals = {"ingress": {"enabled": True, "className": "alb", "annotations": a},
-        # Only the load balancer's subnets (the VPC) may vouch for a client's address.
-        "config": {"CP_TRUSTED_PROXY_CIDRS": c["regions"][slot]["vpc_cidr"]}}
-json.dump(vals, open(out, "w"))  # JSON is YAML
-PY
+# The public edge (deploy/aws/edge.py): the Ingress's annotations, the public address, and
+# CloudFront's origin. With CloudFront (the default) only CloudFront reaches the load balancer, with
+# its secret origin header; the secret is read from cp-secrets and passed in the environment, never
+# on a command line.
+origin_secret() { secret_field cp-secrets CP_ORIGIN_SECRET 2>/dev/null || true; }
+
+ingress_values() {  # ingress_values <primary|recovery> <file>: Helm values (annotation keys have dots)
+  CP_ORIGIN_SECRET="$(origin_secret)" python3 "$HERE/edge.py" ingress-values "$CFG_FILE" "$1" "$2"
 }
 
 lb_address() {  # the load balancer's DNS name, once the controller has made it ("" before)
   kubectl get ingress -n "$NS" cp-control-plane -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true
 }
 
-public_url() {  # the address people use: https with a certificate, else http on the ALB's name
-  local host
+# The address people use: https://<public_hostname> once CloudFront (or, without CloudFront, the
+# load balancer) has a certificate for it; else https://<dXXXX>.cloudfront.net; else the load
+# balancer's own name (https with a certificate, http without).
+public_url() {  # public_url [<slot>]: in the current cluster
+  local slot=${1:-${WRITER:-primary}} host=""
+  [ -n "$(cfg "(c.get('cloudfront') or {}).get('domain_name') or ''" 2>/dev/null)" ] || host="$(lb_address)"
+  python3 "$HERE/edge.py" public-url "$CFG_FILE" "$slot" "$host"
+}
+
+# Point CloudFront at this region's load balancer (the writer's), with the secret header and the
+# protocol the load balancer listens on. Terraform makes the distribution but can't know the load
+# balancer's name (the controller makes it), so it leaves the origin to this. Idempotent: nothing is
+# sent when it's already right. Runs in the current cluster.
+cloudfront_origin() {  # cloudfront_origin <slot>
+  local slot=$1 id host dir out etag
+  id="$(cfg "(c.get('cloudfront') or {}).get('distribution_id') or ''")"
+  [ -n "$id" ] || return 0
   host="$(lb_address)"
-  [ -n "$host" ] || return 0
-  if [ -n "$(cfg "(c.get('ingress') or {}).get('certificate_arn') or ''" 2>/dev/null)" ]; then
-    echo "https://$host"
-  else
-    echo "http://$host"
+  if [ -z "$host" ]; then
+    log "CloudFront: the load balancer has no address yet; once it has, run: deploy/aws/deploy.sh cloudfront"
+    return 0
   fi
+  dir="$(mktemp -d)"; chmod 700 "$dir"
+  aws cloudfront get-distribution-config --id "$id" --output json >"$dir/current.json" \
+    || { rm -rf "$dir"; die "can't read CloudFront distribution $id (run terraform apply in deploy/aws/terraform/staging: it gives the deploy role access)"; }
+  out="$(CP_ORIGIN_SECRET="$(origin_secret)" python3 "$HERE/edge.py" origin "$CFG_FILE" "$slot" "$host" \
+    "$dir/current.json" "$dir/new.json")" || { rm -rf "$dir"; die "CloudFront's origin couldn't be worked out"; }
+  if [ "$out" = changed ]; then
+    etag="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['ETag'])" "$dir/current.json")"
+    aws cloudfront update-distribution --id "$id" --if-match "$etag" \
+      --distribution-config "file://$dir/new.json" >/dev/null \
+      || { rm -rf "$dir"; die "CloudFront distribution $id wasn't updated"; }
+    log "CloudFront now sends traffic to $host ($slot); every edge has it within a few minutes"
+  else
+    log "CloudFront already sends traffic to $host ($slot)"
+  fi
+  rm -rf "$dir"
 }
 
 control_plane() {
@@ -545,16 +558,23 @@ control_plane() {
     values+=(-f "$ingress_file")
     # Emailed links and the console's own links use the load balancer's address (CP_PUBLIC_URL),
     # never the request's Host header.
-    url="$(public_url)"
+    url="$(public_url "$mode")"
     [ -z "$url" ] || sets+=(--set-string "config.CP_PUBLIC_URL=$url")
   fi
   local role=writer; [ "$mode" != rehearsal ] && [ "$mode" != "$WRITER" ] && role=standby
   log "control plane ($mode, the $role) $image"
   helm upgrade --install cp "$CHART" -n "$NS" "${values[@]}" "${sets[@]}" --wait --timeout 15m
+  if [ -n "$ingress_file" ] && [ "$mode" = "$WRITER" ]; then
+    # CloudFront follows the writer's load balancer (its name exists once the Ingress does).
+    if [ -n "$(cfg "(c.get('cloudfront') or {}).get('distribution_id') or ''")" ]; then
+      for _ in $(seq 60); do [ -n "$(lb_address)" ] && break; sleep 5; done
+      cloudfront_origin "$mode"
+    fi
+  fi
   if [ -n "$ingress_file" ] && [ -z "$url" ]; then
     # First deploy with a load balancer: AWS names it only after the Ingress exists.
     log "waiting for the load balancer's address"
-    for _ in $(seq 60); do url="$(public_url)"; [ -n "$url" ] && break; sleep 5; done
+    for _ in $(seq 60); do url="$(public_url "$mode")"; [ -n "$url" ] && break; sleep 5; done
     if [ -n "$url" ]; then
       helm upgrade --install cp "$CHART" -n "$NS" "${values[@]}" "${sets[@]}" \
         --set-string "config.CP_PUBLIC_URL=$url" --wait --timeout 15m
@@ -563,6 +583,7 @@ control_plane() {
     fi
   fi
   [ -z "$url" ] || log "public address: $url (it can take a few minutes to answer after it's first created)"
+  [ -z "$ingress_file" ] || rm -f "$ingress_file"  # it holds the origin secret
   kubectl get pods -n "$NS" -o wide
 }
 
@@ -1421,8 +1442,9 @@ case "$cmd" in
   retry-operation) retry_operation "${arg:-}" ;;
   wipe-projects) wipe_projects "${arg:-primary}" ;;
   assistant-key) assistant_key "${arg:-both}" ;;
-  url) load_config; load_topology lenient; use_cluster "${arg:-$WRITER}"; u="$(public_url)"
+  url) load_config; load_topology lenient; use_cluster "${arg:-$WRITER}"; u="$(public_url "${arg:-$WRITER}")"
        [ -n "$u" ] && echo "$u" || die "no load balancer address yet (deploy, after terraform apply)" ;;
   datasets) datasets ;;
-  *) sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  cloudfront) load_config; load_topology lenient; use_cluster "$WRITER"; cloudfront_origin "$WRITER" ;;
+  *) sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

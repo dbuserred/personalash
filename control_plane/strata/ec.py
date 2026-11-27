@@ -1,4 +1,4 @@
-"""Elastic Compute in the dashboard: attach a Teradata Vantage system to a project's EC, check it,
+"""Elastic Compute in the dashboard: attach a Teradata Database system to a project's EC, check it,
 and run Teradata SQL (strata/teradata does the work).
 
   GET    /strata/v1/projects/{id}/ec/teradata          the connection (never its password) and EC's state
@@ -221,3 +221,8 @@ def query_teradata(project_id: str, body: QueryIn, request: Request, db: DB, ctx
 from .teradata.cloud_routes import router as _cloud_router  # noqa: E402
 
 router.include_router(_cloud_router)
+
+# Teradata Enterprise MCP (strata/teradata/emcp_routes.py).
+from .teradata.emcp_routes import router as _emcp_router  # noqa: E402
+
+router.include_router(_emcp_router)

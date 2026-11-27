@@ -13,6 +13,15 @@ spec:
   {{- with .Values.ingress.className }}
   ingressClassName: {{ . }}
   {{- end }}
+  {{- with .Values.ingress.defaultAction }}
+  # Requests no rule matches get this action (an AWS Load Balancer Controller action annotation,
+  # alb.ingress.kubernetes.io/actions.<name>), instead of the controller's default 404.
+  defaultBackend:
+    service:
+      name: {{ . }}
+      port:
+        name: use-annotation
+  {{- end }}
   {{- if and .Values.ingress.host .Values.ingress.tlsSecret }}
   tls:
     - hosts: [{{ .Values.ingress.host | quote }}]

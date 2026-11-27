@@ -1063,7 +1063,7 @@ class StrataWidget(TimestampMixin, Base):
 
 
 class StrataTeradataConnection(TimestampMixin, Base):
-    """The Teradata Vantage system a Strata project's Elastic Compute runs on, when its owner
+    """The Teradata Database system a Strata project's Elastic Compute runs on, when its owner
     attached one. The password is in the regional secret store (by reference); nothing here is
     secret. `status` is the last readiness check: unchecked | ok | error."""
     __tablename__ = "strata_teradata_connections"
@@ -1095,6 +1095,27 @@ class StrataTeradataCloudAccount(TimestampMixin, Base):
     status: Mapped[str] = mapped_column(String(16), default="ok")
     status_detail: Mapped[str | None] = mapped_column(String(300), nullable=True)
     verified_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class StrataTeradataEmcp(TimestampMixin, Base):
+    """A project's Teradata Enterprise MCP server (strata/teradata/emcp.py): its base URL, version,
+    optional namespace or connection ID, and its access token by reference to the regional secret
+    store (write-only). `params`: the owner's read-only allow-list, whether the project's OAuth MCP
+    users get the read-only tools, and what the last check saw (server name and version, tool
+    counts). status: unchecked | ok | error."""
+    __tablename__ = "strata_teradata_emcp"
+    project_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    base_url: Mapped[str] = mapped_column(String(300))
+    version: Mapped[str] = mapped_column(String(16), default="4.0.0")
+    namespace: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    connection_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    params: Mapped[dict] = mapped_column(JSON, default=dict)
+    secret_ref: Mapped[str] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(16), default="unchecked")
+    status_detail: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    checked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 

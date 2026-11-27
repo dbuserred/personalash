@@ -1,4 +1,4 @@
-"""Elastic Compute on Teradata Vantage: a project's EC is the Teradata system its owner attaches.
+"""Elastic Compute on Teradata Database: a project's EC is the Teradata system its owner attaches.
 
 Without an attached system, EC is the simulated compute allocation it always was (Vector search
 runs on pgvector either way and never needs Teradata). With one:
@@ -723,7 +723,7 @@ def syntax_help(topic: str = "index") -> str:
 READ_TOOLS = [
     ("teradata_execute_query",
      "Run one read-only Teradata SQL request (SELECT, WITH, HELP, SHOW, EXPLAIN) on the project's Elastic Compute "
-     "(Teradata Vantage) and get up to 200 rows. Writes, CALL, table operators' OUT TABLE and WRITE_NOS are refused. "
+     "(Teradata Database) and get up to 200 rows. Writes, CALL, table operators' OUT TABLE and WRITE_NOS are refused. "
      "Prefer Teradata's native table operators; load their syntax with teradata_get_syntax_help first.",
      {"sql": {"type": "string", "description": "One Teradata SQL statement."},
       "max_rows": {"type": "integer", "minimum": 1, "maximum": TOOL_ROWS}}, ["sql"]),
@@ -740,7 +740,8 @@ READ_TOOLS = [
 ]
 SYNTAX_TOOL = (
     "teradata_get_syntax_help",
-    "Teradata Vantage SQL reference: call it BEFORE writing any native table operator (TD_XGBoost, nPath, TD_HNSW, "
+    "Teradata Database SQL reference, In-Database Analytics (formerly ClearScape Analytics) functions included: call "
+    "it BEFORE writing any native table operator (TD_XGBoost, nPath, TD_HNSW, "
     "UAF and AI_* functions...) instead of writing their syntax from memory. Start with topic 'guidelines' (which "
     "native function fits), then 'index' (all topics), then the topic itself. Where a topic says get_syntax_help, "
     "call this tool. The same pages are resources at teradata://syntax/{topic}.",

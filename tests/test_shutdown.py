@@ -14,7 +14,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "deploy/aws/shutdown.sh"
 CONFIG = {"regions": {slot: {"region": region, "cluster": f"cp-staging-{short}"}
-                      for slot, region, short in (("primary", "us-east-1", "use1"), ("recovery", "us-east-2", "use2"))}}
+                      for slot, region, short in (("primary", "us-east-1", "use1"), ("recovery", "us-east-2", "use2"))},
+          "cloudfront": {"enabled": True, "distribution_id": "E2EXAMPLE", "domain_name": "d111.cloudfront.net",
+                         "waf": True}}
 
 RECORDER = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -33,6 +35,10 @@ if tool == "aws":
         print("")
     elif a[:2] in (["ec2", "describe-nat-gateways"], ["ec2", "describe-addresses"]):
         print("")
+    elif a[:2] == ["cloudfront", "get-distribution"]:
+        print("Deployed")
+    elif a[:2] == ["cloudfront", "list-distributions"]:
+        print(os.environ.get("FAKE_CF_LEFT", "None"))
 elif tool == "terraform" and "state" in a and "list" in a:
     print("module.primary.aws_s3_bucket.engine_backups\nmodule.primary.aws_eks_cluster.this\n"
           "module.recovery.aws_s3_bucket_versioning.engine_backups")
@@ -62,7 +68,8 @@ def run(env, *args, stdin=""):
 
 def changes(log):
     """Calls that change something (everything that isn't a read)."""
-    reads = ("get-parameter", "list-nodegroups", "describe-", "update-kubeconfig", "config use-context", "state list")
+    reads = ("get-parameter", "list-nodegroups", "describe-", "update-kubeconfig", "config use-context", "state list",
+             "cloudfront get-distribution", "cloudfront list-distributions")
     return [c for c in log if not any(x in " ".join(c) for x in reads)]
 
 
@@ -117,3 +124,30 @@ def test_status_reads_only(env):
     r, log = run(env, "status")
     assert r.returncode == 0, r.stderr
     assert not changes(log) and "month" in r.stdout
+
+
+def test_status_shows_cloudfront_and_counts_waf(env):
+    r, _ = run(env, "status")
+    assert "CloudFront E2EXAMPLE" in r.stdout and "Deployed" in r.stdout and "free tier" in r.stdout
+    with_waf = float(r.stdout.rsplit("roughly $", 1)[1].split("/month")[0])
+    env["FAKE_CONFIG"] = json.dumps({**CONFIG, "cloudfront": {**CONFIG["cloudfront"], "waf": False}})
+    Path(env["FAKE_LOG"]).unlink()
+    r, _ = run(env, "status")
+    without = float(r.stdout.rsplit("roughly $", 1)[1].split("/month")[0])
+    assert round(with_waf - without, 2) == 10  # $5 web ACL + $1 x 5 rules
+
+
+def test_pause_leaves_cloudfront_and_says_so(env):
+    r, log = run(env, "pause", stdin="pause staging\n")
+    assert r.returncode == 0, r.stderr
+    assert not any(c[:2] == ["aws", "cloudfront"] for c in changes(log))
+    assert "CloudFront stays" in r.stdout
+
+
+def test_destroy_leaves_cloudfront_to_terraform_and_reports_one_left_behind(env):
+    env["FAKE_CF_LEFT"] = "E2EXAMPLE"
+    r, log = run(env, "destroy", "--yes")
+    assert r.returncode == 0, r.stderr
+    assert not any(c[:2] == ["aws", "cloudfront"] for c in changes(log))  # terraform destroy deletes it
+    assert "15 minutes" in r.stdout
+    assert "CloudFront distribution E2EXAMPLE is still there" in r.stderr

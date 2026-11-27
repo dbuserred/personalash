@@ -85,13 +85,89 @@ variable "deletion_protection" {
 }
 
 variable "public_ingress_cidrs" {
-  description = "Who may reach the control plane's load balancer. Narrow it to your own addresses while staging serves plain HTTP."
+  description = "Who may reach the control plane's load balancer directly. Not used while CloudFront locks the load balancer down (enable_cloudfront and origin_lockdown): then only CloudFront can."
   type        = list(string)
   default     = ["0.0.0.0/0"]
 }
 
 variable "certificate_arn" {
-  description = "An ACM certificate for the load balancer (needs a domain you own). Empty: HTTP only, on the load balancer's own address."
+  description = "An ACM certificate (in primary_region) for the primary region's load balancer, for public_hostname. Optional with CloudFront (then CloudFront reaches the load balancer over HTTPS instead of HTTP). Empty: the load balancer serves HTTP."
   type        = string
   default     = ""
+}
+
+variable "recovery_certificate_arn" {
+  description = "The same for the recovery region's load balancer: an ACM certificate in recovery_region (certificates are regional)."
+  type        = string
+  default     = ""
+}
+
+# ---- HTTPS for everyone: CloudFront (cloudfront.tf) ----------------------------------------------
+
+variable "enable_cloudfront" {
+  description = "Serve the control plane through CloudFront at https://<dXXXX>.cloudfront.net (no domain needed)."
+  type        = bool
+  default     = true
+}
+
+variable "enable_waf" {
+  description = "AWS WAF in front of CloudFront: AWS's managed rules and a per-address rate limit (about $10/month plus $0.60 per million requests)."
+  type        = bool
+  default     = true
+}
+
+variable "enable_waf_logging" {
+  description = "Log every request WAF sees to CloudWatch Logs (us-east-1, 14 days). Costs per GB logged."
+  type        = bool
+  default     = false
+}
+
+variable "waf_rate_limit" {
+  description = "Requests per client address per 5 minutes before WAF blocks it (for the rest of the window)."
+  type        = number
+  default     = 2000
+  validation {
+    condition     = var.waf_rate_limit >= 10
+    error_message = "waf_rate_limit must be at least 10 (WAF's minimum)."
+  }
+}
+
+variable "origin_lockdown" {
+  description = "Only CloudFront may reach the load balancer (CloudFront's prefix list, and a secret header). false is an escape hatch for debugging: the load balancer is then also open to public_ingress_cidrs on its own address."
+  type        = bool
+  default     = true
+}
+
+variable "public_hostname" {
+  description = "Your own name for the control plane, e.g. strata.example.com. Needs a certificate: route53_zone_id (Terraform makes it) or cloudfront_certificate_arn. Empty: https://<dXXXX>.cloudfront.net."
+  type        = string
+  default     = ""
+}
+
+variable "cloudfront_certificate_arn" {
+  description = "An ACM certificate in us-east-1 for public_hostname (domains not in Route 53: request and validate it yourself)."
+  type        = string
+  default     = ""
+}
+
+variable "route53_zone_id" {
+  description = "The Route 53 hosted zone of public_hostname's domain: Terraform then makes the certificate and the DNS records itself."
+  type        = string
+  default     = ""
+}
+
+variable "cloudfront_price_class" {
+  description = "Which CloudFront edge locations serve it. PriceClass_100 (North America, Europe) is the cheapest."
+  type        = string
+  default     = "PriceClass_100"
+}
+
+variable "cloudfront_origin_read_timeout" {
+  description = "Seconds CloudFront waits for the API to answer. Up to 60; up to 180 after a Service Quotas increase (CloudFront, Response timeout per origin). Slower requests (a long assistant turn) get a 504."
+  type        = number
+  default     = 60
+  validation {
+    condition     = var.cloudfront_origin_read_timeout >= 1 && var.cloudfront_origin_read_timeout <= 180
+    error_message = "cloudfront_origin_read_timeout must be between 1 and 180 seconds."
+  }
 }
