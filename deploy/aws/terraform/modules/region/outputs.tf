@@ -69,3 +69,17 @@ output "store_password" {
 output "lb_controller_role_arn" {
   value = module.lb_controller_irsa.iam_role_arn
 }
+
+# Shared limits (valkey.tf): null without enable_valkey.
+output "valkey_address" {
+  value = one(aws_elasticache_replication_group.valkey[*].primary_endpoint_address)
+}
+
+output "valkey_port" {
+  value = one(aws_elasticache_replication_group.valkey[*].port)
+}
+
+output "valkey_token" {
+  value     = one(random_password.valkey[*].result)
+  sensitive = true
+}

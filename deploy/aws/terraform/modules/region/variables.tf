@@ -86,6 +86,27 @@ variable "enable_network_policy" {
   default     = false
 }
 
+variable "enable_valkey" {
+  description = "An ElastiCache Valkey for limits and caches shared by this region's API replicas (valkey.tf)."
+  type        = bool
+  default     = false
+}
+
+variable "valkey_node_type" {
+  type    = string
+  default = "cache.t4g.micro"
+}
+
+variable "valkey_replicas" {
+  description = "Read replicas in other AZs, with automatic failover (0: one node, staging)."
+  type        = number
+  default     = 0
+  validation {
+    condition     = var.valkey_replicas >= 0 && var.valkey_replicas <= 5
+    error_message = "valkey_replicas is 0 to 5."
+  }
+}
+
 variable "db_name" {
   description = "Database created in the region's store."
   type        = string

@@ -1,0 +1,80 @@
+# Rehearsal only (deploy.sh rehearsal): a Valkey in the cluster standing in for staging's ElastiCache
+# (terraform/modules/region/valkey.tf), so the three API replicas share their limits and caches
+# (control_plane/shared.py) as they do on AWS. In memory only: a restart forgets the counts, which
+# is what the control plane expects of it. Its config file, with the AUTH token, is the cp-valkey
+# secret deploy.sh makes (never a command-line argument). Pinned by tag and digest (8.1.11, released
+# 2026-10-27); the security workflow scans it with the other images we deploy.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: valkey
+  labels: {app.kubernetes.io/name: valkey, app.kubernetes.io/part-of: cp-valkey}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: valkey}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: valkey, app.kubernetes.io/part-of: cp-valkey}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: valkey
+          image: valkey/valkey:8.1.11-alpine@sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a
+          command: ["valkey-server", "/etc/valkey/valkey.conf"]
+          ports:
+            - containerPort: 6379
+          readinessProbe:
+            tcpSocket: {port: 6379}
+            periodSeconds: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 128Mi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/valkey, readOnly: true}
+            - {name: data, mountPath: /data}
+      volumes:
+        - name: config
+          secret:
+            secretName: cp-valkey
+            items: [{key: valkey.conf, path: valkey.conf}]
+        - name: data
+          emptyDir: {sizeLimit: 64Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: valkey
+  labels: {app.kubernetes.io/part-of: cp-valkey}
+spec:
+  type: ClusterIP
+  selector: {app.kubernetes.io/name: valkey}
+  ports:
+    - port: 6379
+---
+# Only the control plane's pods (API, controller), on 6379 only; Valkey itself reaches nothing.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: valkey
+  labels: {app.kubernetes.io/part-of: cp-valkey}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: valkey}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: control-plane, app.kubernetes.io/instance: cp}
+      ports:
+        - {port: 6379, protocol: TCP}
+  egress: []

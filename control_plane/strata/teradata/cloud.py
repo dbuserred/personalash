@@ -26,12 +26,10 @@ from __future__ import annotations
 
 import json
 import re
-import threading
 import time
-from collections import deque
 from urllib.parse import quote
 
-from ... import errors
+from ... import errors, shared
 
 API_BASE = "https://api.clearscape.teradata.com"
 PROVIDER = "clearscape"
@@ -250,26 +248,10 @@ def record(row, err: str | None) -> None:
         row.status, row.status_detail, row.verified_at = "ok", None, clock.now()
 
 
-# ---- rate limits (per API process, like the AWS integration's) --------------------------------------------
+# ---- rate limits (per region with CP_VALKEY_URL, else per API process; control_plane/shared.py) ----------
+# Pipelines and Fivetran use these too, under their own keys.
 
-class _Window:
-    def __init__(self):
-        self.hits: dict[str, deque] = {}
-        self.lock = threading.Lock()
-
-    def take(self, key: str, limit: int, window_s: float) -> bool:
-        now = time.monotonic()
-        with self.lock:
-            q = self.hits.setdefault(key, deque())
-            while q and now - q[0] > window_s:
-                q.popleft()
-            if len(q) >= limit:
-                return False
-            q.append(now)
-            return True
-
-
-limits = _Window()
+limits = shared.Window("td.cloud")
 
 
 def limit(key: str, n: int, window_s: float, what: str) -> None:

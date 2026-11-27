@@ -11,7 +11,8 @@
 #
 # What each leaves running:
 #   pause   ~ $215/month: the two EKS control planes and two NAT gateways keep charging (AWS has no
-#           "stop" for them), plus disks and backups. RDS starts itself again after 7 days: run
+#           "stop" for them), plus disks and backups, and with enable_valkey the two ElastiCache
+#           Valkey nodes (~$19/month; they can't be stopped either). RDS starts itself again after 7 days: run
 #           pause again then, or destroy. CloudFront stays (it costs nothing idle; it answers 502
 #           until the next deploy), and so does WAF (~$10/month). The mail relay is scaled to zero
 #           (the next deploy starts it); an SES identity costs nothing.
@@ -81,7 +82,7 @@ status() {
   for slot in "${SLOTS[@]}"; do
     local r; r="$(region_of "$slot")"
     log "$slot ($r)"
-    local eks nodes nat lbs vols rds eips
+    local eks nodes nat lbs vols rds eips cache
     eks=$(aws eks describe-cluster --region "$r" --name "$(cluster_of "$slot")" --query cluster.status --output text 2>/dev/null || echo none)
     nodes=$(aws ec2 describe-instances --region "$r" --filters "Name=tag:eks:cluster-name,Values=$(cluster_of "$slot")" \
       "Name=instance-state-name,Values=running,pending" --query 'length(Reservations[].Instances[])' --output text 2>/dev/null || echo 0)
@@ -94,10 +95,15 @@ status() {
     rds=$(aws rds describe-db-instances --region "$r" --query \
       "DBInstances[?starts_with(DBInstanceIdentifier, 'cp-$ENV_NAME')].DBInstanceStatus" --output text 2>/dev/null || echo "")
     eips=$(aws ec2 describe-addresses --region "$r" --query 'length(Addresses[?AssociationId==null])' --output text 2>/dev/null || echo 0)
+    # Shared limits (terraform/modules/region/valkey.tf): one cache.t4g.micro node per region.
+    cache=$(aws elasticache describe-replication-groups --region "$r" --query \
+      "length(ReplicationGroups[?starts_with(ReplicationGroupId, 'cp-$ENV_NAME')])" --output text 2>/dev/null || echo 0)
     num() { case "$1" in ''|None|*[!0-9]*) echo 0 ;; *) echo "$1" ;; esac; }
     nodes=$(num "$nodes"); nat=$(num "$nat"); lbs=$(num "$lbs"); vols=$(num "$vols"); eips=$(num "$eips")
+    cache=$(num "$cache")
     printf '  %-28s %s\n' "EKS control plane" "$eks" "EC2 nodes running" "$nodes" "NAT gateways" "$nat" \
-      "load balancers" "$lbs" "Kubernetes disks (GB)" "$vols" "RDS store" "${rds:-none}" "unattached Elastic IPs" "$eips"
+      "load balancers" "$lbs" "Kubernetes disks (GB)" "$vols" "RDS store" "${rds:-none}" "unattached Elastic IPs" "$eips" \
+      "Valkey caches (ElastiCache)" "$cache"
     [ "$eks" = none ] || add 73
     add "$nodes * 73.6"
     add "$nat * 32.9"
@@ -105,6 +111,7 @@ status() {
     add "$vols * 0.08"
     case "$rds" in *available*|*starting*) add 47.5 ;; *stopped*) add 5 ;; esac
     add "$eips * 3.6"
+    add "$cache * 9.3"  # cache.t4g.micro for Valkey, \$0.0128/hour
   done
   local cf_id cf_state waf
   cf_id="$(cfg "(c.get('cloudfront') or {}).get('distribution_id') or ''" 2>/dev/null || true)"
@@ -153,6 +160,7 @@ pause() {
     done
   done
   log "paused. The EKS control planes and NAT gateways still bill (~\$210/month for both regions)."
+  log "ElastiCache Valkey (enable_valkey) has no stop either: ~\$19/month for both regions, until destroy."
   if [ -n "$(cfg "(c.get('cloudfront') or {}).get('distribution_id') or ''" 2>/dev/null || true)" ]; then
     log "CloudFront stays (~\$0 idle; it answers 502 until the next deploy), and WAF if on (~\$10/month)."
   fi

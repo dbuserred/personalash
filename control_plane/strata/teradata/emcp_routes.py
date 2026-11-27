@@ -206,10 +206,7 @@ def put_emcp(project_id: str, body: EmcpIn, request: Request, db: DB, ctx: CTX):
           created_connection=bool(created), token_changed=bool(token), tools=len(cat.tools),
           read_only_tools=list(cfg.read_only_tools), app_users=cfg.app_users)
     db.commit()
-    with E._cache_lock:
-        import time
-
-        E._cache[proj.id] = (time.monotonic() + E.CACHE_TTL_S, E._fingerprint(row), cat)
+    E.remember(proj.id, row, cat)
     return {**_state(db, proj), "summary": cat.summary()}
 
 

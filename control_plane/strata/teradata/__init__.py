@@ -45,7 +45,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from ... import errors
+from ... import errors, shared
 
 SYNTAX_DIR = Path(__file__).with_name("syntax")
 DEFAULT_PORT = 1025
@@ -53,9 +53,10 @@ QUERY_TIMEOUT_S = 30         # the driver's request_timeout: Teradata stops the 
 DEADLINE_S = 40.0            # then this process cancels it, if the driver's timeout didn't fire
 LOGON_TIMEOUT_S = 15
 CONNECT_TIMEOUT_MS = 10_000
-PER_PROJECT = 2              # queries of one project at once (per API process) ...
-MAX_AT_ONCE = 16             # ... and of every project together
+PER_PROJECT = 2              # queries of one project at once (per region with Valkey, else per API process) ...
+MAX_AT_ONCE = 16             # ... and of every project together, in this API process
 SLOT_WAIT_S = 5.0            # how long a query waits for a slot before it is refused (retryable)
+SLOT_TTL_S = 120.0           # a slot a dead process held is free again after this (> DEADLINE_S + SLOT_WAIT_S)
 MAX_ROWS = 1000              # the dashboard's runner
 TOOL_ROWS = 200              # what a tool returns to a model
 MAX_SQL = 100_000
@@ -335,17 +336,18 @@ def _close(conn) -> None:
 
 # ---- concurrency -----------------------------------------------------------------------------------
 
-_slots: dict[str, threading.BoundedSemaphore] = {}
-_slots_lock = threading.Lock()
+# The project's slots are the region's with CP_VALKEY_URL (every replica counts the same queries;
+# control_plane/shared.py), else this process's. MAX_AT_ONCE stays per process: it guards this
+# process's own threads and connections.
+_slots = shared.Semaphore("td.query")
 _all = threading.BoundedSemaphore(MAX_AT_ONCE)
 
 
 @contextmanager
 def slot(project_id: str):
     """One of the project's PER_PROJECT query slots, and one of the process's MAX_AT_ONCE."""
-    with _slots_lock:
-        mine = _slots.setdefault(project_id, threading.BoundedSemaphore(PER_PROJECT))
-    if not mine.acquire(timeout=SLOT_WAIT_S):
+    mine = _slots.acquire(project_id, PER_PROJECT, SLOT_TTL_S, wait_s=SLOT_WAIT_S)
+    if mine is None:
         raise errors.Throttled(f"this project already has {PER_PROJECT} Teradata queries running", retry_after=5,
                                next_step="Wait for one to finish, then retry.")
     try:

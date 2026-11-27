@@ -157,14 +157,19 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
             directory.engine.dispose()
 
     app.state.close = close
-    # LIM-01: buckets live in the regional store, so every replica draws on the same ones.
+    # Limits and caches shared by the region's replicas (Valkey), or this process's own without
+    # CP_VALKEY_URL (control_plane/shared.py).
+    from . import shared
+
+    shared.configure(settings)
+    # LIM-01: buckets live in Valkey or the regional store, so every replica draws on the same ones.
     from .limits import SharedRateLimiter
 
     app.state.ratelimiter = SharedRateLimiter(settings, sessions)
     app.state.auth_cache = {}
     from .limits import ANONYMOUS_PATHS, AnonymousLimiter
 
-    anon = AnonymousLimiter(settings.anon_burst, settings.anon_refill)
+    anon = AnonymousLimiter(settings.anon_burst, settings.anon_refill, name="anon")
 
     from .sli import SliRecorder
 
@@ -328,7 +333,10 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     @app.get("/healthz", tags=["meta"])
     def healthz():
         role = "standby" if platform.standby else ("fenced" if replicator is not None and replicator.fenced else "writer")
-        return {"status": "ok", "region": settings.region, "role": role, "release_digest": digest}
+        # shared_limits: "local", "valkey", or "fallback" (Valkey configured but not answering: this
+        # pod uses its own limits; it stays ready).
+        return {"status": "ok", "region": settings.region, "role": role, "release_digest": digest,
+                "shared_limits": shared.status()["mode"]}
 
     from .api import freetier, ingest, keys, phase1, projects, signin, tenancy
     from .mcp import router as mcp_router

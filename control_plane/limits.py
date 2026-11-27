@@ -3,12 +3,11 @@ workspace, project and entity scope, each shown with current use and headroom (L
 from __future__ import annotations
 
 import re
-import threading
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import clock, errors
+from . import clock, errors, shared
 from .config import Settings
 from .metering import allowance_row, issue_allowances, period_of, project_plan, tenant_plan
 from .models import Operation, Project, Resource, Tenant, Workspace
@@ -20,8 +19,7 @@ class RateLimiter:
 
     def __init__(self, settings: Settings):
         self.s = settings
-        self._b: dict[tuple, tuple[float, float]] = {}
-        self._lock = threading.Lock()
+        self._local = shared.Local()  # this replica's own buckets, on the control plane's clock
 
     def limits(self, tenant: Tenant | None, cls: str) -> tuple[int, float]:
         o = (tenant.policy.get("limit_overrides", {}) if tenant else {})
@@ -31,20 +29,18 @@ class RateLimiter:
 
     def take(self, tenant: Tenant, region: str, cls: str) -> None:
         burst, refill = self.limits(tenant, cls)
-        now = clock.now().timestamp()
-        key = (tenant.id, region, cls)
-        with self._lock:
-            tokens, last = self._b.get(key, (float(burst), now))
-            tokens = min(float(burst), tokens + (now - last) * refill)
-            if tokens < 1:
-                wait = (1 - tokens) / refill
-                self._b[key] = (tokens, now)
-                raise errors.Throttled(
-                    f"{cls} rate limit reached: burst {burst}, refill {refill:g}/s",
-                    scope=f"tenant:{tenant.id}/region:{region}/{cls}", retry_after=round(wait, 3),
-                    next_step=f"Retry after {wait:.2f}s with the same idempotency key, or request higher limits.",
-                    limit={"burst": burst, "refill_per_s": refill})
-            self._b[key] = (tokens - 1, now)
+        ok, left = self._local.take(f"{tenant.id}|{region}|{cls}", burst, refill, now=clock.now().timestamp())
+        if not ok:
+            raise self._throttled(tenant, region, cls, burst, refill, left)
+
+    @staticmethod
+    def _throttled(tenant: Tenant, region: str, cls: str, burst: int, refill: float, left: float):
+        wait = (1 - left) / refill
+        return errors.Throttled(
+            f"{cls} rate limit reached: burst {burst}, refill {refill:g}/s",
+            scope=f"tenant:{tenant.id}/region:{region}/{cls}", retry_after=round(wait, 3),
+            next_step=f"Retry after {wait:.2f}s with the same idempotency key, or request higher limits.",
+            limit={"burst": burst, "refill_per_s": refill})
 
 
 ANONYMOUS_PATHS = ("/v1/signup", "/v1/oauth/token", "/v1/auth/", "/strata/v1/signup", "/strata/v1/signin",
@@ -62,37 +58,28 @@ def is_anonymous_post(path: str) -> bool:
 
 class AnonymousLimiter:
     """Requests that carry no credential yet (sign-up, token exchange, sign-in, email verification)
-    have no tenant to charge, so they are limited per client address, in each API process (SR-13).
-    It slows guessing and sign-up floods; it isn't a substitute for an edge rate limit."""
+    have no tenant to charge, so they are limited per client address (SR-13): in each API process,
+    or across the region's replicas with CP_VALKEY_URL (control_plane/shared.py; addresses are
+    hashed there). It slows guessing and sign-up floods; it isn't a substitute for an edge rate limit.
+    `name` keeps one endpoint's buckets apart from another's."""
 
-    def __init__(self, burst: int, refill: float, max_keys: int = 50_000):
+    def __init__(self, burst: int, refill: float, max_keys: int = 50_000, name: str = "anon"):
         self.burst, self.refill, self.max_keys = burst, refill, max_keys
-        self._b: dict[str, tuple[float, float]] = {}
-        self._lock = threading.Lock()
+        self._buckets = shared.Bucket(name, hashed=True)
+        self._b = self._buckets.local.buckets
 
     def allow(self, key: str) -> bool:
-        import time
-
-        now = time.monotonic()
-        with self._lock:
-            if len(self._b) >= self.max_keys:
-                self._b = {k: v for k, v in self._b.items()
-                           if v[0] + (now - v[1]) * self.refill < self.burst}
-            tokens, at = self._b.get(key, (float(self.burst), now))
-            tokens = min(float(self.burst), tokens + (now - at) * self.refill)
-            if tokens < 1:
-                self._b[key] = (tokens, now)
-                return False
-            self._b[key] = (tokens - 1, now)
-            return True
+        return self._buckets.take(key, self.burst, self.refill, max_keys=self.max_keys)[0]
 
 
 class SharedRateLimiter(RateLimiter):
-    """The same buckets, held in the regional metadata store so every replica draws on one bucket
-    per tenant, region and class (LIM-01). Taking a token is one conditional UPDATE: the refill and
-    the decrement happen in the database, atomically, so concurrent requests on any replica can't
-    both spend the last token. If the store can't be reached, the replica falls back to its own
-    bucket rather than failing the request."""
+    """The same buckets, shared by every replica of the region so a tenant can't multiply its limit
+    by spreading requests across them (LIM-01). With CP_VALKEY_URL they are in Valkey (one atomic
+    script per take, refilled from Valkey's clock; control_plane/shared.py). Without it, or while
+    Valkey can't be reached, they are in the regional metadata store: taking a token is one
+    conditional UPDATE, the refill and the decrement happen in the database, atomically, so
+    concurrent requests on any replica can't both spend the last token. If the store can't be
+    reached either, the replica falls back to its own bucket rather than failing the request."""
 
     def __init__(self, settings: Settings, sessions):
         super().__init__(settings)
@@ -119,8 +106,13 @@ class SharedRateLimiter(RateLimiter):
         from .models import RateBucket
 
         burst, refill = self.limits(tenant, cls)
-        now = clock.now().timestamp()
         key = f"{tenant.id}|{region}|{cls}"
+        done, got = shared.on_valkey("lim01", key, lambda b, k: b.take(k, burst, refill))
+        if done:
+            if not got[0]:
+                raise self._throttled(tenant, region, cls, burst, refill, got[1])
+            return
+        now = clock.now().timestamp()
         try:
             with (contextlib.nullcontext(db) if db is not None else self.sessions()) as db:
                 if db.get(RateBucket, key) is None:
@@ -143,17 +135,15 @@ class SharedRateLimiter(RateLimiter):
             logging.getLogger(__name__).warning("shared rate limit store unavailable; using this replica's bucket",
                                                 exc_info=True)
             return super().take(tenant, region, cls)
-        wait = (1 - left) / refill
-        raise errors.Throttled(
-            f"{cls} rate limit reached: burst {burst}, refill {refill:g}/s",
-            scope=f"tenant:{tenant.id}/region:{region}/{cls}", retry_after=round(wait, 3),
-            next_step=f"Retry after {wait:.2f}s with the same idempotency key, or request higher limits.",
-            limit={"burst": burst, "refill_per_s": refill})
+        raise self._throttled(tenant, region, cls, burst, refill, left)
 
     def available(self, tenant: Tenant, region: str, cls: str) -> float:
         from .models import RateBucket
 
         burst, refill = self.limits(tenant, cls)
+        done, got = shared.on_valkey("lim01", f"{tenant.id}|{region}|{cls}", lambda b, k: b.level(k, burst, refill))
+        if done:
+            return got
         with self.sessions() as db:
             b = db.get(RateBucket, f"{tenant.id}|{region}|{cls}")
             if b is None:

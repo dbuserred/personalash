@@ -43,6 +43,8 @@ module "primary" {
   db_instance_class     = var.db_instance_class
   deletion_protection   = var.deletion_protection
   enable_network_policy = var.enable_network_policy
+  enable_valkey         = var.enable_valkey
+  valkey_node_type      = var.valkey_node_type
 
   # After a failover the recovery region writes; to fail back, this region's engine follows the
   # recovery region's archive until it is promoted again (docs/runbooks/region-failover.md).
@@ -70,6 +72,8 @@ module "recovery" {
   db_instance_class     = var.db_instance_class
   deletion_protection   = var.deletion_protection
   enable_network_policy = var.enable_network_policy
+  enable_valkey         = var.enable_valkey
+  valkey_node_type      = var.valkey_node_type
 
   # Its engine runs as a replica of the primary's, restored from the primary's archive (and is
   # promoted in a failover).
@@ -160,10 +164,11 @@ resource "aws_secretsmanager_secret" "control_plane" {
   }
 }
 
+# With enable_valkey, also each region's Valkey address and AUTH token (valkey.tf).
 resource "aws_secretsmanager_secret_version" "control_plane" {
   provider      = aws.primary
   secret_id     = aws_secretsmanager_secret.control_plane.id
-  secret_string = jsonencode(local.credentials)
+  secret_string = jsonencode(merge(local.credentials, local.valkey_credentials))
 }
 
 # ---- the image ------------------------------------------------------------------------------------
@@ -261,6 +266,8 @@ locals {
     pg_endpoint = local.pg_endpoint_config
     # Outbound email (mail.tf): deploy.sh mail <capture|relay|direct>. Names and public values only.
     mail = local.mail_config
+    # Shared limits (valkey.tf): whether each region has a Valkey. Its address and token are in the secret.
+    valkey = local.valkey_config
     regions = {
       primary = {
         region        = var.primary_region

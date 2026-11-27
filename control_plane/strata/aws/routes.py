@@ -20,16 +20,13 @@ from __future__ import annotations
 
 import base64
 import json
-import threading
-import time
-from collections import deque
 
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from ... import clock, errors
+from ... import clock, errors, shared
 from ...api.deps import CTX, DB
 from ...models import StrataAwsConnection, StrataAwsResource, StrataMembership
 from . import catalog, core
@@ -38,27 +35,12 @@ router = APIRouter(prefix="/strata/v1", tags=["strata"])
 
 VERIFY_PER_HOUR = 20     # role verifications per project (probing role ARNs is slow work)
 CONSOLE_PER_HOUR = 10    # console sign-in links per project
-CALLS_PER_MINUTE = 120   # AWS operations per project, per API process
+CALLS_PER_MINUTE = 120   # AWS operations per project
 
 
-class _Window:
-    def __init__(self):
-        self.hits: dict[str, deque] = {}
-        self.lock = threading.Lock()
-
-    def take(self, key: str, limit: int, window_s: float) -> bool:
-        now = time.monotonic()
-        with self.lock:
-            q = self.hits.setdefault(key, deque())
-            while q and now - q[0] > window_s:
-                q.popleft()
-            if len(q) >= limit:
-                return False
-            q.append(now)
-            return True
-
-
-_limits = _Window()
+# Per project, across the region's replicas with CP_VALKEY_URL (control_plane/shared.py), else per
+# API process. Functions' limits (functions/service.py) are these too, under "fn:" keys.
+_limits = shared.Window("aws")
 
 
 def _limit(key: str, limit: int, window_s: float, what: str) -> None:

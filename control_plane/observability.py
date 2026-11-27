@@ -18,8 +18,9 @@ _REDACTIONS = [
     # key=value, key: value, and JSON ("client_secret": "...") forms (SR-42)
     (re.compile(r"(?i)((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|"
                 r"credential|authorization)\w*[\"']?)(\s*[=:]\s*)([\"']?)([^\s,;&'\"}]+)"), r"\1\2\3[REDACTED]"),
-    # user:password@ in any URL (postgres, redis, amqp, https ...)
-    (re.compile(r"([a-z][a-z0-9+.\-]*://[^:/@\s]+:)[^@\s]+@"), r"\1[REDACTED]@"),
+    # user:password@ in any URL (postgres, redis, amqp, https ...), and :password@ with no user
+    # (redis://:token@host, as Redis and Valkey clients write an AUTH token)
+    (re.compile(r"([a-z][a-z0-9+.\-]*://[^:/@\s]*:)[^@\s]+@"), r"\1[REDACTED]@"),
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
      "[REDACTED_PRIVATE_KEY]"),
     (re.compile(r"\b(AKIA|ASIA)[A-Z0-9]{16}\b"), "[REDACTED_AWS_KEY]"),

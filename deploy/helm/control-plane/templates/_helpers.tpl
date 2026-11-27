@@ -85,7 +85,8 @@ topologySpreadConstraints:
 {{- define "cp.egress" -}}
 # Anywhere, except the node's instance metadata service: the pods use their own service account's
 # role (IRSA), never the node's (TM-INFRA-5). Pods in every namespace are listed separately because
-# an ipBlock isn't meant to match pod addresses.
+# an ipBlock isn't meant to match pod addresses. This covers the shared limits' Valkey on 6379
+# (CP_VALKEY_URL): ElastiCache in the VPC, or a Valkey pod in the cluster (rehearsal, kind).
 - to:
     - namespaceSelector: {}
 - to:

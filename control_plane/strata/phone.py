@@ -93,14 +93,15 @@ def _ip(request: Request) -> str:
 
 
 def _ip_limit(request: Request) -> None:
-    """A per-process bucket for SMS sends per client address, before the database is touched."""
+    """A bucket for SMS sends per client address, before the database is touched: the region's with
+    CP_VALKEY_URL, else this process's."""
     from ..limits import AnonymousLimiter
 
     st = request.app.state
     lim = getattr(st, "strata_sms_ip", None)
     if lim is None:
         # Twice the hourly count: the shared count in the project database is the exact limit.
-        lim = st.strata_sms_ip = AnonymousLimiter(2 * PER_IP_HOUR, PER_IP_HOUR / 3600)
+        lim = st.strata_sms_ip = AnonymousLimiter(2 * PER_IP_HOUR, PER_IP_HOUR / 3600, name="sms.ip")
     if not lim.allow(_ip(request)):
         raise errors.Throttled("too many codes requested from this address", retry_after=600,
                                next_step="Wait a while before asking for another code.")

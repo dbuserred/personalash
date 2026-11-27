@@ -3,7 +3,7 @@ FROM python:3.13-slim-trixie AS build
 WORKDIR /src
 COPY pyproject.toml README.md LICENSE ./
 COPY control_plane ./control_plane
-RUN pip wheel --no-cache-dir --wheel-dir /wheels '.[postgres,datasets,dbt]'
+RUN pip wheel --no-cache-dir --wheel-dir /wheels '.[postgres,datasets,dbt,valkey]'
 
 FROM python:3.13-slim-trixie
 # pg_dump / pg_restore for Mercury backups and sealing (a client at least as new as the server).

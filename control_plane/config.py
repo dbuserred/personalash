@@ -190,9 +190,17 @@ class Settings:
     # token, which grants nothing else. Unset: the admin token is accepted there (development only).
     dataplane_token: str = ""
     # Anonymous endpoints (sign-up, token exchange, sign-in, verification): requests per client
-    # address, per API process.
+    # address, per API process (or per region, with valkey_url below).
     anon_burst: int = 30
     anon_refill: float = 1.0
+    # Limits and caches shared by every API process of the region (control_plane/shared.py): the
+    # management API's buckets, per-address limits, Teradata and Enterprise MCP slots, the terminal's,
+    # AWS's and the assistant's caps, the Enterprise MCP tool list. A Valkey (or Redis) URL:
+    # redis://host:6379/0, or rediss:// for TLS (ElastiCache in transit). The AUTH token goes in
+    # CP_VALKEY_TOKEN, from the deployment's secret, not in the URL. Unset: each process keeps its
+    # own, as in local development and tests. Unreachable: each process falls back to its own.
+    valkey_url: str = field(default="", repr=False)
+    valkey_token: str = field(default="", repr=False)
     extra: dict = field(default_factory=dict)
 
     @classmethod
@@ -285,5 +293,7 @@ class Settings:
             dataplane_token=e("CP_DATAPLANE_TOKEN", ""),
             anon_burst=int(e("CP_ANON_BURST", str(cls.anon_burst))),
             anon_refill=float(e("CP_ANON_REFILL", str(cls.anon_refill))),
+            valkey_url=e("CP_VALKEY_URL", "").strip(),
+            valkey_token=e("CP_VALKEY_TOKEN", "").strip(),
             private_networks=tuple(n.strip() for n in e("CP_PRIVATE_NETWORKS", "").split(",") if n.strip()),
         )

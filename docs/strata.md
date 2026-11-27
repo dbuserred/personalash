@@ -534,7 +534,8 @@ guarantee attach a user that has only `SELECT` rights.
 **Limits:** results are capped like Postgres's (1,000 rows in the dashboard and 200 for a tool, 4 MB
 in all, 64 KB a value, with `truncated` and `cells_truncated`), a 15 s logon timeout, a 30 s request
 timeout that Teradata enforces and a 40 s deadline that cancels the request from Strata, and at most
-2 queries at once per project (16 per API process), beyond which a query is refused with 429.
+2 queries at once per project (across the region's API replicas when Valkey is configured; 16 per API
+process), beyond which a query is refused with 429.
 
 **Logs:** every query is a log entry with service `strata-ec` (source **Elastic Compute** on the
 Logs page): the tool, the caller (`dashboard`, `agent`, `assistant`), the status, the latency, the
@@ -741,7 +742,7 @@ Enterprise MCP connected, `tools/list` includes the `tdmcp_*` tools (read-only o
 read-only token), and `prompts/list` and `prompts/get` give the server's prompts as `tdmcp_*`. Your
 MCP client never sees the Enterprise MCP token.
 
-**Limits and logs.** At most 2 Enterprise MCP calls at once per project (16 per API process), a 20 s
+**Limits and logs.** At most 2 Enterprise MCP calls at once per project (across the region's replicas with Valkey; 16 per API process), a 20 s
 timeout per request and 40 s per call, answers up to about 4 MB, and at most 500 Server-Sent Events
 per answer. Each tool call is a log entry (source **Elastic Compute**, method `MCP`) with the tool,
 the caller, the status and the arguments' SHA-256 (never the arguments). Agent calls are audited
@@ -778,7 +779,7 @@ the caller, the status and the arguments' SHA-256 (never the arguments). Agent c
   window, and context editing clears old tool results first. API:
   `GET|POST /strata/v1/projects/{id}/assistant/conversations`,
   `GET|DELETE .../conversations/{conversation_id}`; a question names its `conversation_id`.
-- **Rate limit:** 60 questions per project per hour, per API process.
+- **Rate limit:** 60 questions per project per hour (per region with Valkey, else per API process).
 - **Set-up:** it needs an Anthropic API key. On staging: `deploy/aws/deploy.sh assistant-key`,
   which asks for it with input hidden. Without a key, the drawer says the assistant isn't set up.
 

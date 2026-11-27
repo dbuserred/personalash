@@ -310,6 +310,22 @@ EOF
   fi
 }
 
+# Rehearsal only: a Valkey in the cluster standing in for ElastiCache (k8s/valkey.yaml), so the API
+# replicas share their limits and caches as on AWS. Its AUTH token is made once and kept in the
+# cp-valkey secret, which Valkey mounts as its config file; it reaches cp-secrets in an env file,
+# never on a command line.
+valkey_standin() {
+  log "Valkey (stand-in for ElastiCache)"
+  local token
+  token="$(secret_field cp-valkey token 2>/dev/null || true)"
+  [ -n "$token" ] || token="$(python3 -c "import secrets;print(secrets.token_urlsafe(32))")"
+  kubectl create secret generic cp-valkey -n "$NS" --from-file=token=<(printf '%s' "$token") \
+    --from-file=valkey.conf=<(printf 'requirepass %s\nsave ""\nappendonly no\nmaxmemory 64mb\nmaxmemory-policy noeviction\n' "$token") \
+    --dry-run=client -o yaml | kubectl apply -f -
+  kubectl apply -n "$NS" -f "$HERE/k8s/valkey.yaml"
+  kubectl rollout status -n "$NS" deploy/valkey --timeout=5m
+}
+
 # Rehearsal only: a one-instance CloudNativePG cluster standing in for RDS.
 store_standin() {
   log "store (stand-in for RDS)"
@@ -423,7 +439,7 @@ pg_url() {  # pg_url <driver> <user> <password> <host> <db>
 
 # cp-secrets: the credentials each control plane gets. Which store URLs depends on its role.
 control_plane_secret() {
-  local mode=$1 eng_user eng_pw admin master metrics db replica="" directory="" origin=""
+  local mode=$1 eng_user eng_pw admin master metrics db replica="" directory="" origin="" valkey="" valkey_token=""
   eng_user="$(secret_field engine-superuser username)"
   eng_pw="$(secret_field engine-superuser password)"
   if [ "$mode" = rehearsal ]; then
@@ -437,6 +453,8 @@ control_plane_secret() {
       [ -n "$kept" ] && metrics="$kept"
     fi
     db="$(pg_url postgresql+psycopg "$(secret_field store-app username)" "$(secret_field store-app password)" store-rw.$NS.svc:5432 cp)"
+    valkey="redis://valkey.$NS.svc:6379/0"
+    valkey_token="$(secret_field cp-valkey token)"
   else
     local creds region
     region="$(cfg "c['regions']['$mode']['region']")"
@@ -460,6 +478,12 @@ control_plane_secret() {
     # After an emergency failover (--as-writer) the old region's store may be gone: no replication
     # until it is rebuilt (reseed-standby).
     if [ "$mode" = "$WRITER" ] && [ -z "${AS_WRITER:-}" ]; then replica="$(field "$other")"; fi
+    # The region's own ElastiCache Valkey (terraform/modules/region/valkey.tf), when enable_valkey:
+    # its rediss:// address and AUTH token. Without them each API process keeps its own limits.
+    local vk=PRIMARY_VALKEY
+    [ "$mode" = recovery ] && vk=RECOVERY_VALKEY
+    valkey="$(printf '%s' "$creds" | python3 -c "import json,sys; print(json.load(sys.stdin).get(sys.argv[1]) or '')" "${vk}_URL")"
+    valkey_token="$(printf '%s' "$creds" | python3 -c "import json,sys; print(json.load(sys.stdin).get(sys.argv[1]) or '')" "${vk}_TOKEN")"
   fi
   local engine_url dataplane
   engine_url="$(pg_url postgresql "$eng_user" "$eng_pw" engine-rw.$NS.svc:5432 postgres)"
@@ -494,6 +518,7 @@ control_plane_secret() {
     [ -n "$anthropic" ] && printf 'ANTHROPIC_API_KEY=%s\n' "$anthropic"
     [ -n "$github" ] && printf '%s' "$github"
     [ -n "$pooler_auth" ] && printf 'CP_PG_POOLER_AUTH_PASSWORD=%s\n' "$pooler_auth"
+    [ -n "$valkey" ] && printf 'CP_VALKEY_URL=%s\nCP_VALKEY_TOKEN=%s\n' "$valkey" "$valkey_token"
     true
   }
   kubectl create secret generic cp-secrets -n "$NS" --from-env-file=<(env_file) --dry-run=client -o yaml \
@@ -662,6 +687,11 @@ control_plane() {
   fi
   # The mail settings come from the cp-mail-env ConfigMap (mail_component); a change restarts the pods.
   [ -z "${MAIL_CHECKSUM:-}" ] || sets+=(--set-string "mail.checksum=$MAIL_CHECKSUM")
+  # Shared limits (Valkey): its address is in cp-secrets, which pods read only when they start, so a
+  # new or changed address (enable_valkey, a replaced cache) restarts them. A hash only, nothing secret.
+  local vk_sum
+  vk_sum="$(secret_field cp-secrets CP_VALKEY_URL 2>/dev/null | sha256sum | cut -c1-12 || true)"
+  [ -z "$vk_sum" ] || sets+=(--set-string "podAnnotations.shared-limits=$vk_sum")
   local role=writer; [ "$mode" != rehearsal ] && [ "$mode" != "$WRITER" ] && role=standby
   log "control plane ($mode, the $role) $image"
   helm upgrade --install cp "$CHART" -n "$NS" "${values[@]}" "${sets[@]}" --wait --timeout 15m
@@ -1094,6 +1124,7 @@ deploy() {
   operator
   if [ "$mode" = rehearsal ]; then
     store_standin
+    valkey_standin
   else
     storage_classes "$mode"
   fi

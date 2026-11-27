@@ -13,24 +13,23 @@ The WebSocket (TM-TERM-3):
   * the credential is the dashboard's organization token, sent in the first message, never in the
     URL (which proxies and logs keep), and checked as every API request checks it; the person must
     be able to view the project, and meet the organization's MFA rule;
-  * at most 3 open terminals per person (per API process), 15 idle minutes, 10 s to authenticate,
-    and messages capped at 64 KB (256 KB for a command, 8 MB with an attached file).
+  * at most 3 open terminals per person (per region with Valkey, else per API process), 15 idle
+    minutes, 10 s to authenticate, and messages capped at 64 KB (256 KB for a command, 8 MB with
+    an attached file).
 """
 from __future__ import annotations
 
 import asyncio
 import json
-import threading
 import time
 import uuid
-from collections import deque
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 
-from ... import errors
+from ... import errors, shared
 from ...api.deps import CTX, DB
 from ...models import StrataTerminalHistory, StrataTerminalScript, StrataTerminalVariable
 from . import text as T
@@ -40,37 +39,28 @@ router = APIRouter(prefix="/strata/v1", tags=["strata"])
 
 AUTH_TIMEOUT_S = 10
 IDLE_S = 15 * 60
-MAX_TERMINALS = 3            # open terminals per person, per API process
+MAX_TERMINALS = 3            # open terminals per person (per region with Valkey, else per API process)
 MAX_MESSAGE = 64 * 1024
 MAX_EXEC = 256 * 1024       # a command line (SQL up to 100k characters, JSON-escaped)
 MAX_MESSAGE_WITH_FILE = 8 * 1024 ** 2
-COMMANDS_PER_MINUTE = 120    # per person (script lines count), per API process
+COMMANDS_PER_MINUTE = 120    # per person (script lines count), likewise
 HISTORY_KEEP = 500           # lines per person and project
 MAX_SCRIPTS = 100
 MAX_VARIABLES = 100
 ABANDONED_MAX = 2            # commands stopped with Ctrl+C still finishing on the server
 
 
-class _Rate:
-    def __init__(self):
-        self.hits: dict[str, deque] = {}
-        self.lock = threading.Lock()
-
+class _Rate(shared.Window):
     def take(self, key: str) -> bool:
-        now = time.monotonic()
-        with self.lock:
-            q = self.hits.setdefault(key, deque())
-            while q and now - q[0] > 60:
-                q.popleft()
-            if len(q) >= COMMANDS_PER_MINUTE:
-                return False
-            q.append(now)
-            return True
+        return super().take(key, COMMANDS_PER_MINUTE, 60)
 
 
-rate = _Rate()
-_open: dict[str, int] = {}
-_open_lock = threading.Lock()
+# Per person, across the region's replicas with CP_VALKEY_URL (control_plane/shared.py), else per
+# API process. `rate.hits` and `_open` are this process's own state.
+rate = _Rate("term.cmds")
+_terminals = shared.Semaphore("term.open")
+_open = _terminals.slots
+TERMINAL_TTL_S = 90          # an open terminal's slot, renewed every TERMINAL_TTL_S / 3 while it is open
 
 
 def origin_ok(origin: str | None, public_url: str, host: str | None) -> bool:
@@ -153,7 +143,7 @@ def _base_url(url) -> str:
 async def _exec(session: Session, ctx, line: str, out: Output, file: dict | None) -> bool:
     from fastapi.concurrency import run_in_threadpool
 
-    if not rate.take(ctx.principal_id):
+    if not await run_in_threadpool(rate.take, ctx.principal_id):
         await out("error: too many commands in the last minute; wait a moment", "err")
         return False
     ok = await session.run_line(line, out, file=file)
@@ -215,15 +205,17 @@ async def terminal_ws(websocket: WebSocket, project_id: str):
     except errors.ControlPlaneError as exc:
         await refuse(4401 if exc.status_code == 401 else 4403, exc.message)
         return
-    with _open_lock:
-        if _open.get(ctx.principal_id, 0) >= MAX_TERMINALS:
-            full = True
-        else:
-            full = False
-            _open[ctx.principal_id] = _open.get(ctx.principal_id, 0) + 1
-    if full:
+    held = await run_in_threadpool(_terminals.acquire, ctx.principal_id, MAX_TERMINALS, TERMINAL_TTL_S)
+    if held is None:
         await refuse(4429, f"you have {MAX_TERMINALS} terminals open already; close one first")
         return
+
+    async def keep_slot():  # a pod that dies can't hold the slot past its TTL
+        while True:
+            await asyncio.sleep(TERMINAL_TTL_S / 3)
+            await run_in_threadpool(held.renew)
+
+    keeper = asyncio.ensure_future(keep_slot())
     session = Session(app, project_id=project_id, token=str(first["token"]), principal_id=ctx.principal_id,
                       tenant_id=ctx.tenant_id, client_ip=ip, base_url=_base_url(websocket.url))
     session.project = {"name": pname}
@@ -324,8 +316,8 @@ async def terminal_ws(websocket: WebSocket, project_id: str):
         for task, out in running.values():
             out.closed = True
             task.cancel()
-        with _open_lock:
-            _open[ctx.principal_id] = max(0, _open.get(ctx.principal_id, 1) - 1)
+        keeper.cancel()
+        held.release()  # synchronously: it happens even if this task is being cancelled
         await session.close()
 
 
