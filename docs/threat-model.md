@@ -22,7 +22,8 @@ plane itself.
   the OAuth server's and CORS (TM-OAUTHSRV-*) in `tests/test_strata_oauth_server.py`;
   an organization's team and invitations (TM-TEAM-*) in `tests/test_strata_team.py`;
   the Vercel integration's (TM-VERCEL-*) in `tests/test_strata_vercel.py`;
-  the Database pages' (TM-DBADMIN-*) in `tests/test_strata_dbadmin.py`.
+  the Database pages' (TM-DBADMIN-*) in `tests/test_strata_dbadmin.py`;
+  infrastructure, deployment and CI (TM-INFRA-*) in `tests/test_threat_model_infra.py`.
 - **Severity:** as in the security review.
   - High: crosses a tenant or project boundary, escapes a sandbox, or leaks a secret.
   - Medium: crosses a boundary inside a tenant, or needs an unusual precondition.
@@ -452,6 +453,21 @@ Privacy: Postfix logs each delivery with the recipient's address to its pod's ou
 pod); `deploy.sh mail status` shows only the domain. Strata never logs links, codes or passwords,
 and `MailError` never carries the relay's reply.
 
+### Infrastructure, deployment and CI
+
+A threat-model pass over AWS staging's Terraform (`deploy/aws/terraform`), the Helm chart, the
+deploy scripts and the GitHub workflows. Each row's test is in `tests/test_threat_model_infra.py`
+(Terraform and workflows read as text; the chart rendered with `helm template` where helm is
+installed). Rows marked *apply* need `terraform apply` (and the chart a deploy) to take effect.
+
+| ID | Severity | Finding | Fix |
+|---|---|---|---|
+| TM-INFRA-4 | Medium | **Metadata service reachable in private mode.** Staging runs with `CP_ALLOW_PRIVATE_WEBHOOKS=1` (its test Vault is in the cluster) while open to the internet, and `outbound` then skipped every address check: any signed-up tenant could aim an alert webhook, a telemetry collector (with headers of their choosing), an OIDC issuer or a key service at the node's instance metadata service or the EKS Pod Identity agent. | Link-local (169.254.0.0/16, fe80::/10), `fd00:ec2::/32` and 100.100.100.200 are refused whatever `allow_private` says, as Teradata's check already did. `test_tm_infra_4_private_mode_still_refuses_link_local_and_metadata`. |
+| TM-INFRA-1 | Medium | **Credentials in WAF logs** (*apply*). With `enable_waf_logging`, WAF logs every header and the query string: bearer tokens, `apikey`, session cookies and emailed links' `?token=` would sit in CloudWatch Logs for 14 days, readable by anyone with log access in the account. | The logging configuration redacts `authorization`, `cookie`, `apikey` and the query string. `test_tm_infra_1_waf_logs_redact_credentials_and_query_strings`. |
+| TM-INFRA-2 | Low | **Buckets without a TLS-only policy** (*apply*, bootstrap and staging). The Terraform state (every generated credential) and the engine's WAL archive and base backups (every tenant's data) accepted plain HTTP requests, and both still honoured ACLs. | A bucket policy denying `aws:SecureTransport = false` and `BucketOwnerEnforced` on both, like the datasets bucket. `test_tm_infra_2_every_bucket_is_private_encrypted_tls_only_and_owner_enforced`. |
+| TM-INFRA-3 | Low | **Actions pinned by moving tags.** Whoever controls a tag of `aws-actions/configure-aws-credentials`, `azure/setup-helm` or `actions/checkout` runs code in the staging jobs, which hold the deploy role (cluster admin on both clusters, the credentials secret). | Every action is pinned by commit SHA (the tag in a comment); update them deliberately. `test_tm_infra_3_third_party_actions_are_pinned_by_commit`. Guards: `test_workflows_take_no_untrusted_event_text_into_scripts`, `test_the_deploy_role_trusts_only_the_protected_environment`. |
+| TM-INFRA-5 | Low | **The node role from a pod** (chart). The EKS module lets IMDSv2 answer two hops away, so any process in an API or controller pod (a dbt run without namespaces, TM-DBT-1) could fetch the node role's credentials (ECR, the VPC CNI's network-interface rights). The chart's NetworkPolicies were ingress only. | The API and controller policies add egress: every pod, and every address except `169.254.169.254/32` and `fd00:ec2::254/128`. The pods use their own IRSA role, never the node's. Enforced only with `enable_network_policy` (below). `test_tm_infra_5_chart_network_policies_deny_the_metadata_service_*`. |
+
 ## Open, accepted or documented
 
 - **dbt without namespaces** (TM-DBT-1, TM-DBT-3): where the container runtime refuses
@@ -561,6 +577,26 @@ and `MailError` never carries the relay's reply.
 - **Magic links or password resets** (another module) could sign in an SSO-only user by email; they
   must skip users that have only an SSO identity. Magic links and social sign-in do (TM-IDENTITY-3).
 
+- **Infrastructure: operator decisions** (TM-INFRA).
+  - CloudFront reaches the load balancer over plain HTTP unless the load balancers have
+    certificates (`certificate_arn`, `recovery_certificate_arn`, with `public_hostname`): on that
+    hop the secret origin header, bearer tokens, cookies and passwords cross the internet
+    unencrypted. Someone on the path who learns `X-Origin-Verify` can reach the load balancer
+    through a CloudFront distribution of their own, past WAF. Mitigation: set the certificates
+    (deploy/aws/README.md, "HTTPS between CloudFront and the load balancer"); rotate the secret with
+    `terraform apply -replace=random_password.origin_secret`, then deploy.
+  - Staging sets `CP_ALLOW_PRIVATE_WEBHOOKS=1` on a public deployment, so tenants can still aim
+    webhooks, collectors, issuers and key services at private addresses in the VPC: the test Vault
+    (its root token is in the repository), Prometheus, Alertmanager, the API pods themselves.
+    Metadata addresses are refused (TM-INFRA-4). Mitigation: leave it off where strangers can sign
+    up, or give the test Vault a public address.
+  - NetworkPolicies (the mail relay's, the monitoring stack's, TM-INFRA-5's egress) are enforced only
+    with `enable_network_policy = true` (off by default; TM-MAIL-1). Turn it on.
+  - The nodes keep the EKS module's IMDS hop limit of 2. A limit of 1 would cut every pod off from
+    the node's role without NetworkPolicies, once the CSI drivers are confirmed to work without IMDS.
+  - The EKS API endpoints are public (`api_allowed_cidrs = ["0.0.0.0/0"]`, IAM-authenticated), since
+    GitHub's runners have no fixed addresses; narrow it where deploys come from known addresses.
+
 ## Dependencies and images
 
 - **Python packages:** pip-audit finds no known vulnerabilities in the packages the image ships.
@@ -591,3 +627,5 @@ and `MailError` never carries the relay's reply.
   client library it carries); the Alpine build has a much smaller base and is scanned by the same job.
 - **The engine image's** one High (CVE-2026-124851, libzstd) is fixed in Debian; the
   `17.12-system-trixie` tag is rebuilt upstream, so the next engine rollout picks it up.
+- **GitHub Actions:** every action the workflows use is pinned by commit SHA, with its tag in a
+  comment (TM-INFRA-3); bump them deliberately, after reading the change.
