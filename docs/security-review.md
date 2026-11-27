@@ -116,6 +116,14 @@ Every request to an address a tenant chooses goes through [`control_plane/outbou
 | `CP_ANON_BURST`, `CP_ANON_REFILL` | 30, 1.0 | Per-address limit for anonymous endpoints, per API process. |
 | `CP_SMTP_TLS` | `auto` | `required` for any relay outside the host. |
 
+## Later features
+
+AWS IAM for Strata (signing in with AWS identities, IAM policies, guardrails, the enforcement point
+in `authz`) was reviewed with its design: TM-IAM-1 to TM-IAM-11 in the
+[threat model](threat-model.md), with tests in `tests/test_strata_iam.py` and
+`tests/test_iam_policy_engine.py`. The outbound call it makes (to AWS STS) is to two fixed host
+patterns only, checked before anything is sent (TM-IAM-2), not through `outbound`.
+
 ## Not covered
 
 - No external penetration test, and no fuzzing.

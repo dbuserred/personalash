@@ -24,5 +24,8 @@ storage) built as a customer of the multi-tenant control plane.
   * dbt/: Transformations: dbt projects (the repository's dbt/ folder, an upload, a starter) run in
     a sandbox against the project's database as `<owner>_dbt`, jobs and schedules, lineage, and
     dbt Cloud as an alternative (docs/dbt.md).
+  * iam/: Organization, Access: AWS IAM-style policies, guardrails, IAM trust bindings and the
+    policy simulator (the engine and enforcement are in control_plane/iam), and the AWS card's
+    guardrails on what Strata does in a customer's account.
   * static/: the website and the dashboard, served at / and /dashboard.
 """

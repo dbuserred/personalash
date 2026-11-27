@@ -942,6 +942,13 @@ def org_token(tenant_id: str, db: DB, authorization: Auth = None):
                                                  Credential.expires_at <= clock.now())):
         db.delete(c)
     token = _token_for(db, user, "strata", ttl_s=ORG_TOKEN_TTL_S)
+    # For IAM conditions (aws:MultiFactorAuthPresent, strata:MfaAge): every session of an account with
+    # two-factor sign-in on passed it (mfa_challenge), when the session began.
+    from ..iam.federation import note_member_token
+
+    sess = db.get(StrataSession, sha256(_bearer(authorization)))
+    note_member_token(db, token, t.id, mfa_at=sess.created_at if sess is not None and mfa_enabled(db, acc.id) else None,
+                      ttl_s=ORG_TOKEN_TTL_S)
     ws = db.scalars(select(Workspace).where(Workspace.tenant_id == t.id, Workspace.is_default.is_(True))
                     .order_by(Workspace.created_at, Workspace.id)).first()  # the org's own (strata/team.py)
     db.commit()

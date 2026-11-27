@@ -424,6 +424,13 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     from .strata.dbadmin import router as strata_dbadmin  # the Database pages (strata/dbadmin)
 
     app.include_router(strata_dbadmin)
+    # AWS IAM: policies on Strata, signing in with AWS IAM identities (iam/, strata/iam/)
+    from .iam import routes as iam_routes
+    from .strata.iam import aws as strata_iam_aws, routes as strata_iam
+
+    app.include_router(iam_routes.router)
+    app.include_router(strata_iam.router)
+    app.include_router(strata_iam_aws.router)
     app.include_router(strata_dataplane.router)
     app.include_router(strata_site.router)
     return app

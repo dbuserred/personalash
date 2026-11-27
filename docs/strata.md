@@ -12,7 +12,7 @@ projects, the Mercury engine and the secret store), so it doubles as an end-to-e
 | Account API | `/strata/v1` |
 | Each project's API | `/p/<project id>/rest/v1`, `/auth/v1`, `/storage/v1` |
 | Code | [`control_plane/strata/`](../control_plane/strata) |
-| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_mfa.py`](../tests/test_strata_mfa.py) and [`test_strata_email_verify.py`](../tests/test_strata_email_verify.py) (two-factor sign-in and email confirmation), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver), [`test_strata_teradata_emcp.py`](../tests/test_strata_teradata_emcp.py) (Teradata Enterprise MCP, with a fake server), [`test_strata_github.py`](../tests/test_strata_github.py) (GitHub integration, with a fake GitHub), [`test_strata_terminal.py`](../tests/test_strata_terminal.py) (the terminal), [`test_strata_aws.py`](../tests/test_strata_aws.py) (AWS integration, with botocore's Stubber), [`test_strata_functions.py`](../tests/test_strata_functions.py) (Functions on AWS Lambda, with botocore's Stubber) |
+| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_mfa.py`](../tests/test_strata_mfa.py) and [`test_strata_email_verify.py`](../tests/test_strata_email_verify.py) (two-factor sign-in and email confirmation), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver), [`test_strata_teradata_emcp.py`](../tests/test_strata_teradata_emcp.py) (Teradata Enterprise MCP, with a fake server), [`test_strata_github.py`](../tests/test_strata_github.py) (GitHub integration, with a fake GitHub), [`test_strata_terminal.py`](../tests/test_strata_terminal.py) (the terminal), [`test_strata_aws.py`](../tests/test_strata_aws.py) (AWS integration, with botocore's Stubber), [`test_strata_functions.py`](../tests/test_strata_functions.py) (Functions on AWS Lambda, with botocore's Stubber), [`test_strata_iam.py`](../tests/test_strata_iam.py) and [`test_iam_policy_engine.py`](../tests/test_iam_policy_engine.py) (AWS IAM: sign-in and policies) |
 
 ## The journey
 
@@ -1881,6 +1881,247 @@ Rotating either login's password updates Fivetran too. Fivetran's addresses come
 documentation and can change: compare them with your destination's connection page in Fivetran
 (Edit connection, IPs / Host Names) and add any that differ under Connect. Fivetran's dbt
 transformations are not part of this integration.
+
+- **Your guardrails on Strata** (the card's *What bounds Strata in your AWS account*): what Strata
+  can do in your account is the role's policies ∩ its **permissions boundary** (the template's
+  optional `PermissionsBoundary` parameter: the ARN of a managed policy of yours) ∩ your AWS
+  Organizations **SCPs** (and **RCPs** on your resources) ∩ the **session policy** Strata passes on
+  every AssumeRole. The card shows the session policy in use, checks a stricter one as AWS IAM JSON
+  (at most 2,048 characters, AWS's limit; `POST /strata/v1/iam/validate-aws-session-policy`), reads
+  the role's attached and inline policies and boundary through the role itself if it may
+  (`iam:GetRole`, `iam:ListAttachedRolePolicies`, `iam:ListRolePolicies`: read-only;
+  `POST .../aws/role:inspect`), and links **IAM Access Analyzer**'s findings. An SCP that keeps
+  every `StrataAccess-*` role read-only:
+
+  ```json
+  {"Version": "2012-10-17", "Statement": [{"Sid": "StrataReadOnlyEverywhere", "Effect": "Deny",
+    "NotAction": ["s3:Get*", "s3:List*", "lambda:InvokeFunction", "sts:GetCallerIdentity"], "Resource": "*",
+    "Condition": {"ArnLike": {"aws:PrincipalArn": "arn:aws:iam::*:role/StrataAccess-*"}}}]}
+  ```
+
+## AWS IAM
+
+Two things, both in **Organization settings, Access** (`/dashboard/org/<id>/access`):
+
+- **Sign in to Strata with your AWS IAM role**: CI jobs, Lambda functions, EC2 instances and people
+  with `aws sso login` use the AWS credentials they already have. No Strata key to store.
+- **IAM policies on Strata**: the same JSON policy language and evaluation logic as AWS IAM, with
+  `strata:` actions, to say who may do what: read-only for one project, no deletes outside business
+  hours, keys only with two-factor sign-in, only from the office network. Plus organization-wide
+  **guardrails** (like AWS Organizations SCPs) and a **policy simulator**.
+
+Code: [`control_plane/iam/`](../control_plane/iam) (the engine, the action catalog, enforcement,
+federation) and [`control_plane/strata/iam/`](../control_plane/strata/iam) (the console's API);
+tests: [`tests/test_iam_policy_engine.py`](../tests/test_iam_policy_engine.py),
+[`tests/test_strata_iam.py`](../tests/test_strata_iam.py). Every action: [iam-actions.md](iam-actions.md).
+
+### Sign in with your AWS role, in 3 steps
+
+1. **In Strata** (an organization owner): *Access*, *IAM trust bindings*, *Add a binding*: your AWS
+   account ID, the role(s) that may sign in (`arn:aws:iam::123456789012:role/StrataDeploy`, or
+   `…:role/ci-*`), what they get (viewer, editor or owner of one project or of every project in the
+   default workspace; or no role, only policies) and the longest session (≤ 1 hour).
+2. **Where the AWS credentials are**:
+
+   ```bash
+   cpctl --url https://strata.example.com iam login --org <org-id>
+   ```
+
+   It uses the standard AWS credential chain (environment, `--profile`, SSO, an instance or task
+   role), saves a Strata token of at most an hour in `~/.config/cpctl.json`, and prints who you are.
+   `--print-token` prints the token instead.
+3. **Use the token** as a Bearer token: `/v1`, `/strata/v1`, and a project's MCP server
+   (`/p/<project>/mcp`: read tools with view access, `apply_migration` with edit access).
+
+How it works, and why it's safe: the CLI asks Strata for a **nonce** (single use, 5 minutes, for
+your organization), signs an `sts:GetCallerIdentity` request with your AWS credentials with the
+nonce as a **signed header** (`X-Strata-IAM-Nonce`), and sends Strata only the signed request.
+Strata checks it (only `sts.amazonaws.com` or `sts.<region>.amazonaws.com`, only that action, the
+nonce signed and unused, signed within 5 minutes), sends it to AWS STS, and STS answers who signed
+it. Your AWS keys never leave your machine, and the signed request can't be reused.
+
+Without the CLI, in Python (botocore):
+
+```python
+import base64, botocore.session, httpx
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
+
+STRATA, ORG = "https://strata.example.com", "<org-id>"
+nonce = httpx.post(f"{STRATA}/v1/iam/nonce", json={"org_id": ORG}).json()["nonce"]
+body = "Action=GetCallerIdentity&Version=2011-06-15"
+req = AWSRequest(method="POST", url="https://sts.amazonaws.com/", data=body,
+                 headers={"Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+                          "X-Strata-IAM-Nonce": nonce})
+SigV4Auth(botocore.session.Session().get_credentials(), "sts", "us-east-1").add_auth(req)
+token = httpx.post(f"{STRATA}/v1/iam/login", json={
+    "org_id": ORG, "method": "POST", "url": "https://sts.amazonaws.com/",
+    "headers": dict(req.headers.items()), "body": base64.b64encode(body.encode()).decode()}).json()["token"]
+```
+
+In JavaScript (AWS SDK v3's signer):
+
+```js
+import { SignatureV4 } from "@smithy/signature-v4";
+import { Sha256 } from "@aws-crypto/sha256-js";
+import { defaultProvider } from "@aws-sdk/credential-provider-node";
+
+const { nonce } = await (await fetch(`${STRATA}/v1/iam/nonce`, { method: "POST",
+  headers: { "content-type": "application/json" }, body: JSON.stringify({ org_id: ORG }) })).json();
+const body = "Action=GetCallerIdentity&Version=2011-06-15";
+const signer = new SignatureV4({ service: "sts", region: "us-east-1", credentials: defaultProvider(), sha256: Sha256 });
+const signed = await signer.sign({ method: "POST", protocol: "https:", hostname: "sts.amazonaws.com", path: "/", body,
+  headers: { host: "sts.amazonaws.com", "content-type": "application/x-www-form-urlencoded; charset=utf-8",
+             "x-strata-iam-nonce": nonce } });
+const { token } = await (await fetch(`${STRATA}/v1/iam/login`, { method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ org_id: ORG, method: "POST", url: "https://sts.amazonaws.com/",
+                         headers: signed.headers, body: btoa(body) }) })).json();
+```
+
+What a binding can check, and its limits:
+
+- **Who**: `aws:PrincipalArn` (the role ARN, normalized from the assumed-role session; no path,
+  because GetCallerIdentity doesn't say it, so write role patterns without one), `aws:PrincipalAccount`,
+  `aws:userid` (`AROA…:<session name>`), `aws:username` (the session name). Optional binding
+  **conditions** use these plus `aws:SourceIp` and `aws:CurrentTime` (an IAM `Condition` block).
+- **Session tags and MFA**: GetCallerIdentity returns neither, so Strata can't check an AWS
+  session's tags or whether it used MFA. Put those requirements in the role's **trust policy** in
+  AWS (`aws:RequestTag/…`, `aws:MultiFactorAuthPresent` on `sts:AssumeRole`), so only sessions that
+  meet them exist; and set **Strata tags** on the binding (`strata:PrincipalTag/<key>`) for policies.
+- **IAM users** (long-lived keys) only when the binding says so; the root user and federated-user
+  sessions never.
+- **Postgres**: there is no Postgres wire endpoint in Strata yet (projects are reached through the
+  REST API, `/pg/v1/query` and MCP), so there's no IAM database auth token like RDS's. When a wire
+  endpoint exists, the same exchange can mint a 15-minute password for a role mapped from the binding.
+
+### Write a policy
+
+*Access*, *Policies*, *Create policy*. The editor numbers lines, and *Validate* shows each problem
+on its line, as IAM Access Analyzer would: unknown actions, condition keys or operators, resource
+ARNs Strata doesn't have, wrong value types, size. Then **Attach** it to a member, an agent token,
+an IAM trust binding (permissions or permissions boundary) or an OAuth app (a cap).
+
+- **Actions**: `strata:<Verb><Noun>`, e.g. `strata:GetProject`, `strata:DeleteProject`,
+  `strata:ExecuteSql`, `strata:RevealKeys`, `strata:RestoreBackup`, `strata:ManageMembers`; wildcards
+  (`strata:Get*`). The full list, and which check each one is: [iam-actions.md](iam-actions.md)
+  (also `GET /v1/iam/actions`).
+- **Resources**: `arn:strata:<region>:<org-id>:project/<project-id>`, `…:workspace/<id>`,
+  `…:organization/<org-id>`, wildcards. Nothing finer than a project: no check in Strata names a
+  table, branch or bucket (row-level security is how a project limits its own end users).
+- **Conditions** (all of them listed in [iam-actions.md](iam-actions.md)): every IAM operator (`StringEquals`, `StringLike`, `ArnLike`, `NumericLessThan`,
+  `DateGreaterThan`, `Bool`, `IpAddress`, `NotIpAddress`, `Null`, …, `…IfExists`, `ForAllValues:` and
+  `ForAnyValue:`), on the keys Strata evaluates: `aws:SourceIp` (the real client address, behind the
+  load balancer and CloudFront), `aws:CurrentTime`, `aws:SecureTransport`,
+  `aws:MultiFactorAuthPresent` and `strata:MfaAge` (members: did their sign-in use two-factor
+  authentication, and how long ago), `aws:PrincipalArn` / `aws:PrincipalAccount` (AWS sign-ins),
+  `strata:PrincipalType` (`member`, `agent`, `iam`, `service`), `strata:PrincipalTag/<key>`,
+  `strata:Environment`, `strata:ProjectPlan`, `strata:RequestedRegion`, `strata:ProjectId`,
+  `strata:Client`. Variables: `${strata:PrincipalId}`, `${aws:username}`, `${strata:PrincipalTag/project}`, …
+- **Limits**: 6,144 characters (spaces not counted), 50 statements, 10 policies per identity.
+
+Examples:
+
+```json
+{"Version": "2012-10-17", "Statement": [{"Sid": "ReadOnlyShop", "Effect": "Allow",
+  "Action": ["strata:Get*", "strata:List*", "strata:Describe*"],
+  "Resource": "arn:strata:*:<org-id>:project/<project-id>"}]}
+```
+
+```json
+{"Version": "2012-10-17", "Statement": [
+  {"Sid": "NoDeletesBefore9", "Effect": "Deny", "Action": "strata:Delete*", "Resource": "*",
+   "Condition": {"NumericLessThan": {"strata:CurrentHour": "9"}}},
+  {"Sid": "NoDeletesFrom18", "Effect": "Deny", "Action": "strata:Delete*", "Resource": "*",
+   "Condition": {"NumericGreaterThanEquals": {"strata:CurrentHour": "18"}}},
+  {"Sid": "NoDeletesAtWeekends", "Effect": "Deny", "Action": "strata:Delete*", "Resource": "*",
+   "Condition": {"StringEquals": {"strata:DayOfWeek": ["Sat", "Sun"]}}}]}
+```
+
+(Hours are UTC. AWS itself has no time-of-day key, only `aws:CurrentTime`, a full date and time;
+`strata:CurrentHour` and `strata:DayOfWeek` are Strata's own. A date window works as in AWS:
+`DateGreaterThan` / `DateLessThan` on `aws:CurrentTime`.)
+
+```json
+{"Version": "2012-10-17", "Statement": [{"Sid": "KeysNeedMfa", "Effect": "Deny",
+  "Action": "strata:RevealKeys", "Resource": "*",
+  "Condition": {"BoolIfExists": {"aws:MultiFactorAuthPresent": "false"}}}]}
+```
+
+```json
+{"Version": "2012-10-17", "Statement": [{"Sid": "OfficeOnly", "Effect": "Deny", "Action": "*",
+  "Resource": "*", "Condition": {"NotIpAddress": {"aws:SourceIp": ["203.0.113.0/24"]}}}]}
+```
+
+**Import an AWS policy**: *Import an AWS IAM policy* shows which statements apply to Strata
+(`strata:` actions), warns about AWS actions (`s3:`, `ec2:`, …) that never apply, and turns the
+rest into a Strata policy.
+
+### How a request is decided
+
+Exactly AWS's logic. A request is denied unless something allows it; an explicit **Deny** anywhere
+wins; then:
+
+1. **Guardrails** (*Access, Guardrails*): if the organization has any, one must Allow the action.
+   They bind everyone, owners included, on every path (API, console, MCP, the assistant, the
+   terminal, OAuth apps). A guardrail grants nothing by itself: start from `"strata:*"` and Deny
+   what you don't want. Owners can always see and turn off guardrails and use the simulator (no
+   lock-out).
+2. **Identity**: the principal's **role** counts as its managed policy (`StrataOwnerAccess`,
+   `StrataAdministratorAccess`, `StrataDeveloperAccess`, `StrataReadOnlyAccess`), decided exactly as
+   before; policies attached to it add Allows (for the actions they name, on the resources they
+   name) and Denies.
+3. **Permissions boundary**: if attached, it must Allow too.
+4. **Caps**: an agent token's policies (it never gets more than the person who made it: the
+   person's own policies can only narrow), an OAuth app's cap.
+
+With no policy attached anywhere in the organization, nothing changes: roles decide alone. Changes
+take effect on the **next request**. Denials are in the audit log with the deciding policy and
+statement (`iam:explicit-deny:<policy>/<Sid>`), and under *Access, Activity*.
+
+The **policy simulator** (*Access, Policy simulator*) answers Allow or Deny for a member, agent token
+or IAM binding, an action, a resource and a context you set (time, IP, MFA, tags…), with the
+statement that decided, and can try a draft policy before you save it.
+
+Guardrail examples:
+
+```json
+{"Version": "2012-10-17", "Statement": [
+  {"Sid": "Everything", "Effect": "Allow", "Action": "strata:*", "Resource": "*"},
+  {"Sid": "NoDeletes", "Effect": "Deny", "Action": ["strata:DeleteProject", "strata:DeleteOrganization"], "Resource": "*"}]}
+```
+
+```json
+{"Version": "2012-10-17", "Statement": [
+  {"Sid": "Everything", "Effect": "Allow", "Action": "strata:*", "Resource": "*"},
+  {"Sid": "NoMachineMigrations", "Effect": "Deny", "Action": ["strata:ApplyMigration", "strata:ExecuteTeradataStatement"],
+   "Resource": "*", "Condition": {"StringEquals": {"strata:PrincipalType": ["agent", "iam"]}}}]}
+```
+
+### Where each action is enforced, and the limits
+
+- **The API** (`/v1`, `/strata/v1`, so the console and the CLI): every `authorize` and tenant-admin
+  check goes through the IAM enforcement point.
+- **MCP** (agent tokens and AWS sign-ins), **the assistant** and **the terminal**: each tool call or
+  `sql` command is checked (`strata:ExecuteSql`, `strata:ListTables`, `strata:ApplyMigration`, …);
+  opening the terminal is `strata:UseTerminal`.
+- **OAuth apps' tokens** on a project's REST API, storage and MCP: `strata:CallDataApi` and
+  `strata:CallMcpServer` (guardrails and the app's cap; keys: `strata:OAuthClientId`,
+  `strata:OAuthScopes`, time).
+- **Not covered**: the dashboard's SQL editor and table editor, and your own servers, use the
+  project's **API keys**, which are bearer secrets, not identities: control who can get them with
+  `strata:RevealKeys` (and `strata:RotateKeys`). A few read checks are role lookups that don't name
+  an action (whether a member can see the organization's billing, the project list's filter): a
+  policy that grants an action doesn't add a project to someone's list; a Deny still refuses each
+  request. Platform operators' time-limited grants aren't subject to customer policies.
+- **Who manages it**: owners (administrators can read). Nobody changes their own attachments,
+  boundary or tags, or a policy attached to them. Security: TM-IAM-1 to TM-IAM-11 in the
+  [threat model](threat-model.md).
+- **API**: `GET /strata/v1/orgs/{id}/iam`, `POST …/iam/policies`, `PATCH|DELETE …/iam/policies/{pid}`,
+  `POST …/iam/validate` (`mode`: identity, guardrail, import, aws-session), `POST|DELETE …/iam/attachments`,
+  `PUT …/iam/tags/{type}/{id}`, `POST|PATCH|DELETE …/iam/bindings`, `POST …/iam/simulate`,
+  `GET …/iam/decisions`; `POST /v1/iam/nonce`, `POST /v1/iam/login` (also under `/strata/v1/iam/`),
+  `GET /v1/iam/actions`.
 
 ## Dashboards
 

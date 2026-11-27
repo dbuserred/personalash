@@ -42,6 +42,11 @@ class Ctx:
     # A service identity bound to one project environment (PRJ-06).
     environment_id: str | None = None
     network: str = "public"  # public | private: which endpoint the request came through (API-01)
+    # For IAM condition keys (control_plane/iam): the trusted client address, whether the request
+    # came over HTTPS, and the credential (its token context: an AWS IAM sign-in, a member's MFA).
+    source_ip: str | None = None
+    secure: bool | None = None
+    credential_id: str | None = None
 
     @property
     def is_platform(self) -> bool:
@@ -93,10 +98,10 @@ def authenticate(db: Session, signer: Signer, token: str, *, admin_token: str, c
         cred.last_used_at = now  # bookkeeping, at most once a minute
     if principal.kind == "agent":
         return Ctx(principal_id=principal.id, kind="agent", tenant_id=principal.tenant_id,
-                   agent_id=principal.id, **base)
+                   agent_id=principal.id, credential_id=cred.id, **base)
     return Ctx(principal_id=principal.id, kind=principal.kind, tenant_id=principal.tenant_id,
                person_id=principal.id if principal.kind == "user" else None,
-               environment_id=principal.environment_id, **base)
+               environment_id=principal.environment_id, credential_id=cred.id, **base)
 
 
 def _active_principal(db: Session, pid: str) -> Principal:
@@ -246,6 +251,18 @@ def authorize(db: Session, ctx: Ctx, action: str, required: int, *, tenant_id: s
                                scope=ctx.environment_id, next_step="Use a project-level identity.",
                                policy="environment-scope")
     level, rule = effective_level(db, ctx, tenant_id, workspace_id, project_id)
+    # IAM policies (control_plane/iam): None unless the organization has some in force.
+    from .iam.enforce import decide as iam_decide, refuse as iam_refuse
+
+    d = iam_decide(db, ctx, action, allowed=level >= required, level=level, tenant_id=tenant_id,
+                   workspace_id=workspace_id, project_id=project_id)
+    if d is not None:
+        if d.allowed:
+            return rule if level >= required else d.rule()
+        # No access by role or policy: 404 as before, so the resource can't be discovered (CX-07).
+        iam_refuse(db, ctx, action, d, tenant_id=tenant_id, project_id=project_id, resource_id=resource_id,
+                   hide=level == 0 and hide and not any(m.effect == "Allow" and m.kind == "identity"
+                                                        for m in d.matched))
     if level >= required:
         return rule
     deny(db, ctx, action, rule, tenant_id, project_id, resource_id)
@@ -261,8 +278,17 @@ def require_tenant_admin(db: Session, ctx: Ctx, tenant_id: str, action: str) -> 
         lvl, _ = _operator_level(db, ctx.principal_id, tenant_id)
         if lvl >= EDITOR:
             return
-    elif is_tenant_admin(db, ctx, tenant_id):
-        return
+    else:
+        ok = is_tenant_admin(db, ctx, tenant_id)
+        from .iam.enforce import decide as iam_decide, refuse as iam_refuse
+
+        d = iam_decide(db, ctx, action, allowed=ok, level=OWNER if ok else 0, tenant_id=tenant_id)
+        if d is not None:
+            if d.allowed:
+                return
+            iam_refuse(db, ctx, action, d, tenant_id=tenant_id)
+        if ok:
+            return
     deny(db, ctx, action, "tenant-admin-required", tenant_id, None, None)
     if ctx.tenant_id != tenant_id and ctx.kind != "operator":
         raise errors.NotFound("not found")
