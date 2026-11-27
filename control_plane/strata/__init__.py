@@ -15,7 +15,7 @@ storage) built as a customer of the multi-tenant control plane.
     each project's database.
   * dataplane.py: each project's backend, on the project's own Postgres (the Mercury engine):
     API keys, a REST API generated from its tables, end-user auth, file storage and SQL.
-  * teradata/ and ec.py: Elastic Compute as the project's Teradata Vantage system (attach, check,
+  * teradata/ and ec.py: Elastic Compute as the project's Teradata Database system (attach, check,
     query; the teradata_* MCP tools and the vendored syntax library from tdsql-mcp).
   * github/: sign in with GitHub, and a project's repository through the platform's GitHub App
     (migrations on push, a preview branch per pull request).

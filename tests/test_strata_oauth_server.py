@@ -1066,3 +1066,52 @@ def test_deleting_the_project_removes_its_oauth_server(sc, p):
         assert db.query(StrataOauthKey).filter_by(project_id=p["pid"]).count() == 0
         assert db.get(StrataOauthServer, p["pid"]) is None
         assert db.get(Secret, kref.split("/")[-1].split("#")[0]).deleted_at is not None
+
+
+def test_enterprise_mcp_tools_reach_app_users_only_when_offered_and_only_read_only(sc, p, oapp, dns, monkeypatch):
+    """TM-EC-17 for OAuth MCP tokens: the project's Teradata Enterprise MCP tools run with the
+    project's own Enterprise MCP token, not as the user, so an app's users get none of them unless
+    the owner offers them ("app users"), and then only the read-only ones."""
+    from control_plane import outbound
+    from control_plane.strata.teradata import emcp as E
+    from tests.fake_teradata_emcp import HOST, FakeEnterpriseMCP, route
+    from tests.test_strata import run
+
+    srv = FakeEnterpriseMCP("4.0.0")
+    monkeypatch.setattr(outbound, "request", route(outbound.request, srv))
+    dns[HOST] = "34.120.0.10"
+    E._cache.clear()
+    try:
+        r = sc.post(f"/v1/projects/{p['pid']}/services", json={"service": "ec"}, headers=p["h"])
+        assert r.status_code == 202, r.text
+        run(oapp, 12)
+
+        def put(**kw):
+            return sc.put(f"/strata/v1/projects/{p['pid']}/ec/emcp", headers=p["h"],
+                          json={"base_url": f"https://{HOST}", "version": "4.0.0", "token": srv.token, **kw})
+
+        assert put().status_code == 200
+        enable(sc, p)
+        c = new_client(sc, p)
+        alice = add_user(sc, p)
+        t = sign_in_app(sc, p, c, alice, scope="mcp", resource=f"{PUBLIC}/p/{p['pid']}/mcp")["access_token"]
+
+        def rpc(m, params=None):
+            return sc.post(f"{p['base']}/mcp", headers=bearer(t),
+                           json={"jsonrpc": "2.0", "id": 1, "method": m, "params": params or {}}).json()
+
+        assert {x["name"] for x in rpc("tools/list")["result"]["tools"]} == {"whoami", "list_tables", "execute_sql"}
+        r = rpc("tools/call", {"name": "tdmcp_base_readQuery", "arguments": {"sql": "SELECT 1"}})
+        assert r["error"]["code"] == -32602 and not getattr(srv, "calls_made", [])
+        assert put(app_users=True).status_code == 200
+        names = {x["name"] for x in rpc("tools/list")["result"]["tools"]}
+        assert {"tdmcp_base_readQuery", "tdmcp_base_tableList", "tdmcp_dba_tableSpace"} <= names
+        assert "tdmcp_sql_executeStatement" not in names
+        r = rpc("tools/call", {"name": "tdmcp_base_readQuery", "arguments": {"sql": "SELECT 1"}})
+        assert r["result"]["isError"] is False and srv.calls_made[-1]["auth"] == f"Bearer {srv.token}"
+        r = rpc("tools/call", {"name": "tdmcp_sql_executeStatement", "arguments": {"sql": "DELETE FROM t"}})
+        assert r["error"]["code"] == -32602 and len(srv.calls_made) == 1
+        assert t not in json.dumps(srv.requests)  # the user's token never goes to Enterprise MCP
+    finally:
+        E._cache.clear()
+        srv.close()

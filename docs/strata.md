@@ -12,7 +12,7 @@ projects, the Mercury engine and the secret store), so it doubles as an end-to-e
 | Account API | `/strata/v1` |
 | Each project's API | `/p/<project id>/rest/v1`, `/auth/v1`, `/storage/v1` |
 | Code | [`control_plane/strata/`](../control_plane/strata) |
-| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_mfa.py`](../tests/test_strata_mfa.py) and [`test_strata_email_verify.py`](../tests/test_strata_email_verify.py) (two-factor sign-in and email confirmation), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver), [`test_strata_github.py`](../tests/test_strata_github.py) (GitHub integration, with a fake GitHub), [`test_strata_terminal.py`](../tests/test_strata_terminal.py) (the terminal), [`test_strata_aws.py`](../tests/test_strata_aws.py) (AWS integration, with botocore's Stubber) |
+| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_mfa.py`](../tests/test_strata_mfa.py) and [`test_strata_email_verify.py`](../tests/test_strata_email_verify.py) (two-factor sign-in and email confirmation), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver), [`test_strata_teradata_emcp.py`](../tests/test_strata_teradata_emcp.py) (Teradata Enterprise MCP, with a fake server), [`test_strata_github.py`](../tests/test_strata_github.py) (GitHub integration, with a fake GitHub), [`test_strata_terminal.py`](../tests/test_strata_terminal.py) (the terminal), [`test_strata_aws.py`](../tests/test_strata_aws.py) (AWS integration, with botocore's Stubber) |
 
 ## The journey
 
@@ -318,12 +318,29 @@ simulated.
 
 ## Elastic Compute (Teradata)
 
-Elastic Compute (EC) is the project's Teradata Vantage compute. A project owner attaches a
+Elastic Compute (EC) is the project's Teradata Database compute. A project owner attaches a
 Teradata system to it, and the project can then run Teradata SQL from the dashboard, from AI
 agents over the project's MCP server, and from the assistant. The tools and the syntax library
 come from [tdsql-mcp](https://github.com/ksturgeon-td/tdsql-mcp) (MIT, by Kevin Sturgeon); the
 library is vendored in [`control_plane/strata/teradata/syntax/`](../control_plane/strata/teradata/syntax)
 with its [NOTICE](../control_plane/strata/teradata/syntax/NOTICE).
+
+> **Two things called Elastic Compute.** In Strata, *Elastic Compute* is one of the project's
+> engines (the card titled **Elastic Compute — Teradata** on the Engines page): Strata's way of
+> running your SQL and AI tools on a Teradata Database you connect. Teradata now also uses the
+> name *Elastic Compute* for its compute clusters (formerly Compute Engine). They are different
+> things; this page always means Strata's engine unless it says "Teradata's Elastic Compute".
+
+> **Teradata's new product names** (the Autonomous Knowledge Platform launch). Strata uses them:
+> Teradata Database (formerly Advanced SQL Engine, Analytics Database, Database Engine 20, and the
+> database of Teradata Vantage); Teradata Cloud (formerly VantageCloud Enterprise); In-Database
+> Analytics (formerly ClearScape Analytics: the native functions and table operators, like
+> `TD_XGBoost`); Teradata Fabric (formerly QueryGrid); Enterprise Data Protection (formerly Backup
+> and Restore, BAR); Active Compute (formerly Enterprise Cluster); Elastic Compute (formerly Compute
+> Engine); Admin Console (formerly Vantage Console); Teradata Factory (formerly VantageCore).
+> *ClearScape Analytics Experience*, the free trial environments, and *VantageCloud Lake* weren't
+> in the list of renames we have, so they keep their names here. The vendored syntax pages keep
+> tdsql-mcp's wording ("Vantage", "QueryGrid"); the SQL is the same.
 
 **Without a Teradata system,** EC is the compute allocation it always was: enabling it allocates,
 charges once and is ready. Vector search runs on pgvector either way and never needs Teradata.
@@ -389,7 +406,7 @@ installed.
 
 ### Try it with a free Teradata system (ClearScape Analytics Experience)
 
-Teradata's ClearScape Analytics Experience gives anyone a free, small Teradata Vantage environment.
+Teradata's ClearScape Analytics Experience gives anyone a free, small Teradata Database environment.
 
 1. **Get an environment.** Sign up at [clearscape.teradata.com](https://clearscape.teradata.com),
    then create an environment: give it a name, choose a password (it becomes the password of the
@@ -472,8 +489,115 @@ certificate is verified; if yours uses a private CA, paste its certificate, or �
 "encrypt, but don't verify". The same tools, limits and logs apply as with the driver.
 
 **Disconnect** in the panel forgets the token; your environments, and an attached one, are
-unaffected. VantageCloud Lake and Enterprise have no published API for listing or starting systems,
-so Strata doesn't start or stop those: connect them by URL or host.
+unaffected. VantageCloud Lake and Teradata Cloud (formerly VantageCloud Enterprise) have no
+published API for listing or starting systems, so Strata doesn't start or stop those: connect them
+by URL or host.
+
+### Teradata Enterprise MCP
+
+**What it is.** Teradata Enterprise MCP is Teradata's own MCP server: it gives AI agents Teradata's
+tools (queries, table and DBA reports, data quality, In-Database Analytics, vector store and more),
+with Teradata's authentication and role-based access control. Connected to a project's Elastic
+Compute, Strata acts as its MCP client and offers its tools — named `tdmcp_<tool>` so they never
+clash with Strata's own `teradata_*` tools — to your AI agents, the assistant and the terminal.
+You can use it instead of, or next to, a driver or Query Service connection: the `teradata_*` tools
+need one of those; the `tdmcp_*` tools need only Enterprise MCP.
+
+**Which version you have.** The endpoints differ, so Strata asks:
+- **4.0.0** — Enterprise MCP in **Teradata AI Studio 1.4**. Endpoints `/mcp`, `/<namespace>/mcp`
+  and, for a saved connection, `/<connection_id>/mcp/`.
+- **3.0.0** — **Teradata Enterprise MCP Software** and **Enterprise MCP on TMS**. Endpoints `/mcp`
+  and `/mcp/<namespace>`; there are no connection-scoped endpoints.
+- **Detect** asks the server (its MCP `serverInfo.version` on `/mcp`) and picks 4.0.0 or 3.0.0; if the
+  server doesn't say 3.x or 4.x, choose yourself. If unsure, your Enterprise MCP administrator knows.
+
+**Getting a token.** Enterprise MCP signs requests in with a bearer token (a JWT) that its
+administrator or AI Studio gives you. Its RBAC decides what the token may do; Strata never sends
+your Strata sign-in there, only this token. To create a public connection from Strata (below) you
+may need a token with admin access: give it in **Admin token**, used once and not kept.
+
+**Connecting** (owners only; Engines → the **Elastic Compute — Teradata** card → **Connect Enterprise
+MCP**, or **Change connection** → **Connect with: Teradata Enterprise MCP**):
+1. **Server address**: the https address of your Enterprise MCP server, like
+   `https://mcp.example.com` (Strata adds `/mcp` and the rest; a pasted `/mcp` is taken off).
+2. **Version**: 4.0.0, 3.0.0 or Detect.
+3. **Access token**: pasted once; kept in the secret store and never shown again. Changing the
+   server address needs the token again: Strata never sends a saved token somewhere new.
+4. **Target system** (4.0.0):
+   - **The server's own default** — the standard endpoint, optionally limited to a **namespace**.
+   - **A connection saved in Enterprise MCP** — paste its **connection ID**. Requests then go to
+     `/<connection_id>/mcp/`, bound to that system and its settings, with no database credentials
+     passing through agents.
+   - **Create a connection now** — enter a name, the Teradata Database host, the logon mechanism
+     (`td2` or `ldap`), the user, the password and the allowed tool groups (like `teradata-base,
+     teradata-dba`). Strata calls Enterprise MCP's `POST /connections`, tests it with
+     `POST /connections/{id}/test`, and keeps only the connection's ID. **The password goes to
+     Enterprise MCP once and Strata never stores it** — Enterprise MCP keeps it (in its own
+     database), so change or rotate it in Enterprise MCP. If the test fails, the error names the
+     connection Strata created so you can fix or delete it there, then connect with its ID.
+5. **Also read-only** (optional): tools that only read but that the server doesn't mark read-only,
+   by name or a prefix ending in `*` (like `qlty_*`).
+6. **Offer to app users** (optional, off by default): your app's signed-in users with an OAuth MCP
+   token (see the project's OAuth server) also get the **read-only** tools. They run with this
+   project's Enterprise MCP token, not as the user, so leave it off unless that token only reaches
+   what every user may see.
+7. **Test and save.** Strata starts an MCP session, lists the tools, and saves only if that works.
+
+**Choosing a namespace.** A namespace (a tool group, like `teradata-base`) limits the tools to one
+functional group: fewer tools for the model to choose from, and nothing your agents don't need. With
+a 4.0.0 connection, its **allowed tool groups** do the same, so Strata doesn't combine the two.
+Progressive disclosure (`/mcp/progressive` on 3.0.0) isn't used: Strata lists the tools itself.
+
+**Test connection** on the card starts a session, lists the tools and shows the server's version,
+how many tools it offers and how many are read-only; **Tools** lists them with their mode. The list
+is cached for a minute per project; **Tools** and `tdmcp tools --refresh` fetch it again.
+
+**Which tools a caller gets.** A tool counts as **read-only** only if Enterprise MCP annotates it
+`readOnlyHint: true`, or you listed it under **Also read-only**. Everything else changes things:
+
+| Caller | Read-only tools | Other tools |
+|---|---|---|
+| Agent, read-only token | yes | not offered |
+| Agent, read-write token | yes | yes |
+| Assistant (Ask AI) | yes, at once | only after you approve the exact call |
+| Dashboard and terminal (editors) | yes | only when asked explicitly (`--write`) |
+| App users (OAuth MCP), when offered | yes | never |
+
+Enterprise MCP's own RBAC applies on its side as well. Tool names, descriptions and results come from
+the remote server and are treated as data: names are checked (ones that don't fit are skipped),
+descriptions and input schemas are cleaned and cut, and results are capped (64 KB a text item, about
+4 MB an answer) and handed to the assistant marked as the server's data.
+
+**From Ask AI.** Ask, for example, "Using Enterprise MCP, which tables in demo_user are biggest?" The
+assistant calls a read-only tool like `tdmcp_base_tableList` or `tdmcp_dba_tableSpace` at once; a
+tool that changes things (say `tdmcp_sql_executeStatement`) shows up as a proposed change with its
+exact arguments, and runs only when you approve it.
+
+**From the terminal:**
+```
+tdmcp test                                             # server version, protocol, tool counts
+tdmcp tools                                            # the tools, read or write
+tdmcp call tdmcp_base_readQuery '{"sql": "SELECT * FROM DBC.DBCInfoV"}'
+tdmcp call sql_executeStatement '{"sql": "DELETE FROM t WHERE id = 1"}' --write
+tdmcp prompts
+tdmcp prompt dba_systemVoice '{"question": "How busy are you?"}'
+```
+Arguments are one JSON object, in single quotes. The tdmcp_ prefix is optional. `--write` calls
+are audited.
+
+**From an MCP client through Strata.** Create an agent token on **AI agents** and connect your MCP
+client to `https://<strata>/p/<project>/mcp` as for any Strata tools. With Elastic Compute on and
+Enterprise MCP connected, `tools/list` includes the `tdmcp_*` tools (read-only ones only for a
+read-only token), and `prompts/list` and `prompts/get` give the server's prompts as `tdmcp_*`. Your
+MCP client never sees the Enterprise MCP token.
+
+**Limits and logs.** At most 2 Enterprise MCP calls at once per project (16 per API process), a 20 s
+timeout per request and 40 s per call, answers up to about 4 MB, and at most 500 Server-Sent Events
+per answer. Each tool call is a log entry (source **Elastic Compute**, method `MCP`) with the tool,
+the caller, the status and the arguments' SHA-256 (never the arguments). Agent calls are audited
+(`mcp.tdmcp_<tool>`), as are dashboard and terminal writes (`ec.emcp.call`) and connecting
+(`ec.emcp.attach`). See TM-EC-13 to TM-EC-19 in the [threat model](threat-model.md) and part (d) of
+[teradata-apis.md](teradata-apis.md) for what Teradata documents and what Strata assumed.
 
 ## AI: the assistant, agents and the MCP server
 
@@ -994,6 +1118,7 @@ todo-app@dev$ tables
 | `ops [--failed]` | Operations | viewer |
 | `analytics sql <duckdb sql>` | DuckDB on the newest analytics session (`--session id` for another) | editor |
 | `teradata sql <sql> [--write]` | Elastic Compute's Teradata system | editor |
+| `tdmcp tools\|call\|prompts\|prompt\|test` | Teradata Enterprise MCP's tools and prompts (`call ... --write` for a tool that isn't read-only): see [Teradata Enterprise MCP](#teradata-enterprise-mcp) | editor |
 | `dashboards`, `dashboards refresh <id>` | Dashboards | viewer / editor |
 | `ai <question>` | The assistant. It only reads; a change comes back as SQL for you to review and run with `sql`. `ai --new` starts over | editor |
 | `keys [--reveal]` | The anon key. `--reveal` also prints the service_role key, and is audited | editor |

@@ -12,6 +12,11 @@ security decides what they see, inside a READ ONLY transaction, one statement, b
 (TM-OAUTHSRV-15). Never the read-only tools' role (which reads past RLS) and never service_role:
 the agent-token tools (migrations, logs, advisors, keys) are for the project's own people only.
 Agent tokens (`sat_…`) keep working as before (strata/agents.py).
+
+The project's Teradata Enterprise MCP tools (strata/teradata/emcp.py) are offered here only when the
+owner turned on "app users" for them, and then only the read-only ones: they run with the project's
+own Enterprise MCP token, not as the user, so Enterprise MCP's RBAC (not row-level security) decides
+what they reach.
 """
 from __future__ import annotations
 
@@ -33,6 +38,22 @@ TOOLS = [
      {"query": {"type": "string", "description": "One SQL statement."}}, ["query"]),
 ]
 LOCK_TIMEOUT = "2s"
+
+
+def emcp_tools(request, db, proj) -> list:
+    """The read-only Enterprise MCP tools, when the owner offers them to the app's users."""
+    from ...models import StrataTeradataEmcp
+    from ..teradata import emcp as EM
+
+    row = db.get(StrataTeradataEmcp, proj.id)
+    if row is None or not (row.params or {}).get("app_users"):
+        return []
+    try:
+        return EM.tools_for(request.app.state.platform, db, proj.id, write=False)
+    except errors.ControlPlaneError as exc:
+        db.rollback()
+        obs.note(error=f"Enterprise MCP tools unavailable: {exc.message}"[:300])
+        return []
 
 
 def unauthorized(request, ref: str, *, error: str | None = None, desc: str | None = None, status: int = 401,
@@ -102,6 +123,41 @@ def call(pdb, claims: dict, name: str, args: dict) -> dict:
     raise errors.NotFound(f"unknown tool {name}")
 
 
+async def _emcp_call(request, db, proj, claims: dict, id_, name: str, args) -> dict:
+    """A read-only Enterprise MCP tool for an app user (only when the owner offers them)."""
+    from ..agents import _rpc
+    from ..teradata import emcp as EM
+
+    if not isinstance(args, dict):
+        return _rpc(id_, error={"code": -32602, "message": "arguments must be an object"})
+    et = await run_in_threadpool(emcp_tools, request, db, proj)
+    if name not in {t.name for t in et}:
+        return _rpc(id_, error={"code": -32602, "message": f"unknown tool {name[:80]}"})
+    obs.note(tool=name[:64])
+
+    def run():
+        from ...authz import Ctx, audit
+
+        actor = Ctx(principal_id=None, kind="system", tenant_id=proj.tenant_id,
+                    client="mcp", request_id="")
+        try:
+            out = EM.call(request, db, proj, name, dict(args), write=False, role="authenticated")
+        except errors.ControlPlaneError as exc:
+            db.rollback()
+            obs.note(error=exc.message)
+            return {"content": [{"type": "text", "text": f"Error: {exc.message}"}], "isError": True}
+        try:
+            audit(db, actor, f"mcp.{name}", tenant_id=proj.tenant_id, project_id=proj.id, result="ok",
+                  end_user_id=str(claims.get("sub"))[:64], client_id=str(claims.get("client_id"))[:64],
+                  args_sha256=EM.args_digest(args))
+            db.commit()
+        except Exception:  # noqa: BLE001 - the call ran; its log entry is in the project's logs
+            db.rollback()
+        return {"content": out["content"] or [{"type": "text", "text": ""}], "isError": out["isError"]}
+
+    return _rpc(id_, await run_in_threadpool(run))
+
+
 async def handle(request, db, ref: str, token: str, msg) -> Response:
     from ..dataplane import project_db_waiting
     from ..tools import clip, clip_structured
@@ -135,12 +191,17 @@ async def handle(request, db, ref: str, token: str, msg) -> Response:
         if method == "ping":
             return _rpc(id_, {})
         if method == "tools/list":
-            return _rpc(id_, {"tools": specs()})
+            from ..teradata import emcp as EM
+
+            et = await run_in_threadpool(emcp_tools, request, db, pdb.project)
+            return _rpc(id_, {"tools": specs() + EM.mcp_specs(et)})
         if method in ("resources/list", "resources/templates/list"):
             return _rpc(id_, {"resources": []} if method == "resources/list" else {"resourceTemplates": []})
         if method != "tools/call":
             return _rpc(id_, error={"code": -32601, "message": f"method not found: {method}"})
         name = (params or {}).get("name") if isinstance(params, dict) else None
+        if isinstance(name, str) and name.startswith("tdmcp_"):
+            return await _emcp_call(request, db, pdb.project, claims, id_, name, params.get("arguments") or {})
         if name not in {t[0] for t in TOOLS}:
             return _rpc(id_, error={"code": -32602, "message": f"unknown tool {name}"})
         obs.note(tool=str(name)[:64])

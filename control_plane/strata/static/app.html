@@ -501,7 +501,13 @@
   /* Teradata cloud environments (Elastic Compute) */
   .td-env { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
   .td-env .row { flex-wrap: wrap; }
-  .form-grid[hidden], .field[hidden], .td-form-part[hidden] { display: none; }
+  .form-grid[hidden], .field[hidden], .td-form-part[hidden], .stack[hidden] { display: none; }
+  /* Teradata Enterprise MCP on the Elastic Compute card */
+  .emcp-summary { border-top: 1px solid var(--border); padding-top: 10px; }
+  .emcp-summary .row { flex-wrap: wrap; }
+  .emcp-tool-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 260px; overflow-y: auto; }
+  .emcp-tool-list li { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; }
+  .emcp-tool-list li .small.muted { flex-basis: 100%; }
 
   /* ---------- GitHub: sign-in, the settings card, branches' pull requests */
   .or-line { display: flex; align-items: center; gap: 12px; margin: 18px 0 14px; color: var(--muted); font-size: 13px; }

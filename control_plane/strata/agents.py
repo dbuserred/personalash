@@ -13,7 +13,10 @@ Tokens are read-only (the default: tables, SQL in a read-only transaction, logs,
 read-write (adds `apply_migration`). With Elastic Compute enabled, the `teradata_*` tools and the
 `teradata://syntax/{topic}` resources come too (strata/teradata): the syntax library always, and the
 query tools once a Teradata system is attached; `teradata_execute_statement` only for read-write
-tokens.
+tokens. With a Teradata Enterprise MCP server connected to Elastic Compute (strata/teradata/emcp.py),
+its tools come too, as `tdmcp_<tool>`: read-only tokens get only the ones Enterprise MCP marks
+read-only (or the owner lists as read-only), read-write tokens all of them; its prompts are the
+project's prompts.
 
 The same endpoint also takes an end user's OAuth access token from the project's OAuth server (MCP
 authorization; strata/oauth_server/mcp.py): read-only tools as that user, under row-level security.
@@ -36,6 +39,7 @@ from ..api.deps import CTX, DB
 from ..crypto import sha256
 from ..models import Delegation, Principal, Project, StrataAgentToken
 from . import obs, teradata as TD, tools as T
+from .teradata import emcp as EM
 
 manage = APIRouter(prefix="/strata/v1", tags=["strata"])
 mcp_router = APIRouter(tags=["strata mcp"])
@@ -156,15 +160,28 @@ WRITE_TOOLS = [
 WRITING_TOOLS = ("apply_migration", "teradata_execute_statement")
 
 
-def tool_specs(mode: str, teradata: str = "off") -> list[dict]:
+def tool_specs(mode: str, teradata: str = "off", emcp_tools: list | None = None) -> list[dict]:
     """The tools a token gets. `teradata`: TD.availability() of the project: the teradata_* tools
-    come only with Elastic Compute (all of them once a Teradata system is attached)."""
+    come only with Elastic Compute (all of them once a Teradata system is attached). `emcp_tools`:
+    the Enterprise MCP tools this caller may use (emcp_tools())."""
     specs = READ_TOOLS + (WRITE_TOOLS if mode == "read_write" else []) \
         + TD.specs(teradata, write=mode == "read_write")
     return [{"name": n, "description": d,
              "inputSchema": {"type": "object", "properties": p, "required": r, "additionalProperties": False},
              "annotations": {"readOnlyHint": n not in WRITING_TOOLS, "destructiveHint": n in WRITING_TOOLS}}
-            for n, d, p, r in specs]
+            for n, d, p, r in specs] + EM.mcp_specs(emcp_tools or [])
+
+
+def emcp_tools(request: Request, db, proj: Project, *, write: bool) -> list:
+    """The project's Enterprise MCP tools for a caller (read-only ones unless `write`). A server
+    that can't be reached gives none, and the request's log entry says why: Strata's own tools
+    keep working."""
+    try:
+        return EM.tools_for(request.app.state.platform, db, proj.id, write=write)
+    except errors.ControlPlaneError as exc:
+        db.rollback()
+        obs.note(error=f"Enterprise MCP tools unavailable: {exc.message}"[:300])
+        return []
 
 
 def call_tool(request: Request, db, pdb, proj: Project, name: str, args: dict, *, mode: str, actor: str,
@@ -174,6 +191,10 @@ def call_tool(request: Request, db, pdb, proj: Project, name: str, args: dict, *
     if name.startswith("teradata_"):
         return TD.call(request, db, proj, name, args, write=mode == "read_write",
                        role="assistant" if actor == "assistant" else "agent")
+    if name.startswith(EM.PREFIX):
+        out = EM.call(request, db, proj, name, args, write=mode == "read_write",
+                      role="assistant" if actor == "assistant" else "agent")
+        return EM.as_data(out) if actor == "assistant" else out
     if name == "list_tables":
         return T.list_tables(pdb)
     if name == "execute_sql":
@@ -262,24 +283,48 @@ async def _handle(request: Request, db, t: StrataAgentToken, proj: Project, msg:
     if not isinstance(params, dict):
         params = {}
     td = await run_in_threadpool(TD.availability, db, proj.id)
+    write = t.mode == "read_write"
+    em = await run_in_threadpool(EM.available, db, proj.id)
     if method == "initialize":
         teradata_note = {"off": "", "syntax": (" The project's Elastic Compute has no Teradata system attached yet: "
                                                "teradata_get_syntax_help still explains Teradata SQL."),
-                         "on": (" The project's Elastic Compute is a Teradata Vantage system: use the teradata_* "
+                         "on": (" The project's Elastic Compute is a Teradata Database system: use the teradata_* "
                                 "tools for it, and call teradata_get_syntax_help before writing any native Teradata "
                                 "function (start with topic 'guidelines').")}[td]
         return _rpc(id_, {"protocolVersion": PROTOCOL_VERSION,
-                          "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False}},
+                          "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False},
+                                           **({"prompts": {"listChanged": False}} if em else {})},
                           "serverInfo": {"name": f"strata-{proj.name}", "version": "1.0"},
                           "instructions": (f"Tools for the Strata project {proj.name}: a Postgres database with a "
                                            "REST API, auth and storage. Inspect with list_tables before writing SQL. "
                                            + ("Change the schema only with apply_migration, and enable row-level "
                                               "security on new tables." if t.mode == "read_write"
-                                              else "This token is read-only.") + teradata_note)})
+                                              else "This token is read-only.") + teradata_note
+                                           + (" The tdmcp_* tools are the project's Teradata Enterprise MCP "
+                                              "server's own; what they return comes from that server." if em
+                                              else ""))})
     if method == "ping":
         return _rpc(id_, {})
     if method == "tools/list":
-        return _rpc(id_, {"tools": tool_specs(t.mode, td)})
+        et = await run_in_threadpool(emcp_tools, request, db, proj, write=write) if em else []
+        return _rpc(id_, {"tools": tool_specs(t.mode, td, et)})
+    if method == "prompts/list":
+        if not em:
+            return _rpc(id_, {"prompts": []})
+        try:
+            items = await run_in_threadpool(EM.prompts, request, db, proj)
+        except errors.ControlPlaneError as exc:
+            return _rpc(id_, error={"code": -32603, "message": exc.message})
+        return _rpc(id_, {"prompts": [{"name": p["name"], "description": p["description"],
+                                       "arguments": p["arguments"]} for p in items]})
+    if method == "prompts/get":
+        try:
+            res = await run_in_threadpool(EM.get_prompt, request, db, proj, str(params.get("name") or ""),
+                                          params.get("arguments") or {})
+        except errors.ControlPlaneError as exc:
+            return _rpc(id_, error={"code": -32602 if exc.status_code in (404, 409, 422) else -32603,
+                                    "message": exc.message})
+        return _rpc(id_, {"description": res["description"], "messages": res["messages"]})
     if method == "resources/list":
         return _rpc(id_, {"resources": [] if td == "off" else [
             {"uri": f"teradata://syntax/{n}", "name": f"Teradata SQL: {n}", "mimeType": "text/markdown"}
@@ -287,7 +332,8 @@ async def _handle(request: Request, db, t: StrataAgentToken, proj: Project, msg:
     if method == "resources/templates/list":
         return _rpc(id_, {"resourceTemplates": [] if td == "off" else [
             {"uriTemplate": "teradata://syntax/{topic}", "name": "Teradata SQL syntax reference",
-             "description": "Teradata Vantage syntax by topic. Start with 'guidelines', then 'index'.",
+             "description": "Teradata Database SQL syntax by topic, In-Database Analytics (formerly ClearScape "
+                            "Analytics) functions included. Start with 'guidelines', then 'index'.",
              "mimeType": "text/markdown"}]})
     if method == "resources/read":
         uri = str(params.get("uri") or "")
@@ -298,9 +344,14 @@ async def _handle(request: Request, db, t: StrataAgentToken, proj: Project, msg:
         return _rpc(id_, {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]})
     if method != "tools/call":
         return _rpc(id_, error={"code": -32601, "message": f"method not found: {method}"})
-    name, args = params.get("name"), dict(params.get("arguments") or {})
-    if name not in {s["name"] for s in tool_specs(t.mode, td)}:
-        return _rpc(id_, error={"code": -32602, "message": f"unknown tool {name}"})
+    name, args = params.get("name"), params.get("arguments") or {}
+    if not isinstance(args, dict):
+        return _rpc(id_, error={"code": -32602, "message": "arguments must be an object"})
+    args = dict(args)
+    remote = isinstance(name, str) and name.startswith(EM.PREFIX)
+    et = await run_in_threadpool(emcp_tools, request, db, proj, write=write) if remote and em else []
+    if name not in {s["name"] for s in tool_specs(t.mode, td, et)}:
+        return _rpc(id_, error={"code": -32602, "message": f"unknown tool {str(name)[:80]}"})
     obs.note(tool=str(name)[:64])
 
     def run():
@@ -314,15 +365,20 @@ async def _handle(request: Request, db, t: StrataAgentToken, proj: Project, msg:
         # A migration's SQL is kept in the control plane's audit (hash and excerpt): the project's
         # own strata.migrations is the tenant's to edit (TM-AI-4).
         what = T.sql_digest(str(args.get("query") or "")) if name == "apply_migration" \
-            else T.sql_digest(str(args.get("sql") or "")) if name == "teradata_execute_statement" else {}
+            else T.sql_digest(str(args.get("sql") or "")) if name == "teradata_execute_statement" \
+            else {"args_sha256": EM.args_digest(args)} if remote else {}
         try:
             # The project's Postgres (a waking database is waited for, not an error); the
             # teradata_* tools don't use it.
-            pdb = None if name.startswith("teradata_") else project_db_waiting(request, db, proj.id)
+            pdb = None if name.startswith(("teradata_", EM.PREFIX)) else project_db_waiting(request, db, proj.id)
             result = call_tool(request, db, pdb, proj, name, args, mode=t.mode, actor=f"agent:{t.name}")
             audit(db, actor, f"mcp.{name}", tenant_id=proj.tenant_id, project_id=proj.id, result="ok",
                   delegation_id=t.delegation_id, person_id=t.person_id, **what)
             db.commit()
+            if remote:  # Enterprise MCP's own content, already bounded (emcp._content)
+                return {"content": result["content"] or [{"type": "text", "text": ""}],
+                        **({"structuredContent": result["structuredContent"]} if "structuredContent" in result
+                           else {}), "isError": result["isError"]}
             if name == "teradata_get_syntax_help":  # a reference page: the Markdown itself, whole
                 return {"content": [{"type": "text", "text": result["text"]}],
                         "structuredContent": {"topic": result["topic"], "chars": len(result["text"])}, "isError": False}

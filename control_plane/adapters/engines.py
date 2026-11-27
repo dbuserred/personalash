@@ -2,7 +2,7 @@
 orchestration).
 
 EC is a dedicated compute allocation for a project, charged once when it is allocated. In Strata,
-a project's owner can attach a Teradata Vantage system to it (strata/teradata): EC then runs the
+a project's owner can attach a Teradata Database system to it (strata/teradata): EC then runs the
 project's Teradata SQL, and passes its readiness check only once that system answers SELECT 1
 (platform.engine_checks). Without one it stays the allocation described here. Vector
 search runs on the project's EC allocation, so enabling Vector starts EC first (its manifest

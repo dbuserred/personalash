@@ -99,6 +99,8 @@ HELP = [
     ("teradata sql <sql> [--write]", "Teradata SQL on the attached Elastic Compute system"),
     ("teradata env list | start <name> | stop <name> | use <name> [--user u] [--query-service]",
      "the Teradata cloud account's environments"),
+    ("tdmcp tools [--refresh] | call <tool> '<json args>' [--write] | prompts | prompt <name> [json] | test",
+     "the Teradata Enterprise MCP server's tools and prompts"),
     ("dashboards [list] / dashboards refresh <id>", "dashboards"),
     ("ai <question> [--new]", "ask the assistant (it only reads; changes come back as SQL to review)"),
     ("keys [--reveal]", "the anon key; --reveal also shows the service_role key (audited)"),
@@ -112,11 +114,11 @@ HELP = [
     ("history [n] / clear", "your recent commands here / clear the screen"),
 ]
 COMMANDS = ["help", "whoami", "project", "branch", "sql", "\\x", "tables", "describe", "rest", "auth", "storage",
-            "logs", "ops", "analytics", "teradata", "dashboards", "ai", "keys", "aws", "script", "run", "var", "env",
+            "logs", "ops", "analytics", "teradata", "tdmcp", "dashboards", "ai", "keys", "aws", "script", "run", "var", "env",
             "echo", "sleep", "history", "clear", "exit"]
 SUBCOMMANDS = {"branch": ["list", "create", "use", "delete"], "rest": ["get", "post", "patch", "delete"],
                "auth": ["users"], "storage": ["ls", "put", "get"], "analytics": ["sql", "sessions"],
-               "teradata": ["sql", "env"], "dashboards": ["list", "refresh"], "script": ["ls", "new", "edit", "show", "rm"],
+               "teradata": ["sql", "env"], "tdmcp": ["tools", "call", "prompts", "prompt", "test"], "dashboards": ["list", "refresh"], "script": ["ls", "new", "edit", "show", "rm"],
                "var": ["ls", "set", "rm"], "sql": ["import"],
                "aws": ["status", "verify", "resources", "link", "unlink", "console", "sts", "s3", "ec2", "rds",
                        "lambda", "cloudwatch", "logs", "secretsmanager", "dynamodb", "iam"]}
@@ -279,6 +281,8 @@ class Session:
         words = rest.split()
         if name == "keys":
             return "--reveal" in words
+        if name == "tdmcp":
+            return sub == "call" and "--write" in words
         if name == "teradata":
             return "--write" in words or (sub == "env" and len(words) > 1 and words[1] in ("start", "stop", "use"))
         if name == "sql":
@@ -830,6 +834,71 @@ class Session:
             await out(f"Attached {a[0]}: {t.get('user')}@{t.get('host')} ({t.get('method')}). SELECT 1 answered.", "ok")
             return
         raise CommandError("usage: teradata env list | start <name> | stop <name> | use <name>")
+
+    async def cmd_tdmcp(self, rest, out, **_):
+        """The project's Teradata Enterprise MCP server (strata/teradata/emcp_routes.py): the same
+        routes, and so the same checks, as the Engines page. A tool Enterprise MCP doesn't mark
+        read-only runs only with --write."""
+        base = f"/strata/v1/projects/{self.pid}/ec/emcp"
+        sub, body = T.first(rest)
+        usage = ("usage: tdmcp tools [--refresh] | tdmcp call <tool> '<json args>' [--write] | tdmcp prompts | "
+                 "tdmcp prompt <name> ['<json args>'] | tdmcp test")
+        bad_args = "the arguments must be one JSON object, in quotes: '{\"key\": \"value\"}'"
+        if sub in ("", "tools"):
+            r = await self.api("GET", base + "/tools", params={"refresh": "true"} if "--refresh" in body.split() else None)
+            items = r.get("items") or []
+            srv = r.get("server") or {}
+            await out(f"{srv.get('name') or 'Enterprise MCP'} {srv.get('version') or ''}".strip()
+                      + f": {len(items)} tools, {r.get('read_only_count', 0)} read-only", "dim")
+            if items:
+                await out(T.table(["tool", "mode", "description"],
+                                  [[t["name"], "read" if t["read_only"] else "write (--write)",
+                                    (t.get("description") or "")[:90]] for t in items]))
+            return
+        if sub == "test":
+            r = await self.api("POST", base + ":check")
+            if not r.get("ok"):
+                raise CommandError(r.get("error") or "the test failed")
+            s = r.get("summary") or {}
+            srv = s.get("server") or {}
+            await out(f"Enterprise MCP answered: {srv.get('name') or 'server'} {srv.get('version') or ''}, "
+                      f"protocol {s.get('protocol_version')}, {s.get('tool_count')} tools "
+                      f"({s.get('read_only_count')} read-only).", "ok")
+            return
+        if sub == "prompts":
+            r = await self.api("GET", base + "/prompts")
+            items = r.get("items") or []
+            await out(T.table(["prompt", "arguments", "description"],
+                              [[p["name"], ", ".join(a["name"] + ("*" if a.get("required") else "")
+                                                     for a in p.get("arguments") or []),
+                                (p.get("description") or "")[:90]] for p in items])
+                      if items else "This Enterprise MCP server offers no prompts.")
+            return
+        if sub in ("call", "prompt"):
+            w = T.split(body)
+            write = "--write" in w
+            w = [x for x in w if x != "--write"]
+            if not w:
+                raise CommandError(usage)
+            try:
+                args = json.loads(w[1]) if len(w) > 1 else {}
+            except ValueError:
+                raise CommandError(bad_args) from None
+            if not isinstance(args, dict) or len(w) > 2:
+                raise CommandError(bad_args)
+            if sub == "prompt":
+                r = await self.api("POST", f"{base}/prompts/{_enc_path(w[0])}:get", body={"arguments": args})
+                for m in r.get("messages") or []:
+                    await out(f"[{m.get('role')}]", "dim")
+                    await out((m.get("content") or {}).get("text") or "")
+                return
+            r = await self.api("POST", f"{base}/tools/{_enc_path(w[0])}:call", body={"arguments": args, "write": write})
+            for c in r.get("content") or []:
+                await out(c.get("text") or "", "err" if r.get("isError") else None)
+            if r.get("truncated"):
+                await out("(Enterprise MCP's answer was cut short)", "warn")
+            return
+        raise CommandError(usage)
 
     async def cmd_dashboards(self, rest, out, **_):
         w = T.split(rest)

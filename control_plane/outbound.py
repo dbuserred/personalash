@@ -90,9 +90,11 @@ def resolve(url: str, *, allow_private: bool = False) -> tuple:
 
 def request(method: str, url: str, *, allow_private: bool = False, headers: dict | None = None,
             content: bytes | None = None, data: dict | None = None, timeout: float = 10.0,
-            max_bytes: int = 1_000_000, verify=True) -> Response:
+            max_bytes: int = 1_000_000, verify=True, until=None) -> Response:
     """`verify`: certificate verification as httpx takes it (True, or an ssl.SSLContext for a
-    tenant-supplied CA or, where a caller allows it explicitly, no verification)."""
+    tenant-supplied CA or, where a caller allows it explicitly, no verification). `until`: called
+    with each chunk as it is read; True stops reading there (a streamed answer, such
+    as an MCP server's Server-Sent Events, that has said what was needed but stays open)."""
     import httpx
 
     u, ip = resolve(url, allow_private=allow_private)
@@ -114,6 +116,8 @@ def request(method: str, url: str, *, allow_private: bool = False, headers: dict
                         raise OutboundFailed("the response was too large")
                     if time.monotonic() > deadline:
                         raise OutboundFailed("timed out")
+                    if until is not None and until(chunk):
+                        break
                 return Response(r.status_code, bytes(body), dict(r.headers))
     except OutboundFailed:
         raise

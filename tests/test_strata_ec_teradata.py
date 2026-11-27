@@ -534,7 +534,7 @@ def test_the_assistant_gets_teradata_tools_once_attached_and_statements_wait_for
     assert {"teradata_execute_query", "teradata_get_syntax_help", "teradata_execute_statement"} <= names
     assert "approval" in next(t for t in fake_claude.requests[0]["tools"]
                               if t["name"] == "teradata_execute_statement")["description"]
-    assert "Teradata Vantage" in fake_claude.requests[0]["system"][0]["text"]
+    assert "Teradata Database" in fake_claude.requests[0]["system"][0]["text"]
     out = r.json()
     assert [s["tool"] for s in out["steps"]] == ["teradata_execute_query", "teradata_execute_statement",
                                                  "teradata_get_syntax_help"]
