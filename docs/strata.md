@@ -155,6 +155,156 @@ step, the timeline (`/v1/operations/{id}/events`), and Retry from a failed step.
 - **Header:** a suspended project shows **Database sleeping** ("Wakes on the next request"), with
   **· Analytics active** when an analytics session is running.
 
+## Database management
+
+The **Database** page in a project's sidebar manages the schema of the project's Postgres (its
+`main` branch) without writing SQL, like Supabase's. A second sidebar groups its pages (on a phone
+it folds into a **Database:** menu button):
+
+| Group | Page | What it is for |
+|---|---|---|
+| Database management | **Schema Visualizer** | A diagram of a schema's tables: columns, types, primary keys (PK), foreign keys (FK, drawn as lines) and `*` for NOT NULL. Drag tables to arrange them (remembered in this browser), scroll or use **+ / −** to zoom, drag the background to pan, **Auto layout** to start again. Click a table to open it in the Table editor. |
+| | **Tables** | The Table editor you already know (link). |
+| | **Functions** | Every function with its arguments, return type, language and volatility; **SECURITY DEFINER** ones are flagged. View the definition, create or edit one with a form, delete. |
+| | **Triggers** | Triggers per table (when they fire, for which events, which function, on or off). Create one, switch it off and on, delete. |
+| | **Enumerated Types** | `CREATE TYPE ... AS ENUM` types with their values. Create, add a value (at a position), rename a value, delete (refused while a column uses it). |
+| | **Extensions** | What Postgres offers here. Enable or disable the extensions on Strata's allow-list; they go into the `extensions` schema. |
+| | **Indexes** | Every index with its size, how often it was used, and **unused**, **duplicate** and **invalid** flags, plus the advisor's suggestions with a **Create** button. |
+| | **Publications** | Which tables' changes logical replication streams out (Pipelines use them). |
+| Access control | **Policies** | Row-level security per table: on or off, its policies, and the security advisor's warnings. Write policies from templates. |
+| | **Roles** | The roles your API runs as, and custom roles for role-based policies. |
+| Configuration | **Settings** | Statement timeouts, work memory, the database's size, connections and version, and how to connect. |
+| Platform | **Pipelines** | Shows "Coming soon" until Pipelines is available. |
+| | **Backups** | The Backups page (link). |
+| | **Migrations** | Every schema change Strata applied, from any source. |
+
+### Your first five minutes
+
+1. **See your schema.** Open **Database**. The Schema Visualizer shows `public`; pick another
+   schema at the top. Platform schemas (`auth`, `storage`, `strata`, `extensions`) are shown
+   read-only.
+2. **Protect a table.** Open **Policies**. The advisor lists tables with row-level security off.
+   Click **Enable RLS** on one: from then on, the anon key and signed-in users see no rows until a
+   policy allows them (the service key always can).
+3. **Add a policy from a template.** Click **New policy**, pick a template, and save:
+   - *Users can only reach their own rows*: `(select auth.uid()) = user_id`, for signed-in users,
+     on every command. The table needs a `uuid` column such as `user_id default auth.uid()`.
+   - *Signed-in users can read* and *Everyone can read, including anon*: `true` for SELECT.
+   - *Require two-factor sign-in (aal2) for changes*: a **restrictive** policy
+     `auth.aal() = 'aal2'`, which must pass in addition to the others.
+   - *An OAuth app needs a scope to read*: `auth.has_scope('<table>:read')`, when your project's
+     OAuth server is set up.
+4. **Speed up a lookup.** Open **Indexes**. Under **Suggestions**, click **Create** next to
+   "Foreign key without an index". The index is built `CONCURRENTLY`, so your app keeps reading
+   and writing while it builds.
+5. **Check what changed.** Open **Migrations**: each change is there, with who made it and its SQL.
+
+Every form has **Preview SQL**, which shows the exact statement before anything runs.
+
+### Functions, safely
+
+The form writes `CREATE [OR REPLACE] FUNCTION` from its fields: schema, name, arguments (name and
+type), return type (`void`, a type, `setof <type>` or `trigger`), language (`sql` or `plpgsql`),
+volatility, and the body. Functions in `public` can be called over REST at `/rest/v1/rpc/<name>`.
+
+**SECURITY DEFINER** makes a function run with the database owner's rights, past row-level
+security. Use it only when a function must do something its caller can't (for example, read one
+column of a protected table), and check its arguments inside. When you tick it, the page asks for a
+`search_path` (the schemas it may use without qualifying names; leave it empty to require
+qualified names). Strata adds `pg_temp` last, so a temporary object can't impersonate a table, and
+lets only signed-in users execute it unless you tick **Let anon call it too**.
+
+### Indexes and `CREATE INDEX CONCURRENTLY`
+
+A normal `CREATE INDEX` blocks writes to the table while it builds. **Build CONCURRENTLY** (on by
+default) doesn't: reads and writes carry on. In exchange it waits for transactions already running
+on the table to finish. Strata gives it 5 seconds of waiting and the usual 15-second statement
+limit; if that's not enough, it stops, drops the unfinished index, and tells you to try again
+when the table is quieter (or to build without CONCURRENTLY). If the unfinished index can't be
+dropped right away (whatever blocked the build blocks that too), it is listed as **invalid**
+(Postgres doesn't use it): delete it from the page. Deleting an index is also done concurrently.
+
+A **partial index** ("Only rows where") takes one expression on the table's columns, such as
+`status = 'active'`; Postgres checks it before anything runs. `hnsw` and `ivfflat` appear when
+vector search is on, for one `vector` column with the distance your queries use.
+
+### Extensions
+
+Strata offers trusted extensions that are safe on a shared server: `pg_trgm`, `pgcrypto`,
+`citext`, `hstore`, `uuid-ossp`, `btree_gin`, `btree_gist`, `fuzzystrmatch`, `unaccent`, `ltree`,
+`intarray`, `tablefunc`, `cube`, `seg`, `isn`, `tsm_system_rows`, `tsm_system_time`, `dict_int`.
+They are installed into the `extensions` schema, so call them qualified:
+`select extensions.similarity('strata', 'stratum')`, or for an index operator class,
+`extensions.gin_trgm_ops`. **pgvector** is managed by the **Vector** engine (Engines page).
+Extensions that reach the server's files, other databases or the network (`adminpack`,
+`file_fdw`, `dblink`, `postgres_fdw`, untrusted languages...) are shown as not allowed.
+
+### Roles and role-based policies
+
+The roles your API runs as are listed with their attributes and memberships: `service_role` (the
+database owner: the service key and the SQL editor), `anon`, `authenticated` and `readonly` (the
+AI tools'). They are the platform's: their passwords and attributes are never shown or changed.
+
+A **custom role** is a named group for policies. Create `editors`, granted to `authenticated`;
+then, in the SQL editor, give it table rights (`grant select on public.reports to ...`) and on
+**Policies** write a policy *to* `editors`. A custom role can't sign in and has no attributes
+(no SUPERUSER, BYPASSRLS, CREATEROLE...): Strata refuses them. Delete a role once no policy or
+grant names it.
+
+### Settings
+
+| Setting | Default | Your plan's cap | What it does |
+|---|---|---|---|
+| Statement timeout for anon | 15 s | 15 s | Stops slow public queries early. |
+| Statement timeout for authenticated | 15 s | 15 s | The same, for signed-in users. |
+| Idle in transaction timeout | off | Free 60 s, Pay as you go 5 min, Committed 10 min | Ends sessions left open inside a transaction. |
+| Default `work_mem` | server default | Free 16 MB, Pay as you go 64 MB, Committed 256 MB | Memory per sort or hash before it spills to disk. |
+
+The API's own 20-second deadline always applies on top. The page also shows the Postgres version,
+the database's size, open connections, the replication level, and the connection details (host,
+port, database, user; never the password).
+
+### Migrations: one history
+
+**Migrations** lists every schema change Strata applied, newest first, merged from three records:
+
+- the project's `strata.migrations` table: changes from these Database pages, AI agents' and the
+  assistant's `apply_migration`, with the full SQL;
+- the project's `strata.schema_migrations` table: files the GitHub integration applied, with their
+  commit;
+- the control plane's audit trail, which keeps each change's SQL SHA-256 and first 200 characters,
+  and who made it.
+
+The two tables live in your database, so anyone with the service key could edit them; the audit
+trail can't be edited. An entry whose SHA-256 is in the audit is marked **audited**; one that
+isn't says **not in the audit trail** (made before auditing, or added to the table by hand).
+Changes made with the SQL editor itself aren't recorded here: use these pages, `apply_migration`
+or GitHub migrations for changes you want in the history.
+
+### How it works
+
+- **API:** `/strata/v1/projects/{id}/dbadmin/*` with the organization token (`strata/dbadmin/`).
+  Viewers can read the structure; function bodies and the migration history need editor; every
+  change needs editor and the production scope (an identity bound to another environment is
+  refused).
+- **Reads** run on the project's `main` database as the read-only tools' role, or as the owner in
+  a READ ONLY transaction, under the SQL editor's statement timeout and 20-second deadline; each
+  list is capped (300 tables in a diagram, 500 rows in a list) and says when it was cut.
+- **Changes** are DDL that the server builds from validated names, choices and checked expressions,
+  never SQL sent by the page. Each runs as the owner through the same path as `apply_migration`:
+  one transaction inside a DO block (no `COMMIT` can sneak in), recorded in `strata.migrations`,
+  and audited as `strata.dbadmin.<what>` with the SQL's SHA-256. `CREATE/DROP INDEX CONCURRENTLY`
+  can't run in a transaction, so it runs alone with the same timeouts and is audited before and
+  after. Custom roles and settings need the engine's administrator; those statements are built only
+  from names Strata chose and validated numbers.
+- **Platform objects** are refused: the schemas `auth`, `storage`, `strata`, `extensions`, `_cp_*`
+  and `pg_*`; the platform's roles; point-in-time restore's `_cp_` triggers; publications named
+  `_cp_*` or `strata_*` (Pipelines' own).
+- **Pipelines** reuses `strata/dbadmin/publications.py` (`create_publication`, `set_publication`,
+  `drop_publication`, `list_publications`).
+- Threat-model rows **TM-DBADMIN-1..7** in [`threat-model.md`](threat-model.md); tests in
+  `tests/test_strata_dbadmin.py`.
+
 ## Sample datasets and getting started
 
 Every project can query a shared catalog of public datasets with no setup, and every new user
