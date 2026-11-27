@@ -33,7 +33,8 @@ from ...api.deps import DB
 from ...crypto import sha256
 from ...models import StrataOauthClient
 from . import issue, keys
-from .common import NO_STORE, OAuthError, app_scopes, base_url, issuer, require_enabled, resources, split_scope
+from .common import (NO_STORE, OAuthError, app_scopes, base_url, issuer, require_enabled, resources, split_scope,
+                     supported_scopes)
 
 router = APIRouter(prefix="/p/{ref}/auth/v1/oauth", tags=["strata oauth server"])
 log = logging.getLogger("control_plane.strata.oauth_server")
@@ -304,7 +305,12 @@ def refresh_grant(request, db, proj, srv, client, form: dict) -> dict:
         if consent is None or not set(s[2] or []) <= set(consent[0] or []):
             issue.revoke_session(conn, sid, "consent_revoked")
             return bad
-        scopes = list(s[2] or [])
+        # Only what the app may still have: a scope the owner removed from it (or from the project)
+        # doesn't come back on a refresh (TM-OAUTHAI-4).
+        allowed = set(client.scopes or []) & set(supported_scopes(srv))
+        scopes = [x for x in s[2] or [] if x in allowed]
+        if not scopes:
+            return bad
         if asked:
             if not set(asked) <= set(scopes):
                 return OAuthError("invalid_scope", "a refresh can't add scopes")

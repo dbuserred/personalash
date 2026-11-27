@@ -75,10 +75,10 @@ Level: the least built-in role that holds the action (viewer < editor < owner; a
 | `strata:GetAdvisors` | viewer | project | Read the security and performance advisors (MCP, assistant) | `tool.get_advisors` | MCP; assistant |
 | `strata:ListStorageBuckets` | viewer | project | List storage buckets (MCP, assistant) | `tool.list_storage_buckets` | MCP; assistant |
 | `strata:ApplyMigration` | editor | project | Apply a schema migration (MCP read-write tokens) | `tool.apply_migration` | MCP |
-| `strata:QueryTeradata` | viewer | project | Use the Teradata tools: syntax help, read-only queries (MCP, assistant) | `tool.teradata` | MCP; assistant |
-| `strata:ExecuteTeradataStatement` | editor | project | Run a Teradata statement that may write (MCP, assistant) | `tool.teradata_execute_statement` | MCP; assistant |
-| `strata:InvokeEnterpriseMcpTool` | viewer | project | Call the project's Teradata Enterprise MCP tools (tdmcp_*) | `tool.tdmcp` | MCP; assistant |
-| `strata:UseAssistantMemory` | editor | project | Let the assistant remember things (its memory tool) | `tool.memory` | assistant |
+| `strata:QueryTeradata` | viewer | project | Use the Teradata tools: syntax help, read-only queries (MCP, assistant, dashboard, terminal) | `tool.teradata`, `ec.teradata.query` | MCP; assistant; console; terminal |
+| `strata:ExecuteTeradataStatement` | editor | project | Run a Teradata statement that may write (MCP, assistant, dashboard, terminal) | `tool.teradata_execute_statement`, `ec.teradata.statement` | MCP; assistant; console; terminal |
+| `strata:InvokeEnterpriseMcpTool` | viewer | project | Call the project's Teradata Enterprise MCP tools (tdmcp_*; MCP, assistant, dashboard, terminal) | `tool.tdmcp`, `ec.emcp.tool` | MCP; assistant; console; terminal |
+| `strata:UseAssistantMemory` | editor | project | Let the assistant remember things (its memory tool), and change its memories by hand | `tool.memory`, `assistant.memory.write` | assistant; console (Settings, Memory) |
 | `strata:ProposeSql` | viewer | project | Let the assistant propose SQL for you to review | `tool.propose_sql` | assistant |
 | `strata:UseTerminal` | viewer | project | Open the project's terminal | `terminal.open` | terminal |
 | `strata:ManageTransformations` | editor | project | Set up dbt for the project and manage its jobs | `dbt.write` | console; terminal |

@@ -199,6 +199,12 @@ def query_teradata(project_id: str, body: QueryIn, request: Request, db: DB, ctx
     from ..authz import EDITOR, audit
 
     proj = _project(db, ctx, project_id, EDITOR, "project.read")
+    from ..iam.enforce import check as iam_check
+
+    # The organization's IAM policies decide this like the teradata_* tools at the MCP server and in
+    # the assistant (strata:QueryTeradata, strata:ExecuteTeradataStatement): TM-OAUTHAI-2.
+    iam_check(db, ctx, "ec.teradata.statement" if body.mode == "statement" else "ec.teradata.query",
+              tenant_id=proj.tenant_id, project_id=proj.id)
     if TD.availability(db, proj.id) != "on":
         raise errors.Conflict("no Teradata system is attached to this project's Elastic Compute",
                               next_step="Enable Elastic Compute and connect a Teradata system on the Engines page.")
