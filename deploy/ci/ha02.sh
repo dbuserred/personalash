@@ -55,6 +55,7 @@ ips=$(kubectl get pods -l app.kubernetes.io/component=api --field-selector=statu
   -o jsonpath='{.items[*].status.podIP}')
 clients="$(kubectl exec deploy/valkey -- valkey-cli client list)"
 for ip in $ips; do grep -q "addr=$ip:.*name=control-plane" <<<"$clients" || { echo "no Valkey client from $ip"; exit 1; }; done
-kubectl exec deploy/valkey -- valkey-cli info commandstats | grep -E '^cmdstat_(evalsha|eval):' | tee /tmp/scripts.txt
-grep -qE 'calls=[1-9]' /tmp/scripts.txt
+kubectl exec deploy/valkey -- valkey-cli info commandstats > /tmp/commandstats.txt
+grep -E '^cmdstat_(evalsha|eval):' /tmp/commandstats.txt | tee /tmp/scripts.txt || true
+grep -qE 'calls=[1-9]' /tmp/scripts.txt || { echo "no limiter scripts ran; Valkey's command stats:"; cat /tmp/commandstats.txt; exit 1; }
 echo "::endgroup::"

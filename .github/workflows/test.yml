@@ -427,11 +427,13 @@ jobs:
             echo "$pod: $mode"
             [ "$mode" = valkey ]
           done
-          # The token stays in the pod: from Valkey's own config file into valkey-cli's environment.
+          # The token stays in the pod: from Valkey's own config file into valkey-cli's environment
+          # (REDISCLI_AUTH is the name every valkey-cli reads; VALKEYCLI_AUTH only newer ones).
           kubectl -n cp exec deploy/valkey -- sh -c \
-            'VALKEYCLI_AUTH="$(sed -n "s/^requirepass //p" /etc/valkey/valkey.conf)" valkey-cli info commandstats' \
-            | grep -E '^cmdstat_(evalsha|eval):' | tee /tmp/scripts.txt
-          grep -qE 'calls=[1-9]' /tmp/scripts.txt
+            't="$(sed -n "s/^requirepass //p" /etc/valkey/valkey.conf)"; REDISCLI_AUTH="$t" VALKEYCLI_AUTH="$t" valkey-cli --no-auth-warning info commandstats' \
+            > /tmp/commandstats.txt
+          grep -E '^cmdstat_(evalsha|eval):' /tmp/commandstats.txt | tee /tmp/scripts.txt || true
+          grep -qE 'calls=[1-9]' /tmp/scripts.txt || { echo "no limiter scripts ran; Valkey's command stats:"; cat /tmp/commandstats.txt; exit 1; }
       - name: The live demo (pauses at every chapter; Enter pressed by CI), then its console tokens
         run: |
           CP_DEMO_PIPE=1 bash deploy/aws/deploy.sh demo rehearsal
