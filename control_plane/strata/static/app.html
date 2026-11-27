@@ -847,11 +847,48 @@
   #auth-sso .kv-v.row { flex-wrap: nowrap; justify-content: space-between; }
   #auth-sso .kv-v code { flex: 1 1 auto; }
   @media (max-width: 640px) { #auth-sso .kv { grid-template-columns: minmax(0, 1fr); gap: 4px; } }
+  /* Organization, Access (iam.js) */
+  .iam-page .seg-scroll { margin-bottom: 16px; }
+  .seg a.seg-link { display: inline-block; font-size: 12.5px; font-weight: 600; color: var(--muted); padding: 5px 12px; border-radius: 4px; text-decoration: none; white-space: nowrap; }
+  .seg a.seg-link.active { background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+  .iam-list { list-style: none; margin: 12px 0 0; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+  .iam-item { display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; border-bottom: 1px solid var(--border); min-width: 0; }
+  .iam-item:last-child { border-bottom: 0; }
+  .iam-item > .grow { min-width: 0; flex: 1 1 auto; }
+  .iam-item .row-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+  .iam-atts { list-style: none; margin: 6px 0 0; padding: 0; }
+  .iam-atts li { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 2px 0; }
+  .iam-editor { display: grid; grid-template-columns: auto minmax(0, 1fr); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--surface); overflow: hidden; }
+  .iam-gutter { font-family: var(--mono); font-size: 12.5px; line-height: 19px; padding: 8px 6px; text-align: right; color: var(--muted); background: var(--surface-2); border-right: 1px solid var(--border); overflow: hidden; user-select: none; min-width: 34px; }
+  .iam-gutter .ln.err { color: var(--danger); font-weight: 700; }
+  .iam-gutter .ln.warn { color: var(--warn, #b7791f); font-weight: 700; }
+  .iam-code { font-size: 12.5px; line-height: 19px; padding: 8px 10px; border: 0; border-radius: 0; resize: vertical; width: 100%; min-height: 120px; background: transparent; color: var(--text); white-space: pre; overflow: auto; tab-size: 2; }
+  .iam-code:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .iam-findings { list-style: none; margin: 10px 0 0; padding: 0; }
+  .iam-findings li { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 13px; flex-wrap: wrap; }
+  .iam-out:empty { display: none; }
+  .iam-out { margin-top: 10px; }
+  .iam-steps { padding-left: 20px; margin: 8px 0 12px; }
+  .iam-steps li { margin: 4px 0; }
+  .sim-ctx select { flex: 1 1 200px; min-width: 0; }
+  .sim-ctx input { flex: 1 1 160px; min-width: 0; }
+  .sim-result:empty { display: none; }
+  .sim-result { margin-top: 16px; }
+  .sim-card.allow { border-left: 4px solid var(--ok, #2f855a); }
+  .sim-card.deny { border-left: 4px solid var(--danger); }
+  .sim-verdict { font-size: 20px; font-weight: 700; }
+  .sim-card.allow .sim-verdict { color: var(--ok-text, var(--ok, #2f855a)); }
+  .sim-card.deny .sim-verdict { color: var(--danger); }
+  .iam-examples .btn { white-space: normal; text-align: left; height: auto; max-width: 100%; }
+  .aws-guard { border-top: 1px solid var(--border); padding-top: 12px; }
+  .aws-guard textarea { width: 100%; }
+  @media (max-width: 640px) { .iam-item { flex-direction: column; } .iam-item .row-actions { justify-content: flex-start; } }
 </style>
 </head>
 <body>
 <div id="app"><noscript>The Strata dashboard needs JavaScript.</noscript></div>
 <script src="/strata-static/auth-methods.js"></script>
+<script src="/strata-static/iam.js"></script>
 <script src="/strata-static/app.js"></script>
 </body>
 </html>

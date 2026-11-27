@@ -258,6 +258,7 @@ class Session:
         audited = self._mutating(name, sub, rest)
         try:
             limit = DEADLINES.get(name, DEADLINES["default"])
+            await self._iam_gate(name)
             await asyncio.wait_for(fn(rest, out, file=file), timeout=limit)
             ok, reason = True, None
         except asyncio.TimeoutError:
@@ -276,6 +277,29 @@ class Session:
         if audited:
             await self.audit(name, sub, rest, ok, reason)
         return ok
+
+    async def _iam_gate(self, name: str) -> None:
+        """Commands that reach data without an API route of their own (sql runs on the project's
+        key): the organization's IAM policies decide them too (strata:ExecuteSql). Other commands
+        call API routes, which check for themselves."""
+        if name != "sql":
+            return
+        from dataclasses import replace
+
+        from fastapi.concurrency import run_in_threadpool
+
+        def go():
+            from ...authz import authenticate
+            from ...iam.enforce import check
+
+            p = self.app.state.platform
+            with p.sessions() as db:
+                ctx = authenticate(db, p.signer, self.token, admin_token=p.settings.admin_token, client="terminal",
+                                   request_id=uuid.uuid4().hex, correlation_id=None)
+                check(db, replace(ctx, source_ip=self.client_ip), "terminal.sql", tenant_id=self.tenant_id,
+                      project_id=self.pid)
+
+        await run_in_threadpool(go)
 
     def _mutating(self, name: str, sub: str | None, rest: str) -> bool:
         words = rest.split()

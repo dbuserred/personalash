@@ -21,6 +21,17 @@ def _key(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def _where(request: Request) -> dict:
+    """aws:SourceIp and aws:SecureTransport for IAM conditions (control_plane/iam): the trusted client
+    address, and HTTPS (directly, or as a trusted proxy reports it)."""
+    ip = getattr(request.state, "client_ip", None)
+    peer = request.client.host if request.client else None
+    proxied = ip is not None and peer is not None and ip != peer
+    secure = request.url.scheme in ("https", "wss") or (
+        proxied and request.headers.get("x-forwarded-proto", "").lower() == "https")
+    return {"source_ip": ip, "secure": secure}
+
+
 def get_db(request: Request) -> Iterator[Session]:
     with request.app.state.platform.sessions() as db:
         yield db
@@ -50,7 +61,8 @@ def get_ctx(request: Request, db: Annotated[Session, Depends(get_db)],
             raise errors.Unavailable("identity is impaired and this caller has no recent authentication",
                                      retry_after=30)
         # The tenant's network policy and rate limits still apply below (SR-12).
-        ctx = replace(hit[0], request_id=request.state.request_id, client=client, network=request.state.network)
+        ctx = replace(hit[0], request_id=request.state.request_id, client=client, network=request.state.network,
+                      **_where(request))
     else:
         ctx = authenticate(db, platform.signer, token, admin_token=platform.settings.admin_token,
                            client=client, request_id=request.state.request_id, correlation_id=x_correlation_id)
@@ -63,7 +75,7 @@ def get_ctx(request: Request, db: Annotated[Session, Depends(get_db)],
             if exc.code == "fenced":
                 raise
         cache[_key(token)] = (ctx, clock.now())
-        ctx = replace(ctx, network=request.state.network)
+        ctx = replace(ctx, network=request.state.network, **_where(request))
     if ctx.tenant_id:
         tenant = db.get(Tenant, ctx.tenant_id)
         if tenant is not None and tenant.policy.get("management_access") == "private_only" \

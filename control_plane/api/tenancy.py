@@ -601,7 +601,12 @@ def _require_owner(db, ctx, tenant_id: str, action: str) -> None:
     someone to owner, or remove the owners, to get round what only owners may do."""
     from ..authz import deny, has_tenant_role
 
-    if ctx.is_platform or has_tenant_role(db, ctx, tenant_id, ("owner",)):
+    if ctx.is_platform:
+        return
+    if has_tenant_role(db, ctx, tenant_id, ("owner",)):
+        from ..iam.enforce import check as iam_check
+
+        iam_check(db, ctx, action, tenant_id=tenant_id, level=3)  # strata:ManageOwners, if IAM is in force
         return
     deny(db, ctx, action, "owner-required", tenant_id, None, None)
     raise errors.Forbidden(f"'{action}' requires a tenant owner", scope=tenant_id,

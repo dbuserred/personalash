@@ -403,6 +403,13 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     app.include_router(oauth_server_endpoints.router)
     app.include_router(oauth_server_metadata.router)
     app.add_middleware(StrataCORS)  # CORS for /p/<project>/... (not /pg): strata/oauth_server/cors.py
+    # AWS IAM: policies on Strata, signing in with AWS IAM identities (iam/, strata/iam/)
+    from .iam import routes as iam_routes
+    from .strata.iam import aws as strata_iam_aws, routes as strata_iam
+
+    app.include_router(iam_routes.router)
+    app.include_router(strata_iam.router)
+    app.include_router(strata_iam_aws.router)
     app.include_router(strata_dataplane.router)
     app.include_router(strata_site.router)
     return app

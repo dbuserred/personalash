@@ -1608,3 +1608,102 @@ class StrataOauthKey(TimestampMixin, Base):
     secret_ref: Mapped[str] = mapped_column(String(200))
     status: Mapped[str] = mapped_column(String(16), default="active")  # active | retired
     retired_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+# ---- IAM: AWS IAM-style policies on Strata, and signing in with AWS IAM identities (control_plane/iam) ----
+
+class IamPolicy(TimestampMixin, Base):
+    """A customer policy (AWS IAM JSON grammar) an owner wrote for the organization. Managed
+    policies (StrataOwnerAccess, ...) aren't rows: they are generated from the action catalog."""
+    __tablename__ = "iam_policies"
+    __table_args__ = (UniqueConstraint("tenant_id", "name", name="uq_iam_policy_name"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("pol"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    name: Mapped[str] = mapped_column(String(128))
+    description: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    document: Mapped[dict] = mapped_column(JSON, default=dict)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class IamAttachment(TimestampMixin, Base):
+    """A policy (a customer policy's id, or `managed:<name>`) attached to a target for a purpose:
+    identity (members, agent tokens, IAM trust bindings), boundary (the same targets), cap (agent
+    tokens, OAuth apps), guardrail (target_type `org`)."""
+    __tablename__ = "iam_attachments"
+    __table_args__ = (UniqueConstraint("policy_id", "target_type", "target_id", "purpose", name="uq_iam_attachment"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("att"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    policy_id: Mapped[str] = mapped_column(String(64), index=True)
+    target_type: Mapped[str] = mapped_column(String(16))  # org | member | agent | oauth_client | binding
+    target_id: Mapped[str] = mapped_column(String(64), index=True)
+    purpose: Mapped[str] = mapped_column(String(16))  # identity | boundary | cap | guardrail
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class IamTag(TimestampMixin, Base):
+    """Tags an owner sets on a member, an agent token or a trust binding (strata:PrincipalTag/<key>)."""
+    __tablename__ = "iam_tags"
+    __table_args__ = (UniqueConstraint("tenant_id", "target_type", "target_id", name="uq_iam_tags"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("tag"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    target_type: Mapped[str] = mapped_column(String(16))
+    target_id: Mapped[str] = mapped_column(String(64))
+    tags: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class IamTrustBinding(TimestampMixin, Base):
+    """Which AWS IAM principals may sign in to the organization, as which Strata identity: an AWS
+    account, principal ARN patterns (roles; users only with allow_users), the identity's role and
+    optional project, its longest session, and extra conditions on the sign-in."""
+    __tablename__ = "iam_trust_bindings"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("iamb"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    name: Mapped[str] = mapped_column(String(64))
+    account_id: Mapped[str] = mapped_column(String(12))
+    principal_patterns: Mapped[list] = mapped_column(JSON, default=list)
+    allow_users: Mapped[bool] = mapped_column(Boolean, default=False)
+    principal_id: Mapped[str] = mapped_column(String(32))  # the Strata identity (a service principal)
+    role: Mapped[str] = mapped_column(String(16), default="viewer")  # none | viewer | editor | owner
+    project_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    max_session_s: Mapped[int] = mapped_column(Integer, default=3600)
+    conditions: Mapped[dict] = mapped_column(JSON, default=dict)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class IamOrgState(TimestampMixin, Base):
+    """Whether IAM policies are in force for the organization, and a generation number every change
+    bumps (each decision reads it, so a change applies to the very next request)."""
+    __tablename__ = "iam_org_state"
+    tenant_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    generation: Mapped[int] = mapped_column(Integer, default=1)
+    active: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class IamNonce(Base):
+    """A sign-in nonce for AWS IAM federation: for one organization, five minutes, used once."""
+    __tablename__ = "iam_nonces"
+    nonce_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, index=True)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class IamTokenContext(Base):
+    """What a short-lived token was issued on: an AWS IAM sign-in (the principal's ARN, account and
+    user ID, through which binding) or a member's dashboard sign-in (when two-factor sign-in was
+    passed). Read by the condition keys aws:PrincipalArn, aws:MultiFactorAuthPresent, ..."""
+    __tablename__ = "iam_token_contexts"
+    credential_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    source: Mapped[str] = mapped_column(String(16))  # iam | member
+    binding_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    arn: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    account: Mapped[str | None] = mapped_column(String(12), nullable=True)
+    userid: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    username: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    mfa_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)

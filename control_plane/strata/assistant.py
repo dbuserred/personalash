@@ -797,6 +797,10 @@ class _Run:
         try:
             if name not in self.names:
                 raise errors.NotFound(f"unknown tool {name}")
+            from ..iam.enforce import tool_check
+
+            # The organization's IAM policies, if any, decide each tool call (strata:ExecuteSql, ...).
+            tool_check(db, self.ctx, name, tenant_id=self.proj.tenant_id, project_id=self.proj.id)
             if name == "memory":
                 out = self._memory(call)
             elif name == "propose_sql":
@@ -939,6 +943,9 @@ class _Run:
         args = c.input or {}
         what = sql_digest(str(args.get("query") or args.get("sql") or ""))
         try:
+            from ..iam.enforce import tool_check
+
+            tool_check(db, self.ctx, c.name, tenant_id=self.proj.tenant_id, project_id=self.proj.id)
             if c.name == "execute_sql":
                 from . import tools as T
 

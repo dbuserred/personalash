@@ -112,6 +112,10 @@ def authorize(db, platform, token: str, project_id: str, client_ip: str | None, 
         raise errors.Forbidden("this tenant accepts management requests only through its private endpoint")
     proj = _project_for(db, ctx, project_id, VIEWER, "project.read")
     require_member_mfa(db, proj.tenant_id, ctx.principal_id)
+    from ...iam.enforce import check as iam_check
+
+    ctx = dataclasses.replace(ctx, source_ip=client_ip)
+    iam_check(db, ctx, "terminal.open", tenant_id=proj.tenant_id, project_id=proj.id)  # strata:UseTerminal
     return ctx, proj
 
 

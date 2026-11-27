@@ -258,6 +258,9 @@ def connect_aws(project_id: str, body: ConnectIn, request: Request, db: DB, ctx:
             c.role_arn, c.account_id, changed = body.role_arn.strip(), acct, True
     if body.session_policy is not None:
         pol = core.check_policy(body.session_policy, core.SESSION_POLICY_CHARS, "session policy")
+        from ..iam.aws import validate_session_policy
+
+        validate_session_policy(pol)  # the AWS IAM grammar, strictly (control_plane/iam/policy.py)
         if pol != c.session_policy:
             c.session_policy, changed = pol, True
     if body.default_region is not None:

@@ -79,6 +79,12 @@ STORES: dict[str, StoreTier] = {
     # redirect URIs and scopes, and the keys that sign the tokens they get. Access, so Tier 0.
     "strata_oauth_servers": _t0("strata"), "strata_oauth_clients": _t0("strata"),
     "strata_oauth_keys": _t0("strata"),
+    # IAM (control_plane/iam): policies, attachments, guardrails, tags and AWS trust bindings decide
+    # who may do what; a sign-in nonce must stay used after a failover, and a token's context (its
+    # AWS principal, its MFA) is part of the credential. Access, so Tier 0.
+    "iam_policies": _t0("identity"), "iam_attachments": _t0("identity"), "iam_tags": _t0("identity"),
+    "iam_trust_bindings": _t0("identity"), "iam_org_state": _t0("identity"), "iam_nonces": _t0("identity"),
+    "iam_token_contexts": _t0("identity"),
     # Tier 1: shipped asynchronously, at most 1 minute behind
     "audit_events": StoreTier(1, "audit", "asynchronous shipping", "test_tier1_shipping_within_rpo", "id", 60),
     "alerts": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo", "updated_at", 60),

@@ -254,6 +254,16 @@
     return axModule;
   }
 
+  // Organization, Access: IAM policies, guardrails, trust bindings, the simulator (iam.js).
+  let iamModule = null;
+  function IAMX() {
+    if (!iamModule && window.StrataIam) {
+      iamModule = window.StrataIam({ h: h, mount: mount, icon: icon, cp: cp, busy: busy, toast: toast, modal: modal, confirmBox: confirmBox,
+        errorBox: errorBox, loading: loading, codeBlock: codeBlock, fmtAgo: fmtAgo, enc: enc, Halt: Halt });
+    }
+    return iamModule;
+  }
+
   function copyText(text, label) {
     const done = function () { toast((label || 'Value') + ' copied to clipboard'); };
     if (navigator.clipboard && window.isSecureContext) {
@@ -468,6 +478,7 @@
     [/^\/dashboard\/account\/security\/?$/, rSecurity],
     [/^\/dashboard\/org\/([^/]+)\/?$/, rOrg],
     [/^\/dashboard\/org\/([^/]+)\/settings\/?$/, rOrgSettings],
+    [/^\/dashboard\/org\/([^/]+)\/access(?:\/([a-z-]+))?\/?$/, rAccess],
     [/^\/dashboard\/org\/([^/]+)\/new-project\/?$/, rNewProject],
     [/^\/dashboard\/org\/([^/]+)\/project\/([^/]+)(?:\/([a-z-]+))?\/?$/, rProject]
   ];
@@ -1279,7 +1290,21 @@
       !owner ? h('p', { class: 'small', text: 'Only an owner can change this.' }) : null,
       owner && !(me.mfa && me.mfa.enabled) && !st.require_mfa ? h('div', { class: 'notice info mt-s' }, h('span', { class: 'small' }, 'Turn on two-factor authentication for your own account first, in ',
         h('a', { href: '/dashboard/account/security?next=' + enc(location.pathname), text: 'Settings: Security' }), '.')) : null,
-      err);
+      err,
+      h('h2', { class: 'mt-l', text: 'Access' }),
+      h('p', { class: 'small muted', text: 'AWS IAM-style policies on what members, agents, AWS identities and OAuth apps may do; guardrails for the whole organization; signing in with AWS IAM roles; and a policy simulator.' }),
+      h('a', { class: 'btn', href: '/dashboard/org/' + enc(org.id) + '/access', id: 'org-access-link' }, icon('lock'), h('span', { text: 'Open Access' })));
+  }
+
+  async function rAccess(orgId, tab, my) {
+    if (!S.token) { signedOut(); return; }
+    const r = await requireOrg(orgId);
+    if (!alive(my)) return;
+    setTitle('Access · ' + r.org.name);
+    const host = h('div', { class: 'container iam-page' }, loading());
+    appPage(r.me, r.org, [h('a', { class: 'crumb-name', href: '/dashboard/org/' + enc(orgId) + '/settings', text: 'Settings' }), h('span', { class: 'crumb-name', text: 'Access' })], host);
+    if (!IAMX()) { mount(host, errorBox({ message: "The access pages didn't load" })); return; }
+    await IAMX().page(host, { org: r.org, tab: tab });
   }
 
   // ---------------------------------------------------------------- organizations
@@ -7161,6 +7186,7 @@
         parts.push(h('div', { class: 'notice ok' }, h('strong', { text: 'Connected to AWS account ' + (c.account_id || '') }),
           h('p', { class: 'small' }, 'Try it in the terminal: ', h('code', { text: 'aws sts get-caller-identity' }), '. Verified ' + fmtAgo(c.verified_at) + '.'),
           h('div', { class: 'row wrap' }, verify, consoleBtn, consoleHost)));
+        if (IAMX()) parts.push(IAMX().awsGuardrails(ctx, c, owner));
         // Linked resources
         const res = st.resources || [];
         const linkIn = h('input', { type: 'text', id: 'aws-link', placeholder: 'arn:aws:s3:::my-bucket', autocomplete: 'off', spellcheck: 'false' });
