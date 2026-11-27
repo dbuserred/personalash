@@ -168,7 +168,7 @@ def authorize(ref: str, request: Request, db: DB, provider: str = "", redirect_t
                                     next_step="Turn it on under Authentication → Sign-in providers.",
                                     error_code="provider_disabled")
     st = settings_for(db, proj)
-    target = check_redirect(st, redirect_to) or (st.site_url or None)
+    target = check_redirect(st, redirect_to, request) or (st.site_url or None)
     if not target:
         raise errors.InvalidRequest("there is nowhere to send the user back to",
                                     next_step="Pass redirect_to, or set the project's site URL.")
@@ -262,7 +262,7 @@ async def callback_post(ref: str, request: Request, db: DB):
 
 def _callback(ref: str, request: Request, db, params: dict):
     from ..dataplane import _anon_limit
-    from ..endusers import _page, allowed_origins, origin, settings_for
+    from ..endusers import _page, redirect_allowed, settings_for
 
     _anon_limit(request)
     st = _claim_state(db, ref, str(params.get("state") or ""))
@@ -277,7 +277,7 @@ def _callback(ref: str, request: Request, db, params: dict):
         return _page("This app isn't available", "<p>Try again later.</p>", 503)
     settings = settings_for(db, proj)
     # The allow-list as it is now: an origin removed since the sign-in started isn't a target.
-    target = st.redirect_to if st.redirect_to and origin(st.redirect_to) in allowed_origins(settings) else None
+    target = st.redirect_to if redirect_allowed(settings, st.redirect_to, request) else None
     if target is None:
         return _page("This sign-in can't finish", "<p>The app's address is no longer allowed for this project.</p>", 400)
     implicit = st.flow == "implicit"

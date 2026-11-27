@@ -237,6 +237,12 @@ def project_limits(db: Session, proj: Project, registry) -> list[dict]:
     if custom or plan.max_custom_auth_providers:
         rows.append(_line("project", proj.id, "custom_auth_providers", custom,
                           override(t, "max_custom_auth_providers", plan.max_custom_auth_providers)))
+    from .models import StrataOauthClient
+
+    oauth_clients = count_live(db, StrataOauthClient, StrataOauthClient.project_id == proj.id)
+    if oauth_clients or plan.max_oauth_clients:
+        rows.append(_line("project", proj.id, "oauth_clients", oauth_clients,
+                          override(t, "max_oauth_clients", plan.max_oauth_clients)))
     return rows
 
 

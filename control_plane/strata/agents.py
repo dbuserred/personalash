@@ -14,6 +14,10 @@ read-write (adds `apply_migration`). With Elastic Compute enabled, the `teradata
 `teradata://syntax/{topic}` resources come too (strata/teradata): the syntax library always, and the
 query tools once a Teradata system is attached; `teradata_execute_statement` only for read-write
 tokens.
+
+The same endpoint also takes an end user's OAuth access token from the project's OAuth server (MCP
+authorization; strata/oauth_server/mcp.py): read-only tools as that user, under row-level security.
+Without a valid token it answers 401 with the protected-resource metadata's URL (RFC 9728).
 """
 from __future__ import annotations
 
@@ -233,13 +237,18 @@ async def mcp(ref: str, request: Request, authorization: Annotated[str | None, H
         msg = await request.json()
     except ValueError:
         return JSONResponse(_rpc(None, error={"code": -32700, "message": "parse error"}), status_code=400)
+    from .oauth_server import keys as oauth_keys, mcp as oauth_mcp
+
+    raw = (authorization or "")[7:].strip() if (authorization or "").lower().startswith("bearer ") else ""
     with request.app.state.platform.sessions() as db:
+        if oauth_keys.looks_issued(raw):  # an end user's OAuth token (strata/oauth_server/mcp.py)
+            return await oauth_mcp.handle(request, db, ref, raw, msg)
         try:
             t, proj = await run_in_threadpool(_agent, db, ref, authorization)
         except errors.ControlPlaneError as exc:
             obs.note(error=exc.message)
-            return JSONResponse({"error": "invalid_token", "error_description": exc.message}, status_code=401,
-                                headers={"WWW-Authenticate": "Bearer"})
+            # MCP authorization: where to get a token (RFC 9728 protected-resource metadata).
+            return oauth_mcp.unauthorized(request, ref, error="invalid_token" if raw else None, desc=exc.message)
         obs.note(role="agent")
         if isinstance(msg, list):
             return JSONResponse([await _handle(request, db, t, proj, m) for m in msg])
