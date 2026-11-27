@@ -69,6 +69,12 @@ STORES: dict[str, StoreTier] = {
     # which client (its secret is in the vault), and Google accounts linked to console accounts.
     # Both decide who may sign in how: access, so Tier 0.
     "strata_auth_providers": _t0("strata"), "strata_google_identities": _t0("strata"),
+    # Passkeys, phone sign-in and SAML SSO: who may sign in how (a project's methods, its identity
+    # providers' pinned certificates and routed domains; console passkeys and their single-use
+    # challenges, which like MFA challenges must stay used after a failover). Access, so Tier 0.
+    "strata_auth_methods": _t0("strata"), "strata_saml_providers": _t0("strata"),
+    "strata_saml_domains": _t0("strata"), "strata_account_passkeys": _t0("strata"),
+    "strata_webauthn_challenges": _t0("strata"),
     # Tier 1: shipped asynchronously, at most 1 minute behind
     "audit_events": StoreTier(1, "audit", "asynchronous shipping", "test_tier1_shipping_within_rpo", "id", 60),
     "alerts": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo", "updated_at", 60),
@@ -120,6 +126,10 @@ STORES: dict[str, StoreTier] = {
                                          "updated_at", 60),
     "strata_terminal_variables": StoreTier(1, "strata", "asynchronous shipping",
                                            "test_tier1_shipping_within_rpo", "updated_at", 60),
+    # SMS sent per project per day (the plan's daily cap): a failover may forget up to a minute of
+    # counts, letting a few more messages through that day.
+    "strata_sms_usage": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                  "updated_at", 60),
     "notification_channels": StoreTier(1, "observability", "asynchronous shipping",
                                        "test_tier1_shipping_within_rpo", "updated_at", 60),
     "alert_rules": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo",

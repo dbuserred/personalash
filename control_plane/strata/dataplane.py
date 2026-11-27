@@ -480,6 +480,10 @@ def bootstrap(backend, database: str, owner: str, login: str) -> None:
 
     oauth_bootstrap(backend, database, owner)  # identities, PKCE codes, email one-time codes (strata/oauth)
 
+    from .auth_schema import SQL as AUTH_METHODS_SQL  # passkeys, phone sign-in, SAML (strata/auth_schema.py)
+
+    backend._run(AUTH_METHODS_SQL.format(owner=owner, ro=ro), dbname=database)
+
 
 BOOTSTRAP_SQL = r"""
 SET ROLE "{owner}";
@@ -1046,7 +1050,8 @@ def _session(pdb: ProjectDB, conn, user: dict, *, aal: str = "aal1", amr: list |
     now = int(time.time())
     amr = amr if amr is not None else [{"method": "password", "timestamp": now}]
     access = tokens.sign({"iss": "strata", "ref": pdb.project.id, "gen": pdb.generation, "role": "authenticated",
-                          "sub": str(user["id"]), "email": user["email"], "aal": aal, "amr": amr,
+                          "sub": str(user["id"]), "email": user["email"], "phone": user.get("phone") or "",
+                          "aal": aal, "amr": amr,
                           "iat": now, "exp": now + ACCESS_TTL_S}, pdb.secret)
     refresh = secrets.token_urlsafe(32)
     conn.execute("INSERT INTO auth.refresh_tokens (token_hash, user_id, generation, aal, amr) VALUES (%s, %s, %s, %s, %s)",
@@ -1060,10 +1065,13 @@ def _user_view(u: dict) -> dict:
     return {"id": str(u["id"]), "email": u["email"], "user_metadata": u.get("raw_user_meta_data") or {},
             "created_at": u["created_at"].isoformat(),
             "last_sign_in_at": u["last_sign_in_at"].isoformat() if u.get("last_sign_in_at") else None,
-            "email_confirmed_at": confirmed.isoformat() if confirmed else None}
+            "email_confirmed_at": confirmed.isoformat() if confirmed else None,
+            "phone": u.get("phone") or "",
+            "phone_confirmed_at": u["phone_confirmed_at"].isoformat() if u.get("phone_confirmed_at") else None}
 
 
-USER_COLS = "id, email, encrypted_password, raw_user_meta_data, created_at, last_sign_in_at, email_confirmed_at"
+USER_COLS = "id, email, encrypted_password, raw_user_meta_data, created_at, last_sign_in_at, email_confirmed_at, " \
+            "phone, phone_confirmed_at"
 
 
 def _fetch_user(conn, where: str, arg) -> dict | None:

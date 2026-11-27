@@ -9,6 +9,10 @@ storage) built as a customer of the multi-tenant control plane.
     (SVG) an authenticator app scans; accounts.py uses them for two-factor sign-in.
   * endusers.py: a project's end users' confirmation emails, redirect allow-list and TOTP
     factors (`aal` in tokens, `auth.aal()` in policies).
+  * passkeys.py, account_passkeys.py and webauthn_core.py: passkeys (WebAuthn) for end users and
+    console accounts; phone.py and sms.py: phone sign-in with SMS codes; saml/: SAML 2.0
+    enterprise SSO; authmethods.py: a project's settings for them; auth_schema.py: their tables in
+    each project's database.
   * dataplane.py: each project's backend, on the project's own Postgres (the Mercury engine):
     API keys, a REST API generated from its tables, end-user auth, file storage and SQL.
   * teradata/ and ec.py: Elastic Compute as the project's Teradata Vantage system (attach, check,

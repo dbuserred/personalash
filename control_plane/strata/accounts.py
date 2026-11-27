@@ -149,8 +149,18 @@ def _factor(db, account_id: str, *, confirmed: bool = True) -> StrataMfaFactor |
     return f
 
 
-def mfa_enabled(db, account_id: str) -> bool:
+def totp_enabled(db, account_id: str) -> bool:
+    """An authenticator app (TOTP) is on: what recovery codes and turning TOTP off are about."""
     return _factor(db, account_id) is not None
+
+
+def mfa_enabled(db, account_id: str) -> bool:
+    """Two-factor sign-in is on: an authenticator app, or a passkey (strata/account_passkeys.py;
+    always with user verification). Password and GitHub sign-ins then take a second step, sensitive
+    changes need a second factor, and "Require MFA" organizations let the account in."""
+    from .account_passkeys import has_passkey
+
+    return totp_enabled(db, account_id) or has_passkey(db, account_id)
 
 
 def org_requires_mfa(db, tenant_id: str) -> bool:
@@ -211,6 +221,10 @@ def _use_code(db, request: Request, acc: StrataAccount, code: str, *, recovery: 
     """Check a second-factor code: a TOTP code for a step later than the last one accepted
     (claimed in one conditional UPDATE, so a code works once even when sent twice at once), or,
     when `recovery`, an unused recovery code (marked used the same way). "totp", "recovery" or None."""
+    if code.startswith("pkr_"):  # a passkey re-authentication (POST /account/passkeys/reauth)
+        from .account_passkeys import use_reauth_code
+
+        return "webauthn" if use_reauth_code(db, acc.id, code) else None
     f = _factor(db, acc.id)
     if f is None:
         return None
@@ -589,13 +603,17 @@ def mfa_challenge(db, acc: StrataAccount) -> dict | None:
     way in skips the second step. The caller commits."""
     if not mfa_enabled(db, acc.id):
         return None
+    from .account_passkeys import has_passkey
+
     challenge = "smc_" + secrets.token_urlsafe(32)
     db.execute(delete(StrataMfaChallenge).where(StrataMfaChallenge.expires_at <= clock.now())
                .execution_options(synchronize_session=False))
     db.add(StrataMfaChallenge(token_hash=sha256(challenge), account_id=acc.id,
                               expires_at=clock.now() + MFA_CHALLENGE_TTL))
     return {"mfa_required": True, "challenge": challenge,
-            "expires_in_s": int(MFA_CHALLENGE_TTL.total_seconds()), "methods": ["totp", "recovery_code"]}
+            "expires_in_s": int(MFA_CHALLENGE_TTL.total_seconds()),
+            "methods": (["totp", "recovery_code"] if totp_enabled(db, acc.id) else [])
+                       + (["webauthn"] if has_passkey(db, acc.id) else [])}
 
 
 class SignInMfaIn(BaseModel):
@@ -671,8 +689,12 @@ def me(db: DB, authorization: Auth = None):
 def mfa_status(db: DB, authorization: Auth = None):
     acc = current_account(db, authorization)
     f = _factor(db, acc.id)
+    from .account_passkeys import has_passkey
+
+    pk = has_passkey(db, acc.id)
     return {"enabled": f is not None, "enabled_at": f.confirmed_at.isoformat() if f else None,
-            "recovery_codes_left": _codes_left(db, acc.id) if f else 0, "methods": ["totp"] if f else []}
+            "recovery_codes_left": _codes_left(db, acc.id) if f else 0,
+            "methods": (["totp"] if f else []) + (["webauthn"] if pk else []), "two_factor": f is not None or pk}
 
 
 class PasswordIn(BaseModel):
@@ -688,7 +710,7 @@ def mfa_enroll(body: PasswordIn, request: Request, db: DB, authorization: Auth =
     from . import qr
 
     acc = current_account(db, authorization)
-    if mfa_enabled(db, acc.id):
+    if totp_enabled(db, acc.id):
         raise errors.Conflict("two-factor authentication is already on",
                               next_step="Turn it off first to move to a new authenticator app.")
     if _locked(acc):
@@ -756,7 +778,7 @@ def mfa_disable(body: ReauthIn, request: Request, db: DB, authorization: Auth = 
     """Turn two-factor sign-in off: needs the password and a current code (or a recovery code, for
     a lost phone). Org tokens end, and the account's email gets a notice."""
     acc = current_account(db, authorization)
-    if not mfa_enabled(db, acc.id):
+    if not totp_enabled(db, acc.id):
         raise errors.Conflict("two-factor authentication is already off")
     out = _reauth(db, request, acc, body.password, body.code, recovery=True)
     db.execute(delete(StrataMfaFactor).where(StrataMfaFactor.account_id == acc.id)
@@ -776,7 +798,7 @@ def mfa_disable(body: ReauthIn, request: Request, db: DB, authorization: Auth = 
 def mfa_regenerate(body: CodeIn, request: Request, db: DB, authorization: Auth = None):
     """Ten new recovery codes (the old ones stop working), for a fresh code from the app."""
     acc = current_account(db, authorization)
-    if not mfa_enabled(db, acc.id):
+    if not totp_enabled(db, acc.id):
         raise errors.Conflict("two-factor authentication is off", next_step="Turn it on first.")
     if _locked(acc):
         raise _paused()

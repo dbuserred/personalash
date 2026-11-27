@@ -52,7 +52,7 @@ def _code_hash(secret: str, email: str, code: str) -> str:
     return hmac.new(secret.encode(), f"otp:{email}:{code}".encode(), hashlib.sha256).hexdigest()
 
 
-@router.post("/auth/v1/otp")
+# Served through strata/phone.py's POST /auth/v1/otp (one route for phone and email).
 async def otp_request(ref: str, request: Request, db: DB):
     from ..dataplane import _anon_limit, _body_json, _owner, _run, caller, project_db
     from ..endusers import _link_base, check_redirect, settings_for
@@ -91,6 +91,13 @@ async def otp_request(ref: str, request: Request, db: DB):
             return {}
         exists = conn.execute("SELECT 1 FROM auth.users WHERE email = %s", (email,)).fetchone() is not None
         if not exists and not create:
+            return {}
+        # A user who signs in through their company's identity provider (SAML) must keep doing so:
+        # a link to the mailbox would skip the IdP (its MFA, its offboarding). Same reply as ever.
+        if exists and conn.execute("SELECT to_regclass('auth.saml_identities')").fetchone()[0] is not None \
+                and conn.execute("SELECT 1 FROM auth.saml_identities s JOIN auth.users u ON u.id = s.user_id "
+                                   "WHERE u.email = %s", (email,)).fetchone() is not None:
+            log.info("end-user sign-in email not sent: the address signs in with SSO")
             return {}
         if (mailed and base is None) or (not mailed and not s.strata_show_links):
             log.warning("end-user sign-in email not sent: email delivery isn't configured (CP_SMTP_HOST, CP_PUBLIC_URL)")
