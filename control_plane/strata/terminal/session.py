@@ -32,7 +32,8 @@ MAX_FILE = 5 * 1024 ** 2         # an uploaded or downloaded file
 SCRIPT_MAX_BYTES = 64 * 1024
 SCRIPT_MAX_LINES = 1000          # lines one `run` executes, nested scripts included
 SCRIPT_MAX_DEPTH = 3
-DEADLINES = {"default": 60.0, "ai": 150.0, "run": 600.0, "logs": 600.0, "branch": 180.0, "aws": 90.0}
+DEADLINES = {"default": 60.0, "ai": 150.0, "run": 600.0, "logs": 600.0, "branch": 180.0, "aws": 90.0,
+             "functions": 120.0}
 TAIL_EVERY_S = 2.0
 
 Emit = Callable[[dict], Awaitable[None]]
@@ -106,6 +107,8 @@ HELP = [
     ("keys [--reveal]", "the anon key; --reveal also shows the service_role key (audited)"),
     ("aws <service> <operation> [--param value] [--region r] [--output table]", "AWS, as your project's role"),
     ("aws status | verify | resources | link <arn> | unlink <arn> | console [page]", "the AWS connection"),
+    ("functions list | deploy <name> [--template t] [--runtime node|python]", "functions (AWS Lambda in your account)"),
+    ("functions invoke <name> '<json>' | logs <name> [--tail] | delete <name> --yes", "test, logs, delete a function"),
     ("script ls | new <name> | edit <name> | show <name> | rm <name>", "saved scripts"),
     ("run <script> [NAME=value ...] / run --file", "run a saved script, or one from a file"),
     ("var ls | set <NAME> <value> | rm <NAME>", "the project's script variables (not secrets)"),
@@ -114,12 +117,13 @@ HELP = [
     ("history [n] / clear", "your recent commands here / clear the screen"),
 ]
 COMMANDS = ["help", "whoami", "project", "branch", "sql", "\\x", "tables", "describe", "rest", "auth", "storage",
-            "logs", "ops", "analytics", "teradata", "tdmcp", "dashboards", "ai", "keys", "aws", "script", "run", "var", "env",
-            "echo", "sleep", "history", "clear", "exit"]
+            "logs", "ops", "analytics", "teradata", "tdmcp", "dashboards", "ai", "keys", "aws", "functions", "script", "run", "var",
+            "env", "echo", "sleep", "history", "clear", "exit"]
 SUBCOMMANDS = {"branch": ["list", "create", "use", "delete"], "rest": ["get", "post", "patch", "delete"],
                "auth": ["users"], "storage": ["ls", "put", "get"], "analytics": ["sql", "sessions"],
                "teradata": ["sql", "env"], "tdmcp": ["tools", "call", "prompts", "prompt", "test"], "dashboards": ["list", "refresh"], "script": ["ls", "new", "edit", "show", "rm"],
                "var": ["ls", "set", "rm"], "sql": ["import"],
+               "functions": ["list", "deploy", "invoke", "logs", "delete"],
                "aws": ["status", "verify", "resources", "link", "unlink", "console", "sts", "s3", "ec2", "rds",
                        "lambda", "cloudwatch", "logs", "secretsmanager", "dynamodb", "iam"]}
 # Commands whose effect is a change: each gets a terminal.command audit event (besides whatever the
@@ -289,6 +293,8 @@ class Session:
             return True  # any statement may change something: each one is audited (its SHA-256 and an excerpt)
         if name == "aws":
             return sub not in (None, "status", "resources", "verify")
+        if name == "functions":
+            return sub in ("deploy", "invoke", "delete")
         return (name, sub) in MUTATING
 
     async def audit(self, name: str, sub: str | None, rest: str, ok: bool, reason: str | None) -> None:
@@ -1067,6 +1073,11 @@ class Session:
         await out("\n".join(f"{i + 1:>5}  {c}" for i, c in enumerate(items)) if items else "No history yet.")
 
     # -- AWS
+    async def cmd_functions(self, rest, out, **_):
+        from ..functions import terminal as FT
+
+        await FT.run(self, rest, out)
+
     async def cmd_aws(self, rest, out, *, file=None, **_):
         w = T.split(rest)
         if not w:

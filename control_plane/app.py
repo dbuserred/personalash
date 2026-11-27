@@ -387,6 +387,9 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
 
     app.include_router(strata_aws.router)
     app.include_router(strata_terminal.router)
+    from .strata.functions import routes as strata_functions  # also registers the strata.function.* workflows
+
+    app.include_router(strata_functions.router)
     from .strata.oauth import config as strata_oauth_config, console as strata_oauth_console
     from .strata.oauth import flow as strata_oauth_flow, otp as strata_oauth_otp
 

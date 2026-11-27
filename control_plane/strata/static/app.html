@@ -790,6 +790,39 @@
   .aws-res li { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border); min-width: 0; }
   .aws-res li code { flex: 1; min-width: 0; }
 
+  /* ---------- functions (functions.js) */
+  .fn-intro { margin-bottom: 16px; }
+  .fn-intro .progress { margin: 10px 0 4px; max-width: none; }
+  .fn-intro .aws-step.fn-done .aws-step-n { background: var(--ok-soft); color: var(--ok); }
+  .fn-intro .aws-step.fn-done h3 { color: var(--muted); }
+  .fn-items { list-style: none; padding: 0; margin: 0; }
+  .fn-items li + li { border-top: 1px solid var(--border); }
+  .fn-item { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; width: 100%; background: none; border: 0; padding: 12px 4px; font: inherit; color: var(--text); text-align: left; cursor: pointer; border-radius: var(--radius-sm); min-width: 0; }
+  .fn-item:hover { background: var(--surface-2); }
+  .fn-item-main { display: flex; align-items: center; gap: 8px; }
+  .fn-item-meta { overflow-wrap: anywhere; }
+  .fn-editor { display: grid; grid-template-columns: auto minmax(0, 1fr); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--surface); overflow: hidden; height: 420px; }
+  .fn-gutter { margin: 0; padding: 10px 8px 10px 10px; background: var(--surface-2); color: var(--muted); text-align: right; font-family: var(--mono); font-size: 13px; line-height: 1.5; overflow: hidden; user-select: none; border-right: 1px solid var(--border); min-width: 36px; }
+  .fn-code { width: 100%; height: 100%; margin: 0; border: 0; border-radius: 0; padding: 10px 12px; resize: none; font-family: var(--mono); font-size: 13px; line-height: 1.5; white-space: pre; overflow: auto; background: var(--surface); color: var(--text); tab-size: 2; }
+  .fn-code:focus { outline: none; box-shadow: none; }
+  .fn-editor:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  textarea.fn-payload { height: auto; min-height: 120px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); }
+  .fn-logs { background: var(--code-bg); color: var(--code-text); font-family: var(--mono); font-size: 12.5px; line-height: 1.5; padding: 12px; border-radius: var(--radius-sm); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto; margin: 6px 0 0; }
+  .fn-logs-tall { max-height: 460px; min-height: 120px; }
+  .fn-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 14px 0; }
+  .fn-pane { padding-top: 6px; }
+  .fn-pane h3 { font-size: 14px; margin: 14px 0 6px; }
+  .fn-env-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto; gap: 8px; margin-bottom: 8px; }
+  .fn-more { margin: 10px 0; }
+  .fn-more > summary { cursor: pointer; font-weight: 600; font-size: 14px; }
+  .fn-url { overflow-wrap: anywhere; }
+  @media (max-width: 640px) {
+    .fn-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .fn-editor { height: 340px; }
+    .fn-env-row { grid-template-columns: minmax(0, 1fr) auto; }
+    .fn-env-row input:nth-child(2) { grid-column: 1; grid-row: 2; }
+  }
+
   @media (max-width: 1100px) {
     .link-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .docs-layout { grid-template-columns: minmax(0, 1fr); }
@@ -852,6 +885,7 @@
 <body>
 <div id="app"><noscript>The Strata dashboard needs JavaScript.</noscript></div>
 <script src="/strata-static/auth-methods.js"></script>
+<script src="/strata-static/functions.js"></script>
 <script src="/strata-static/app.js"></script>
 </body>
 </html>

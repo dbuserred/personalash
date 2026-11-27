@@ -8,11 +8,11 @@ projects, the Mercury engine and the secret store), so it doubles as an end-to-e
 | | Where |
 |---|---|
 | Website | `/` |
-| Dashboard | `/dashboard` (sign up, organizations, projects, engines, analytics, AI agents, table editor, SQL editor, terminal, Teradata SQL, auth, storage, API docs, logs, reports, alerts, operations) |
+| Dashboard | `/dashboard` (sign up, organizations, projects, engines, analytics, AI agents, table editor, SQL editor, terminal, Teradata SQL, auth, storage, functions, API docs, logs, reports, alerts, operations) |
 | Account API | `/strata/v1` |
 | Each project's API | `/p/<project id>/rest/v1`, `/auth/v1`, `/storage/v1` |
 | Code | [`control_plane/strata/`](../control_plane/strata) |
-| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_mfa.py`](../tests/test_strata_mfa.py) and [`test_strata_email_verify.py`](../tests/test_strata_email_verify.py) (two-factor sign-in and email confirmation), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver), [`test_strata_teradata_emcp.py`](../tests/test_strata_teradata_emcp.py) (Teradata Enterprise MCP, with a fake server), [`test_strata_github.py`](../tests/test_strata_github.py) (GitHub integration, with a fake GitHub), [`test_strata_terminal.py`](../tests/test_strata_terminal.py) (the terminal), [`test_strata_aws.py`](../tests/test_strata_aws.py) (AWS integration, with botocore's Stubber) |
+| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_mfa.py`](../tests/test_strata_mfa.py) and [`test_strata_email_verify.py`](../tests/test_strata_email_verify.py) (two-factor sign-in and email confirmation), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver), [`test_strata_teradata_emcp.py`](../tests/test_strata_teradata_emcp.py) (Teradata Enterprise MCP, with a fake server), [`test_strata_github.py`](../tests/test_strata_github.py) (GitHub integration, with a fake GitHub), [`test_strata_terminal.py`](../tests/test_strata_terminal.py) (the terminal), [`test_strata_aws.py`](../tests/test_strata_aws.py) (AWS integration, with botocore's Stubber), [`test_strata_functions.py`](../tests/test_strata_functions.py) (Functions on AWS Lambda, with botocore's Stubber) |
 
 ## The journey
 
@@ -1123,6 +1123,7 @@ todo-app@dev$ tables
 | `ai <question>` | The assistant. It only reads; a change comes back as SQL for you to review and run with `sql`. `ai --new` starts over | editor |
 | `keys [--reveal]` | The anon key. `--reveal` also prints the service_role key, and is audited | editor |
 | `aws ...` | Your AWS account: see [AWS integration](#aws-integration) | editor |
+| `functions list\|deploy <name> [--template t]\|invoke <name> '<json>'\|logs <name> [--tail]\|delete <name> --yes` | Functions (AWS Lambda): see [Functions](#functions-aws-lambda) | viewer to list, editor otherwise |
 | `script ls\|new\|edit\|show\|rm <name>`, `run <name> [NAME=value]`, `run --file` | Saved scripts | viewer to list and run (each line needs its own permission), editor to change |
 | `var ls\|set NAME value\|rm NAME` | Script variables | viewer / editor |
 | `echo`, `sleep`, `history [n]`, `clear` | | |
@@ -1288,6 +1289,161 @@ in a new tab; it's a credential, so it isn't logged or kept.
   `CP_AWS_TRUST_PRINCIPAL_ARN`: see [`deploy/aws/README.md`](../deploy/aws/README.md). Other partitions
   (`aws-us-gov`, `aws-cn`): `CP_AWS_PARTITIONS`, operators only.
 - **Security:** TM-AWS-1 to TM-AWS-9 in the [threat model](threat-model.md).
+- **Functions:** the Functions preset (or **Allow Functions**) adds an execution role and permissions on
+  this project's `strata-*` Lambda functions only: see [Functions (AWS Lambda)](#functions-aws-lambda).
+
+## Functions (AWS Lambda)
+
+**Functions** run your own server-side code (Node.js 22 or Python 3.13) next to your project: a
+webhook receiver, a scheduled job, an API endpoint that does something the REST API can't. Each
+function is an **AWS Lambda function in your own AWS account**, in the region you pick, and Strata
+gives it your project's URL and anon key. Strata creates, updates, tests and deletes it for you
+through the [AWS integration](#aws-integration)'s role; you never handle AWS keys. Code:
+[`control_plane/strata/functions/`](../control_plane/strata/functions); tests:
+[`tests/test_strata_functions.py`](../tests/test_strata_functions.py) (botocore's Stubber: no real AWS).
+
+> Compared with Supabase Edge Functions: those run on Supabase's servers in Deno/TypeScript; Strata's
+> run in **your** AWS account (your bill, your limits, your VPCs and services within reach), in any
+> region you pick, in Node.js or Python.
+
+The **Functions** page (in the sidebar, after Storage) shows three steps until you've done them:
+connect AWS, create your first function, invoke it.
+
+### 1. Connect AWS, with the Functions permissions (project owner, once)
+
+1. Open **Settings**, card **Integrations · AWS**. Under **Choose what Strata may do**, pick
+   **Functions (read-only, plus Strata functions)**, or keep another preset and tick **Allow
+   Functions (AWS Lambda)**. Choose **Start connecting** (or **Update the template**).
+2. **Download the CloudFormation template**, **Open CloudFormation**, **Create stack**, **Upload a
+   template file**, tick the IAM acknowledgement and create it (one upload, no typing).
+3. Paste the stack's **RoleArn** output and choose **Connect**.
+
+What the Functions option adds to the template, and nothing more:
+
+- a role **`StrataFunctionsExecution-<project>`** that your functions run as. Only Lambda can use
+  it; it has AWS's `AWSLambdaBasicExecutionRole` (writing its own logs) and may read one secret,
+  `strata/<project id>/service_role`, which exists only if an owner turns the service_role key on;
+- on the `StrataAccess-*` role, an inline policy `StrataFunctions`: `lambda:*` on functions named
+  `strata-<project short id>-*` only, `iam:PassRole` on that execution role only (and only to
+  Lambda), CloudWatch Logs reads on `/aws/lambda/strata-<project short id>-*`, EventBridge rules
+  `strata-<project short id>-*` (schedules), and that one Secrets Manager secret.
+
+**Already connected?** Your role keeps working as it is. Tick **Allow Functions**, choose **Update
+the template**, download it, and in CloudFormation choose your stack, **Update**, **Replace existing
+template**, upload it. Until then a deploy fails with "the project's AWS role may not ... Update your
+stack": the Functions page links you to the AWS settings, and **Retry** on the Operations page (or
+**Deploy again**) picks up where it stopped once the stack is updated.
+
+### 2. Create a function from a template
+
+**New function**: give it a name (`hello`; in AWS it becomes `strata-<project short id>-hello`), pick
+a template and a runtime, look at the code (edit it if you like) and **Create and deploy**.
+
+| Template | What it does |
+|---|---|
+| Hello | Answers `{"message": "Hello, <name>!"}`: the smallest function, to see it work |
+| Query my database via REST | Reads rows from a table (`todos`; change `TABLE`) through your REST API **as the caller**: it passes the caller's JWT on, so row-level security decides what they see |
+| Webhook receiver | Receives a POST, checks an `X-Signature-256: sha256=<HMAC>` header if you set `WEBHOOK_SECRET`, answers 200 |
+| Scheduled job | Runs on a schedule (EventBridge), e.g. `rate(1 hour)` or `cron(0 3 * * ? *)` (UTC) |
+
+Strata zips the file in memory (one file, at most 256 KB of code), creates the Lambda function
+(arm64, 128 MB, 10 s by default; change them in **Settings**) and sets its environment:
+
+| Variable | Value |
+|---|---|
+| `STRATA_URL` | your project's API, `https://…/p/<project id>` |
+| `STRATA_ANON_KEY` | the anon key (public, like in your web app) |
+| `STRATA_SERVICE_ROLE_SECRET` | only if an owner turned the service_role key on: the **name** of the Secrets Manager secret, never the key |
+| yours | custom variables from **Settings, Environment variables** (stored encrypted; values are never shown again) |
+
+Every deploy, change and delete is an **operation** (`strata.function.deploy`, `…delete`) that you see
+on the Operations page, with its steps (secret, code, URL, schedule). Deploying the same code again
+changes nothing in AWS: Strata compares the zip's SHA-256 with Lambda's.
+
+**The service_role key** bypasses row-level security, so only an owner can give it to a function
+(the Scheduled job template uses it if it's there). Strata puts it in your AWS Secrets Manager as
+`strata/<project id>/service_role`; the function reads it at run time with the AWS SDK the runtime
+already has. After rotating your API keys, deploy the function again.
+
+### 3. Test it
+
+Open the function, **Test**, edit the JSON payload (it's the `event` your handler gets) and **Test**.
+You see the status, the response, the last 4 KB of its log output, and what the run cost: duration,
+billed duration and memory used. Payloads up to 256 KB; responses are cut at 1 MB.
+
+### 4. Get a URL, and call it from your app
+
+In **Settings**, **Function URL**:
+
+- **URL, signed requests only (AWS_IAM)**, the default when you ask for a URL: only callers with
+  AWS credentials (another AWS service, or [API Gateway](https://docs.aws.amazon.com/apigateway/)
+  in front of it with your own authorizer) can call it.
+- **Public URL (NONE)**, owners only: anyone with the URL can call it, so the function must check
+  who's calling. The REST template does: it sends the caller's JWT on to your API, where row-level
+  security applies. Every call is billed to your AWS account.
+
+Copy the URL, then from your web app, as the signed-in user:
+
+```js
+const res = await fetch('https://<id>.lambda-url.<region>.on.aws/', {
+  method: 'POST',
+  headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ hello: 'world' }),
+});
+const rows = await res.json();
+```
+
+### Logs
+
+**Logs** shows the function's CloudWatch Logs (`/aws/lambda/strata-…`) for the last 15 minutes to
+24 hours, 200 lines a page (**Load more** for the next). Log text is shown as plain text.
+
+### In the terminal and with Ask AI
+
+```
+todo-app$ functions deploy hello --template hello
+Deployed hello as strata-5b35e9b2f0-hello (Node.js 22, us-east-1).
+todo-app$ functions invoke hello '{"name": "Ada"}'
+status 200
+{ "statusCode": 200, "body": "{\"message\":\"Hello, Ada!\"}" }
+duration ms 2.71, billed ms 3, memory mb 128, max memory used mb 64
+todo-app$ functions logs hello --tail
+todo-app$ functions list
+todo-app$ functions delete hello --yes
+```
+
+`functions deploy <name> [--template hello|rest|webhook|scheduled] [--runtime node|python]` creates
+the function, or deploys an existing one again. **Ask AI** can list your functions and read their
+logs (`list_functions`, `get_function_logs`); invoking or deploying one (`invoke_function`,
+`deploy_function`) waits for your approval, like any change.
+
+### Costs
+
+Functions run in your AWS account, so AWS bills you directly. Lambda's free tier covers 1 million
+requests and 400,000 GB-seconds a month (a 128 MB function that runs 100 ms uses 0.0125 GB-seconds);
+CloudWatch Logs, Secrets Manager ($0.40 a secret a month) and EventBridge have their own prices. To
+keep a mistake from running up your bill, Strata allows per project 30 test invocations a minute, 60
+deploys an hour and 25 functions; a public URL is your choice, and a schedule runs only as often as
+you set it.
+
+### Details
+
+- **Who may do what:** viewers see the functions and their code; editors create, deploy, test, read
+  logs and delete; owners alone turn on the service_role key or a public URL (both audited).
+  Identities bound to a non-production environment can't use Functions.
+- **Names and ownership:** Strata only touches functions named `strata-<project short id>-*` in the
+  connected account that carry the tag `strata-project=<project id>`; a function of that name
+  that isn't tagged for the project is left alone.
+- **Where operations run:** in the API, which has Strata's AWS identity (the controller has none). A
+  step that waits for AWS (throttling, IAM propagation) continues the next time the Functions page
+  loads, or with **Retry**.
+- **Deleting** a function removes its Lambda function, URL, schedule (and the service_role secret,
+  after 7 days, if no other function uses it); its CloudWatch logs stay. Deleting the project leaves
+  the Lambda functions in your account (like the role): delete them there.
+- **API** (organization token): `GET|POST /strata/v1/projects/{id}/functions`,
+  `GET|PATCH|DELETE .../functions/{name}`, `POST .../functions/{name}:deploy`,
+  `POST .../functions/{name}:invoke`, `GET .../functions/{name}/logs?minutes=&limit=&next_token=`.
+- **Security:** TM-FN-1 to TM-FN-8 in the [threat model](threat-model.md).
 
 ## Dashboards
 

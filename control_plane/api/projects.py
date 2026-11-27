@@ -1084,6 +1084,11 @@ def retry_operation(op_id: str, request: Request, db: DB, ctx: CTX):
     audit(db, ctx, "operation.retry", tenant_id=op.tenant_id, project_id=op.project_id, operation_id=op.id,
           result="accepted")
     db.commit()
+    from ..operations import API_RUN
+
+    if op.type in API_RUN:  # run here: the controller can't (e.g. strata/functions needs AWS)
+        API_RUN[op.type](_p(request), op.id)
+        db.refresh(op)
     return operation_view(db, op)
 
 
