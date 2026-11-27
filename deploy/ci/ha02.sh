@@ -51,10 +51,11 @@ for pod in $pods; do
   echo "$pod: $mode"
   [ "$mode" = valkey ]
 done
-ips=$(kubectl get pods -l app.kubernetes.io/component=api --field-selector=status.phase=Running \
-  -o jsonpath='{.items[*].status.podIP}')
-clients="$(kubectl exec deploy/valkey -- valkey-cli client list)"
-for ip in $ips; do grep -q "addr=$ip:.*name=control-plane" <<<"$clients" || { echo "no Valkey client from $ip"; exit 1; }; done
+# Each pod reaches Valkey with its own settings (network policy, address, token): a replica that
+# hasn't served a limited request yet has no connection open, so the check makes one.
+for pod in $pods; do
+  kubectl exec "$pod" -- python -c "from control_plane import shared; from control_plane.config import Settings; shared.configure(Settings.from_env()); b = shared.remote(); assert b is not None and b.ping(), 'no Valkey'; print('$pod reaches Valkey')"
+done
 kubectl exec deploy/valkey -- valkey-cli info commandstats > /tmp/commandstats.txt
 grep -E '^cmdstat_(evalsha|eval):' /tmp/commandstats.txt | tee /tmp/scripts.txt || true
 grep -qE 'calls=[1-9]' /tmp/scripts.txt || { echo "no limiter scripts ran; Valkey's command stats:"; cat /tmp/commandstats.txt; exit 1; }
