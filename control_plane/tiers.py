@@ -79,6 +79,9 @@ STORES: dict[str, StoreTier] = {
     # redirect URIs and scopes, and the keys that sign the tokens they get. Access, so Tier 0.
     "strata_oauth_servers": _t0("strata"), "strata_oauth_clients": _t0("strata"),
     "strata_oauth_keys": _t0("strata"),
+    # Invitations to an organization (strata/team.py): a link that, once accepted, makes someone a
+    # member with a role. Access, so Tier 0: a revoked or used invitation must stay so after a failover.
+    "strata_invitations": _t0("strata"),
     # Tier 1: shipped asynchronously, at most 1 minute behind
     "audit_events": StoreTier(1, "audit", "asynchronous shipping", "test_tier1_shipping_within_rpo", "id", 60),
     "alerts": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo", "updated_at", 60),
