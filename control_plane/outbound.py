@@ -90,7 +90,9 @@ def resolve(url: str, *, allow_private: bool = False) -> tuple:
 
 def request(method: str, url: str, *, allow_private: bool = False, headers: dict | None = None,
             content: bytes | None = None, data: dict | None = None, timeout: float = 10.0,
-            max_bytes: int = 1_000_000) -> Response:
+            max_bytes: int = 1_000_000, verify=True) -> Response:
+    """`verify`: certificate verification as httpx takes it (True, or an ssl.SSLContext for a
+    tenant-supplied CA or, where a caller allows it explicitly, no verification)."""
     import httpx
 
     u, ip = resolve(url, allow_private=allow_private)
@@ -103,7 +105,7 @@ def request(method: str, url: str, *, allow_private: bool = False, headers: dict
     extensions = {"sni_hostname": u.hostname} if u.scheme == "https" else {}
     deadline = time.monotonic() + timeout
     try:
-        with httpx.Client(timeout=httpx.Timeout(timeout), follow_redirects=False) as c:
+        with httpx.Client(timeout=httpx.Timeout(timeout), follow_redirects=False, verify=verify) as c:
             with c.stream(method, target, headers=hdrs, content=content, data=data, extensions=extensions) as r:
                 body = bytearray()
                 for chunk in r.iter_raw():

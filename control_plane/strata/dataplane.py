@@ -1601,6 +1601,9 @@ def purge(db, platform, proj: Project) -> None:
     from .teradata import remove as remove_teradata
 
     remove_teradata(db, proj.id)  # an attached Teradata system's connection, and its password's secret
+    from .teradata.cloud import remove as remove_teradata_cloud
+
+    remove_teradata_cloud(db, proj.id)  # its Teradata cloud account, and its API token's secret
     from .github.sync import purge as purge_github
 
     purge_github(db, proj.id)  # its GitHub connection, pull requests, runs and deliveries

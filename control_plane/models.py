@@ -1081,6 +1081,23 @@ class StrataTeradataConnection(TimestampMixin, Base):
     created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
+class StrataTeradataCloudAccount(TimestampMixin, Base):
+    """A project's Teradata cloud account (strata/teradata/cloud.py): the API token of a ClearScape
+    Analytics Experience account, by reference to the regional secret store (write-only), used only
+    for this project. `auto_start`: a query that finds the attached environment stopped starts it.
+    status: ok | error (the last call with the token)."""
+    __tablename__ = "strata_teradata_cloud_accounts"
+    project_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    provider: Mapped[str] = mapped_column(String(32), default="clearscape")
+    secret_ref: Mapped[str] = mapped_column(String(200))
+    auto_start: Mapped[bool] = mapped_column(Boolean, default=False)
+    status: Mapped[str] = mapped_column(String(16), default="ok")
+    status_detail: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    verified_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
 # ---- Strata's GitHub integration (control_plane/strata/github) -----------------------------------------
 
 class StrataGithubIdentity(TimestampMixin, Base):
