@@ -12,10 +12,12 @@
 # What each leaves running:
 #   pause   ~ $215/month: the two EKS control planes and two NAT gateways keep charging (AWS has no
 #           "stop" for them), plus disks and backups. RDS starts itself again after 7 days: run
-#           pause again then, or destroy.
+#           pause again then, or destroy. CloudFront stays (it costs nothing idle; it answers 502
+#           until the next deploy), and so does WAF (~$10/month).
 #   destroy ~ $0-2/month: the Terraform state bucket, its lock table and the CI role (bootstrap/),
 #           plus the backup buckets with --keep-backups. Recreate with terraform apply and the
-#           staging workflow (about 30 minutes).
+#           staging workflow (about 30 minutes). terraform destroy disables CloudFront, then
+#           deletes it, with its WAF: about 15 minutes of the run.
 #
 # Needs the AWS CLI with credentials (the operator's), kubectl, helm and terraform. Nothing is
 # deleted without a typed confirmation (or --yes).
@@ -103,6 +105,17 @@ status() {
     case "$rds" in *available*|*starting*) add 47.5 ;; *stopped*) add 5 ;; esac
     add "$eips * 3.6"
   done
+  local cf_id cf_state waf
+  cf_id="$(cfg "(c.get('cloudfront') or {}).get('distribution_id') or ''" 2>/dev/null || true)"
+  if [ -n "$cf_id" ]; then
+    waf="$(cfg "'yes' if (c.get('cloudfront') or {}).get('waf') else ''" 2>/dev/null || true)"
+    cf_state=$(aws cloudfront get-distribution --id "$cf_id" --query Distribution.Status --output text 2>/dev/null || echo none)
+    log "edge (global)"
+    printf '  %-28s %s\n' "CloudFront $cf_id" "${cf_state:-none}" "WAF web ACL" "$([ -n "$waf" ] && echo "on" || echo off)"
+    printf '  %s\n' "CloudFront bills per use: idle it is ~\$0 (free tier: 1 TB out and 10M requests a month)."
+    # WAF: \$5 per web ACL, \$1 per rule (5), plus \$0.60 per million requests.
+    [ -n "$waf" ] && [ "$cf_state" != none ] && add 10
+  fi
   log "roughly \$$total/month, before data transfer, S3, EFS, KMS (\$1/key) and Secrets Manager (\$0.40/secret)"
 }
 
@@ -132,6 +145,9 @@ pause() {
     done
   done
   log "paused. The EKS control planes and NAT gateways still bill (~\$210/month for both regions)."
+  if [ -n "$(cfg "(c.get('cloudfront') or {}).get('distribution_id') or ''" 2>/dev/null || true)" ]; then
+    log "CloudFront stays (~\$0 idle; it answers 502 until the next deploy), and WAF if on (~\$10/month)."
+  fi
   log "resume:  deploy/aws/shutdown.sh resume, then run the staging workflow"
 }
 
@@ -194,6 +210,13 @@ leftovers() {
       for id in $ids; do warn "$slot ($r): $what $id is still there"; found=1; done
     done
   done
+  local cfs
+  cfs=$(aws cloudfront list-distributions --query "DistributionList.Items[?Comment=='cp-$ENV_NAME'].Id" \
+    --output text 2>/dev/null || true)
+  for id in $cfs; do
+    case "$id" in None|"") continue ;; esac
+    warn "CloudFront distribution $id is still there (disable it, wait until Deployed, then delete it)"; found=1
+  done
   if [ "$found" = 0 ]; then
     log "nothing left behind. What remains: the Terraform state bucket, lock table and CI role (bootstrap/)."
   else
@@ -213,7 +236,7 @@ destroy() {
     warn "no deploy config: clusters were already removed or never deployed"
   fi
   [ -z "${KEEP_BACKUPS:-}" ] || keep_backups
-  log "terraform destroy"
+  log "terraform destroy (CloudFront, if on, is disabled and then deleted: allow about 15 minutes for it)"
   local tf=(-chdir="$TF_DIR" destroy -input=false)
   [ -n "${YES:-}" ] && tf+=(-auto-approve)
   [ -n "${TF_VAR_FILE:-}" ] && tf+=(-var-file="$TF_VAR_FILE")
@@ -237,5 +260,5 @@ case "$cmd" in
     load_config; have_config || die "no deploy config in SSM (/cp-$ENV_NAME/deploy-config, $CONFIG_REGION): nothing deployed?"
     "$cmd" ;;
   destroy) load_config; destroy ;;
-  *) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

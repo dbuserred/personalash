@@ -138,6 +138,8 @@ locals {
     CP_ADMIN_TOKEN   = random_password.admin_token.result
     CP_MASTER_KEY    = replace(replace(random_bytes.master_key.base64, "+", "-"), "/", "_")
     CP_METRICS_TOKEN = random_password.metrics_token.result
+    # CloudFront's secret origin header (cloudfront.tf): the load balancer and the API check it.
+    CP_ORIGIN_SECRET = random_password.origin_secret.result
     # Which of these each control plane gets is decided by deploy.sh (primary or standby).
     PRIMARY_STORE_URL  = "postgresql+psycopg://${local.store.primary}/cp"
     RECOVERY_STORE_URL = "postgresql+psycopg://${local.store.recovery}/cp_replica"
@@ -219,6 +221,27 @@ locals {
     ingress = {
       cidrs           = var.public_ingress_cidrs
       certificate_arn = var.certificate_arn
+      # Certificates are regional: one per region's load balancer.
+      certificate_arns = {
+        primary  = var.certificate_arn
+        recovery = var.recovery_certificate_arn
+      }
+      public_hostname = local.cf_hostname
+    }
+    # CloudFront in front of the writer's load balancer (cloudfront.tf); deploy.sh points its
+    # origin at the load balancer and sets the public address from it (deploy/aws/edge.py).
+    cloudfront = {
+      enabled             = local.cf_on
+      distribution_id     = one(aws_cloudfront_distribution.public[*].id)
+      domain_name         = one(aws_cloudfront_distribution.public[*].domain_name)
+      aliases             = local.cf_aliases
+      lockdown            = var.origin_lockdown
+      origin_read_timeout = var.cloudfront_origin_read_timeout
+      waf                 = local.cf_waf_on
+      prefix_lists = {
+        primary  = one(data.aws_ec2_managed_prefix_list.cloudfront_primary[*].id)
+        recovery = one(data.aws_ec2_managed_prefix_list.cloudfront_recovery[*].id)
+      }
     }
     # Strata's shared sample datasets (datasets.tf): `deploy.sh datasets` builds and mirrors them.
     datasets = {

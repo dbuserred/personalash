@@ -38,6 +38,10 @@ class Settings:
     public_url: str = ""
     # Proxies whose X-Forwarded-For is believed (e.g. the VPC CIDR behind an ALB); see clientip.py.
     trusted_proxy_cidrs: str = ""
+    # CloudFront's secret origin header value (X-Origin-Verify, from the deployment's secret). A
+    # request from a trusted proxy that carries it came through our CloudFront distribution, so its
+    # CloudFront-Viewer-Address header is the client's address; see clientip.py.
+    origin_secret: str = field(default="", repr=False)
     # Key for encryption at rest (secrets, signing keys, backups). Fernet key, urlsafe base64.
     master_key: str = ""
     idempotency_ttl_hours: float = 24.0
@@ -172,6 +176,7 @@ class Settings:
             mercury_public_address=e("CP_MERCURY_PUBLIC_ADDRESS", ""),
             public_url=e("CP_PUBLIC_URL", "").rstrip("/"),
             trusted_proxy_cidrs=e("CP_TRUSTED_PROXY_CIDRS", ""),
+            origin_secret=e("CP_ORIGIN_SECRET", "").strip(),
             master_key=e("CP_MASTER_KEY", ""),
             capacity_units=int(e("CP_CAPACITY_UNITS", cls.capacity_units)),
             replica_url=e("CP_REPLICA_URL", ""),
