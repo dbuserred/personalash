@@ -176,6 +176,12 @@ def patch_project(project_id: str, body: ProjectPatch, db: DB, ctx: CTX):
 @router.delete("/projects/{project_id}", status_code=202, tags=["projects"])
 def delete_project(project_id: str, request: Request, db: DB, ctx: CTX, key: IdemKey = None):
     proj = _project_for(db, ctx, project_id, OWNER, "project.delete")
+    return start_project_delete(db, ctx, _p(request), proj, key)
+
+
+def start_project_delete(db, ctx, platform, proj: Project, key: str | None = None) -> JSONResponse:
+    """Submit `project.delete` for an authorized caller: the API's path, and the operator's
+    `python -m control_plane wipe-projects` (control_plane/wipe.py), so both tear down the same way."""
     r = replay(db, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="project.delete", request={})
     if r:
         return r
@@ -188,7 +194,7 @@ def delete_project(project_id: str, request: Request, db: DB, ctx: CTX, key: Ide
         else:
             raise errors.Conflict(f"project is {proj.state}", scope=proj.id,
                                   next_step="Wait for the current operation to finish.")
-    return accept(db, ctx, _p(request), type="project.delete", tenant_id=proj.tenant_id, scope_id=proj.id,
+    return accept(db, ctx, platform, type="project.delete", tenant_id=proj.tenant_id, scope_id=proj.id,
                   request={}, key=key, workspace_id=proj.workspace_id, project_id=proj.id, requires_approval=approval)
 
 
@@ -1023,9 +1029,17 @@ def list_operations(project_id: str, db: DB, ctx: CTX, limit: int = 50, state: s
 
 @router.post("/operations/{op_id}:cancel", tags=["operations"])
 def cancel_operation(op_id: str, request: Request, db: DB, ctx: CTX):
+    op = _op_for(db, ctx, op_id, EDITOR, "operation.cancel")
+    cancel_op(db, ctx, op)
+    db.commit()
+    return operation_view(db, op)
+
+
+def cancel_op(db, ctx, op: Operation) -> None:
+    """Cancel an authorized caller's operation: at once if no step has run, else at the current
+    step if that step allows it; otherwise Conflict. Not committed."""
     from ..operations import WORKFLOWS
 
-    op = _op_for(db, ctx, op_id, EDITOR, "operation.cancel")
     if op.state in ("succeeded", "failed", "cancelled"):
         raise errors.Conflict(f"operation already {op.state}", scope=op.id)
     wf = WORKFLOWS[op.type]
@@ -1040,8 +1054,6 @@ def cancel_operation(op_id: str, request: Request, db: DB, ctx: CTX):
                               next_step="Wait for the operation to finish, then reverse it.")
     audit(db, ctx, "operation.cancel", tenant_id=op.tenant_id, project_id=op.project_id, operation_id=op.id,
           result=op.state)
-    db.commit()
-    return operation_view(db, op)
 
 
 @router.post("/operations/{op_id}:retry", tags=["operations"])

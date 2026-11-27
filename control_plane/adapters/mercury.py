@@ -431,6 +431,9 @@ class SimulatedPostgres:
     def database_exists(self, name: str) -> bool:
         return name in self.databases
 
+    def list_databases(self, prefix: str) -> list[str]:
+        return sorted(n for n in self.databases if n.startswith(prefix))
+
     def size(self, name: str) -> int:
         return 8192 + 64 * len(self.databases.get(name, {}).get("rows", {}))
 
@@ -546,6 +549,11 @@ class RealPostgres:
 
     def database_exists(self, name: str) -> bool:
         return self._exists("SELECT 1 FROM pg_database WHERE datname = %s", name)
+
+    def list_databases(self, prefix: str) -> list[str]:
+        like = prefix.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%") + "%"
+        return [r[0] for r in self._run("SELECT datname FROM pg_database WHERE datname LIKE %s ORDER BY 1",
+                                        (like,), fetch=True)]
 
     def _terminate(self, name: str) -> None:
         self._run("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s "
