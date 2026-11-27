@@ -1420,6 +1420,9 @@ class StrataAwsConnection(TimestampMixin, Base):
     custom_policy: Mapped[str | None] = mapped_column(Text, nullable=True)  # for the template only
     session_policy: Mapped[str | None] = mapped_column(Text, nullable=True)  # can only restrict
     widened: Mapped[bool] = mapped_column(Boolean, default=False)  # any operation the role allows
+    # The CloudFormation template also makes the Functions resources (strata/functions): an execution
+    # role, and StrataAccess permissions on this project's strata-<project>-* Lambda functions only.
+    functions: Mapped[bool] = mapped_column(Boolean, default=False)
     status: Mapped[str] = mapped_column(String(16), default="pending")
     status_detail: Mapped[str | None] = mapped_column(String(300), nullable=True)
     verified_role_arn: Mapped[str | None] = mapped_column(String(200), nullable=True)
@@ -1701,3 +1704,44 @@ class StrataVercelDelivery(Base):
     configuration_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     outcome: Mapped[str] = mapped_column(String(200))
     received_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, index=True)
+
+
+class StrataFunction(TimestampMixin, Base):
+    """A project's function (strata/functions): an AWS Lambda function in the project's connected
+    AWS account, named strata-<project short>-<name>, deployed by Strata operations. What Strata
+    wants (source, settings, url_auth, schedule) and what it last made in AWS (arn, url,
+    deployed_sha256, schedule_rule_arn) are both kept, so every deploy reconciles one to the other.
+    Custom environment variables are one vault secret, by reference (their names alone are here);
+    the service_role key is never stored here or in Lambda's environment: it goes to the customer's
+    Secrets Manager. status: pending | deploying | active | failed | deleting."""
+    __tablename__ = "strata_functions"
+    __table_args__ = (UniqueConstraint("project_id", "name", name="uq_strata_function"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("fn"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    name: Mapped[str] = mapped_column(String(40))
+    aws_name: Mapped[str] = mapped_column(String(64))
+    runtime: Mapped[str] = mapped_column(String(16))
+    template: Mapped[str] = mapped_column(String(16))
+    handler: Mapped[str] = mapped_column(String(64))
+    source: Mapped[str] = mapped_column(Text)
+    code_sha256: Mapped[str] = mapped_column(String(64))
+    region: Mapped[str] = mapped_column(String(32))
+    memory_mb: Mapped[int] = mapped_column(Integer, default=128)
+    timeout_s: Mapped[int] = mapped_column(Integer, default=10)
+    env_secret_ref: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    env_names: Mapped[list] = mapped_column(JSON, default=list)
+    service_role: Mapped[bool] = mapped_column(Boolean, default=False)
+    url_auth: Mapped[str | None] = mapped_column(String(16), nullable=True)       # AWS_IAM | NONE | none
+    url: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    url_auth_live: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    schedule: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    schedule_rule_arn: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    arn: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    status_detail: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    generation: Mapped[int] = mapped_column(Integer, default=0)
+    deployed_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_operation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_invoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)

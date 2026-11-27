@@ -266,6 +266,17 @@
     return vxModule;
   }
 
+  // Functions: AWS Lambda in the project's own AWS account (functions.js, loaded before this file).
+  let fnModule = null;
+  function FNS() {
+    if (!fnModule && window.StrataFunctions) {
+      fnModule = window.StrataFunctions({ h: h, mount: mount, icon: icon, cp: cp, busy: busy, toast: toast, confirmBox: confirmBox,
+        errorBox: errorBox, loading: loading, copyBtn: copyBtn, codeBlock: codeBlock, fmtAgo: fmtAgo, enc: enc, Halt: Halt,
+        sleep: sleep, local: local });
+    }
+    return fnModule;
+  }
+
   function copyText(text, label) {
     const done = function () { toast((label || 'Value') + ' copied to clipboard'); };
     if (navigator.clipboard && window.isSecureContext) {
@@ -1837,7 +1848,7 @@
   const TABS = [
     ['overview', 'Overview', 'home'], ['engines', 'Engines', 'engine'], ['analytics', 'Analytics', 'chart'], ['dashboards', 'Dashboards', 'grid'], ['agents', 'AI agents', 'agent'],
     ['tables', 'Table editor', 'table'], ['sql', 'SQL editor', 'sql'], ['terminal', 'Terminal', 'terminal'], ['teradata', 'Teradata SQL', 'sql'], ['branches', 'Branches', 'branch'], ['backups', 'Backups', 'backup'],
-    ['auth', 'Authentication', 'users'], ['storage', 'Storage', 'storage'], ['docs', 'API docs', 'docs'],
+    ['auth', 'Authentication', 'users'], ['storage', 'Storage', 'storage'], ['functions', 'Functions', 'bolt'], ['docs', 'API docs', 'docs'],
     ['-obs', 'Observability'], ['logs', 'Logs', 'list'], ['reports', 'Reports', 'gauge'], ['alerts', 'Alerts', 'bell'], ['operations', 'Operations', 'ops'],
     ['-end', ''], ['settings', 'Settings', 'settings']
   ];
@@ -3702,6 +3713,12 @@
   }
 
   // ---------------------------------------------------------------- tab: storage
+  TAB_FN.functions = async function (ctx, el, my) {
+    const m = FNS();
+    if (!m) { mount(el, errorBox({ message: "The Functions page didn't load", next_step: 'Reload the page.' })); return; }
+    await m.render(ctx, el, my);
+  };
+
   TAB_FN.storage = async function (ctx, el) {
     const api = await projectApi(ctx);
     let buckets = [], current = null;
@@ -7253,7 +7270,7 @@
       T.hpos = -1;
     }
 
-    const LOCAL_COMMANDS = ['help', 'whoami', 'project', 'branch', 'sql', 'tables', 'describe', 'rest', 'auth', 'storage', 'logs', 'ops', 'analytics', 'teradata', 'dashboards', 'ai', 'keys', 'aws', 'script', 'run', 'var', 'env', 'echo', 'sleep', 'history', 'clear'];
+    const LOCAL_COMMANDS = ['help', 'whoami', 'project', 'branch', 'sql', 'tables', 'describe', 'rest', 'auth', 'storage', 'logs', 'ops', 'analytics', 'teradata', 'dashboards', 'ai', 'keys', 'aws', 'functions', 'script', 'run', 'var', 'env', 'echo', 'sleep', 'history', 'clear'];
     function commonPrefix(items) {
       if (!items.length) return '';
       let p = items[0];
@@ -7426,8 +7443,13 @@
       return h('select', { id: id, disabled: !owner }, (st.regions || []).map(function (r) { return h('option', { value: r, text: r, selected: r === value }); }));
     };
     const preset = h('select', { id: 'aws-preset', disabled: !owner },
-      h('option', { value: 'readonly', text: 'Read-only (AWS ReadOnlyAccess)' }), h('option', { value: 'poweruser', text: 'Power user (AWS PowerUserAccess)' }), h('option', { value: 'custom', text: 'Custom policy (JSON)' }));
+      h('option', { value: 'readonly', text: 'Read-only (AWS ReadOnlyAccess)' }), h('option', { value: 'functions', text: 'Functions (read-only, plus Strata functions)' }), h('option', { value: 'poweruser', text: 'Power user (AWS PowerUserAccess)' }), h('option', { value: 'custom', text: 'Custom policy (JSON)' }));
     preset.value = (c && c.preset) || 'readonly';
+    // Functions (strata/functions): the template also makes an execution role and lets the role manage this project's strata-* Lambda functions.
+    const fnBox = h('input', { type: 'checkbox', id: 'aws-functions', checked: !!(c && c.functions), disabled: !owner });
+    const fnField = h('div', { class: 'field' }, h('label', { class: 'check', for: 'aws-functions' }, fnBox, h('span', { text: 'Allow Functions (AWS Lambda): this project\'s strata-* functions only' })),
+      h('div', { class: 'hint', text: 'Adds a least-privilege execution role and permissions on this project\'s functions, their logs and schedules. Already connected? Update your CloudFormation stack with the new template.' }));
+    preset.addEventListener('change', function () { if (preset.value === 'functions') fnBox.checked = true; });
     const custom = h('textarea', { id: 'aws-custom', class: 'mono', rows: '6', spellcheck: 'false', disabled: !owner, placeholder: '{"Version": "2012-10-17", "Statement": [...]}' });
     custom.value = (c && c.custom_policy) || '';
     const customField = h('div', { class: 'field', hidden: preset.value !== 'custom' }, h('label', { for: 'aws-custom', text: 'Permissions policy' }), custom);
@@ -7436,7 +7458,7 @@
     const setupBtn = h('button', { class: 'btn' + (c ? '' : ' btn-primary'), type: 'button', disabled: !owner, 'data-busy': 'Saving…' }, icon('check'), h('span', { text: c ? 'Update the template' : 'Start connecting' }));
     setupBtn.addEventListener('click', function () {
       busy(setupBtn, async function () {
-        await cp(ctx.orgId, path + ':setup', { method: 'POST', body: { preset: preset.value, custom_policy: preset.value === 'custom' ? custom.value : null, default_region: region.value } });
+        await cp(ctx.orgId, path + ':setup', { method: 'POST', body: { preset: preset.value, custom_policy: preset.value === 'custom' ? custom.value : null, default_region: region.value, functions: fnBox.checked || preset.value === 'functions' } });
         toast(c ? 'Template updated: create or update the stack with it' : 'Now create the role in your AWS account');
         reload();
       }, err);
@@ -7444,7 +7466,7 @@
     const step = function (n, label, body) { return h('div', { class: 'aws-step' }, h('div', { class: 'aws-step-n', text: String(n) }), h('div', { class: 'aws-step-body' }, h('h3', { text: label }), body)); };
     parts.push(step(1, 'Choose what Strata may do', h('div', null,
       h('div', { class: 'form-grid' }, h('div', { class: 'field' }, h('label', { for: 'aws-preset', text: 'Permissions for the role' }), preset), h('div', { class: 'field' }, h('label', { for: 'aws-region', text: 'Default region' }), region)),
-      customField, h('div', { class: 'row' }, setupBtn))));
+      customField, fnField, h('div', { class: 'row' }, setupBtn))));
     if (c) {
       const dl = h('button', { class: 'btn btn-primary', type: 'button', disabled: !owner, 'data-busy': 'Downloading…' }, icon('download'), h('span', { text: 'Download the CloudFormation template' }));
       dl.addEventListener('click', function () {

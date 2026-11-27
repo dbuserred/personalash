@@ -1647,6 +1647,9 @@ def purge(db, platform, proj: Project) -> None:
     from .terminal.routes import purge as purge_terminal
 
     remove_aws(db, proj.id)  # its AWS connection (a role ARN and ExternalId) and linked resources
+    from .functions.service import remove as remove_functions
+
+    remove_functions(db, proj.id)  # its functions' rows and environment secrets (Lambda keeps the functions)
     purge_terminal(db, proj.id)  # terminal scripts, variables and history
     from .oauth.config import purge as purge_providers
 

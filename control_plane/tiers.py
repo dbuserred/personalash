@@ -136,6 +136,11 @@ STORES: dict[str, StoreTier] = {
     # AWS resources linked by ARN (no secrets: credentials are assumed per use, in memory only).
     "strata_aws_resources": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
                                       "updated_at", 60),
+    # Functions (strata/functions): what each function should be and what was last made in the
+    # customer's AWS account (its custom environment is in the vault, by reference). Configuration:
+    # a deploy reconciles AWS to it, so a row a minute behind is at worst deployed again.
+    "strata_functions": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                  "updated_at", 60),
     # Terminal scripts and their (non-secret) variables: configuration.
     "strata_terminal_scripts": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
                                          "updated_at", 60),
