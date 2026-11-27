@@ -47,7 +47,7 @@ against a 500 ms target.
 
 **Cost:** roughly **$900 a month** at on-demand prices. That is two EKS control planes, six
 m7i.large nodes, four RDS db.t4g.medium instances (two Multi-AZ pairs), two NAT gateways, EBS,
-EFS and S3, plus about $10 for WAF (CloudFront itself is about $0 at staging's traffic). This is an estimate from list prices, so check it with the AWS Pricing Calculator for
+EFS and S3, about $19 for the two Valkey caches (shared limits), plus about $10 for WAF (CloudFront itself is about $0 at staging's traffic). This is an estimate from list prices, so check it with the AWS Pricing Calculator for
 your account. Run `terraform destroy` when you don't need it.
 
 ## Set it up
@@ -536,6 +536,43 @@ Pipelines to customers' S3 buckets run in the controller: when the AWS integrati
 (`aws_integration.tf`), deploy.sh gives the controller the API pods' service account (and so its
 IRSA role) too. Nothing else changes in AWS for pipelines.
 
+## Shared limits
+
+The control plane's rate limits, concurrency caps and the Enterprise MCP tool-list cache
+(control_plane/shared.py) are shared by every API replica of a region through **ElastiCache for
+Valkey**. Without it each API pod counts on its own, so with staging's three replicas a limit of 10 an
+hour is really 30. It is **on** by default (`enable_valkey = true`).
+
+What it adds, per region (`terraform/modules/region/valkey.tf`):
+
+- one `cache.t4g.micro` Valkey 8.1 node (`valkey_node_type`), in the private subnets;
+- a security group admitting only the EKS nodes' security group, on 6379 (pods use their node's);
+- TLS required (`rediss://`), an AUTH token Terraform generates (`random_password`), encryption at
+  rest under the region's KMS key, `maxmemory-policy noeviction` (a limit's key is never dropped to
+  make room), no snapshots (counts and caches rebuild themselves).
+
+The address and token go into the credentials secret in Secrets Manager (`PRIMARY_VALKEY_URL`,
+`PRIMARY_VALKEY_TOKEN`, and the same for `RECOVERY_`); `deploy.sh` copies the region's own pair into
+`cp-secrets` (`CP_VALKEY_URL`, `CP_VALKEY_TOKEN`), which the pods read as environment variables. Neither
+is in the deploy config, an output or a command line. Each region has its own cache: limits are
+regional, and every key starts with `cp:<region>:`.
+
+**Cost:** about **$9.30 a month per region** (on-demand `cache.t4g.micro` for Valkey, $0.0128 an
+hour), about **$19** for both. ElastiCache Serverless for Valkey starts lower (about $6 a month for
+its 100 MB minimum) but bills every request, needs an RBAC user group instead of an AUTH token and
+is cluster-mode only, so a fixed node is simpler at staging's size. It can't be paused:
+`shutdown.sh pause` leaves it running, `destroy` deletes it. For production set
+`valkey_replicas = 1` (a replica in another AZ, with automatic failover).
+
+If Valkey can't be reached, nothing fails: each pod falls back to its own limits (as without it),
+logs a warning at most once a minute, and `/healthz` says `"shared_limits": "fallback"` (the pod stays
+ready); `cp_shared_limits_fallback` is 1 on `/metrics`. The management API's buckets fall back to the
+regional store (as before Valkey), so they stay shared.
+
+Turn it off: `terraform apply -var enable_valkey=false`, then deploy both regions. The pods restart
+without `CP_VALKEY_URL` and keep their own limits. On kind, `deploy.sh rehearsal` runs a Valkey in
+the cluster instead (`k8s/valkey.yaml`, with a generated token).
+
 ## Stop paying for it
 
 [`shutdown.sh`](shutdown.sh) stops the bill. It works on both regions, and asks you to type a
@@ -543,8 +580,8 @@ confirmation before changing anything.
 
 | Command | What it does | What still bills |
 |---|---|---|
-| `deploy/aws/shutdown.sh status` | Lists what's running in each region (nodes, NAT gateways, load balancers, disks, RDS), CloudFront and WAF, and a rough monthly cost. Changes nothing. | – |
-| `deploy/aws/shutdown.sh pause` | <ul><li>Deletes the load balancers.</li><li>Scales the node groups to 0.</li><li>Stops the RDS stores.</li></ul> Bring it back with `shutdown.sh resume`, then the staging workflow (about 10 minutes). | **About $225/month.** AWS can't stop EKS control planes or NAT gateways. RDS **starts itself again after 7 days**: pause again then, or destroy. CloudFront stays (about $0 idle; it answers `502` until the next deploy) and so does WAF (about $10). |
+| `deploy/aws/shutdown.sh status` | Lists what's running in each region (nodes, NAT gateways, load balancers, disks, RDS, Valkey), CloudFront and WAF, and a rough monthly cost. Changes nothing. | – |
+| `deploy/aws/shutdown.sh pause` | <ul><li>Deletes the load balancers.</li><li>Scales the node groups to 0.</li><li>Stops the RDS stores.</li></ul> Bring it back with `shutdown.sh resume`, then the staging workflow (about 10 minutes). | **About $225/month** (plus about $19 for the Valkey caches). AWS can't stop EKS control planes, NAT gateways or ElastiCache. RDS **starts itself again after 7 days**: pause again then, or destroy. CloudFront stays (about $0 idle; it answers `502` until the next deploy) and so does WAF (about $10). |
 | `deploy/aws/shutdown.sh destroy [--keep-backups]` | <ol><li>Deletes what Kubernetes created in AWS: load balancers, database disks.</li><li>Runs `terraform destroy` on both regions. It disables the CloudFront distribution, waits, then deletes it and its WAF: about 15 minutes of the run.</li><li>Checks for anything left behind that still bills.</li></ol> Recreate with `terraform apply` and the staging workflow (about 30 minutes). | **About $0–2/month:** the Terraform state bucket, its lock table and the CI role (`terraform/bootstrap`). With `--keep-backups`, also the engine backup buckets. |
 
 - **Order:** run `destroy` from the same machine and Terraform setup you ran `apply` with. Set
@@ -773,12 +810,12 @@ images are deleted along with everything else.
 | | |
 |---|---|
 | `terraform/bootstrap` | State bucket, GitHub OIDC provider, deploy role |
-| `terraform/modules/region` | One region: VPC, EKS, EFS, KMS, engine backup bucket and role, RDS store |
-| `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, the sample datasets bucket and its roles (`datasets.tf`), the API pods' role for Strata's AWS integration (`aws_integration.tf`), CloudFront, WAF and your own domain's certificate and DNS (`cloudfront.tf`), Amazon SES and email DNS (`mail.tf`), and whether the Postgres endpoint is on (`pg_endpoint.tf`) |
+| `terraform/modules/region` | One region: VPC, EKS, EFS, KMS, engine backup bucket and role, RDS store, the Valkey for shared limits (`valkey.tf`) |
+| `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, the sample datasets bucket and its roles (`datasets.tf`), the API pods' role for Strata's AWS integration (`aws_integration.tf`), CloudFront, WAF and your own domain's certificate and DNS (`cloudfront.tf`), Amazon SES and email DNS (`mail.tf`), whether the Postgres endpoint is on (`pg_endpoint.tf`), and whether each region has a Valkey (`valkey.tf`) |
 | `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project |
 | `mail.py` | Outbound email: the mail server for each mode (Mailpit, or Postfix to SES or direct), its Service and NetworkPolicy, the control plane's SMTP settings, and `mail check`'s DNS checks (`deploy.sh mail` renders them) |
 | `pg_endpoint.py` | The Postgres endpoint's poolers, load balancer annotations and NetworkPolicy (`deploy.sh` renders them; off unless `enable_pg_endpoint`) |
 | `edge.py` | The public edge: the load balancer's annotations (CloudFront only, with the secret header), the public address, and pointing CloudFront's origin at the writer's load balancer |
 | `engine_purge.py` | `wipe-projects --purge-engine-backups`: one region's engine archive emptied of everything older than a fresh base backup |
 | `values-staging*.yaml`, `values-rehearsal.yaml` | Chart values for staging, its standby, and the CI rehearsal |
-| `k8s/` | Tour Job, canary, the test tenant's Vault, and the sample datasets' build and sync Jobs |
+| `k8s/` | Tour Job, canary, the test tenant's Vault, the sample datasets' build and sync Jobs, and the rehearsal's Valkey |

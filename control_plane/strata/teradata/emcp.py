@@ -42,7 +42,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from urllib.parse import quote, urlsplit
 
-from ... import errors
+from ... import errors, shared
 
 VERSIONS = ("4.0.0", "3.0.0")
 PROTOCOL_VERSION = "2025-06-18"
@@ -64,6 +64,7 @@ CACHE_TTL_S = 60.0
 PER_PROJECT = 2
 MAX_AT_ONCE = 16
 SLOT_WAIT_S = 5.0
+SLOT_TTL_S = 120.0             # a slot a dead process held is free again after this (> DEADLINE_S + SLOT_WAIT_S)
 PREFIX = "tdmcp_"
 SECRET_NAME = "strata-teradata-emcp-token"
 
@@ -371,13 +372,25 @@ class Catalog:
                 "prompts": bool(self.capabilities.get("prompts")), "resources": bool(self.capabilities.get("resources"))}
 
 
-_cache: dict[str, tuple[float, tuple, Catalog]] = {}
-_cache_lock = threading.Lock()
+def _catalog_out(entry: tuple[str, Catalog]) -> dict:
+    fp, cat = entry
+    return {"fp": fp, "cat": {**cat.__dict__, "tools": [t.__dict__ for t in cat.tools]}}
+
+
+def _catalog_in(d: dict) -> tuple[str, Catalog]:
+    c = d["cat"]
+    return d["fp"], Catalog(**{**c, "tools": [Tool(**t) for t in c["tools"]]})
+
+
+# Per project: (the connection's fingerprint, its catalog), for CACHE_TTL_S. In Valkey with
+# CP_VALKEY_URL, so one replica's tools/list serves every replica (MAC'd: an entry Strata didn't
+# write is ignored, so nobody with only Valkey access can mark a tool read-only); else in this process.
+_tools = shared.Cache("emcp.tools", dumps=_catalog_out, loads=_catalog_in)
+_cache = _tools.local.entries
 
 
 def forget(project_id: str) -> None:
-    with _cache_lock:
-        _cache.pop(project_id, None)
+    _tools.delete(project_id)
 
 
 # ---- the client --------------------------------------------------------------------------------------
@@ -720,16 +733,16 @@ def _connection_id(data) -> str | None:
 
 # ---- concurrency -------------------------------------------------------------------------------------
 
-_slots: dict[str, threading.BoundedSemaphore] = {}
-_slots_lock = threading.Lock()
+# Per project: the region's slots with CP_VALKEY_URL (control_plane/shared.py), else this process's.
+# MAX_AT_ONCE is this process's own threads.
+_slots = shared.Semaphore("emcp.call")
 _all = threading.BoundedSemaphore(MAX_AT_ONCE)
 
 
 @contextmanager
 def slot(project_id: str):
-    with _slots_lock:
-        mine = _slots.setdefault(project_id, threading.BoundedSemaphore(PER_PROJECT))
-    if not mine.acquire(timeout=SLOT_WAIT_S):
+    mine = _slots.acquire(project_id, PER_PROJECT, SLOT_TTL_S, wait_s=SLOT_WAIT_S)
+    if mine is None:
         raise errors.Throttled(f"this project already has {PER_PROJECT} Enterprise MCP calls running", retry_after=5,
                                next_step="Wait for one to finish, then retry.")
     try:
@@ -847,9 +860,11 @@ def available(db, project_id: str) -> bool:
 
 # ---- what Strata's callers use ----------------------------------------------------------------------------
 
-def _fingerprint(row) -> tuple:
-    return (row.secret_ref, row.base_url, row.version, row.namespace, row.connection_id,
-            json.dumps(Config.of(row).read_only_tools))
+def _fingerprint(row) -> str:
+    """The connection as it is now (a changed token, address or allow-list is another), as a hash:
+    the cache's entries name no secret reference or address."""
+    return hashlib.sha256(json.dumps([row.secret_ref, row.base_url, row.version, row.namespace, row.connection_id,
+                                      Config.of(row).read_only_tools]).encode()).hexdigest()
 
 
 def fetch(cfg: Config, token: str, *, allow_private: bool) -> Catalog:
@@ -872,16 +887,18 @@ def catalog(platform, db, project_id: str, *, refresh: bool = False) -> Catalog 
         return None
     cfg, key = Config.of(row), _fingerprint(row)
     db.commit()
-    now = time.monotonic()
-    with _cache_lock:
-        hit = _cache.get(project_id)
-    if hit and not refresh and hit[0] > now and hit[1] == key:
-        return hit[2]
+    hit = None if refresh else _tools.get(project_id)
+    if hit and hit[0] == key:
+        return hit[1]
     with slot(project_id):
         cat = fetch(cfg, token, allow_private=platform.settings.allow_private_webhooks)
-    with _cache_lock:
-        _cache[project_id] = (now + CACHE_TTL_S, key, cat)
+    remember(project_id, row, cat)
     return cat
+
+
+def remember(project_id: str, row, cat: Catalog) -> None:
+    """Cache `cat` as the tools of the project's connection `row` (as it is now)."""
+    _tools.set(project_id, (_fingerprint(row), cat), CACHE_TTL_S)
 
 
 def tools_for(platform, db, project_id: str, *, write: bool) -> list[Tool]:

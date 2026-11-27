@@ -2,6 +2,7 @@
 
 Everything here is read from the regional store, not from one process's memory, so any API pod
 answers for the whole region and a scrape through the Service sees the same numbers as any other.
+The one exception is cp_shared_limits_*: whether the answering process reaches Valkey (shared.py).
 Nothing identifies a tenant: these are counts, ages and states. The endpoint needs its own token
 (CP_METRICS_TOKEN); without one it does not exist.
 
@@ -83,6 +84,16 @@ def collect(platform) -> str:
                1 if role == "fenced" else 0)
     out.metric("cp_recovery_pair", "gauge", "1 when this region has a recovery pair (a replica store).",
                1 if s.replica_url else 0)
+    # Shared limits (control_plane/shared.py): this API process's own view, the one number here
+    # that isn't the region's.
+    from . import shared
+
+    sl = shared.status()
+    out.metric("cp_shared_limits_fallback", "gauge",
+               "1 while Valkey is configured but this API process can't reach it and uses its own limits.",
+               1 if sl["mode"] == "fallback" else 0)
+    out.metric("cp_shared_limits_fallbacks_total", "counter",
+               "Calls this API process answered from its own limits because Valkey didn't answer.", sl["fallbacks"])
 
     with platform.sessions() as db:
         # -- availability (HA-01): month-to-date counters; rate() handles the monthly reset

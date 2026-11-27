@@ -42,16 +42,13 @@ import hashlib
 import json
 import logging
 import re
-import threading
-import time
-from collections import deque
 from datetime import timedelta
 
 from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, delete, func, or_, select, update
 
-from .. import clock, errors
+from .. import clock, errors, shared
 from ..api.deps import CTX, DB
 from ..models import (StrataAiConversation as Conv, StrataAiToolCall as Call, StrataAiTurn as Turn,
                       StrataMembership)
@@ -206,24 +203,14 @@ def _no_pdb(name: str) -> bool:
     return name.startswith(("teradata_", "tdmcp_", "dbt_")) or name in FN_NAMES
 
 
-class _Limiter:
-    def __init__(self):
-        self.hits: dict[str, deque] = {}
-        self.lock = threading.Lock()
-
+class _Limiter(shared.Window):
     def take(self, key: str) -> bool:
-        now = time.monotonic()
-        with self.lock:
-            q = self.hits.setdefault(key, deque())
-            while q and now - q[0] > 3600:
-                q.popleft()
-            if len(q) >= PER_PROJECT_PER_HOUR:
-                return False
-            q.append(now)
-            return True
+        return super().take(key, PER_PROJECT_PER_HOUR, 3600)
 
 
-_limiter = _Limiter()
+# Per project, across the region's replicas with CP_VALKEY_URL (control_plane/shared.py), else per
+# API process.
+_limiter = _Limiter("assistant")
 
 
 def _throttle(proj) -> None:

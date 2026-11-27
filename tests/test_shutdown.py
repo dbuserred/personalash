@@ -35,6 +35,8 @@ if tool == "aws":
         print("")
     elif a[:2] in (["ec2", "describe-nat-gateways"], ["ec2", "describe-addresses"]):
         print("")
+    elif a[:2] == ["elasticache", "describe-replication-groups"]:
+        print(os.environ.get("FAKE_VALKEY", "1"))
     elif a[:2] == ["cloudfront", "get-distribution"]:
         print("Deployed")
     elif a[:2] == ["cloudfront", "list-distributions"]:
@@ -135,6 +137,17 @@ def test_status_shows_cloudfront_and_counts_waf(env):
     r, _ = run(env, "status")
     without = float(r.stdout.rsplit("roughly $", 1)[1].split("/month")[0])
     assert round(with_waf - without, 2) == 10  # $5 web ACL + $1 x 5 rules
+
+
+def test_status_counts_the_valkey_caches(env):
+    r, _ = run(env, "status")
+    assert "Valkey caches (ElastiCache)" in r.stdout
+    with_cache = float(r.stdout.rsplit("roughly $", 1)[1].split("/month")[0])
+    env["FAKE_VALKEY"] = "0"
+    Path(env["FAKE_LOG"]).unlink()
+    r, _ = run(env, "status")
+    without = float(r.stdout.rsplit("roughly $", 1)[1].split("/month")[0])
+    assert round(with_cache - without, 2) == 18.6  # one cache.t4g.micro in each region
 
 
 def test_pause_leaves_cloudfront_and_says_so(env):

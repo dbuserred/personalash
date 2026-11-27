@@ -1,0 +1,38 @@
+# CI (deploy/ci/ha02.sh): Valkey for the control plane's shared limits and caches
+# (control_plane/shared.py), so the three API replicas draw on one set of buckets and slots, as on
+# AWS (ElastiCache). Outside the zones under test, like Postgres. In memory only; no AUTH in this
+# throwaway cluster (staging's needs TLS and a token; the rehearsal's stand-in, a token).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: valkey
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: valkey}
+  template:
+    metadata:
+      labels: {app: valkey}
+    spec:
+      nodeSelector: {node-role.kubernetes.io/control-plane: ""}
+      tolerations:
+        - {key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: valkey
+          image: valkey/valkey:8.1.11-alpine@sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a
+          args: ["--save", "", "--appendonly", "no", "--maxmemory-policy", "noeviction"]
+          ports:
+            - containerPort: 6379
+          readinessProbe:
+            exec:
+              command: ["valkey-cli", "ping"]
+            periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: valkey
+spec:
+  selector: {app: valkey}
+  ports:
+    - port: 6379

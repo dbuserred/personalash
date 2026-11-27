@@ -22,9 +22,9 @@ from .workflow import DELETE, DEPLOY, custom_env, live, run_now
 
 MASK = "••••••••"
 MAX_FUNCTIONS = 25            # per project
-DEPLOYS_PER_HOUR = 60         # deploys and deletes per project, per API process
-INVOKES_PER_MINUTE = 30       # test invocations per project, per API process
-LOGS_PER_MINUTE = 30          # log reads per project, per API process
+DEPLOYS_PER_HOUR = 60         # deploys and deletes per project (per region with Valkey, else per API process)
+INVOKES_PER_MINUTE = 30       # test invocations per project, likewise
+LOGS_PER_MINUTE = 30          # log reads per project, likewise
 URL_AUTH = (None, "AWS_IAM", "NONE")
 
 

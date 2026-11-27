@@ -24,4 +24,6 @@ secrets:
     CP_ADMIN_TOKEN: ci-admin-token
     CP_DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/cp
     CP_MERCURY_ADMIN_URL: postgresql://postgres:postgres@postgres:5432/postgres
+    # Shared limits and caches across the three API replicas (deploy/ci/valkey.yaml).
+    CP_VALKEY_URL: redis://valkey:6379/0
     # CP_MASTER_KEY is set on the command line

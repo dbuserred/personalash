@@ -123,7 +123,7 @@ shipped. Each row is a threat the design closes, with a test in `tests/test_stra
 | TM-EC-2 | Medium | **Writes through the read-only tools.** Teradata has no read-only transaction, so a read-only agent or the assistant could send `DELETE`, `SELECT 1; DROP ...`, a `WITH ... DELETE`, a `CALL`, a table operator with `OUT TABLE`, or `WRITE_NOS`. | One statement only; it must start with `SELECT`, `SEL`, `WITH`, `HELP`, `SHOW` or `EXPLAIN` (after `LOCKING ... FOR ACCESS/READ` only), with comments and literals removed before checking for writing keywords, `OUT TABLE` and `WRITE_NOS`. Reads also run with auto-commit off and are rolled back. `teradata_execute_statement` exists only for read-write agent tokens and, in the dashboard, editors who ask for it. *Residual: see below.* |
 | TM-EC-3 | High | **The Teradata password leaks.** Through an API response, a log, an audit entry, an error the driver words with the connection's parameters, a validation error that echoes the request, or a process's arguments. | The password goes only to the regional secret store (by reference) and to the in-process driver: never into a URI, argv, a response, a log or an audit entry. Driver errors are cut to their first line, with the password replaced by `[redacted]` and network addresses by `[address]`; validation errors never echo input. Tests look for the password in every log entry, audit event and stored row. |
 | TM-EC-4 | Medium | **A non-production identity reaches production's Teradata.** EC's system holds production data. | Every EC route but the status read calls `require_production_scope`, like the keys, the assistant and analytics (TM-AI-2); agent tokens and the assistant were already production-only. |
-| TM-EC-5 | Medium | **One tenant ties up the API process.** A huge result, a query that never ends, a host that never answers, or many queries at once. | Results capped like Postgres's (rows, 4 MB in all, 64 KB a value, `truncated`), read in batches and abandoned at the cap. A 15 s logon timeout, a 10 s TCP timeout, a 30 s request timeout Teradata enforces, and a 40 s deadline that cancels the request from here. At most 2 queries at once per project and 16 per API process; beyond that, 429. |
+| TM-EC-5 | Medium | **One tenant ties up the API process.** A huge result, a query that never ends, a host that never answers, or many queries at once. | Results capped like Postgres's (rows, 4 MB in all, 64 KB a value, `truncated`), read in batches and abandoned at the cap. A 15 s logon timeout, a 10 s TCP timeout, a 30 s request timeout Teradata enforces, and a 40 s deadline that cancels the request from here. At most 2 queries at once per project (across the region's API replicas with Valkey: control_plane/shared.py) and 16 per API process; beyond that, 429. |
 | TM-EC-6 | Low | **Data in the logs.** SQL literals and Teradata's error messages (a syntax error quotes the text around it) would put row data in the project's logs. | Each query's log entry keeps its SQL redacted (literals and numbers replaced, comments dropped, 200 characters) and its SHA-256; a database error is logged as its code only. |
 | TM-EC-7 | High | **The Teradata cloud API token: scope and storage.** A ClearScape Analytics Experience token is not scoped (docs/teradata-apis.md): it lists, creates, starts, stops and deletes every environment in the customer's account. Stored readably, shown again, or accepted unchecked, it would hand all of that to whoever reads it. | Owners only give it; it is checked (it must list the account's environments) before anything is saved, and a refused one is not saved. It is kept only in the regional secret store, by reference, encrypted, under the project; no response, log, audit entry or operation carries it (the account's view says `token_set`). It is sent only to the fixed API host (`cloud.API_BASE`, never tenant-chosen), in a header. Strata uses only list, get, create (on request), start and stop — never delete. Disconnecting retires the secret; deleting the project purges it. Regression: `test_tm_ec_7_*`. |
 | TM-EC-8 | High | **SSRF through hosts from the cloud API.** "Use this environment" connects with the customer's password to the host the API answers (`dnsName`); a compromised or spoofed answer — or a future API change — could point it at an internal address, the metadata service, or a host outside Teradata. | The host is used only if it is a host name under `.clearscape.teradata.com` (`cloud.safe_host`); it then goes through the same `vet` as a typed host (public addresses only, never metadata) at attach time and before every connection. Environment listings never pass on `services` URLs (they can carry Jupyter tokens) or `credentials`. Regression: `test_tm_ec_8_*`. |
@@ -136,7 +136,7 @@ shipped. Each row is a threat the design closes, with a test in `tests/test_stra
 | TM-EC-15 | High | **Confused deputy between projects.** One project's agents, assistant or terminal reaching another project's Enterprise MCP server, token or connection — or a project's token being used for another's calls. | The connection is a row keyed by its project (token by its own secret reference, connection ID and namespace on the row); every route resolves the project through `_project_for` and `require_production_scope`, the MCP server through the agent token's own project, and calls read the token of that project only. The tool cache is keyed by project and by the connection's fingerprint (token reference, address, version, namespace, connection, allow-list). Regression: `test_tm_ec_15_*`. |
 | TM-EC-16 | High | **Prompt injection from the remote server.** Tool names, descriptions, input schemas and results come from a server Strata doesn't control; they could impersonate Strata's tools, carry instructions for the model, hide text in control or bidi characters, or be huge. | Remote names must be `[A-Za-z0-9][A-Za-z0-9_.-]{0,57}` and are offered as `tdmcp_<name>` (no collision with Strata's own tools; duplicates and misfits are skipped and counted); descriptions are stripped of control and bidi characters and cut to 1,024 characters, and shown to the model prefixed as the remote server's; input schemas keep only common JSON Schema keywords, names checked, at most 16 KB; results are cut and given to the assistant wrapped as "data, not instructions", the system prompt says so, and they count as untrusted reads (a memory the assistant writes afterwards waits for the person, TM-AI-5). A string `"true"` is not `readOnlyHint: true`. Regression: `test_tm_ec_16_*`. |
 | TM-EC-17 | High | **Write tools through read-only paths.** A read-only agent token, an app user's OAuth MCP token, the assistant's read path or an editor's plain call running a remote tool that changes data. | A tool is read-only only if Enterprise MCP annotates it `readOnlyHint: true` or the owner lists it. Read-only agent tokens are offered (and can call) only those; app users get none unless the owner turns on "app users", and then only those; the assistant runs those at once and holds every other one for the person's approval of the exact arguments (`awaiting_approval`, run once on approval); the dashboard and terminal need an explicit `write: true` / `--write`, audited before and after. `emcp.call` checks again at call time, whatever the caller. Enterprise MCP's own RBAC applies on top. *Residual:* the annotation is the server's claim; the owner chose the server and can narrow the token's RBAC. Regression: `test_tm_ec_17_*`, `test_enterprise_mcp_tools_reach_app_users_only_when_offered_and_only_read_only`, `test_the_assistant_reads_with_read_only_tools_and_asks_before_anything_else`. |
-| TM-EC-18 | Medium | **Response-size denial of service.** A remote answer, or many calls, tying up an API process. | Answers are read up to about 4 MB (`MAX_RESPONSE_BYTES`) and abandoned beyond; a text item is cut at 64 KB and non-text content isn't passed on; `structuredContent` only up to the MCP server's own limit; arguments up to 256 KB; tool lists up to 300 tools and 10 pages. At most 2 calls at once per project and 16 per process (429 beyond), a 20 s timeout per request and a 40 s deadline per call; the tool list is cached for a minute. Regression: `test_tm_ec_18_*`. |
+| TM-EC-18 | Medium | **Response-size denial of service.** A remote answer, or many calls, tying up an API process. | Answers are read up to about 4 MB (`MAX_RESPONSE_BYTES`) and abandoned beyond; a text item is cut at 64 KB and non-text content isn't passed on; `structuredContent` only up to the MCP server's own limit; arguments up to 256 KB; tool lists up to 300 tools and 10 pages. At most 2 calls at once per project (across the region's replicas with Valkey) and 16 per process (429 beyond), a 20 s timeout per request and a 40 s deadline per call; the tool list is cached for a minute (in Valkey, MAC'd, with it: TM-VALKEY-2). Regression: `test_tm_ec_18_*`. |
 | TM-EC-19 | Medium | **Server-Sent Event streams that never end.** A stream that stays open after its answer, sends endless notifications, or asks the client questions it waits on. | The stream is read event by event and closed as soon as the answer with the request's ID has arrived; after 500 events without it the call is abandoned; the deadline bounds it in time; a server request is answered at once with "method not found" (Strata declares no client capabilities). Regression: `test_tm_ec_19_*`, `test_sse_answers_notifications_a_server_request_and_a_session_that_expires`. |
 
 ### GitHub integration (designed in)
@@ -274,7 +274,7 @@ still applies (the same role, ExternalId, session tags, regions and caches). Eac
 | TM-FN-4 | High | **Secrets exposure.** The service_role key (bypasses row-level security) in Lambda's environment, the console or the API; custom environment values read back. | The key is an owner's opt-in, stored in the customer's Secrets Manager (`strata/<project>/service_role`) through the role; Lambda's environment only names the secret, and the template code reads it at run time. Custom variables are one vault secret (names only in the row), masked on every read; sending the mask back keeps a value. `STRATA_*`, `AWS_*` and `LAMBDA_*` names are reserved. `test_tm_fn_4_the_service_role_key_only_through_secrets_manager`. |
 | TM-FN-5 | High | **Function URL exposure.** A function callable by anyone on the internet without anyone deciding so. | No URL unless asked; a URL is `AWS_IAM` (signed requests only) by default. `NONE` (public) is an owner's choice, audited (`functions.url.public`), with a warning in the dashboard, and adds the two resource-policy statements Lambda requires; going back to `AWS_IAM` removes them. `test_tm_fn_5_function_urls_are_private_unless_an_owner_says_otherwise`. |
 | TM-FN-6 | Medium | **Log injection into the console.** Function output (logs, results) with markup, terminal escapes or bidi characters, aimed at the dashboard or the terminal. | Log lines and log tails are cleaned (ANSI escapes, control and bidi characters removed, lengths capped) and rendered with `textContent` only (functions.js has no `innerHTML`); the terminal redacts as for any output. The assistant gets them as data (its tools say never to follow instructions in them). `test_tm_fn_6_log_text_is_plain_text`. |
-| TM-FN-7 | Medium | **Cost abuse.** Repeated deploys or invocations running up the customer's AWS bill, or huge payloads. | Per project: 60 deploys an hour, 30 test invocations and 30 log reads a minute (per API process), 25 functions; payloads 256 KB, results 1 MB, log pages 500 events and 24 hours. Every deploy, invoke and delete is audited. `test_tm_fn_7_invocations_and_deploys_are_rate_limited_and_capped`. |
+| TM-FN-7 | Medium | **Cost abuse.** Repeated deploys or invocations running up the customer's AWS bill, or huge payloads. | Per project: 60 deploys an hour, 30 test invocations and 30 log reads a minute (per region with Valkey, else per API process), 25 functions; payloads 256 KB, results 1 MB, log pages 500 events and 24 hours. Every deploy, invoke and delete is audited. `test_tm_fn_7_invocations_and_deploys_are_rate_limited_and_capped`. |
 | TM-FN-8 | High | **Who may do what.** A viewer, an environment-bound identity or the assistant changing or running code in the customer's account. | Viewers read; editors create, deploy, invoke, read logs and delete; owners alone give the service_role key or a public URL. Every route but the reads calls `require_production_scope`. The assistant's `invoke_function` and `deploy_function` wait for the person's approval. Deploys run as operations in the API (the controller has no AWS identity, TM-AWS-2), retryable from Operations. `test_tm_fn_8_roles_and_production_scope`, `test_the_assistant_reads_functions_and_asks_before_invoking`, `test_the_controller_leaves_function_operations_to_the_api`. |
 
 ### Postgres endpoint, pipelines and Fivetran (designed in)
@@ -350,7 +350,7 @@ TM-SMS-* in `tests/test_strata_phone.py` (vendors faked in-process), TM-SAML-* i
 | TM-PASSKEY-5 | High | **A stolen session or password adds the thief's passkey, or removes the owner's.** | Console: adding or removing a passkey needs the password and, when two-factor sign-in is on, a second factor (a TOTP code or a passkey re-authentication `pkr_` code, single-use, five minutes); the first passkey ends other sessions. End users: once a user has a verified factor (TOTP or a UV passkey), adding a passkey or a TOTP factor, and removing a UV passkey, need aal2. `test_adding_a_passkey_needs_the_password_and_the_user_handle_is_random`, `test_removing_a_passkey_needs_a_second_factor_and_ends_org_tokens`, `test_end_user_adding_or_removing_a_verified_passkey_needs_aal2`. |
 | TM-PASSKEY-6 | High | **Second step with someone else's passkey.** | The second step's options list only the account's credentials, the WebAuthn challenge is tied to that sign-in's challenge, and the credential must belong to that account; failures count in the lockout. `test_another_accounts_passkey_cant_be_the_second_step`. |
 | TM-PASSKEY-7 | Low | **Enumeration and tracking.** Options with an email revealing who has an account; the user handle linking a person across sites. | An unknown address (or one without passkeys) gets one credential ID derived from the address under a key derived from the master key: same shape, stable. Every failure answers the same. User handles are 32 random bytes, never the user or account ID. `test_end_user_options_dont_reveal_who_has_an_account`. |
-| TM-SMS-1 | High | **SMS pumping / toll fraud.** Bots request codes to premium numbers the attacker is paid for, at the project's (or the platform's) cost. | The API key is required; per number one code a minute and five an hour; ten an hour per client address (shared count in the project's database, plus a per-process bucket); a per-project country allow-list (calling-code prefixes); a daily cap per project by plan (free 50, Pro 10,000), counted in the control plane where the project's own SQL can't reset it. `test_sms_pumping_limits_per_number_address_country_and_day`. |
+| TM-SMS-1 | High | **SMS pumping / toll fraud.** Bots request codes to premium numbers the attacker is paid for, at the project's (or the platform's) cost. | The API key is required; per number one code a minute and five an hour; ten an hour per client address (shared count in the project's database, plus a per-address bucket: the region's with Valkey, else each process's); a per-project country allow-list (calling-code prefixes); a daily cap per project by plan (free 50, Pro 10,000), counted in the control plane where the project's own SQL can't reset it. `test_sms_pumping_limits_per_number_address_country_and_day`. |
 | TM-SMS-2 | High | **Brute-forcing a code.** | Six random digits, five minutes, one use, a new code replaces the old; five wrong tries end a code; ten wrong codes for a number in 15 minutes lock it for 15 minutes; codes are HMAC-SHA-256 under a key derived from the master key (a database copy can't test guesses). `test_codes_are_hashed_expire_and_wrong_codes_lock`. |
 | TM-SMS-3 | Low | **Enumeration.** | `/otp` answers the same for numbers with and without an account (with `create_user: false`, nothing is sent and the answer is unchanged); every verification failure answers `invalid or expired code`; a phone change to a number another user has answers the same and sends nothing. `test_replies_dont_reveal_who_has_an_account`, `test_changing_the_phone_number`. |
 | TM-SMS-4 | Medium | **SIM swap / SS7 interception** (residual). Whoever controls the number receives the code. | Documented: a phone code is one factor, sessions are aal1, policies that matter require aal2 (TOTP or a passkey). Phone users have no password. `test_sign_in_with_a_code_creates_the_user_and_gives_aal1`. |
@@ -461,6 +461,34 @@ Privacy: Postfix logs each delivery with the recipient's address to its pod's ou
 pod); `deploy.sh mail status` shows only the domain. Strata never logs links, codes or passwords,
 and `MailError` never carries the relay's reply.
 
+### Shared limits: Valkey (designed in)
+
+A threat-model pass over the limits and caches shared through Valkey (`control_plane/shared.py`;
+ElastiCache in `deploy/aws/terraform/modules/region/valkey.tf`; deploy/aws/README.md, "Shared
+limits"), done with the feature. What moved there from each process's memory: the management API's
+token buckets (LIM-01), every per-address bucket (sign-up and sign-in, dynamic registration, SMS),
+the terminal's commands a minute and open terminals, the AWS integration's and Functions' windows,
+the assistant's questions an hour, Teradata cloud's, Fivetran's and pipelines' request limits, the
+per-project Teradata query and Enterprise MCP call slots, and the Enterprise MCP tool-list cache.
+What stayed per process, on purpose: caps that guard the pod's own resources (analytics runners,
+dbt runs, the 16 Teradata and Enterprise MCP calls per process), caches of credentials or keys
+(assumed AWS roles, GitHub installation tokens, tenants' data keys, signing keys, providers' JWKS),
+and the OAuth server's short client and CORS caches (15 and 10 s), which decide authorization. Tests
+are in `tests/test_shared_limits.py` (each contract against this process's state and a real Valkey).
+
+| ID | Severity | Threat | Mitigation |
+|---|---|---|---|
+| TM-VALKEY-1 | High | **Limits per pod.** With several API replicas each counted on its own, so every per-address, per-project and per-person limit was multiplied by the number of pods (three on staging), and a load balancer spreading requests let one client get all of it. | One backend for every limiter: token buckets, sliding and fixed windows and counting semaphores, each one atomic Lua script that reads Valkey's clock (`TIME`), never a pod's. Two limiter objects (two pods) draw on one bucket, window or set of slots. `test_token_bucket_takes_refills_and_two_pods_share_it`, `test_sliding_window_and_two_pods`, `test_anonymous_limiter_is_shared_by_every_pod`, `test_the_feature_limiters_use_the_shared_backend`, `test_two_api_pods_share_the_management_api_buckets_through_valkey`. |
+| TM-VALKEY-2 | High | **Cache poisoning.** Whoever can write to Valkey (a compromised pod, a leaked token) planting an Enterprise MCP tool list: a destructive tool marked read-only would be offered to read-only agents, and descriptions are text an agent reads. | Cached values are MAC'd (HMAC-SHA256 over key and value, keyed from the platform key, which Valkey never sees); an entry that fails the check is a miss, logged. Limits hold only counts and times, never a decision a forged value could widen beyond resetting a count. The cache is reachable only from the EKS nodes, with TLS and the AUTH token. `test_a_cache_entry_strata_did_not_write_is_ignored`. |
+| TM-VALKEY-3 | Medium | **Key injection and size.** A caller-chosen value (a client address from a forwarded header, a name) reaching a key: a newline or a huge string, or one limiter's key colliding with another's. | Keys are `cp:<region>:<limiter>:<id>`, the limiter's name fixed in code (checked against a pattern), the id a tenant, project or principal ID; anything else, and every client address, is hashed (SHA-256), so keys are short, plain and hold no personal data. Commands are RESP (length-prefixed): a value can't become a command. `test_keys_of_odd_or_personal_values_are_hashed`, `test_keys_are_prefixed_per_region_hold_ids_only_and_no_secret`. |
+| TM-VALKEY-4 | Medium | **The token or URL leaking** (logs, argv, `repr`, the deploy config, Terraform outputs). | `CP_VALKEY_TOKEN` and `CP_VALKEY_URL` are settings with `repr=False`, from the deployment's secret: Terraform's `random_password` into Secrets Manager, `deploy.sh` into `cp-secrets` through an env file on a process substitution, never a command line; the rehearsal's token is Valkey's config file, mounted from a secret. The client logs only an error's type. `observability.redact` removes `:password@` from any URL, also with no user (`rediss://:token@`). In transit TLS is required (ElastiCache `transit_encryption_mode = required`), at rest the region's KMS key. `test_the_url_and_token_never_reach_repr_or_logs`, `test_valkey_down_falls_back_to_each_pods_own_limits_quickly_and_says_so`, `test_terraform_valkey_is_private_tls_only_with_a_token_and_encrypted`, `test_deploy_puts_the_valkey_address_and_token_in_the_secret_never_argv`. |
+| TM-VALKEY-5 | Medium | **Availability.** An unreachable or slow Valkey taking the API down, or limits silently turning off. | Connect 200 ms, read 250 ms, no retries. A failed call is answered from the pod's own limits (today's per-process behaviour: limited, never open), and Valkey isn't asked again for 5 s; a warning at most once a minute, `cp_shared_limits_fallback`, and `/healthz` `"shared_limits": "fallback"` (still ready). The management API's buckets fall back to the regional store, still shared. Slots expire by TTL, so a pod (or Valkey) lost while holding one frees it. `maxmemory-policy noeviction`: a full cache refuses writes (the pods fall back) rather than dropping a limit's key. `test_valkey_down_falls_back_to_each_pods_own_limits_quickly_and_says_so`, `test_management_api_bucket_falls_back_to_the_metadata_store_when_valkey_is_down`, `test_valkey_lost_while_a_slot_is_held_never_fails_the_request`, `test_semaphore_slots_are_shared_and_expire_after_their_ttl`. |
+
+Residual: during an outage the limits are per pod again (at most N times with N replicas) until
+Valkey answers; a restarted Valkey forgets the counts (a burst's worth more for each key). A node
+failure on staging's single node is an outage until ElastiCache replaces it; production sets
+`valkey_replicas`.
+
 ### Infrastructure, deployment and CI
 
 A threat-model pass over AWS staging's Terraform (`deploy/aws/terraform`), the Helm chart, the
@@ -490,7 +518,8 @@ installed). Rows marked *apply* need `terraform apply` (and the chart a deploy) 
   - Removing an app stops its tokens at once in this process and within 15 seconds in others
     (cached client list); its grants are revoked in the project's database at once when it is
     reachable. A removed signing key is forgotten by other processes within a minute.
-  - The dynamic-registration and hosted sign-in rate limits are per API process, like the other
+  - The dynamic-registration and hosted sign-in rate limits are per address: shared by the region's
+    API replicas when Valkey is configured (staging: on), else per API process, like the other
     per-address limits.
   - End users' MCP tool calls are in the project's request logs, not in the control plane's audit
     trail (they act as the user, on the user's own data, under row-level security).
@@ -522,8 +551,12 @@ installed). Rows marked *apply* need `terraform apply` (and the chart a deploy) 
   token for its own tenant. That is what the owner could do anyway, but it outlives sign-out.
   - Fix planned: record the credential on the request context, and cap child tokens to their
     parent's expiry.
-- **Analytics runner cap.** The cap is per API process, not global.
-  - Fix planned: shared limits (Postgres or Redis), together with multiple replicas.
+- **Analytics runner cap: per API process, by design.** The cap (`MAX_RUNNERS`) guards the pod's
+  own memory and process slots (each runner may take its RLIMIT_AS), so it stays per process when
+  the other limits became shared (Valkey): a region-wide count would refuse work on a pod with room
+  and admit it on one without. More replicas mean more runners, each pod within its own means.
+  - Residual: one tenant can still hold every runner of one pod for up to 30 s a query; the plan's
+    session limits and the per-tenant management-API buckets (shared) bound how many it starts.
 - **Session paths.** A session can still see its own file's absolute path through
   `duckdb_databases()`.
   - Impact: this reveals only its own tenant ID and the directory layout.
@@ -543,8 +576,10 @@ installed). Rows marked *apply* need `terraform apply` (and the chart a deploy) 
   saying so in the SQL (or `WRITE_NOS` hidden in a view) can't be rolled back by Strata.
   - Mitigation: attach a Teradata user with only `SELECT` rights for agents that must not write;
     the docs say so.
-- **Teradata caps are per process.** The per-project query cap is per API process, like the
-  analytics runner cap.
+- **Teradata caps: shared when Valkey is configured.** The per-project query cap (2) and the
+  Enterprise MCP per-project cap (2) are slots in Valkey (expiring after 120 s if a pod dies holding
+  one), so they hold across replicas; without Valkey, or while it is unreachable, per API process.
+  The 16 per process stay per process by design (this process's threads and connections).
 - **Teradata readiness in the controller.** Enabling EC with a system attached signs in from the
   controller's pass, which can wait up to the logon timeout.
 - **GitHub delivery dedupe window.** Delivery IDs are kept 30 days. A signed delivery replayed later
@@ -561,9 +596,11 @@ installed). Rows marked *apply* need `terraform apply` (and the chart a deploy) 
   finishes, within its own limits (the 20 s SQL deadline).
   - Mitigation: at most two stopped commands may still be finishing per terminal before a new one
     is refused.
-- **Terminal and AWS caps are per API process** (commands a minute, open terminals, AWS calls,
-  verifications, console links), like the analytics runner cap.
-  - Fix planned: with the shared limits.
+- **Terminal and AWS caps: shared when Valkey is configured** (commands a minute, open terminals,
+  AWS calls, verifications, console links; also Functions' deploy and invoke limits, the
+  assistant's questions an hour, Teradata cloud's and Fivetran's request limits). Without Valkey,
+  or while it is unreachable, per API process. An open terminal holds a slot for 90 s, renewed
+  every 30 s while it is open, so a pod that dies frees its people's slots within 90 s.
 - **Terminal redaction is pattern-based.** A secret in a shape the patterns don't know (an
   application's own token format in a table) is shown as stored, as the SQL editor shows it.
 - **AWS: customers' trust policies decide.** Strata's role may assume any role named
@@ -582,7 +619,8 @@ installed). Rows marked *apply* need `terraform apply` (and the chart a deploy) 
   - Fix planned: a PKCE code exchange, shared with social sign-in.
 - **SAML: SHA-1 signatures are refused** (older ADFS defaults); the IdP must sign with SHA-256.
 - **Passkeys: attestation "none".** Any authenticator model is accepted; its AAGUID is kept for display.
-- **SMS per-address buckets are partly per process** (the shared count in the project database is exact).
+- **SMS per-address buckets: shared when Valkey is configured** (without it, per process; the
+  shared count in the project database is exact either way).
 - **Magic links or password resets** (another module) could sign in an SSO-only user by email; they
   must skip users that have only an SSO identity. Magic links and social sign-in do (TM-IDENTITY-3).
 
@@ -616,6 +654,8 @@ installed). Rows marked *apply* need `terraform apply` (and the chart a deploy) 
   3.0.1, Duo Labs; with `cbor2` 6.2.1, `pyOpenSSL`, `pyasn1`) and `signxml` (pinned, 5.3.0; with `lxml`).
   That includes `teradatasql` (pinned, 20.0.0.75) and its dependency `pycryptodome`. The driver's
   wheel carries every platform's library, about 127 MB, which the image now includes.
+  That includes the `valkey` extra (pinned, `valkey` 6.2.0, released 2026-10-12, no dependencies),
+  imported only with CP_VALKEY_URL.
 - **CI checks on every PR:**
   - pip-audit;
   - Trivy on our image, failing on a fixable critical;
@@ -632,6 +672,10 @@ installed). Rows marked *apply* need `terraform apply` (and the chart a deploy) 
     CVE-2025-68121 in crypto/tls and CVE-2026-33186 in grpc, plus 49 Highs; 2.20.0 has 11 Highs
     and no Critical);
   - the staging test Vault 2.2.2.
+- **Valkey** `valkey/valkey:8.1.11-alpine`, pinned by tag and digest (released 2026-10-27; 8.1.12
+  is newer than two weeks): the rehearsal's stand-in for ElastiCache (`deploy/aws/k8s/valkey.yaml`),
+  kind's (`deploy/ci/valkey.yaml`) and CI's pytest service; scanned with the others. Staging itself
+  runs ElastiCache's Valkey 8.1, patched by AWS (`auto_minor_version_upgrade`).
 - **Mail relay images** (`deploy.sh mail`), pinned by tag and digest and scanned with the others:
   Mailpit `axllent/mailpit:v1.33.1` and Postfix `boky/postfix:v5.2.1-alpine` (a widely used,
   maintained Postfix image with OpenDKIM built in; building our own from Debian's postfix would

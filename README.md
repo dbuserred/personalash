@@ -324,6 +324,7 @@ python -m control_plane controller   # the controller alone
 | `CP_STRATA_PROJECT_EMAILS_PER_DAY` | `1000` | End-user auth emails (confirmation links, magic links and codes) a Strata project may send a day; `0`: no cap |
 | `CP_DATAPLANE_TOKEN` | (none) | The only token data-plane endpoints accept; unset, the operator token is (development) |
 | `CP_ANON_BURST` / `CP_ANON_REFILL` | `30` / `1.0` | Per-address limit on anonymous endpoints (sign-up, token exchange, sign-in) |
+| `CP_VALKEY_URL` / `CP_VALKEY_TOKEN` | (none) | Valkey (or Redis) for rate limits, concurrency caps and caches shared by every API replica of the region (`control_plane/shared.py`; `pip install '.[valkey]'`). `rediss://` for TLS; the AUTH token separately, from a secret. Unset, or unreachable: each process keeps its own |
 | `CP_ALLOW_PRIVATE_WEBHOOKS` | off | Let webhooks, OTLP collectors, OIDC issuers and sign-in redirects use http and private addresses (development only) |
 | `CP_GITHUB_CLIENT_ID` / `CP_GITHUB_CLIENT_SECRET` | (none) | GitHub OAuth app for Git sign-in (`CP_GITHUB_OAUTH_URL` / `CP_GITHUB_API_URL` for GitHub Enterprise) |
 | `CP_GITHUB_APP_ID` / `CP_GITHUB_APP_SLUG` / `CP_GITHUB_APP_PRIVATE_KEY` / `CP_GITHUB_WEBHOOK_SECRET` | (none) | Strata's GitHub integration: the GitHub App projects connect repositories through (the key and webhook secret are secrets); `CP_GITHUB_ALLOW_PRIVATE=1` for a GitHub Enterprise Server on a private network. See docs/strata.md |
@@ -347,6 +348,7 @@ CP_TEST_MERCURY_URL=postgresql://postgres@localhost/postgres pytest          # +
 CP_TEST_DATABASE_URL=postgresql+psycopg://postgres@localhost/cp_meta pytest  # metadata in Postgres
 CP_TEST_POSTGRES_URL=postgresql+psycopg://postgres@localhost/cp_test pytest tests/test_migrations.py
 CP_TEST_REGION_PG=postgresql+psycopg://postgres@localhost pytest tests/test_regional_recovery.py  # region pairs on Postgres
+CP_TEST_VALKEY_URL=redis://localhost:6379/0 pytest tests/test_shared_limits.py   # shared limits on a real Valkey
 pytest tests/test_clients.py      # console (needs node + playwright) and Terraform (needs go + terraform)
 (cd terraform-provider-cp && go test ./...)
 ```
