@@ -125,6 +125,18 @@ STORES: dict[str, StoreTier] = {
                                     "updated_at", 60),
     "strata_github_deliveries": StoreTier(1, "strata", "asynchronous shipping",
                                           "test_tier1_shipping_within_rpo", "received_at", 60),
+    # Transformations (strata/dbt): the set-up (with an uploaded .zip), jobs and the dbt Cloud
+    # connection (its token is in the secret store, by reference) are configuration; runs are history
+    # (a run in flight at a failover has a lease that expires: it is failed as interrupted, never
+    # run twice at once).
+    "strata_dbt_projects": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                     "updated_at", 60),
+    "strata_dbt_jobs": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                 "updated_at", 60),
+    "strata_dbt_runs": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                 "updated_at", 60),
+    "strata_dbt_cloud": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                  "updated_at", 60),
     # The assistant's conversations (strata/assistant.py): the conversation rows change (title,
     # state); their turns are append-only, so shipping orders them by when they were written.
     "strata_ai_conversations": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",

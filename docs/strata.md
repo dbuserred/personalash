@@ -1962,6 +1962,117 @@ names its columns' types, and the grids right-align numeric columns. Importing a
 analytics keeps `numeric(p,s)` columns as `DECIMAL(p,s)`. The REST API is unchanged: JSON numbers,
 as PostgREST returns them.
 
+## Transformations (dbt)
+
+Your app writes raw tables (`orders`, `customers`...). For reporting you usually want cleaned-up,
+combined tables: "orders per day", "revenue per customer". **dbt** is the standard tool for that:
+you write each table as a `SELECT` (a *model*), dbt figures out the order to build them in, builds
+them in your database and tests them. The **Transformations** page (after Dashboards in the
+sidebar) runs dbt for you, in your project's own database, by hand or on a schedule.
+
+### 1. Get a dbt project
+
+Pick one on **Transformations → Set-up**:
+
+- **Starter project** (quickest). Strata looks at your tables and writes a small project: a
+  *staging* view per table (`stg_orders`: every column, one row per row) and a few *marts*
+  (`orders_per_day`, `table_row_counts`), with `unique` and `not_null` tests on primary keys.
+  **Download the .zip** to edit it.
+- **Your GitHub repository.** Connect the repository first (Settings → GitHub). Put the dbt
+  project in a `dbt/` folder (the folder is a setting) on the production branch:
+
+  ```
+  dbt/
+    dbt_project.yml          name: shop, profile: shop, model-paths: [models]
+    models/
+      staging/stg_orders.sql select id, total, created_at from {{ source('app', 'orders') }}
+      staging/_sources.yml   sources: [{name: app, schema: public, tables: [{name: orders}]}]
+      marts/orders_per_day.sql
+  ```
+
+  You don't need a `profiles.yml`: Strata writes its own (any in the repository is ignored).
+- **Upload a .zip** of the project folder (5 MB at most).
+
+Two things are different from running dbt on your laptop: dbt here has **no internet**, so
+packages (`dbt_utils`...) must be committed (run `dbt deps` locally and commit `dbt_packages/`, or
+use `local:` packages); and **Python models** aren't supported (Postgres builds SQL models).
+
+### 2. Run it
+
+Press **Run dbt build**. The run's log streams in; afterwards each model and test shows its status
+and time, and failures are listed at the top. Models build in the **`analytics`** schema (the
+*target schema*, a setting), and models with a custom schema in `analytics_<name>` (the starter's
+go to `analytics_staging` and `analytics_marts`). Query them anywhere:
+
+```sql
+select * from analytics_marts.orders_per_day order by day desc;
+```
+
+From the terminal: `dbt build`, `dbt run --select orders_per_day+`, `dbt test`, `dbt runs`,
+`dbt logs <run>`, `dbt run --job nightly --wait`. The assistant can list jobs, explain the last
+run and a model's lineage, and start a run after you approve it.
+
+### 3. Schedule it
+
+**Jobs** → **New job**: a name, the commands (one per line, run in order, stopping at the first
+failure: e.g. `dbt seed` then `dbt build --select tag:daily`) and a schedule: hourly, daily (03:00
+UTC) or a cron expression in UTC (`30 6 * * 1-5`: 06:30 on weekdays; at most every 15 minutes).
+One run at a time per project; a scheduled run never wakes a sleeping database (it is recorded as
+skipped). A failed run is logged (Logs, source "Transformations") and raises an alert
+(`transformation_failed`) your alert rules and channels can route.
+
+### 4. See the lineage
+
+**Lineage** draws the graph from the last run: sources on the left, the models built from them to
+the right, exposures last. Click a node for its compiled SQL, columns, tests and last status, and
+**Query it in the SQL editor**.
+
+### 5. Use the results in Dashboards
+
+dbt's tables are ordinary tables in your database, readable by the dashboards' read-only role:
+create a dashboard **From a query** with `select day, row_count from analytics_marts.orders_per_day`
+and set its refresh to run after your dbt job.
+
+### Pull requests
+
+With the GitHub source, turn on **Build pull requests**: when a pull request's preview branch is
+ready (docs: GitHub integration), Strata runs `dbt build` on it and reports a GitHub check "Strata
+dbt build". Pull requests from forks don't get one unless you also allow that.
+
+### Row-level security and what dbt can reach
+
+dbt runs as its own database role, `<owner>_dbt`: it reads the **source schemas** you choose
+(default `public`) and writes only its own `analytics*` schemas; it can never read `auth`,
+`storage` or `strata`, and it is not a superuser. Row-level security applies to it: a table with RLS
+on shows dbt **no rows** until you click **Allow dbt to read all rows** for it under Set-up, which
+adds a visible policy (`strata_dbt_read`, read-only, for the dbt role only; your app's users are
+unaffected). Each run gets a password that works for that run only, in a separate process with no
+network but the database and no secrets in its environment (`env_var()` sees only dbt's own
+settings). Details: docs/dbt.md; threats: TM-DBT-* in docs/threat-model.md.
+
+### dbt Cloud instead
+
+Already use dbt Cloud? **dbt Cloud** tab: your account's access URL (e.g. `ab123.us1.dbt.com`, or
+`cloud.getdbt.com`), account ID and a **service token** (Job Admin, or Job Runner and Job Viewer).
+The token is checked, stored encrypted and never shown again. You see the account's jobs, start one
+and follow its runs; dbt Cloud does the building, against whatever connection it is configured
+with.
+
+### API
+
+| Route (`/strata/v1/projects/{id}/dbt...`) | |
+|---|---|
+| `GET` / `PUT` | Set-up: `{source: github\|upload\|starter, directory, target_schema, source_schemas, threads, pr_builds, pr_forks}` (owners) |
+| `POST /upload` (body: the .zip), `POST /starter`, `GET /archive` | The stored project |
+| `GET/POST /jobs`, `PATCH/DELETE /jobs/{id}` | Jobs: `{name, commands, schedule, target_schema?}` |
+| `POST /runs` `{job}` or `{commands, select?}`; `GET /runs[/{id}]`; `POST /runs/{id}:cancel` | Runs (202, an operation) |
+| `GET /lineage[?run=]` | The graph |
+| `GET/POST/DELETE /rls` | RLS on source tables, and the `strata_dbt_read` policy |
+| `PUT/DELETE /cloud`, `GET /cloud/jobs`, `GET /cloud/runs[/{id}]`, `POST /cloud/jobs/{id}:run` | dbt Cloud |
+
+Operators: install the control plane with the `dbt` extra (the image does); `CP_DBT_SANDBOX`
+(`auto`, `namespace`, `process`), `CP_DBT_TIMEOUT_S` (900), `CP_DBT_WORK_DIR`, `CP_DBT_PYTHON`.
+
 ## Two-factor sign-in and email
 
 This part is about **your own Strata account**: the one you use to sign in to the dashboard.

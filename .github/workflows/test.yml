@@ -270,7 +270,7 @@ jobs:
       - name: Python dependencies (pip-audit)
         run: |
           python -m venv /tmp/audit
-          /tmp/audit/bin/pip install -q '.[postgres]' pip-audit
+          /tmp/audit/bin/pip install -q '.[postgres,dbt]' pip-audit
           /tmp/audit/bin/pip-audit --skip-editable --desc on
       - name: Build the image
         run: docker build -t control-plane:ci .

@@ -21,5 +21,8 @@ storage) built as a customer of the multi-tenant control plane.
     query; the teradata_* MCP tools and the vendored syntax library from tdsql-mcp).
   * github/: sign in with GitHub, and a project's repository through the platform's GitHub App
     (migrations on push, a preview branch per pull request).
+  * dbt/: Transformations: dbt projects (the repository's dbt/ folder, an upload, a starter) run in
+    a sandbox against the project's database as `<owner>_dbt`, jobs and schedules, lineage, and
+    dbt Cloud as an alternative (docs/dbt.md).
   * static/: the website and the dashboard, served at / and /dashboard.
 """

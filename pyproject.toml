@@ -35,6 +35,11 @@ dev = ["pytest>=8", "pyyaml>=6"]  # pyyaml: the alerting tests and deploy/monito
 postgres = ["psycopg[binary]>=3.1"]
 # Strata's shared sample datasets: `python -m control_plane datasets build|sync` (control_plane/datasets_build.py).
 datasets = ["pyiceberg[pyarrow,sql-sqlite]==0.12.0", "pyarrow==26.0.1"]
+# Strata transformations (control_plane/strata/dbt): dbt runs only in its sandboxed process, never
+# imported by the control plane itself. dbt-core 1.12.7 (released 2026-11-12) and dbt-postgres
+# 1.11.0 (2026-07-16); dbt-adapters held at 1.24.5 (2026-07-15: 1.24.6 is newer than two weeks).
+# Pip-audit clean.
+dbt = ["dbt-core==1.12.7", "dbt-postgres==1.11.0", "dbt-adapters==1.24.5"]
 
 [project.scripts]
 cpctl = "control_plane.cli:main"

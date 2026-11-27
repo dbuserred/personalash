@@ -1680,6 +1680,11 @@ def purge(db, platform, proj: Project) -> None:
     purge_pipelines(db, proj.id)  # pipelines and their runs (what they wrote stays in the customer's bucket)
     purge_endpoint(db, platform, proj.id)  # the Postgres endpoint's row (its logins go with the owner role)
     purge_fivetran(db, proj.id)  # the Fivetran account's row and secrets
+    from .dbt.cloud import remove as remove_dbt_cloud
+    from .dbt.jobs import purge as purge_dbt
+
+    remove_dbt_cloud(db, proj.id)  # its dbt Cloud account (and the token's secret)
+    purge_dbt(db, proj.id)  # its dbt set-up (and stored .zip), jobs and runs
     shutil.rmtree(Path(platform.settings.data_dir) / "strata" / proj.id, ignore_errors=True)
 
 

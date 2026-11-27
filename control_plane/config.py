@@ -108,6 +108,15 @@ class Settings:
     github_app_private_key: str = field(default="", repr=False)
     github_webhook_secret: str = field(default="", repr=False)
     github_allow_private: bool = False
+    # Strata transformations (control_plane/strata/dbt): the Python that has dbt-core and
+    # dbt-postgres (the `dbt` extra; default: this one), how runs are isolated ("auto": user, network,
+    # mount and PID namespaces when the kernel allows them, else separate processes with limits;
+    # "namespace": namespaces or refuse; "process": no namespaces), where each run's temporary
+    # directory goes (default: the system's), and a run's wall-clock limit per command.
+    dbt_python: str = ""
+    dbt_sandbox: str = "auto"
+    dbt_work_dir: str = ""
+    dbt_timeout_s: int = 900
     # "Continue with Google" for Strata console accounts (strata/oauth/console.py); hidden when unset.
     google_client_id: str = ""
     google_client_secret: str = field(default="", repr=False)
@@ -227,6 +236,10 @@ class Settings:
             github_app_private_key=e("CP_GITHUB_APP_PRIVATE_KEY", "").replace("\\n", "\n").strip(),
             github_webhook_secret=e("CP_GITHUB_WEBHOOK_SECRET", "").strip(),
             github_allow_private=_bool(e("CP_GITHUB_ALLOW_PRIVATE", "0")),
+            dbt_python=e("CP_DBT_PYTHON", "").strip(),
+            dbt_sandbox=e("CP_DBT_SANDBOX", "auto").strip().lower() or "auto",
+            dbt_work_dir=e("CP_DBT_WORK_DIR", "").strip(),
+            dbt_timeout_s=int(e("CP_DBT_TIMEOUT_S", "900") or 900),
             google_client_id=e("CP_GOOGLE_CLIENT_ID", "").strip(),
             google_client_secret=e("CP_GOOGLE_CLIENT_SECRET", "").strip(),
             vercel_client_id=e("CP_VERCEL_CLIENT_ID", "").strip(),

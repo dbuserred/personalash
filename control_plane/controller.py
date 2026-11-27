@@ -111,6 +111,7 @@ class Controller:
             n += self.pipelines_pass()
             n += self.assistant_pass()
             n += self.vercel_pass()
+            n += self.dbt_pass()
             self._deliver()
             self._ship()
             from .gateway import sync as sync_gateway
@@ -203,6 +204,17 @@ class Controller:
         except Exception:  # noqa: BLE001
             log.exception("pooler sync failed")
         return n
+
+    def dbt_pass(self) -> int:
+        """Strata transformations (strata/dbt/jobs.py): queue the dbt jobs whose schedule is due.
+        Never fails the pass."""
+        try:
+            from .strata.dbt.jobs import scheduled_pass as dbt_scheduled
+
+            return dbt_scheduled(self.p, (lambda db, tid: True) if self.cells is None else self._mine)
+        except Exception:  # noqa: BLE001
+            log.exception("dbt pass failed")
+            return 0
 
     def assistant_pass(self) -> int:
         """Strata's assistant (strata/assistant.py): summaries of conversations that went idle, and
