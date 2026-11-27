@@ -187,7 +187,7 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
 
         from .clientip import client_ip
 
-        request.state.client_ip = client_ip(request, settings.trusted_proxy_cidrs)
+        request.state.client_ip = client_ip(request, settings.trusted_proxy_cidrs, settings.origin_secret)
         request.state.network = network_of(request.state.client_ip, settings.private_networks)
         try:
             version = resolve(request.headers.get("cp-api-version"))

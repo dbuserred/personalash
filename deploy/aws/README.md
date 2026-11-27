@@ -47,7 +47,7 @@ against a 500 ms target.
 
 **Cost:** roughly **$900 a month** at on-demand prices. That is two EKS control planes, six
 m7i.large nodes, four RDS db.t4g.medium instances (two Multi-AZ pairs), two NAT gateways, EBS,
-EFS and S3. This is an estimate from list prices, so check it with the AWS Pricing Calculator for
+EFS and S3, plus about $10 for WAF (CloudFront itself is about $0 at staging's traffic). This is an estimate from list prices, so check it with the AWS Pricing Calculator for
 your account. Run `terraform destroy` when you don't need it.
 
 ## Set it up
@@ -135,16 +135,156 @@ The control plane is served through an AWS Application Load Balancer:
    regions.
 2. Deploy, or run the staging workflow.
 
-`deploy.sh` then installs the controller in `kube-system` and creates the load balancer. It also
-sets `CP_PUBLIC_URL` to the load balancer's address, so emailed links and the console's own links
-use it. `deploy/aws/deploy.sh url` prints that address.
+`deploy.sh` then installs the controller in `kube-system` and creates the load balancer. By default
+nobody reaches the load balancer directly: CloudFront sits in front of it (next section).
 
 | | |
 |---|---|
-| **HTTPS** | It needs a domain you own. Get an ACM certificate for it in each region and set `certificate_arn` (Terraform variable). Then `terraform apply`, deploy, and point a CNAME at the load balancer. The load balancer then serves HTTPS with TLS 1.2+ and redirects HTTP. Without a certificate it serves **plain HTTP** on its own `…elb.amazonaws.com` address: fine for testing, not for real users. |
-| **Who can reach it** | `public_ingress_cidrs` (default: everyone). Narrow it to your own addresses while staging is on plain HTTP. |
-| **Client addresses** | The API believes `X-Forwarded-For` only from inside the VPC (`CP_TRUSTED_PROXY_CIDRS`). Per-address rate limits and the private-network check therefore see the real client, not the load balancer, and a client can't spoof its own address (`control_plane/clientip.py`). |
+| **Who can reach it** | With CloudFront (the default), only CloudFront. Without it (`enable_cloudfront = false`), `public_ingress_cidrs` (default: everyone). |
+| **Client addresses** | The API believes `X-Forwarded-For` only from inside the VPC (`CP_TRUSTED_PROXY_CIDRS`). Behind CloudFront it takes the client's address from `CloudFront-Viewer-Address`, but only when the request also carries CloudFront's secret origin header (`CP_ORIGIN_SECRET`). Per-address rate limits and the private-network check therefore see the real client, and a client can't spoof its own address (`control_plane/clientip.py`). |
 | **Before it exists** | Until the role exists, deploys skip the load balancer. The console is then reachable through `deploy.sh proxy` or `console-service` as before; both still work afterwards. |
+
+## HTTPS
+
+Staging is served over HTTPS, open to everyone, through **Amazon CloudFront** with **AWS WAF** in
+front of it ([`terraform/staging/cloudfront.tf`](terraform/staging/cloudfront.tf)). You don't need a
+domain for this: CloudFront gives you an address like `https://d1a2b3c4d5e6f7.cloudfront.net`.
+Later you can put your own name on it (Path 2).
+
+### Path 1: HTTPS now, no domain
+
+All of this is on by default (`enable_cloudfront` and `enable_waf` are `true`). On the EC2 machine
+you run Terraform from:
+
+1. **Apply Terraform** (as an administrator, in `deploy/aws/terraform/staging`):
+
+   ```bash
+   terraform plan  -var deployer_role_arn=<deployer_role_arn> -out staging.plan
+   terraform apply staging.plan
+   ```
+
+   It works before the load balancer exists (a fresh account, or after `shutdown.sh destroy`).
+   Creating the distribution takes a few minutes.
+2. **Run the staging workflow** (Actions → staging → Run workflow, branch `main`), or
+   `deploy/aws/deploy.sh primary --image <tag>` and `deploy/aws/deploy.sh recovery --image <tag>`.
+   The deploy points CloudFront at the load balancer by itself. There is no extra step.
+3. **Get the address:**
+
+   ```bash
+   deploy/aws/deploy.sh url
+   # https://d1a2b3c4d5e6f7.cloudfront.net
+   ```
+
+   Open `<that address>/console`. The first time, allow a few minutes for CloudFront to reach every
+   edge location. If you only see `502`, wait and reload.
+
+**If the address shows a 502 after a while,** run `deploy/aws/deploy.sh cloudfront`. It does what the
+deploy does at the end: it points CloudFront at the writer region's load balancer.
+
+**What changes for people who used the old address.** The load balancer's own
+`http://k8s-…elb.amazonaws.com` address stops answering: it only lets CloudFront in. Send people the
+new address, and update anything that has the old one: OAuth provider callback URLs, the GitHub App
+(below), bookmarks. On the CloudFront address, `http://` redirects to `https://`.
+
+**Why the load balancer's address isn't in Terraform.** The AWS Load Balancer Controller creates the
+load balancer when the control plane is first deployed, after Terraform has run, and it is gone again
+after `shutdown.sh pause` or `destroy`. So Terraform creates the distribution with a placeholder
+origin and leaves the origin alone after that (`ignore_changes`). Each deploy of the writer region
+sets it: the load balancer's name, the protocol, and the secret header
+([`edge.py`](edge.py) `origin`, through `aws cloudfront update-distribution`; nothing is sent when
+it's already right). That also covers a switchover or failover: whichever region writes gets the
+traffic, with no Terraform run. Terraform gives the deploy role one extra permission for this: to
+read and update that one distribution.
+
+### Path 2: your own domain (later)
+
+Choose the final name **before you invite users**:
+- **Passkeys** belong to the name they were created on: a passkey made on
+  `d1a2….cloudfront.net` doesn't work on `strata.example.com`. People would have to add new ones.
+- **OAuth sign-in** ("Continue with Google", GitHub, a project's own providers) and the **GitHub
+  App** have callback URLs that must use the final name. After switching, update them: the GitHub
+  App's callback URL, webhook URL and setup URL (see
+  [docs/strata.md](../../docs/strata.md#github-integration)), and the redirect URIs at Google and at
+  any other provider, to `https://<your name>/…`.
+
+Use a subdomain, such as `strata.example.com`. Most registrars can't point the bare domain
+(`example.com`) at CloudFront.
+
+**A. Your domain is in Route 53** (bought there, or its DNS moved there). Terraform does all of it:
+
+1. In the Route 53 console, open **Hosted zones** and copy your domain's **Hosted zone ID**
+   (`Z0123456789ABCDEFGHIJ`).
+2. Apply with the name and the zone (or put them in a `.tfvars` file):
+
+   ```bash
+   terraform apply -var deployer_role_arn=<deployer_role_arn> \
+     -var public_hostname=strata.example.com -var route53_zone_id=Z0123456789ABCDEFGHIJ
+   ```
+
+   Terraform requests a certificate in us-east-1, validates it through DNS, adds the name to
+   CloudFront, and creates the `A`/`AAAA` records. It can take 5–30 minutes, most of it waiting
+   for the certificate.
+3. Run the staging workflow (it sets the new address as `CP_PUBLIC_URL`), then
+   `deploy/aws/deploy.sh url` shows `https://strata.example.com`.
+
+**B. Your domain is at another registrar** (GoDaddy, Namecheap, Cloudflare DNS…):
+
+1. **Request a certificate.** In the AWS console, switch the region to **US East (N. Virginia)
+   us-east-1** (CloudFront only uses certificates from there). Open Certificate Manager → Request →
+   Request a public certificate → name `strata.example.com` → DNS validation → Request.
+2. **Prove you own the name.** Open the certificate. Under Domains it shows a **CNAME name** and a
+   **CNAME value**. At your registrar's DNS settings, add a `CNAME` record with exactly that name and
+   value. (Some registrars add your domain to the name themselves: enter only the part before
+   `.example.com` then.) Wait until the certificate's status is **Issued** (usually minutes, up to
+   an hour). Keep that record: ACM renews the certificate with it.
+3. **Apply** with the certificate's ARN (copy it from the certificate's page):
+
+   ```bash
+   terraform apply -var deployer_role_arn=<deployer_role_arn> \
+     -var public_hostname=strata.example.com \
+     -var cloudfront_certificate_arn=arn:aws:acm:us-east-1:<account>:certificate/<id>
+   ```
+4. **Point the name at CloudFront.** `terraform output cloudfront_domain` prints
+   `d1a2b3c4d5e6f7.cloudfront.net`. At your registrar, add a `CNAME` record: name `strata`, value
+   `d1a2b3c4d5e6f7.cloudfront.net`.
+5. Run the staging workflow, then `deploy/aws/deploy.sh url` shows `https://strata.example.com`.
+
+The `…cloudfront.net` address keeps working too, but links in emails, sign-in callbacks and passkeys
+use your name from then on.
+
+**Optional: HTTPS between CloudFront and the load balancer.** Without this, CloudFront reaches the
+load balancer over **plain HTTP across the internet**: viewers always get HTTPS, and only CloudFront
+can talk to the load balancer, but that hop isn't encrypted. To encrypt it too, get an ACM
+certificate for the same name **in each region** (us-east-1 and us-east-2; the us-east-1 one
+CloudFront uses can serve the primary region too), set `certificate_arn` (us-east-1) and
+`recovery_certificate_arn` (us-east-2), apply, and deploy. The load balancer then listens on HTTPS
+only, and CloudFront checks its certificate against your name. This needs CloudFront to have your
+name (A or B above).
+
+### What it does
+
+| | |
+|---|---|
+| **Caching** | None for the API, console, `/p/*`, `/strata/*`, `/v1/*` and the terminal's WebSocket: every method, all headers (`Authorization`, `apikey`), cookies and query strings go through. `/strata-static/*` (the website's and dashboard's scripts and styles) is compressed and kept for at most a second, since the app marks it `no-cache`. |
+| **TLS** | Viewers: HTTP redirects to HTTPS; HTTP/2 and HTTP/3. With your own certificate, TLS 1.2 or newer (`TLSv1.2_2021`); on the `…cloudfront.net` name AWS doesn't allow raising the minimum. |
+| **Security headers** | HSTS (one year, no preload), `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `X-Frame-Options: DENY` (not on `/p/*`, where projects' files may be embedded). Each only when the app didn't set its own: the app's stricter `Referrer-Policy: no-referrer` and its own frame rules stay. |
+| **The load balancer** | Admits only CloudFront: its security group allows only CloudFront's origin-facing addresses (`security-group-prefix-lists`), on one port, and it answers `403` unless the request carries the secret header `X-Origin-Verify`, which CloudFront adds. The secret is generated by Terraform and kept in the credentials secret (Secrets Manager), never in outputs or git. |
+| **Timeouts** | CloudFront waits up to 60 s for an answer (`cloudfront_origin_read_timeout`), so an assistant turn or query slower than that gets a `504`. To allow up to 180 s, ask for an increase of CloudFront's "Response timeout per origin" quota (Service Quotas), then set the variable and apply. |
+| **WAF** | AWS's managed rules (core rule set, known bad inputs, Amazon IP reputation) and a per-address limit of `waf_rate_limit` requests per 5 minutes (default 2000; then that address is blocked for the rest of the window). Bodies over 8 KB are allowed (SQL editor, uploads, storage). The core rules that look inside bodies, paths and query strings only count on paths that carry customers' own data (SQL, table rows, storage files, SAML assertions, MCP calls, GitHub webhooks: `waf_data_paths` in `cloudfront.tf`), and block everywhere else. `enable_waf_logging = true` logs every request to CloudWatch Logs (off by default; it costs per GB). |
+
+**Cost:** CloudFront bills per use, and its free tier covers 1 TB out and 10 million requests a
+month, so staging's CloudFront is about $0. WAF is about **$10 a month** ($5 for the web ACL and $1
+for each of its 5 rules) plus $0.60 per million requests. Turn WAF off with `enable_waf = false`.
+
+**Debugging the load balancer directly.** `deploy/aws/deploy.sh proxy` always reaches the API, past
+CloudFront and the load balancer. To open the load balancer itself again, apply with
+`-var origin_lockdown=false` and deploy: it then admits `public_ingress_cidrs` on its own address
+(narrow that to your own address first), and CloudFront keeps working. Set it back afterwards.
+
+**Without CloudFront** (`enable_cloudfront = false`): the load balancer serves **plain HTTP** on its
+own `…elb.amazonaws.com` address, or, with `certificate_arn` (and `recovery_certificate_arn`) and
+`public_hostname`, HTTPS with TLS 1.2+ on your name, redirecting HTTP. Point a CNAME for your name at
+the load balancer (`kubectl get ingress -n cp`).
 
 ## Stop paying for it
 
@@ -153,9 +293,9 @@ confirmation before changing anything.
 
 | Command | What it does | What still bills |
 |---|---|---|
-| `deploy/aws/shutdown.sh status` | Lists what's running in each region (nodes, NAT gateways, load balancers, disks, RDS) and a rough monthly cost. Changes nothing. | – |
-| `deploy/aws/shutdown.sh pause` | <ul><li>Deletes the load balancers.</li><li>Scales the node groups to 0.</li><li>Stops the RDS stores.</li></ul> Bring it back with `shutdown.sh resume`, then the staging workflow (about 10 minutes). | **About $215/month.** AWS can't stop EKS control planes or NAT gateways. RDS **starts itself again after 7 days**: pause again then, or destroy. |
-| `deploy/aws/shutdown.sh destroy [--keep-backups]` | <ol><li>Deletes what Kubernetes created in AWS: load balancers, database disks.</li><li>Runs `terraform destroy` on both regions.</li><li>Checks for anything left behind that still bills.</li></ol> Recreate with `terraform apply` and the staging workflow (about 30 minutes). | **About $0–2/month:** the Terraform state bucket, its lock table and the CI role (`terraform/bootstrap`). With `--keep-backups`, also the engine backup buckets. |
+| `deploy/aws/shutdown.sh status` | Lists what's running in each region (nodes, NAT gateways, load balancers, disks, RDS), CloudFront and WAF, and a rough monthly cost. Changes nothing. | – |
+| `deploy/aws/shutdown.sh pause` | <ul><li>Deletes the load balancers.</li><li>Scales the node groups to 0.</li><li>Stops the RDS stores.</li></ul> Bring it back with `shutdown.sh resume`, then the staging workflow (about 10 minutes). | **About $225/month.** AWS can't stop EKS control planes or NAT gateways. RDS **starts itself again after 7 days**: pause again then, or destroy. CloudFront stays (about $0 idle; it answers `502` until the next deploy) and so does WAF (about $10). |
+| `deploy/aws/shutdown.sh destroy [--keep-backups]` | <ol><li>Deletes what Kubernetes created in AWS: load balancers, database disks.</li><li>Runs `terraform destroy` on both regions. It disables the CloudFront distribution, waits, then deletes it and its WAF: about 15 minutes of the run.</li><li>Checks for anything left behind that still bills.</li></ol> Recreate with `terraform apply` and the staging workflow (about 30 minutes). | **About $0–2/month:** the Terraform state bucket, its lock table and the CI role (`terraform/bootstrap`). With `--keep-backups`, also the engine backup buckets. |
 
 - **Order:** run `destroy` from the same machine and Terraform setup you ran `apply` with. Set
   `TF_VAR_FILE` if you used a var file.
@@ -166,7 +306,7 @@ confirmation before changing anything.
 
 | | |
 |---|---|
-| Console and API | The load balancer's address (`deploy/aws/deploy.sh url`), or `deploy/aws/deploy.sh proxy` (the region that writes), then http://localhost:8080/console. The operator token is `CP_ADMIN_TOKEN` in the `cp-staging/control-plane` secret. |
+| Console and API | The HTTPS address (`deploy/aws/deploy.sh url`; see [HTTPS](#https)), or `deploy/aws/deploy.sh proxy` (the region that writes), then http://localhost:8080/console. The operator token is `CP_ADMIN_TOKEN` in the `cp-staging/control-plane` secret. |
 | Live demo | [`docs/demo-script.md`](../../docs/demo-script.md): what to show and say, step by step. `deploy.sh demo` runs the guided tour, pausing before each chapter for the presenter to narrate; it never prints the operator token. `deploy.sh tokens` shows the last tour's console tokens again. `deploy.sh console-service install` keeps the console reachable on the machine's port 8080 (a systemd service). |
 | Availability and drills | `deploy/aws/deploy.sh report`. The workflow also writes it to the run summary daily. |
 | Canary | A CronJob runs `k8s/canary.py` every 5 minutes. It signs up, creates a project, connects, deletes it and offboards the tenant. `kubectl get jobs -n cp` shows failures. |
@@ -383,8 +523,9 @@ images are deleted along with everything else.
 |---|---|
 | `terraform/bootstrap` | State bucket, GitHub OIDC provider, deploy role |
 | `terraform/modules/region` | One region: VPC, EKS, EFS, KMS, engine backup bucket and role, RDS store |
-| `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, and the sample datasets bucket and its roles (`datasets.tf`), and the API pods' role for Strata's AWS integration (`aws_integration.tf`) |
+| `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, the sample datasets bucket and its roles (`datasets.tf`), the API pods' role for Strata's AWS integration (`aws_integration.tf`), and CloudFront, WAF and your own domain's certificate and DNS (`cloudfront.tf`) |
 | `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project |
+| `edge.py` | The public edge: the load balancer's annotations (CloudFront only, with the secret header), the public address, and pointing CloudFront's origin at the writer's load balancer |
 | `engine_purge.py` | `wipe-projects --purge-engine-backups`: one region's engine archive emptied of everything older than a fresh base backup |
 | `values-staging*.yaml`, `values-rehearsal.yaml` | Chart values for staging, its standby, and the CI rehearsal |
 | `k8s/` | Tour Job, canary, the test tenant's Vault, and the sample datasets' build and sync Jobs |

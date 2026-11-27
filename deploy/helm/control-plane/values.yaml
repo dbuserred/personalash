@@ -95,6 +95,10 @@ ingress:
   host: ""
   tlsSecret: ""
   annotations: {}
+  # Optional: the name of an action annotation (alb.ingress.kubernetes.io/actions.<name>) that
+  # answers requests no rule matches. Staging behind CloudFront uses a fixed 403 for requests
+  # without CloudFront's secret origin header (deploy/aws/edge.py).
+  defaultAction: ""
 
 tls:
   # Serve TLS from the pods themselves (CMP-01) from a Secret with tls.crt / tls.key.

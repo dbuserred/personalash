@@ -30,3 +30,16 @@ output "kubeconfig_commands" {
     "aws eks update-kubeconfig --region ${var.recovery_region} --name ${module.recovery.cluster_name} --alias cp-recovery",
   ]
 }
+
+output "public_url" {
+  description = "The control plane's HTTPS address (deploy/aws/deploy.sh url prints the same once deployed)."
+  value = (
+    length(local.cf_aliases) > 0 ? "https://${local.cf_hostname}" :
+    local.cf_on ? "https://${aws_cloudfront_distribution.public[0].domain_name}" : null
+  )
+}
+
+output "cloudfront_domain" {
+  description = "Point your own name here (a CNAME at your registrar) when it isn't in Route 53."
+  value       = one(aws_cloudfront_distribution.public[*].domain_name)
+}
