@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import os
 import socket
 import time
 from dataclasses import dataclass, field
@@ -67,6 +68,15 @@ class Response:
         return json.loads(self.content or b"null")
 
 
+def _private_hosts() -> frozenset[str]:
+    """CP_PRIVATE_HOSTS: when private addresses are allowed (CP_ALLOW_PRIVATE_WEBHOOKS), the only
+    host names that may use them, comma-separated. Empty: any host name (local development). A
+    deployment open to the internet sets it, so a tenant can't aim a webhook, collector, issuer or
+    key service at the cluster's own services (TM-INFRA-6)."""
+    return frozenset(h.strip().lower().rstrip(".") for h in os.environ.get("CP_PRIVATE_HOSTS", "").split(",")
+                     if h.strip())
+
+
 def _public(ip: ipaddress._BaseAddress) -> bool:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
@@ -98,6 +108,10 @@ def resolve(url: str, *, allow_private: bool = False) -> tuple:
         raise OutboundRefused("the host name does not resolve")
     if any(_never(ip) for ip in ips):
         raise OutboundRefused("the address is not public")
+    if allow_private:
+        named = _private_hosts()
+        if named and u.hostname.lower().rstrip(".") not in named:
+            allow_private = False
     if not allow_private and not all(_public(ip) for ip in ips):
         raise OutboundRefused("the address is not public")
     return u, ips[0]

@@ -29,6 +29,9 @@ config:
   # Staging only: the test tenant's Vault (deploy/aws/k8s/test-vault.yaml) is an in-cluster
   # address. Production keeps the default and requires https to public addresses.
   CP_ALLOW_PRIVATE_WEBHOOKS: "1"
+  # ...and only that address: staging is open to the internet, so no tenant may aim a webhook,
+  # collector, issuer or key service at any other in-cluster service (TM-INFRA-6).
+  CP_PRIVATE_HOSTS: vault.cp-testing.svc
   # Email (CP_SMTP_*, CP_MAIL_MODE, and CP_STRATA_SHOW_LINKS) comes from the cp-mail-env ConfigMap
   # deploy.sh writes for the mail mode (deploy/aws/mail.py; README, "Email"): links are shown on the
   # page only while nothing is delivered (off, capture).

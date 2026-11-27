@@ -467,6 +467,7 @@ installed). Rows marked *apply* need `terraform apply` (and the chart a deploy) 
 | TM-INFRA-2 | Low | **Buckets without a TLS-only policy** (*apply*, bootstrap and staging). The Terraform state (every generated credential) and the engine's WAL archive and base backups (every tenant's data) accepted plain HTTP requests, and both still honoured ACLs. | A bucket policy denying `aws:SecureTransport = false` and `BucketOwnerEnforced` on both, like the datasets bucket. `test_tm_infra_2_every_bucket_is_private_encrypted_tls_only_and_owner_enforced`. |
 | TM-INFRA-3 | Low | **Actions pinned by moving tags.** Whoever controls a tag of `aws-actions/configure-aws-credentials`, `azure/setup-helm` or `actions/checkout` runs code in the staging jobs, which hold the deploy role (cluster admin on both clusters, the credentials secret). | Every action is pinned by commit SHA (the tag in a comment); update them deliberately. `test_tm_infra_3_third_party_actions_are_pinned_by_commit`. Guards: `test_workflows_take_no_untrusted_event_text_into_scripts`, `test_the_deploy_role_trusts_only_the_protected_environment`. |
 | TM-INFRA-5 | Low | **The node role from a pod** (chart). The EKS module lets IMDSv2 answer two hops away, so any process in an API or controller pod (a dbt run without namespaces, TM-DBT-1) could fetch the node role's credentials (ECR, the VPC CNI's network-interface rights). The chart's NetworkPolicies were ingress only. | The API and controller policies add egress: every pod, and every address except `169.254.169.254/32` and `fd00:ec2::254/128`. The pods use their own IRSA role, never the node's. Enforced only with `enable_network_policy` (below). `test_tm_infra_5_chart_network_policies_deny_the_metadata_service_*`. |
+| TM-INFRA-6 | High | **Tenants could reach in-cluster services** (*deploy*). With `CP_ALLOW_PRIVATE_WEBHOOKS=1` (staging, for its test Vault) every private address was allowed for every host name, on a deployment anyone can sign up to: an alert webhook or a telemetry collector with headers of the tenant's choosing could call Prometheus, Alertmanager, the API pods' internal ports or the test Vault with its dev root token. `CP_PRIVATE_HOSTS` now names the only hosts allowed a private address (`outbound.resolve`, which every outbound path including Teradata uses); staging names just `vault.cp-testing.svc`. | `test_tm_infra_6_private_mode_is_limited_to_the_named_hosts`, `test_tm_infra_6_staging_names_only_its_test_vault` |
 
 ## Open, accepted or documented
 
@@ -585,11 +586,11 @@ installed). Rows marked *apply* need `terraform apply` (and the chart a deploy) 
     through a CloudFront distribution of their own, past WAF. Mitigation: set the certificates
     (deploy/aws/README.md, "HTTPS between CloudFront and the load balancer"); rotate the secret with
     `terraform apply -replace=random_password.origin_secret`, then deploy.
-  - Staging sets `CP_ALLOW_PRIVATE_WEBHOOKS=1` on a public deployment, so tenants can still aim
-    webhooks, collectors, issuers and key services at private addresses in the VPC: the test Vault
-    (its root token is in the repository), Prometheus, Alertmanager, the API pods themselves.
-    Metadata addresses are refused (TM-INFRA-4). Mitigation: leave it off where strangers can sign
-    up, or give the test Vault a public address.
+  - Staging sets `CP_ALLOW_PRIVATE_WEBHOOKS=1` for its in-cluster test Vault. Since TM-INFRA-6 only
+    the host `CP_PRIVATE_HOSTS` names (`vault.cp-testing.svc`) may use a private address, so the
+    residual is that Vault itself: a tenant could reach it with its dev root token (`staging-root`,
+    in the repository) and read or change the test tenant's keys. It holds test keys only. Remove
+    the test Vault (and both settings) before staging holds anything real.
   - NetworkPolicies (the mail relay's, the monitoring stack's, TM-INFRA-5's egress) are enforced only
     with `enable_network_policy = true` (off by default; TM-MAIL-1). Turn it on.
   - The nodes keep the EKS module's IMDS hop limit of 2. A limit of 1 would cut every pod off from

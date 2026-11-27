@@ -162,6 +162,39 @@ def test_private_mode_still_allows_private_and_loopback(url):
     resolve(url, allow_private=True)
 
 
+# ---- TM-INFRA-6: on a public deployment, private addresses only for the hosts it names ------------
+
+def test_tm_infra_6_private_mode_is_limited_to_the_named_hosts(monkeypatch):
+    import socket
+
+    from control_plane.outbound import OutboundRefused, resolve
+
+    real = socket.getaddrinfo
+    fake = {"vault.cp-testing.svc": "10.100.4.7", "prometheus.cp-monitoring.svc": "10.100.9.9"}
+
+    def getaddrinfo(host, port, *a, **kw):
+        if host.lower().rstrip(".") in fake:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (fake[host.lower().rstrip(".")], port))]
+        return real(host, port, *a, **kw)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setenv("CP_PRIVATE_HOSTS", "vault.cp-testing.svc")
+    resolve("http://vault.cp-testing.svc:8200/v1/transit", allow_private=True)
+    resolve("http://VAULT.cp-testing.svc.:8200/", allow_private=True)  # case and a trailing dot
+    with pytest.raises(OutboundRefused):
+        resolve("http://prometheus.cp-monitoring.svc:9090/api/v1/query", allow_private=True)
+    with pytest.raises(OutboundRefused):
+        resolve("http://127.0.0.1:8000/", allow_private=True)
+    monkeypatch.delenv("CP_PRIVATE_HOSTS")
+    resolve("http://prometheus.cp-monitoring.svc:9090/", allow_private=True)  # unset: local development
+
+
+def test_tm_infra_6_staging_names_only_its_test_vault():
+    text = (ROOT / "deploy/aws/values-staging.yaml").read_text()
+    assert 'CP_ALLOW_PRIVATE_WEBHOOKS: "1"' in text
+    assert "CP_PRIVATE_HOSTS: vault.cp-testing.svc\n" in text
+
+
 # ---- TM-INFRA-5: the control plane's pods have no route to the metadata service -------------------
 
 METADATA = {"169.254.169.254/32", "fd00:ec2::254/128"}
