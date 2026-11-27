@@ -11,6 +11,10 @@ def _bool(v: str) -> bool:
 @dataclass(frozen=True)
 class Settings:
     database_url: str = "sqlite:///./control_plane.db"
+    # Which deployment this is: "staging", "rehearsal", "development"... or "production". Only
+    # destructive operator tools read it (python -m control_plane wipe-projects refuses unless it
+    # names a non-production environment). Unset: unknown, treated as possibly production.
+    environment: str = ""
     # Bootstrap credential for platform operators (creates tenants, grants operator access).
     admin_token: str = ""
     # The region this regional control plane serves, and the regions it knows about.
@@ -149,6 +153,7 @@ class Settings:
         regions = tuple(r.strip() for r in e("CP_REGIONS", ",".join(cls.regions)).split(",") if r.strip())
         return cls(
             database_url=e("CP_DATABASE_URL", cls.database_url),
+            environment=e("CP_ENVIRONMENT", "").strip(),
             admin_token=e("CP_ADMIN_TOKEN", ""),
             region=e("CP_REGION", cls.region),
             regions=regions,

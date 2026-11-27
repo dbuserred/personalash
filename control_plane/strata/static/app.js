@@ -560,6 +560,17 @@
   const STATE_KIND = { ready: 'ok', creating: 'info', resuming: 'info', updating: 'info', scaling: 'info', onboarding: 'info', suspending: 'warn', suspended: 'warn', degraded: 'warn', unavailable: 'danger', deleting: 'danger', failed: 'danger' };
   const STATE_LABEL = { ready: 'Active', suspended: 'Paused', suspending: 'Pausing', creating: 'Setting up', resuming: 'Waking up', onboarding: 'Setting up' };
   function stateBadge(state) { return h('span', { class: 'badge ' + (STATE_KIND[state] || ''), text: STATE_LABEL[state] || cap(state || 'unknown') }); }
+  // A project's badge: a suspended project is its Postgres database asleep (scale to zero), which
+  // wakes on the next request; "Paused" read as if nothing worked, analytics included. null: the
+  // usual state badge.
+  function projectStateInfo(state, analyticsActive) {
+    if (state !== 'suspended') return null;
+    return { label: 'Database sleeping' + (analyticsActive ? ' · Analytics active' : ''), title: 'Wakes on the next request', kind: 'info' };
+  }
+  function projectBadge(state, analyticsActive) {
+    const s = projectStateInfo(state, analyticsActive);
+    return s ? h('span', { class: 'badge ' + s.kind, title: s.title, text: s.label }) : stateBadge(state);
+  }
 
   function appPage(me, org, crumbs, body) {
     dropShell();
@@ -1331,7 +1342,7 @@
     items.sort(function (a, b) { return String(b.created_at).localeCompare(String(a.created_at)); });
     const grid = h('div', { class: 'project-grid' }, items.map(function (p) {
       return h('a', { class: 'project-card', href: '/dashboard/org/' + enc(org.id) + '/project/' + enc(p.id) },
-        h('div', { class: 'row between nowrap-row' }, h('h3', { class: 'ellipsis', text: p.name }), stateBadge(p.state)),
+        h('div', { class: 'row between nowrap-row' }, h('h3', { class: 'ellipsis', text: p.name }), projectBadge(p.state)),
         h('div', { class: 'project-meta' },
           h('span', null, icon('globe'), h('span', { text: p.region || org.region })),
           h('span', { text: 'Created ' + fmtDate(p.created_at) })),
@@ -1457,7 +1468,7 @@
       const a = h('a', { href: base + (t[0] === 'overview' ? '' : '/' + t[0]), class: 'side-link' }, icon(t[2]), h('span', { text: t[1] }));
       links[t[0]] = a; return a;
     }));
-    const badgeHost = h('span', null, stateBadge(p.state));
+    const badgeHost = h('span', null, projectBadge(p.state));
     const content = h('section', { class: 'content' });
     const projCrumb = h('span', { class: 'crumb-project' }, h('span', { class: 'crumb-name', text: p.name }), badgeHost);
     const menuBtn = h('button', { class: 'btn btn-sm side-toggle', type: 'button', 'aria-label': 'Project menu', onclick: function () { document.body.classList.toggle('side-open'); } }, icon('menu'), h('span', { class: 'side-toggle-label', text: 'Menu' }));
@@ -1474,7 +1485,21 @@
     mount(app, root);
     shell = { key: ctx.orgId + '/' + ctx.pid, root: root, content: content, links: links, ctx: ctx, badgeHost: badgeHost, base: base, tabName: root.querySelector('.mobile-tab-name'), ai: ai, panel: panel, term: null };
     ctx.base = base;
-    ctx.setState = function (state) { ctx.project.state = state; mount(badgeHost, stateBadge(state)); };
+    // The header badge also says when the database sleeps while an analytics session runs.
+    let headerSeq = 0;
+    ctx.refreshBadge = function () {
+      const my = ++headerSeq, state = ctx.project.state;
+      mount(badgeHost, projectBadge(state, ctx.analyticsActive));
+      listResources(ctx).then(function (items) {
+        if (my !== headerSeq || !badgeHost.isConnected) return;
+        const main = items.find(function (r) { return r.service === 'mercury' && r.kind === 'endpoint' && r.name === 'main-rw'; });
+        ctx.analyticsActive = items.some(function (r) { return r.service === 'analytics' && r.kind === 'session' && r.state === 'ready'; });
+        const sleeping = state === 'suspended' || (state === 'ready' && main && main.state === 'suspended');
+        mount(badgeHost, projectBadge(sleeping ? 'suspended' : state, ctx.analyticsActive));
+      }, function () { /* the plain state badge stays */ });
+    };
+    ctx.setState = function (state) { ctx.project.state = state; ctx.refreshBadge(); };
+    ctx.refreshBadge();
   }
 
   function showTab(tab, my) {
@@ -2168,7 +2193,7 @@
       h('div', { class: 'page-head' }, h('div', null, h('h1', { text: p.name }), h('p', { class: 'muted', text: 'Everything you need to connect an app to this project.' }))),
       pausedNote,
       h('div', { class: 'stats' },
-        stat('Status', stateBadge(p.state)), stat('Region', p.region || ctx.org.region), stat('Plan', p.plan === 'pro' || ctx.org.plan === 'pro' ? 'Pro' : 'Free'), stat('Created', fmtDate(p.created_at))),
+        stat('Status', projectBadge(p.state)), stat('Region', p.region || ctx.org.region), stat('Plan', p.plan === 'pro' || ctx.org.plan === 'pro' ? 'Pro' : 'Free'), stat('Created', fmtDate(p.created_at))),
       h('div', { class: 'card' }, h('h2', { text: 'Connect to your project' }), h('p', { class: 'muted small', text: 'Use the project URL and the anon key in your app. Row-level security decides what each request can see.' }), keyRows(api)),
       tryIt,
       h('div', { class: 'card' }, h('h2', { text: 'Quick start' }),
@@ -4253,6 +4278,13 @@
 
   // ---------------------------------------------------------------- tab: engines
   const CORE_ENGINES = ['mercury'];
+  // Strata's own REST, Storage and Auth are part of every project (strata/dataplane.py), not
+  // platform engines to enable: their generic cards say so instead of offering Enable or Disable.
+  const BUILT_IN_ENGINES = {
+    data_api: 'Powers your project\'s REST API (/rest/v1): every table, with row-level security.',
+    storage: 'Powers file buckets and uploads (/storage/v1), public or behind your policies.',
+    auth: 'Powers sign-up, sign-in and user sessions for your app (/auth/v1).'
+  };
   function fmtLimit(k, v) {
     const label = k.replace(/_s$/, '').replace(/_bytes$/, '').replace(/_/g, ' ');
     if (/_bytes$/.test(k)) return v ? label + ': ' + fmtBytes(v) : null;
@@ -4287,6 +4319,14 @@
         const usedBy = catalog.filter(function (o) { return (o.dependencies || []).indexOf(c.service) >= 0 && enabled[o.service]; }).map(function (o) { return o.display_name; });
         const transitional = res && res.state !== 'ready' && res.state !== 'failed' && res.state !== 'degraded';
         let action;
+        const builtIn = BUILT_IN_ENGINES[c.service];
+        if (builtIn) {
+          return h('div', { class: 'engine-card on' },
+            h('div', { class: 'engine-top' }, h('div', { class: 'link-icon' }, icon(c.service === 'storage' ? 'storage' : c.service === 'auth' ? 'users' : 'table')),
+              h('div', { class: 'grow', style: { minWidth: '0' } }, h('h3', { text: c.display_name }), h('div', { class: 'mono small muted', text: c.service }))),
+            h('div', { class: 'engine-tags' }, h('span', { class: 'badge ok', text: 'Built in — always on' })),
+            h('p', { class: 'small muted', text: builtIn }));
+        }
         if (CORE_ENGINES.indexOf(c.service) >= 0) action = h('span', { class: 'small muted', text: 'Always on: your project database runs here.' });
         else if (res) {
           action = h('button', { class: 'btn btn-sm', type: 'button', 'data-busy': 'Disabling…', disabled: transitional || usedBy.length > 0, title: usedBy.length ? 'Disable ' + usedBy.join(', ') + ' first' : null }, icon('pause'), h('span', { text: 'Disable' }));
@@ -4302,7 +4342,7 @@
             res ? stateBadge(res.state) : h('span', { class: 'badge plain', text: 'Off' })),
           h('div', { class: 'engine-tags' },
             c.entitled ? h('span', { class: 'badge plain ok', text: 'On your plan' }) : h('span', { class: 'badge plain warn', text: 'Not on your plan' }),
-            (c.dependencies || []).map(function (d) { return h('span', { class: 'badge plain' + (enabled[d] ? '' : ' info'), text: 'Needs ' + depName(d) }); }),
+            (c.dependencies || []).map(function (d) { return h('span', { class: 'badge plain' + (enabled[d] || BUILT_IN_ENGINES[d] ? '' : ' info'), text: 'Needs ' + depName(d) }); }),
             usedBy.length ? h('span', { class: 'badge plain', text: 'Used by ' + usedBy.join(', ') }) : null),
           limits.length ? h('div', { class: 'small muted engine-limits', text: limits.join(' · ') }) : null,
           c.service === 'ec' ? tdSummary(c, res) : null,
@@ -4514,11 +4554,24 @@
     return a >= 100 || digits === 0 ? String(Math.round(n)) : String(Number(n.toFixed(digits == null ? 1 : digits)));
   }
   function fmtMs(n) { return n == null ? '—' : n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + ' s' : fmtNum(n, n < 10 ? 1 : 0) + ' ms'; }
-  // The axis top: four gridline steps of 1, 2 or 5 times a power of ten.
-  function niceMax(v) {
-    if (!(v > 0)) return 4;
-    const raw = v / 4, p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p;
-    return 4 * (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p;
+  // A gridline step of 1, 2 or 5 times a power of ten, at least `raw`; a whole number when `integral`.
+  function niceStep(raw, integral) {
+    if (!(raw > 0)) return 1;
+    const p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p;
+    const step = (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p;
+    return integral ? Math.max(1, Math.round(step)) : step;
+  }
+  // The y axis: 0 to a nice top at or above `top` (and at least 1), in at most five ticks that
+  // never repeat (whole numbers for whole-number data), and the decimals their labels need.
+  // `fixed`: a preferred top, kept while the data fits under it.
+  function niceTicks(top, integral, fixed) {
+    const range = Math.max(fixed != null && top <= fixed ? fixed : top, 1);
+    const step = niceStep(range / 4, integral);
+    const max = Math.ceil(range / step - 1e-9) * step;
+    const ticks = [];
+    for (let i = 0; i * step <= max + step / 1e6 && ticks.length < 5; i++) ticks.push(Number((i * step).toPrecision(12)));
+    const digits = integral ? 0 : Math.max(0, -Math.floor(Math.log10(step) + 1e-9));
+    return { max: ticks[ticks.length - 1], ticks: ticks, digits: digits };
   }
   // A chart drawn in real pixels for its container (so text stays readable at any width), redrawn
   // when the container resizes. series: [{ name, cls, values: [number|null] }]; times: [Date].
@@ -4534,15 +4587,19 @@
       const all = [];
       o.series.forEach(function (s) { s.values.forEach(function (v) { if (v != null) all.push(v); }); });
       const top = Math.max.apply(null, all.concat([0]));
-      const max = o.max != null && top <= o.max ? o.max : niceMax(top);
+      const integral = all.every(function (v) { return Math.round(v) === v; });
+      const axis = niceTicks(top, integral, o.max);
+      const max = axis.max;
+      let labels = axis.ticks.map(function (v) { return o.fmt ? o.fmt(v) : fmtNum(v, axis.digits); });
+      if (new Set(labels).size < labels.length) labels = axis.ticks.map(function (v) { return fmtNum(v, axis.digits); });
       const x = function (i) { return L + (n <= 1 ? iw / 2 : (i + (o.bars ? 0.5 : 0)) * iw / (o.bars ? n : n - 1)); };
       const y = function (v) { return T + ih - (v / max) * ih; };
       const kids = [];
-      for (let g = 0; g <= 4; g++) {
-        const v = max * g / 4, yy = y(v);
+      axis.ticks.forEach(function (v, g) {
+        const yy = y(v);
         kids.push(svgEl('line', { x1: L, x2: W - R, y1: yy, y2: yy, class: 'chart-grid' }));
-        kids.push(svgEl('text', { x: L - 6, y: yy + 4, 'text-anchor': 'end', class: 'chart-axis' }, [o.fmt ? o.fmt(v) : fmtNum(v)]));
-      }
+        kids.push(svgEl('text', { x: L - 6, y: yy + 4, 'text-anchor': 'end', class: 'chart-axis' }, [labels[g]]));
+      });
       const ticks = Math.min(n, Math.max(2, Math.floor(iw / 90)));
       for (let k = 0; k < ticks && n; k++) {
         const i = ticks === 1 ? 0 : Math.round(k * (n - 1) / (ticks - 1));
@@ -4593,7 +4650,8 @@
       LOG_SOURCES.map(function (s) { return h('option', { value: 'strata-' + s[0], text: s[1] }); }),
       h('option', { value: 'management-api', text: 'Management API' }), h('option', { value: 'mercury', text: 'Database' }));
     const status = h('select', { id: 'lg-status', 'aria-label': 'Status' },
-      h('option', { value: '', text: 'Any status' }), h('option', { value: 'info', text: '2xx and 3xx' }), h('option', { value: 'warn', text: '4xx client errors' }), h('option', { value: 'error', text: '5xx server errors' }));
+      h('option', { value: '', text: 'Any status' }), h('option', { value: 'info', text: '2xx and 3xx' }), h('option', { value: 'warn', text: '4xx client errors' }), h('option', { value: 'error', text: '5xx server errors' }),
+      h('option', { value: 'waking', text: 'Waiting for the database to wake' }));
     const range = h('select', { id: 'lg-range', 'aria-label': 'Time range' }, LOG_RANGES.map(function (r) { return h('option', { value: r[0], text: r[1] }); }));
     const q = h('input', { type: 'search', id: 'lg-q', placeholder: 'Search path or error', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Search' });
     const auto = h('input', { type: 'checkbox', id: 'lg-auto' });
@@ -4638,11 +4696,13 @@
           const a = e.attrs || {};
           const d = parseDate(e.at);
           const req = a.path ? (a.method || '') + ' ' + a.path.replace('/p/' + ctx.pid, '') : e.message;
+          const waking = e.level === 'waking' || a.outcome === 'waking';
           const tr = h('tr', { class: 'log-row lvl-' + e.level, tabindex: '0', role: 'button', 'aria-label': 'Details for ' + req },
             h('td', { class: 'nowrap mono small', title: d ? d.toLocaleString() : '' , text: d ? d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' }) + (Date.now() - d.getTime() > 86400000 ? ' · ' + d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : '') : '' }),
             h('td', null, h('span', { class: 'type-tag', text: OBS_SOURCE_NAME[e.service] || e.service })),
-            h('td', { class: 'log-req' }, h('span', { class: 'mono small', text: req + (a.tool ? ' · ' + a.tool : '') }), a.error ? h('div', { class: 'small danger-text log-err', text: a.error }) : null),
-            h('td', null, a.status ? statusBadge(a.status) : h('span', { class: 'badge plain ' + (e.level === 'error' ? 'danger' : e.level === 'warn' ? 'warn' : ''), text: e.level })),
+            h('td', { class: 'log-req' }, h('span', { class: 'mono small', text: req + (a.tool ? ' · ' + a.tool : '') }), a.error ? h('div', { class: 'small log-err ' + (waking ? 'muted' : 'danger-text'), text: waking ? 'The database was asleep; the client retries once it is awake.' : a.error }) : null),
+            h('td', null, waking ? h('span', { class: 'badge plain', title: a.status + ' while the database woke up (scale to zero). Not counted as an error.', text: 'Waking' })
+              : a.status ? statusBadge(a.status) : h('span', { class: 'badge plain ' + (e.level === 'error' ? 'danger' : e.level === 'warn' ? 'warn' : ''), text: e.level })),
             h('td', { class: 'num mono small nowrap', text: a.latency_ms != null ? fmtMs(a.latency_ms) : '—' }),
             h('td', { class: 'hide-sm small', text: a.role || '—' }));
           const open = function () { logDetail(ctx, e); };
@@ -4699,10 +4759,10 @@
       const my = ++seq;
       const w = REPORT_WINDOWS.find(function (x) { return x[0] === win.value; }) || REPORT_WINDOWS[2];
       const step = w[3];
-      let total, whole, per;
+      let total, whole, per, wakes;
       try {
-        const res = await Promise.all([series('strata.requests', w, step), series('strata.requests', w, w[2] * 60 + 60)].concat(OBS_SOURCES.map(function (s) { return series('strata.' + s[0], w, w[2] * 60 + 60); })));
-        total = res[0]; whole = res[1][0] || null; per = res.slice(2);
+        const res = await Promise.all([series('strata.requests', w, step), series('strata.requests', w, w[2] * 60 + 60), series('strata.waking', w, w[2] * 60 + 60)].concat(OBS_SOURCES.map(function (s) { return series('strata.' + s[0], w, w[2] * 60 + 60); })));
+        total = res[0]; whole = res[1][0] || null; wakes = res[2][0] ? res[2][0].count : 0; per = res.slice(3);
       } catch (e) { if (e instanceof Halt) throw e; if (el.isConnected && my === seq) mount(chartsHost, errorBox(e, "We couldn't load the reports")); return; }
       if (!el.isConnected || my !== seq) return;
       // Buckets as the server makes them: from the window's first minute, step by step.
@@ -4719,7 +4779,8 @@
       const reqs = whole ? whole.count : 0, errs = whole ? whole.errors : 0;
       mount(statsHost,
         stat('Requests', h('span', null, fmtNum(reqs, 0), h('span', { class: 'stat-sub', text: ' · ' + w[1].toLowerCase() }))),
-        stat('Error rate (5xx)', h('span', { class: errs ? 'danger-text' : null, text: reqs ? fmtNum(100 * errs / reqs, 2) + '%' : '—' })),
+        stat('Error rate (5xx)', h('span', null, h('span', { class: errs ? 'danger-text' : null, text: reqs ? fmtNum(100 * errs / reqs, 2) + '%' : '—' }),
+          wakes ? h('span', { class: 'stat-sub', title: 'Requests answered "waking up" while the database resumed from scale to zero. They are retried, and not counted as errors or requests.', text: ' · ' + fmtNum(wakes, 0) + ' wake wait' + (wakes === 1 ? '' : 's') + ' excluded' }) : null)),
         stat('p95 latency', fmtMs(whole && whole.p95_ms)),
         stat('Database size', dbVal));
       const empty = !reqs;
@@ -5228,6 +5289,7 @@
   TAB_FN.alerts = async function (ctx, el) {
     const rulesHost = h('div', null, loading('Loading rules…'));
     const histHost = h('div', null, loading('Loading alerts…'));
+    const histTotals = h('span', { class: 'small muted' });
     const chanHost = h('div', null, loading());
     let metrics = {};
 
@@ -5307,7 +5369,7 @@
             h('td', { 'data-label': 'Rule' }, h('strong', { text: x.name }), ' ', h('span', { class: 'badge plain tiny ' + (x.severity === 'critical' ? 'danger' : x.severity === 'warning' ? 'warn' : ''), text: x.severity })),
             h('td', { class: 'small', 'data-label': 'Condition', text: ruleText(x) }),
             h('td', { class: 'num mono small', 'data-label': 'Now', text: x.last_value == null ? '—' : fmtNum(x.last_value, 2) + (k ? (k[2] === '%' ? '%' : ' ' + k[2]) : '') }),
-            h('td', { 'data-label': 'State' }, x.state === 'firing' ? h('span', { class: 'badge danger', text: 'Firing' }) : h('span', { class: 'badge ok plain', text: 'OK' })),
+            h('td', { 'data-label': 'State' }, x.state === 'firing' ? h('span', { class: 'badge danger', title: (x.open_alerts || []).length ? (x.open_alerts.length === 1 ? 'Its alert is open in History' : x.open_alerts.length + ' of its alerts are open in History') : 'Over the threshold', text: 'Firing' }) : h('span', { class: 'badge ok plain', text: 'OK' })),
             h('td', { class: 'actions-col' }, del));
         })))));
     }
@@ -5435,7 +5497,7 @@
         const k = CH_KINDS.find(function (x) { return x.kind === c.kind || (x.variants || []).some(function (v) { return v.kind === c.kind; }); });
         const name = c.label || KIND_LABEL[c.kind] || c.kind;
         const test = h('button', { class: 'btn btn-xs', type: 'button', 'data-busy': 'Sending…', text: 'Send a test' });
-        test.addEventListener('click', function () { busy(test, async function () { await cp(ctx.orgId, '/v1/tenants/' + enc(ctx.orgId) + '/notification-channels/' + enc(c.id) + ':test', { method: 'POST' }); toast(c.ticketing ? 'Test alert raised: a test ticket is opened, then resolved' : 'Test alert raised: it is delivered within seconds'); loadHistory(); }); });
+        test.addEventListener('click', function () { busy(test, async function () { await cp(ctx.orgId, '/v1/tenants/' + enc(ctx.orgId) + '/notification-channels/' + enc(c.id) + ':test', { method: 'POST' }); toast(c.ticketing ? 'Test sent: a test ticket is opened, then resolved' : 'Test sent: it is delivered within seconds, then resolves itself'); loadHistory(); setTimeout(function () { if (el.isConnected) loadHistory(); }, 5000); }); });
         const del = h('button', { class: 'btn btn-ghost btn-xs danger-text', type: 'button', 'aria-label': 'Remove channel ' + name, 'data-busy': '…' }, icon('trash'));
         del.addEventListener('click', async function () {
           const ok = await confirmBox({ title: 'Remove this ' + name + ' channel?', danger: true, confirmText: 'Remove channel', message: 'Alerts stop going to ' + c.target + '. Its stored credentials are deleted; tickets it already opened stay open in ' + name + '.' });
@@ -5470,12 +5532,15 @@
       catch (e) { if (e instanceof Halt) throw e; if (el.isConnected) mount(histHost, errorBox(e, "We couldn't load the alert history")); return; }
       if (!el.isConnected) return;
       const items = ((r && r.items) || []).slice().reverse().slice(0, 100);
+      const t = (r && r.totals) || {};
+      mount(histTotals, items.length ? (t.open || 0) + ' open · ' + (t.acknowledged ? t.acknowledged + ' acknowledged · ' : '') + (t.resolved || 0) + ' resolved' + (r.tests ? ' · tests not counted' : '') : '');
       if (!items.length) { mount(histHost, h('p', { class: 'small muted', text: 'No alerts have fired for this project.' })); return; }
       mount(histHost, h('div', { class: 'op-history' }, items.map(function (a) {
         const body = h('div', { class: 'op-item-body' });
-        const stateB = h('span', { class: 'badge ' + (a.state === 'open' ? 'danger' : a.state === 'acknowledged' ? 'warn' : 'ok plain'), text: cap(a.state) });
-        const d = h('details', { class: 'op-item' },
-          h('summary', null, h('span', { class: 'op-item-title' }, h('span', { class: 'badge plain tiny ' + (a.severity === 'critical' ? 'danger' : a.severity === 'warning' ? 'warn' : ''), text: a.severity }), ' ',
+        const stateB = h('span', { class: 'badge ' + (a.state === 'open' ? 'danger' : a.state === 'acknowledged' ? 'warn' : 'ok plain'), title: a.resolved_at ? 'Resolved ' + fmtDate(a.resolved_at, true) : null,
+          text: cap(a.state) + (a.resolved_at ? ' · ' + fmtAgo(a.resolved_at) : '') });
+        const d = h('details', { class: 'op-item' + (a.test ? ' op-item-test' : '') },
+          h('summary', null, h('span', { class: 'op-item-title' }, a.test ? h('span', { class: 'badge plain tiny', text: 'Test' }) : h('span', { class: 'badge plain tiny ' + (a.severity === 'critical' ? 'danger' : a.severity === 'warning' ? 'warn' : ''), text: a.severity }), ' ',
             h('strong', { text: a.reason }), h('span', { class: 'small muted', text: ' · ' + fmtAgo(a.created_at) }), ' ', ticketLinks(a.tickets)), stateB), body);
         d.addEventListener('toggle', async function () {
           if (!d.open) return;
@@ -5486,7 +5551,7 @@
           ['acknowledge', 'resolve'].forEach(function (act) {
             if (full.state === 'resolved' || (act === 'acknowledge' && full.state !== 'open')) return;
             const b = h('button', { class: 'btn btn-sm' + (act === 'resolve' ? ' btn-primary' : ''), type: 'button', 'data-busy': '…', text: act === 'resolve' ? 'Resolve' : 'Acknowledge' });
-            b.addEventListener('click', function () { busy(b, async function () { await cp(ctx.orgId, '/v1/alerts/' + enc(a.id) + '/actions', { method: 'POST', body: { action: act } }); toast(act === 'resolve' ? 'Alert resolved' : 'Alert acknowledged'); loadHistory(); }); });
+            b.addEventListener('click', function () { busy(b, async function () { await cp(ctx.orgId, '/v1/alerts/' + enc(a.id) + '/actions', { method: 'POST', body: { action: act } }); toast(act === 'resolve' ? 'Alert resolved' : 'Alert acknowledged'); loadHistory(); loadRules(); }); });
             acts.push(b);
           });
           mount(body,
@@ -5508,7 +5573,7 @@
       form,
       h('div', { class: 'card' }, h('div', { class: 'row between' }, h('h2', { text: 'Rules' }), h('button', { class: 'btn btn-ghost btn-xs', type: 'button', 'aria-label': 'Refresh rules', onclick: function () { loadRules(); } }, icon('refresh'))), rulesHost),
       h('div', { class: 'card' }, h('h2', { text: 'Delivery' }), h('p', { class: 'small muted', text: 'Where alerts are sent: email, a signed webhook, Slack, Microsoft Teams, or a ticket in ServiceNow, Freshservice or Jira Service Management. Failed deliveries are retried with backoff; each channel takes at most 30 messages a minute.' }), chanHost),
-      h('div', { class: 'card' }, h('div', { class: 'row between' }, h('h2', { text: 'History' }), h('button', { class: 'btn btn-ghost btn-xs', type: 'button', 'aria-label': 'Refresh alert history', onclick: function () { loadHistory(); } }, icon('refresh'))), histHost));
+      h('div', { class: 'card' }, h('div', { class: 'row between' }, h('div', { class: 'row' }, h('h2', { text: 'History' }), histTotals), h('button', { class: 'btn btn-ghost btn-xs', type: 'button', 'aria-label': 'Refresh alert history', onclick: function () { loadHistory(); } }, icon('refresh'))), histHost));
     loadChannels();
     loadHistory();
     await loadRules();
@@ -5531,6 +5596,11 @@
     const typeSel = h('select', { id: 'op-type', 'aria-label': 'Type' }, h('option', { value: '', text: 'Any type' }));
     const listHost = h('div', { class: 'op-history' }, loading('Loading operations…'));
     const live = h('div', { class: 'op-host' });
+    // Scale to zero pauses an idle database and wakes it on the next request, each time as an
+    // operation: hidden unless asked for, with a count of what is hidden.
+    const showAuto = h('input', { type: 'checkbox', id: 'op-auto' });
+    showAuto.checked = session.get('strata.ops.auto.' + ctx.pid) === '1';
+    const autoNote = h('span', { class: 'small muted', 'aria-live': 'polite' });
     const open = {};
     let names = {}, timer = null, seq = 0, sig = '';
 
@@ -5540,13 +5610,16 @@
       const params = ['limit=200'];
       if (stateSel.value) params.push('state=' + enc(stateSel.value));
       if (typeSel.value) params.push('type=' + enc(typeSel.value));
-      let ops;
+      if (!showAuto.checked) params.push('automatic=false');
+      let ops, hiddenAuto = 0;
       try {
         const res = await Promise.all([cp(ctx.orgId, projPath(ctx, '/operations?' + params.join('&'))), Object.keys(names).length ? null : listResources(ctx).catch(function () { return []; })]);
         ops = (res[0] && res[0].items) || [];
+        hiddenAuto = (res[0] && res[0].automatic_hidden) || 0;
         if (res[1]) res[1].forEach(function (r) { names[r.id] = r.name; });
       } catch (e) { if (e instanceof Halt) throw e; if (el.isConnected && my === seq) mount(listHost, errorBox(e, "We couldn't load the operations")); return; }
       if (!el.isConnected || my !== seq) return;
+      autoNote.textContent = !showAuto.checked && hiddenAuto ? hiddenAuto + ' automatic hidden' : '';
       if (!stateSel.value && !typeSel.value) {
         const keep = typeSel.value;
         const types = Array.from(new Set(ops.map(function (o) { return o.type; }))).sort();
@@ -5558,12 +5631,12 @@
       if (ops.some(function (o) { return OP_DONE.indexOf(o.state) < 0; })) timer = setTimeout(function () { if (el.isConnected) load(); }, 3000);
     }
     function draw(ops) {
-      if (!ops.length) { mount(listHost, h('p', { class: 'small muted', text: stateSel.value || typeSel.value ? 'No operations match these filters.' : 'No operations yet. Creating a branch, a backup or enabling an engine starts one.' })); return; }
+      if (!ops.length) { mount(listHost, h('p', { class: 'small muted', text: stateSel.value || typeSel.value ? 'No operations match these filters.' : autoNote.textContent ? 'Only automatic pauses and wake-ups so far. Turn on Show automatic to see them.' : 'No operations yet. Creating a branch, a backup or enabling an engine starts one.' })); return; }
       mount(listHost, ops.map(function (o) {
         const body = h('div', { class: 'op-item-body' });
         const d = h('details', { class: 'op-item', open: !!open[o.id] },
           h('summary', null, h('span', { class: 'op-item-title' }, h('strong', { text: opTitle(o, names) }),
-            h('span', { class: 'small muted' }, ' · ', h('code', { text: o.type }), ' · ' + fmtAgo(o.created_at) + (o.client ? ' · via ' + o.client : ''))), opBadge(o.state)),
+            h('span', { class: 'small muted' }, ' · ', h('code', { text: o.type }), ' · ' + fmtAgo(o.created_at) + (o.automatic ? ' · automatic' : o.client ? ' · via ' + o.client : ''))), opBadge(o.state)),
           body);
         function fill() {
           const p = opPanel(ctx, (o.steps || []).length + ' step' + ((o.steps || []).length === 1 ? '' : 's') + (o.finished_at ? ' · finished ' + fmtDate(o.finished_at, true) : ''));
@@ -5599,6 +5672,7 @@
       }));
     }
     [stateSel, typeSel].forEach(function (s) { s.addEventListener('change', function () { load(true); }); });
+    showAuto.addEventListener('change', function () { session.set('strata.ops.auto.' + ctx.pid, showAuto.checked ? '1' : '0'); load(true); });
     mount(el,
       h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Operations' }),
         h('p', { class: 'muted', text: 'Every change to this project runs as a durable operation: branches, backups and restores, engines, endpoints. Open one to see its steps and timeline; retry a failed one from the step that failed.' }))),
@@ -5608,6 +5682,8 @@
           h('div', { class: 'field' }, h('label', { for: 'op-state', text: 'State' }), stateSel),
           h('div', { class: 'field' }, h('label', { for: 'op-type', text: 'Type' }), typeSel),
           h('div', { class: 'field filter-end' }, h('button', { class: 'btn btn-sm', type: 'button', 'aria-label': 'Refresh operations', onclick: function () { load(true); } }, icon('refresh'), h('span', { text: 'Refresh' })))),
+        h('div', { class: 'row between filter-foot' },
+          h('label', { class: 'check small', title: 'Pauses of an idle database and wake-ups on a request, started by the platform (scale to zero)' }, showAuto, h('span', { text: 'Show automatic' })), autoNote),
         listHost));
     await load(true);
   };
@@ -6377,7 +6453,7 @@
     mount(el,
       h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Settings' }), h('p', { class: 'muted', text: 'Project details, integrations, API keys, the assistant\'s memory and lifecycle.' }))),
       h('div', { class: 'card' }, h('h2', { text: 'General' }), h('div', { class: 'kv-list' }, info.map(function (r) {
-        return h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: r[0] }), h('div', { class: 'kv-v' }, r[1] === null ? stateBadge(p.state) : h('span', { class: r[0] === 'Project ID' ? 'mono' : '', text: r[1] }),
+        return h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: r[0] }), h('div', { class: 'kv-v' }, r[1] === null ? projectBadge(p.state) : h('span', { class: r[0] === 'Project ID' ? 'mono' : '', text: r[1] }),
           r[0] === 'Project ID' ? copyBtn(p.id, 'Project ID', 'btn-xs') : null));
       })), p.state_reason ? h('p', { class: 'small muted mt-s', text: cap(p.state_reason) }) : null),
       ghHost, awsHost,

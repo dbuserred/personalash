@@ -18,6 +18,9 @@ controller:
     requests: {cpu: 250m, memory: 512Mi}
 
 config:
+  # Which deployment this is. Destructive operator tools check it: `wipe-projects` runs only where
+  # it names a non-production environment (control_plane/wipe.py).
+  CP_ENVIRONMENT: staging
   CP_REQUIRE_DB_TLS: "1"         # RDS forces TLS; the engine (CloudNativePG) serves it too
   CP_SWEEP_EVERY_S: "30"
   CP_METER_EVERY_S: "60"

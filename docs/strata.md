@@ -31,7 +31,9 @@ projects, the Mercury engine and the secret store), so it doubles as an end-to-e
 5. **Build.** In the dashboard:
    - **Table editor:** create tables, with row-level security on by default; browse, add, edit
      and delete rows.
-   - **SQL editor:** run any SQL as the project's owner.
+   - **SQL editor:** run any SQL as the project's owner. A Postgres error comes back with its
+     message and SQLSTATE (`details.pg_code`); a missing table or view (42P01, "relation does not
+     exist") is a 400 with code `undefined_table`, not a 404, as from the terminal's `sql`.
    - **Authentication:** list, add and delete the app's end users.
    - **Storage:** buckets and files.
    - **API docs:** generated from the project's own tables.
@@ -146,6 +148,12 @@ step, the timeline (`/v1/operations/{id}/events`), and Retry from a failed step.
     see below.
   - **Disabling:** it shows what would be lost, and is refused while another engine depends on
     the engine.
+  - **Built in:** the platform's generic **Data API (REST)**, **Storage** and **Application Auth**
+    cards read **Built in — always on**, with what each powers and no Enable or Disable: Strata's
+    REST, Storage and Auth are part of every project. (The API is unchanged:
+    `GET /v1/projects/{id}/services` lists them as for any tenant.)
+- **Header:** a suspended project shows **Database sleeping** ("Wakes on the next request"), with
+  **· Analytics active** when an analytics session is running.
 
 ## Sample datasets and getting started
 
@@ -532,8 +540,17 @@ rules; organization owners manage delivery channels and act on alerts.
   `/pg/v1` and `/mcp`, and the dashboard's assistant and analytics calls. Each becomes a log entry
   (service `strata-<source>`) with the time, source (`rest`, `auth`, `storage`, `sql`, `mcp`,
   `assistant`, `analytics`), method, path, status, latency, role (`anon`, `authenticated`,
-  `service_role`, `agent`, `dashboard`), the MCP tool, and on failure the error's message. Each
-  Teradata query is an entry too (source `ec`), with its SQL redacted: see Elastic Compute above.
+  `service_role`, `agent`, `dashboard`, or `unauthenticated` when no valid key or token was sent),
+  the MCP tool, and on failure the error's message. Each Teradata query is an entry too (source
+  `ec`), with its SQL redacted: see Elastic Compute above.
+- **Wake waits:** a request that reaches a sleeping database (scale to zero) is answered 503 "the
+  project's database is waking up" while it resumes, and the client retries. That answer is
+  logged with the caller's real role (its key or token is checked before the wait), outcome
+  `waking` and level `waking`, not as an error: it is counted in its own series, `strata.waking`,
+  and never in `strata.requests`, so it moves neither the error rate, the alert rules on it, nor
+  Reports. The Logs page shows it with a neutral **Waking** badge, and its Status filter has
+  **Waiting for the database to wake** (`?level=waking`). A request that waited and then failed
+  otherwise is logged as that failure.
 - **Never recorded:** query strings, headers (so no API keys, JWTs or `Authorization`), request
   and response bodies (so no passwords or rows). Messages are redacted again like every other log.
 - **Series:** `strata.requests` and `strata.<source>`, per project and minute: count, 5xx errors
@@ -546,21 +563,35 @@ rules; organization owners manage delivery channels and act on alerts.
 - **Retention:** the plan's log retention, for logs and series alike: 1 day on Free, 7 days on
   Pro.
 - **Pages:**
-  - **Logs:** the latest 200 entries, filtered by source, status class, text and time range (15
-    minutes to 7 days), with auto-refresh. A row opens its details.
+  - **Logs:** the latest 200 entries, filtered by source, status class (or wake waits), text and
+    time range (15 minutes to 7 days), with auto-refresh. A row opens its details.
   - **Reports:** requests per minute or hour, error rate, p50 and p95 latency, per source, over
-    1 hour to 7 days; and each branch's database size and open connections, measured now
-    (`GET /strata/v1/projects/{id}/database`).
+    1 hour to 7 days (wake waits are left out, and their number shown beside the error rate); and
+    each branch's database size and open connections, measured now
+    (`GET /strata/v1/projects/{id}/database`). Chart axes have at most five ticks, never repeated,
+    whole numbers for counts, and run to at least 1.
   - **Alerts:** rules on the error rate (%) or p95 latency (ms) over a window of 1 to 1,440
     minutes, request volume, database size (MB), and the control plane's other project metrics. A
     rule is evaluated on each controller pass, raises an alert when it starts breaching and
-    resolves it when it recovers. Alerts are delivered to the organization's email and webhook
+    resolves it when it recovers (auto-resolve: every alert the rule still has open, whichever
+    breach raised it; History shows it Resolved, with the time, `resolved_at`). A rule reads
+    **Firing** while any alert it raised is open (`open_alerts` in the rule listing), and stays
+    so while the metric breaches even if its alert was resolved by hand; deleting a rule resolves
+    its open alerts. Alerts are delivered to the organization's email and webhook
     channels (webhooks signed with HMAC-SHA256), Slack, Microsoft Teams, ServiceNow, Freshservice,
     Jira Service Management (below) and GitHub Issues (see GitHub integration), retried with backoff; the history shows each alert's
-    events, deliveries and tickets, with Acknowledge and Resolve.
+    events, deliveries and tickets, with Acknowledge and Resolve, and totals by state
+    (`totals` in the alert listing). **Send a test** raises an alert of kind `test` (`"test":
+    true`), severity info, delivered to that channel whatever its minimum severity, and resolved
+    as soon as its delivery is done (delivered, failed or skipped): it never stays open, and the
+    totals leave it out.
   - **Operations:** every operation in the project, newest first, filtered by state and type
     (`GET /v1/projects/{id}/operations?state=failed&type=backup.create`). Each opens to its steps
-    and timeline, with Retry for a failed one and Cancel while one runs.
+    and timeline, with Retry for a failed one and Cancel while one runs. What scale to zero does
+    by itself (the platform pausing an idle database, or waking it for a request:
+    `resource.suspend` and `resource.resume` it started) is hidden unless **Show automatic** is
+    on, with a count of what is hidden (`?automatic=false` leaves them out and returns
+    `automatic_hidden`; each item says whether it is `automatic`).
 
 ### Alerts: Slack, Teams and ticketing
 

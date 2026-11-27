@@ -62,7 +62,9 @@ def logs_payload(proj: Project, rows: list[LogEntry]) -> dict:
         for k, v in (e.attrs or {}).items():
             attrs.append(_attr(f"cp.attr.{k}", v if isinstance(v, (str, int, float, bool)) else json.dumps(v)))
         records.append({"timeUnixNano": _ns(e.created_at), "observedTimeUnixNano": _ns(e.created_at),
-                        "severityText": e.level.upper(), "severityNumber": SEVERITY_NUMBER.get(e.level, 9),
+                        # A wake wait (level "waking", strata/obs.py) is informational: INFO, with cp.attr.outcome.
+                        "severityText": e.level.upper() if e.level in SEVERITY_NUMBER else "INFO",
+                        "severityNumber": SEVERITY_NUMBER.get(e.level, 9),
                         "body": {"stringValue": e.message}, "attributes": attrs})
     return {"resourceLogs": [{"resource": _resource(proj), "scopeLogs": [{"scope": SCOPE, "logRecords": records}]}]}
 
