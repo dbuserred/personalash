@@ -29,14 +29,17 @@ config:
   # Staging only: the test tenant's Vault (deploy/aws/k8s/test-vault.yaml) is an in-cluster
   # address. Production keeps the default and requires https to public addresses.
   CP_ALLOW_PRIVATE_WEBHOOKS: "1"
-  # Staging only: there's no mail relay, so Strata's sign-up shows the confirmation link on the
-  # page instead of emailing it. Anyone can then sign up with any address; never in production.
-  CP_STRATA_SHOW_LINKS: "1"
+  # Email (CP_SMTP_*, CP_MAIL_MODE, and CP_STRATA_SHOW_LINKS) comes from the cp-mail-env ConfigMap
+  # deploy.sh writes for the mail mode (deploy/aws/mail.py; README, "Email"): links are shown on the
+  # page only while nothing is delivered (off, capture).
   # Room for scale tests (loadtest/strata_100.py --tenants 1000) beside staging's own tenants.
   CP_MAX_TENANTS_PER_CELL: "5000"
 
 secrets:
   existingSecret: cp-secrets
+
+mail:
+  envConfigMap: cp-mail-env
 
 persistence:
   enabled: true

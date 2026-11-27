@@ -24,6 +24,9 @@ spec:
         app.kubernetes.io/component: controller
       annotations:
         checksum/config: {{ toJson .Values.config | sha256sum }}
+        {{- with .Values.mail.checksum }}
+        checksum/mail: {{ . | quote }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -58,6 +61,12 @@ spec:
           envFrom:
             - secretRef:
                 name: {{ include "cp.secret" . }}
+            {{- with .Values.mail.envConfigMap }}
+            # The mail relay's settings (CP_SMTP_*, CP_MAIL_MODE): deploy/aws/mail.py.
+            - configMapRef:
+                name: {{ . }}
+                optional: true
+            {{- end }}
           livenessProbe:
             # A controller that stops completing passes is restarted.
             exec:

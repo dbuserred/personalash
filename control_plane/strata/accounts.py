@@ -204,13 +204,13 @@ def _notice(request: Request, to: str, subject: str, text: str) -> dict | None:
         msg = EmailMessage()
         msg["From"], msg["To"], msg["Subject"] = p.settings.smtp_from, to, subject
         msg.set_content(text)
-        from ..mail import MailError, send
+        from ..mail import MailError, also_show_links, send
 
         try:
             send(p.settings, msg)
         except MailError:
             log.exception("notice email failed")
-        return None
+        return {"to": to, "subject": subject, "text": text} if also_show_links(p.settings) else None
     if p.settings.strata_show_links:
         return {"to": to, "subject": subject, "text": text}
     log.warning("notice not sent: email delivery isn't configured on this server (CP_SMTP_HOST)")
@@ -348,13 +348,16 @@ def _send_link(db, request: Request, acc: StrataAccount, new_email: str | None =
             msg.set_content(f"Confirm your email to finish signing up for Strata:\n\n{link}\n\n"
                             f"You'll be asked for the password you signed up with. The link expires in 10 minutes. "
                             f"If you didn't sign up, ignore this email.")
-        from ..mail import MailError, send
+        from ..mail import MailError, also_show_links, send
 
         try:
             send(p.settings, msg)
         except MailError:
             log.exception("confirmation email failed")
             return {"issued": True, "sent": False}
+        if also_show_links(p.settings):
+            return {"issued": True, "sent": True, "link": link, "expires_in_s": int(LINK_TTL.total_seconds()),
+                    "reason": "email is only captured on this server (not delivered), so the link is also shown here (testing)"}
         return {"issued": True, "sent": True}
     if p.settings.strata_show_links:
         link = _new_link(db, acc, _link_base(request, mailed=False), new_email)

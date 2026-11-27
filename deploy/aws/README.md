@@ -286,6 +286,194 @@ own `…elb.amazonaws.com` address, or, with `certificate_arn` (and `recovery_ce
 `public_hostname`, HTTPS with TLS 1.2+ on your name, redirecting HTTP. Point a CNAME for your name at
 the load balancer (`kubectl get ingress -n cp`).
 
+## Email
+
+Strata sends email: sign-up confirmations, magic links and sign-in codes, organization invitations,
+security notices (two-factor sign-in turned off, a recovery code used, an email change) and alert
+emails. `deploy/aws/deploy.sh mail <mode>` decides where those emails go. There are three modes, and
+you go through them in this order:
+
+| Mode | What happens to an email | Needs | Cost |
+|---|---|---|---|
+| **`capture`** (the default) | It lands in **Mailpit**, a test inbox inside the cluster. Nobody receives it. You read it in your browser. | Nothing | Free |
+| **`relay`** (recommended) | **Postfix** in the cluster hands it to **Amazon SES**, which delivers it. | A domain, Terraform with `enable_ses`, and SES production access | SES: **$0.10 per 1,000 emails** |
+| **`direct`** (advanced) | Postfix delivers it to each recipient's mail server itself. | A domain, AWS lifting the port 25 limit, reverse DNS, SPF, DKIM, DMARC | Free, but much more work |
+
+`deploy.sh mail off` turns email off: sign-up then shows the confirmation link on the page instead
+(staging's old behaviour). Every deploy keeps the mode you chose. A cluster that has never had a mode
+gets `capture`.
+
+**What is the same in every mode.**
+- **Nothing is reachable from outside.** The mail server is a cluster-internal Service (`cp-mail`,
+  port 587): no load balancer, no public address. A NetworkPolicy lets only the control plane's pods
+  connect to it, on that one port.
+- **It is never an open relay.** Postfix accepts mail only from the cluster's pod network (the
+  VPC's addresses), refuses every other client as soon as it connects, has no password login (SMTP
+  AUTH), and accepts only senders at your domain.
+- **Plain SMTP inside the cluster.** Strata talks to Postfix without TLS: the traffic never leaves
+  the VPC, only the control plane can connect, and AWS encrypts traffic between its Nitro instances
+  (m7i). The hops that cross the internet (to SES, or to recipients' servers) use TLS.
+- **Emails are sent as** `Strata <no-reply@<your domain>>`. Each carries a `Message-ID`, a `Date` and
+  `Auto-Submitted: auto-generated` (so auto-replies and out-of-office messages don't answer it).
+  Alert emails also carry `List-Unsubscribe`, pointing at the project's Alerts page.
+- **Limits against abuse.** A project's end-user sign-ups and magic links send at most
+  `CP_STRATA_PROJECT_EMAILS_PER_DAY` emails a day (default 1,000), on top of the per-address limits.
+  Invitations are limited to 200 per organization per day. Postfix also rate-limits each pod. In
+  `relay` mode, SES's own sending quota applies too.
+
+**Enforce the NetworkPolicies.** EKS stores NetworkPolicies but doesn't enforce them unless the VPC
+CNI's network policy agent is on. Turn it on once, for both regions:
+
+```bash
+terraform apply -var deployer_role_arn=<deployer_role_arn> -var enable_network_policy=true
+```
+
+`deploy.sh mail check` reports whether it is on.
+
+**Privacy.** Postfix logs every delivery to its pod's output, **including each recipient's email
+address** (`kubectl logs -n cp deploy/cp-postfix`). Those logs stay in the cluster: Kubernetes keeps
+them only while the pod exists. `deploy.sh mail status` shows only the domain of each address
+(`…@example.com`). Mailpit keeps its last 1,000 emails in memory, with their links and codes, until
+its pod restarts. Strata never logs links, codes or passwords.
+
+### Step 1: capture (see every email in Mailpit)
+
+Nothing to set up: the next staging deploy starts Mailpit. To switch to it by hand:
+
+```bash
+deploy/aws/deploy.sh mail capture
+```
+
+To read the emails, run this on your own computer (it keeps running; Ctrl-C stops it):
+
+```bash
+deploy/aws/deploy.sh mail ui
+```
+
+Then open **http://localhost:8025**. Every email Strata sent is listed there, with its links.
+
+- The inbox is reachable only this way: Mailpit's web page listens only inside its own pod, and
+  `mail ui` forwards it to `localhost` on your machine (`kubectl port-forward`). Nobody else can open it.
+- The banner on a project's **Authentication** page says **"Email is captured for testing (not
+  delivered)"**.
+- While mail is only captured, Strata also shows confirmation links on the page and in API replies,
+  as before (for tests and `loadtest/strata_100.py`). That means anyone can sign up with any address,
+  so never use `capture` for real users.
+
+### Step 2: real delivery through Amazon SES (relay)
+
+You need a domain. It is the domain Strata's emails come from: by default `public_hostname` (for
+example `strata.example.com`, see [HTTPS, Path 2](#path-2-your-own-domain-later)), or set
+`mail_domain`. A subdomain like `strata.example.com` is best: its email records don't touch your
+main domain's.
+
+1. **Create the SES pieces with Terraform.**
+
+   ```bash
+   terraform apply -var deployer_role_arn=<deployer_role_arn> \
+     -var public_hostname=strata.example.com -var route53_zone_id=Z0123456789ABCDEFGHIJ \
+     -var enable_ses=true
+   ```
+
+   Terraform creates:
+   - an **SES identity** for the domain, with **Easy DKIM** (SES signs every email; three `CNAME`
+     records publish its keys);
+   - a **custom MAIL FROM** domain, `mail.strata.example.com`, so bounces and SPF use your domain;
+   - an **IAM user** that may only send email as that identity (`ses:SendRawEmail`, nothing else);
+   - its **SES SMTP password**, which is derived from the user's secret access key by
+     [AWS's documented algorithm](https://docs.aws.amazon.com/ses/latest/dg/smtp-credentials.html#smtp-credentials-convert)
+     (Terraform's `ses_smtp_password_v4`). The username and password are stored **only in Secrets
+     Manager** (`cp-staging/mail-ses-smtp`, replicated to us-east-2) and in Terraform's encrypted
+     state. They are never in Terraform's outputs, the deploy config, git, or a command line.
+2. **Add the DNS records.**
+   - **Domain in Route 53** (`route53_zone_id` set): Terraform has already added them: the three DKIM
+     `CNAME`s, the MAIL FROM `MX` and SPF `TXT`, and a DMARC `TXT` record (`_dmarc.strata.example.com`,
+     `p=quarantine` by default; see `dmarc_policy` and `dmarc_report_email`).
+   - **Domain elsewhere:** `terraform output mail_dns_records` lists every record (name, type,
+     value). Add each one at your registrar's DNS settings. Some registrars add your domain to the
+     name themselves: then enter only the part before it.
+
+   SES checks the records itself. It usually takes minutes, sometimes up to 72 hours.
+3. **Request production access.** A new SES account is in the **sandbox**: it sends only to
+   addresses (or domains) you have verified in SES, at most 200 emails a day. To send to anyone:
+   open the SES console in **us-east-1** → **Account dashboard** → **Request production access**.
+   Say what the emails are (sign-up confirmations, sign-in links, invitations and alerts for your
+   own users; no marketing), how you handle bounces and complaints (Strata only emails people who
+   asked for it), and roughly how many a day. AWS usually answers within a day. Until then, you can
+   verify your own test addresses in **Identities → Create identity → Email address**.
+4. **Switch to relay** (both regions):
+
+   ```bash
+   deploy/aws/deploy.sh mail relay
+   ```
+
+   It copies the SMTP credentials from Secrets Manager into a Kubernetes secret only Postfix can
+   read, starts Postfix (which relays to `email-smtp.us-east-1.amazonaws.com:587` over STARTTLS,
+   checking SES's certificate), restarts the control plane, then runs the checks below. The banner
+   on the Authentication page disappears, and links are no longer shown on the page.
+5. **Check it.**
+
+   ```bash
+   deploy/aws/deploy.sh mail check     # each requirement: ok or MISSING, with what to do
+   deploy/aws/deploy.sh mail status    # mode, queue, last delivery errors, SES quota
+   ```
+
+Both regions send through SES in us-east-1. **Cost:** $0.10 per 1,000 emails, plus data transfer
+(negligible for text emails). Mailpit and Postfix are free; they run on the nodes staging already has.
+
+### Advanced: direct delivery (direct)
+
+Postfix delivers to each recipient's mail server itself, with no SES. It is free, but large
+providers (Gmail, Outlook) reject or junk mail from addresses without a long good reputation, so use
+`relay` unless you have a reason not to. It is off by default and needs four things:
+
+1. **AWS must lift the port 25 limit.** EC2 blocks outgoing port 25 by default. Ask AWS to remove
+   it: open the [request form](https://console.aws.amazon.com/support/contacts#/rdns-limits)
+   ("Request to remove email sending limitations"), once per region (us-east-1 and us-east-2). In the
+   same form you can ask for the reverse DNS below.
+2. **Reverse DNS for the NAT gateways.** Every pod's outgoing address is its region's NAT gateway's
+   Elastic IP. Receiving servers check that this address's reverse DNS (PTR) names your mail host
+   (`smtp.strata.example.com`, or `mail_hostname`), and that the name points back to it.
+3. **SPF, DKIM and DMARC** for your domain: SPF names both NAT addresses, DKIM publishes the public
+   half of the key Postfix signs with (OpenDKIM, built into the Postfix image), DMARC says what
+   receivers do with mail that fails them.
+4. **Terraform:**
+
+   ```bash
+   terraform apply -var deployer_role_arn=<deployer_role_arn> \
+     -var public_hostname=strata.example.com -var route53_zone_id=Z0123456789ABCDEFGHIJ \
+     -var enable_direct_mail=true
+   ```
+
+   It generates the DKIM key (kept only in Secrets Manager, `cp-staging/mail-dkim`, and the
+   encrypted state). With `route53_zone_id` it also adds the SPF, DKIM, DMARC and `A` records and sets
+   the NAT gateways' reverse DNS (AWS checks the `A` record first: if the apply fails on it, run it
+   again a minute later). Without a Route 53 zone, add the records from
+   `terraform output mail_dns_records` at your registrar, and ask for the reverse DNS in the form
+   in step 1.
+
+Then check and switch:
+
+```bash
+deploy/aws/deploy.sh mail check direct   # port 25 from a pod, PTR, SPF, DKIM, DMARC: what's missing
+deploy/aws/deploy.sh mail direct
+```
+
+`mail check direct` starts a throwaway pod to test whether port 25 is open, looks up each NAT
+address's reverse DNS and each record with `dig` on your machine (install `bind9-dnsutils` or
+`bind-utils` if you don't have it), and prints exactly what is missing.
+
+### Pausing and tearing down
+
+- `shutdown.sh pause` scales the mail server to zero with everything else; the next deploy starts it
+  again. Emails still waiting in Postfix's queue are lost (it keeps no disk).
+- `shutdown.sh destroy` removes the mail server and its Kubernetes secrets, then `terraform destroy`
+  removes the SES identity, the IAM user, the secrets and the DNS records Terraform made. Re-creating
+  the identity later gives it new DKIM keys: with Route 53, Terraform updates the records; at another
+  registrar, replace the three DKIM `CNAME`s. SES production access belongs to the account, so it
+  stays. To keep the identity through a destroy, remove it from the state first:
+  `terraform state rm 'aws_sesv2_email_identity.mail[0]' 'aws_sesv2_email_identity_mail_from_attributes.mail[0]'`.
+
 ## Postgres endpoint
 
 Projects can offer a direct Postgres connection (docs/strata.md, "Connect with a Postgres client"),
@@ -586,8 +774,9 @@ images are deleted along with everything else.
 |---|---|
 | `terraform/bootstrap` | State bucket, GitHub OIDC provider, deploy role |
 | `terraform/modules/region` | One region: VPC, EKS, EFS, KMS, engine backup bucket and role, RDS store |
-| `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, the sample datasets bucket and its roles (`datasets.tf`), the API pods' role for Strata's AWS integration (`aws_integration.tf`), CloudFront, WAF and your own domain's certificate and DNS (`cloudfront.tf`), and whether the Postgres endpoint is on (`pg_endpoint.tf`) |
+| `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, the sample datasets bucket and its roles (`datasets.tf`), the API pods' role for Strata's AWS integration (`aws_integration.tf`), CloudFront, WAF and your own domain's certificate and DNS (`cloudfront.tf`), Amazon SES and email DNS (`mail.tf`), and whether the Postgres endpoint is on (`pg_endpoint.tf`) |
 | `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project |
+| `mail.py` | Outbound email: the mail server for each mode (Mailpit, or Postfix to SES or direct), its Service and NetworkPolicy, the control plane's SMTP settings, and `mail check`'s DNS checks (`deploy.sh mail` renders them) |
 | `pg_endpoint.py` | The Postgres endpoint's poolers, load balancer annotations and NetworkPolicy (`deploy.sh` renders them; off unless `enable_pg_endpoint`) |
 | `edge.py` | The public edge: the load balancer's annotations (CloudFront only, with the secret header), the public address, and pointing CloudFront's origin at the writer's load balancer |
 | `engine_purge.py` | `wipe-projects --purge-engine-backups`: one region's engine archive emptied of everything older than a fresh base backup |

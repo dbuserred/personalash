@@ -9,6 +9,10 @@ terraform {
       source  = "hashicorp/random"
       version = "~> 3.7"
     }
+    tls = {
+      source  = "hashicorp/tls"
+      version = "~> 4.0"
+    }
   }
   # State in the bucket ../bootstrap creates; locking with S3's own lock file (Terraform >= 1.10).
   #   terraform init -backend-config="bucket=<state_bucket output of bootstrap>"

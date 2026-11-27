@@ -151,3 +151,20 @@ def test_destroy_leaves_cloudfront_to_terraform_and_reports_one_left_behind(env)
     assert not any(c[:2] == ["aws", "cloudfront"] for c in changes(log))  # terraform destroy deletes it
     assert "15 minutes" in r.stdout
     assert "CloudFront distribution E2EXAMPLE is still there" in r.stderr
+
+
+def test_pause_stops_the_mail_relay_and_destroy_removes_it_with_its_secrets(env):
+    r, log = run(env, "pause", stdin="pause staging\n")
+    assert r.returncode == 0, r.stderr
+    calls = [" ".join(c) for c in changes(log)]
+    scale = [c for c in calls if c.startswith("kubectl scale deployment")]
+    assert len(scale) == 2 and all("app.kubernetes.io/part-of=cp-mail" in c and "--replicas=0" in c for c in scale)
+    Path(env["FAKE_LOG"]).unlink()
+    r, log = run(env, "destroy", "--yes")
+    assert r.returncode == 0, r.stderr
+    calls = [" ".join(c) for c in changes(log)]
+    gone = [i for i, c in enumerate(calls) if c.startswith("kubectl delete deployment,service,networkpolicy,configmap")
+            and "part-of=cp-mail" in c]
+    secrets = [i for i, c in enumerate(calls) if c.startswith("kubectl delete secret -n cp cp-mail-relay cp-mail-dkim")]
+    tf = next(i for i, c in enumerate(calls) if c.startswith("terraform -chdir"))
+    assert len(gone) == 2 and len(secrets) == 2 and max(gone + secrets) < tf  # the SES identity: terraform's

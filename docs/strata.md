@@ -3273,8 +3273,10 @@ The full threat model, with every finding and its fix, is in
 
 - **Locally:** `demo/demo.sh up`, then open http://localhost:8080. The confirmation email arrives
   in Mailpit at http://localhost:8025.
-- **Staging:** open the console address, `http://<EC2 address>:8080/`. Staging has no mail relay,
-  so the confirmation link is shown on the page (`CP_STRATA_SHOW_LINKS`).
+- **Staging:** open the console address, `http://<EC2 address>:8080/`. Staging captures every
+  email in Mailpit (`deploy/aws/deploy.sh mail ui` shows them at http://localhost:8025) and also
+  shows the confirmation link on the page; `deploy/aws/deploy.sh mail relay` sends real email
+  through Amazon SES (deploy/aws/README.md, "Email").
 - **Tests:** `CP_TEST_MERCURY_URL=postgresql://postgres:postgres@localhost:5432/postgres pytest
   tests/test_strata.py`. Without a Postgres URL, the project-API tests are skipped. CI provides
   one.

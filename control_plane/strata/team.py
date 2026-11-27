@@ -354,13 +354,16 @@ def _deliver(request: Request, to: str, token: str, *, org: str, inviter: str, r
                         f"{ROLE_LABELS[role]}.\n\nAccept the invitation:\n\n{link}\n\nThe link works once and expires "
                         f"in {days} days. Sign in (or create your account) with {to}, the address this was sent to.\n\n"
                         "If you don't know who sent this, ignore this email.")
-        from ..mail import MailError, send
+        from ..mail import MailError, also_show_links, send
 
         try:
             send(p.settings, msg)
         except MailError:
             log.exception("invitation email failed")
             return {"sent": False}
+        if also_show_links(p.settings):
+            return {"sent": True, "link": link, "expires_in_s": int(INVITE_TTL.total_seconds()),
+                    "reason": "email is only captured on this server (not delivered), so the link is also shown here (testing)"}
         return {"sent": True}
     if p.settings.strata_show_links:
         link = f"{A._link_base(request, mailed=False)}/dashboard/invite?token={token}"

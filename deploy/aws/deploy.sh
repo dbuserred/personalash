@@ -38,6 +38,13 @@
 #                                                       deploy of the writer does this; to re-run by hand)
 #   deploy/aws/deploy.sh datasets  [--image <tag>]      build Strata's shared sample datasets (Iceberg, S3) once in
 #                                                       the region that writes, then mirror them in both regions
+#   deploy/aws/deploy.sh mail <capture|relay|direct|off> [both|primary|recovery|rehearsal]
+#                                   Strata's outbound email (README, "Email"): capture = Mailpit catches
+#                                   every email; relay = Postfix through Amazon SES; direct = Postfix to
+#                                   recipients' servers (advanced); off = none. Deploys keep the mode.
+#   deploy/aws/deploy.sh mail status [primary|recovery]  mode, queue, last delivery errors, SES quota
+#   deploy/aws/deploy.sh mail ui     [primary|recovery]  Mailpit's inbox at http://localhost:8025 (port-forward)
+#   deploy/aws/deploy.sh mail check  [relay|direct] [primary|recovery]  what is still missing (DNS, AWS)
 #
 # The tour, tokens, operator-token, report and console-service always use the region that writes.
 #
@@ -53,6 +60,10 @@ CONFIG_REGION="${CP_CONFIG_REGION:-us-east-1}"   # where to read the deploy conf
 CNPG_CHART_VERSION="${CNPG_CHART_VERSION:-0.23.0}"
 ENGINE_IMAGE="${ENGINE_IMAGE:-ghcr.io/cloudnative-pg/postgresql:17.12-system-trixie}"  # major 17: not newer than the image's pg_dump; "system" has barman-cloud for backups, and pgvector
 LBC_CHART_VERSION="${LBC_CHART_VERSION:-1.13.0}"  # eks/aws-load-balancer-controller
+# Outbound email (deploy/aws/mail.py): pinned by tag and digest.
+MAILPIT_IMAGE="${MAILPIT_IMAGE:-axllent/mailpit:v1.33.1@sha256:aef2aacc11f075ec0fb6874275ee4a421e688e11a96ebb296134d1735c7761ce}"
+POSTFIX_IMAGE="${POSTFIX_IMAGE:-boky/postfix:v5.2.1-debian@sha256:0632783c64183446c4edeae9092a2e015fdc0c4e8a3976bdf8878a7fc2146361}"
+export MAILPIT_IMAGE POSTFIX_IMAGE
 NS=cp
 
 log() { printf '\033[1m==> %s\033[0m\n' "$*"; }
@@ -649,6 +660,8 @@ control_plane() {
     url="$(public_url "$mode")"
     [ -z "$url" ] || sets+=(--set-string "config.CP_PUBLIC_URL=$url")
   fi
+  # The mail settings come from the cp-mail-env ConfigMap (mail_component); a change restarts the pods.
+  [ -z "${MAIL_CHECKSUM:-}" ] || sets+=(--set-string "mail.checksum=$MAIL_CHECKSUM")
   local role=writer; [ "$mode" != rehearsal ] && [ "$mode" != "$WRITER" ] && role=standby
   log "control plane ($mode, the $role) $image"
   helm upgrade --install cp "$CHART" -n "$NS" "${values[@]}" "${sets[@]}" --wait --timeout 15m
@@ -822,6 +835,232 @@ PY
   log "monitoring checks passed"
 }
 
+# ---- outbound email (deploy/aws/mail.py; README, "Email") ------------------------------------------
+# One mail component per cluster, in this namespace: Mailpit (capture), Postfix relaying to SES
+# (relay) or Postfix delivering itself (direct), or nothing (off). Only the control plane's pods
+# reach it (ClusterIP Service, NetworkPolicy); nothing is published outside the cluster. The mode
+# is recorded in the cp-mail-env ConfigMap the control plane reads its SMTP settings from, and
+# every deploy keeps it (staging starts in capture).
+
+MAIL_MODES="capture relay direct off"
+
+mail_mode_current() {  # the current cluster's mode, "" if never set
+  kubectl get configmap -n "$NS" cp-mail-env -o jsonpath='{.data.CP_MAIL_MODE}' 2>/dev/null || true
+}
+
+mail_cfg() {  # mail_cfg <key path under mail, python>: "" when absent
+  cfg "(lambda m: $1)((c.get('mail') or {})) or ''" 2>/dev/null || true
+}
+
+# The credentials a mode needs, from Secrets Manager (replicated to both regions) into a Kubernetes
+# secret that only the Postfix pod mounts. Never on a command line: they travel on stdin and through
+# process substitution, and aren't logged.
+mail_secrets() {  # mail_secrets <mode> <slot>
+  local mode=$1 slot=$2 name json
+  case "$mode" in
+    relay) name="$(mail_cfg "(m.get('ses') or {}).get('secret_name')")" ;;
+    direct) name="$(mail_cfg "(m.get('direct') or {}).get('secret_name')")" ;;
+    *) return 0 ;;
+  esac
+  [ -n "$name" ] || die "mail: the deploy config names no secret for $mode (terraform apply)"
+  json="$(aws secretsmanager get-secret-value --region "$(region_of "$slot")" --secret-id "$name" \
+    --query SecretString --output text)" || die "mail: can't read $name from Secrets Manager"
+  if [ "$mode" = relay ]; then
+    kubectl create secret generic cp-mail-relay -n "$NS" --from-env-file=<(printf '%s' "$json" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print("username=" + d["username"]); print("password=" + d["password"])') \
+      --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  else
+    kubectl create secret generic cp-mail-dkim -n "$NS" --from-file=private.key=<(printf '%s' "$json" | python3 -c '
+import json, sys
+sys.stdout.write(json.load(sys.stdin)["private_key"])') \
+      --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  fi
+}
+
+mail_apply() {  # mail_apply <mode> <slot>: in the current cluster; sets MAIL_CHECKSUM
+  local mode=$1 slot=$2 dir src="${CFG_FILE:-}" obj
+  [ "$slot" = rehearsal ] && src=-
+  dir="$(mktemp -d)"; chmod 700 "$dir"
+  MAIL_CHECKSUM="$(python3 "$HERE/mail.py" render "$src" "$slot" "$mode" "$dir")" \
+    || { rm -rf "$dir"; die "mail: $mode can't run in $slot (see above)"; }
+  mail_secrets "$mode" "$slot"
+  kubectl apply -f "$dir/env.json" >/dev/null
+  [ "$mode" = off ] || kubectl apply -f "$dir/manifests.json" >/dev/null
+  while IFS= read -r obj; do
+    [ -z "$obj" ] || kubectl delete -n "$NS" "$obj" --ignore-not-found >/dev/null
+  done <"$dir/prune.txt"
+  rm -rf "$dir"
+}
+
+mail_component() {  # mail_component <slot>: on every deploy, the mode this cluster already has
+  local slot=$1 mode
+  mode="$(mail_mode_current)"
+  if [ -z "$mode" ]; then
+    mode=capture
+    [ "$slot" = rehearsal ] && mode=off
+  fi
+  log "mail: $mode (change it with deploy/aws/deploy.sh mail <capture|relay|direct|off>)"
+  mail_apply "$mode" "$slot"
+}
+
+mail_slots() {  # mail_slots <both|primary|recovery|rehearsal|"">: the slots to act on (prints them)
+  case "${1:-}" in
+    ""|both) echo "primary recovery" ;;
+    primary|recovery|rehearsal) echo "$1" ;;
+    *) die "which region: both, primary, recovery or rehearsal (not $1)" ;;
+  esac
+}
+
+mail_set() {  # mail_set <mode> [both|primary|recovery|rehearsal]
+  local mode=$1 slot slots
+  slots="$(mail_slots "${2:-}")"
+  [ "$slots" = rehearsal ] || load_config
+  for slot in $slots; do
+    [ "$slot" = rehearsal ] || use_cluster "$slot"
+    mail_apply "$mode" "$slot"
+    # The control plane reads cp-mail-env at start (envFrom).
+    kubectl rollout restart -n "$NS" deploy/cp-control-plane-api deploy/cp-control-plane-controller >/dev/null 2>&1 \
+      || log "$slot: the control plane isn't deployed yet; it picks the mail settings up when it is"
+    kubectl rollout status -n "$NS" deploy/cp-control-plane-api --timeout=5m >/dev/null 2>&1 || true
+    log "$slot: mail is $mode"
+  done
+  case "$mode" in
+    capture) log "every email now lands in Mailpit: see them with deploy/aws/deploy.sh mail ui" ;;
+    relay|direct)
+      [ "$slots" = rehearsal ] && return 0
+      log "what real delivery still needs (deploy/aws/deploy.sh mail check $mode):"
+      mail_check "$mode" "${slots%% *}" || true ;;
+    off) log "Strata has no mail relay now: sign-up shows links on the page (CP_STRATA_SHOW_LINKS)" ;;
+  esac
+}
+
+mail_where() {  # mail_where [primary|recovery]: the cluster to look at (default: the writer); sets MAIL_SLOT
+  load_config
+  load_topology lenient
+  MAIL_SLOT="${1:-$WRITER}"
+  case "$MAIL_SLOT" in primary|recovery) ;; *) die "which region: primary or recovery (not $MAIL_SLOT)" ;; esac
+  use_cluster "$MAIL_SLOT"
+}
+
+netpol_enforced() {  # succeeds if the VPC CNI's network policy agent enforces NetworkPolicies
+  local s
+  s="$(kubectl get daemonset -n kube-system aws-node \
+    -o jsonpath='{.spec.template.spec.containers[*].name} {.spec.template.spec.containers[*].args}' 2>/dev/null || true)"
+  case "$s" in *aws-network-policy-agent*enable-network-policy=true*) return 0 ;; esac
+  return 1
+}
+
+mail_status() {  # mail_status [primary|recovery]
+  mail_where "${1:-}"
+  local mode pod region
+  mode="$(mail_mode_current)"
+  log "mail in $MAIL_SLOT ($(region_of "$MAIL_SLOT")): ${mode:-not set (the next deploy makes it capture)}"
+  kubectl get deploy,svc,networkpolicy -n "$NS" -l app.kubernetes.io/part-of=cp-mail 2>/dev/null || true
+  case "$mode" in
+    relay|direct)
+      pod="$(kubectl get pod -n "$NS" -l app.kubernetes.io/component=postfix -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
+      if [ -n "$pod" ]; then
+        kubectl exec -n "$NS" "$pod" -c postfix -- postqueue -p 2>/dev/null | python3 "$HERE/mail.py" queue-summary
+        kubectl logs -n "$NS" "$pod" -c postfix --since=24h 2>/dev/null | python3 "$HERE/mail.py" log-errors
+      else
+        log "no Postfix pod running (kubectl get pods -n $NS -l app.kubernetes.io/part-of=cp-mail)"
+      fi
+      if [ "$mode" = relay ]; then
+        region="$(mail_cfg "(m.get('ses') or {}).get('region')")"
+        aws sesv2 get-account --region "${region:-us-east-1}" --output json 2>/dev/null | python3 "$HERE/mail.py" ses-summary \
+          || echo "SES quota: can't read it (needs ses:GetAccount; run with an operator's credentials)"
+      fi ;;
+    capture) echo "inbox: deploy/aws/deploy.sh mail ui (Mailpit keeps the last 1000 emails, until its pod restarts)" ;;
+  esac
+  netpol_enforced || echo "warning: NetworkPolicies aren't enforced in this cluster (Terraform: enable_network_policy = true)"
+}
+
+mail_ui() {  # mail_ui [primary|recovery]: Mailpit's inbox on this machine only
+  mail_where "${1:-}"
+  [ "$(mail_mode_current)" = capture ] || die "the inbox exists only in capture mode (deploy/aws/deploy.sh mail capture)"
+  log "Mailpit's inbox at http://localhost:8025 (this machine only; nothing else can reach it) — Ctrl-C to stop"
+  kubectl port-forward -n "$NS" --address 127.0.0.1 deploy/cp-mailpit 8025:8025
+}
+
+# Preflight for real delivery: prints each thing a mode needs as ok or MISSING (with what to do),
+# and fails if anything is missing. Reads only (a throwaway pod tests outbound port 25).
+mail_check() {  # mail_check [mode] [slot]
+  local mode="" slot="" a missing=0 domain region got
+  for a in "$@"; do
+    case " $MAIL_MODES " in *" $a "*) mode=$a; continue ;; esac
+    case "$a" in primary|recovery) slot=$a ;; "") ;; *) die "mail check [relay|direct] [primary|recovery]" ;; esac
+  done
+  if [ -n "${CFG_FILE:-}" ] && [ -n "$slot" ]; then
+    use_cluster "$slot"
+  else
+    mail_where "$slot"; slot=$MAIL_SLOT
+  fi
+  [ -n "$mode" ] || mode="$(mail_mode_current)"
+  [ -n "$mode" ] || mode=capture
+  log "mail check: $mode, in $slot ($(region_of "$slot"))"
+  say() { if [ "$1" = ok ]; then printf '  ok       %s\n' "$2"; else printf '  MISSING  %s\n' "$2"; missing=1; fi; }
+  if [ "$mode" != off ]; then
+    if netpol_enforced; then say ok "NetworkPolicies are enforced (only the control plane reaches the relay)"
+    else say no "NetworkPolicy enforcement: apply Terraform with enable_network_policy = true"; fi
+  fi
+  domain="$(mail_cfg "m.get('domain')")"
+  case "$mode" in
+    capture)
+      got="$(kubectl get deploy -n "$NS" cp-mailpit -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
+      if [ "${got:-0}" -ge 1 ]; then say ok "Mailpit is running"; else say no "Mailpit isn't running: deploy/aws/deploy.sh mail capture"; fi ;;
+    relay)
+      region="$(mail_cfg "(m.get('ses') or {}).get('region')")"
+      got="$(aws sesv2 get-email-identity --region "$region" --email-identity "$domain" --output text \
+        --query '[VerifiedForSendingStatus, DkimAttributes.Status, MailFromAttributes.MailFromDomainStatus]' 2>/dev/null || true)"
+      case "$got" in
+        True*SUCCESS*SUCCESS*) say ok "SES identity $domain: verified, DKIM and MAIL FROM set up" ;;
+        "") say no "SES identity $domain: can't read it (terraform apply with enable_ses = true; needs ses:GetEmailIdentity)" ;;
+        *) say no "SES identity $domain: not verified yet (${got//$'\t'/ }): add the DNS records below, then wait (up to 72 hours)" ;;
+      esac
+      got="$(aws sesv2 get-account --region "$region" --query ProductionAccessEnabled --output text 2>/dev/null || true)"
+      case "$got" in
+        True) say ok "SES production access (any recipient)" ;;
+        *) say no "SES production access: in the sandbox SES sends only to verified addresses. Request it: SES console → Account dashboard → Request production access (README, Email)" ;;
+      esac
+      if kubectl get secret -n "$NS" cp-mail-relay >/dev/null 2>&1; then say ok "SES SMTP credentials (secret cp-mail-relay)"
+      else say no "SES SMTP credentials: deploy/aws/deploy.sh mail relay copies them from Secrets Manager"; fi ;;
+    direct)
+      # Port 25 from inside the cluster (through the NAT gateway), to a big provider's MX.
+      kubectl delete pod -n "$NS" cp-mail-port25 --ignore-not-found >/dev/null 2>&1 || true
+      got="$(kubectl run cp-mail-port25 -n "$NS" --rm -i --restart=Never --quiet --image="$POSTFIX_IMAGE" \
+        --pod-running-timeout=3m --command -- bash -c \
+        'timeout 10 bash -c "exec 3<>/dev/tcp/gmail-smtp-in.l.google.com/25" 2>/dev/null && echo open || echo blocked' 2>/dev/null || true)"
+      case "$got" in
+        *open*) say ok "outbound port 25 is open" ;;
+        *) say no "outbound port 25 is blocked: ask AWS to remove the limit (Support → \"Request to remove email sending limitations\", README, Email)" ;;
+      esac ;;
+  esac
+  if [ "$mode" = relay ] || [ "$mode" = direct ]; then
+    if [ "$(mail_mode_current)" = "$mode" ]; then
+      got="$(kubectl get deploy -n "$NS" cp-postfix -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
+      if [ "${got:-0}" -ge 1 ]; then say ok "Postfix is running"; else say no "Postfix isn't running: kubectl describe pod -n $NS -l app.kubernetes.io/component=postfix"; fi
+    fi
+    python3 "$HERE/mail.py" check "$CFG_FILE" "$slot" "$mode" || missing=1
+  fi
+  if [ "$missing" = 0 ]; then log "mail check: ready for $mode"; return 0; fi
+  log "mail check: something is missing (above). The records: terraform output mail_dns_records"
+  return 1
+}
+
+mail_cmd() {  # mail_cmd <sub> [args]
+  local sub=${1:-}
+  shift || true
+  case "$sub" in
+    capture|relay|direct|off) mail_set "$sub" "${1:-}" ;;
+    status) mail_status "${1:-}" ;;
+    ui) mail_ui "${1:-}" ;;
+    check) mail_check "$@" ;;
+    *) die "usage: deploy/aws/deploy.sh mail <capture|relay|direct|off|status|ui|check> (README, Email)" ;;
+  esac
+}
+
 # ---- commands -----------------------------------------------------------------------------------
 
 deploy() {
@@ -871,6 +1110,7 @@ deploy() {
     [ -n "${AS_WRITER:-}" ] || seed_standby "$image" --if-empty
   fi
   [ "$mode" = rehearsal ] || lb_controller "$mode"
+  mail_component "$mode"
   control_plane "$mode" "$image"
   monitoring "$mode"
   if [ "$mode" != rehearsal ] && [ "$mode" = "$WRITER" ]; then
@@ -1497,7 +1737,7 @@ proxy() {
 }
 
 cmd="${1:-}"; shift || true
-image=""; inject=""; query=""; WIPE_YES=""; WIPE_FLAGS=""; PURGE_ENGINE=""
+image=""; pos=(); inject=""; query=""; WIPE_YES=""; WIPE_FLAGS=""; PURGE_ENGINE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --image) image="$2"; shift 2 ;;
@@ -1507,7 +1747,7 @@ while [ $# -gt 0 ]; do
     --inject) inject=--inject; shift ;;
     -c) query="$2"; shift 2 ;;
     --as-writer) AS_WRITER=1; shift ;;
-    *) arg="$1"; shift ;;
+    *) arg="$1"; pos+=("$1"); shift ;;
   esac
 done
 case "$cmd" in
@@ -1534,6 +1774,7 @@ case "$cmd" in
   url) load_config; load_topology lenient; use_cluster "${arg:-$WRITER}"; u="$(public_url "${arg:-$WRITER}")"
        [ -n "$u" ] && echo "$u" || die "no load balancer address yet (deploy, after terraform apply)" ;;
   datasets) datasets ;;
+  mail) mail_cmd "${pos[@]}" ;;
   cloudfront) load_config; load_topology lenient; use_cluster "$WRITER"; cloudfront_origin "$WRITER" ;;
-  *) sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

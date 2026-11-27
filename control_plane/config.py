@@ -79,6 +79,13 @@ class Settings:
     smtp_port: int = 25
     smtp_from: str = "alerts@control-plane.invalid"
     smtp_tls: str = "auto"  # required | auto | off (see control_plane/mail.py)
+    # What the relay does with mail (control_plane/mail.py): capture (caught for testing, never
+    # delivered), relay or direct (delivered); unset: delivered when smtp_host is set. The console
+    # says so on the pages that send email.
+    mail_mode: str = ""
+    # Emails a Strata project's end-user auth may send a day (confirmation links, magic links and
+    # codes, to any address): a cap against using a project to send mail in bulk.
+    strata_project_emails_per_day: int = 1000
     allow_private_webhooks: bool = False
     # Strata (the developer product, control_plane/strata): when no mail relay is configured,
     # show the email-confirmation link in the sign-up reply instead. For demos and local
@@ -221,6 +228,9 @@ class Settings:
             smtp_port=int(e("CP_SMTP_PORT", "25")),
             smtp_from=e("CP_SMTP_FROM", cls.smtp_from),
             smtp_tls=e("CP_SMTP_TLS", cls.smtp_tls),
+            mail_mode=e("CP_MAIL_MODE", "").strip().lower(),
+            strata_project_emails_per_day=int(e("CP_STRATA_PROJECT_EMAILS_PER_DAY",
+                                                str(cls.strata_project_emails_per_day))),
             allow_private_webhooks=_bool(e("CP_ALLOW_PRIVATE_WEBHOOKS", "0")),
             strata_show_links=_bool(e("CP_STRATA_SHOW_LINKS", "0")),
             strata_datasets_dir=e("CP_STRATA_DATASETS_DIR", ""),
