@@ -556,3 +556,20 @@ def test_s3_object_sizes_are_capped(ac, aapp, world, aws):
     r = ac.post(f"/strata/v1/projects/{pid}/terminal/exec", json={"line": "aws s3 put-object --bucket b --key big", "file": big},
                 headers=h)
     assert r.status_code == 422 or not r.json()["ok"]
+
+
+def test_parquet_import_without_pyarrow_says_so(monkeypatch):
+    """pyarrow is optional (the `datasets` extra): without it a Parquet import is refused with a
+    clear 503, not a crash."""
+    import sys
+
+    from control_plane import errors
+    from control_plane.strata.aws.importer import parse_parquet
+
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
+    monkeypatch.setitem(sys.modules, "pyarrow.parquet", None)
+    monkeypatch.setitem(sys.modules, "pyarrow.types", None)
+    import pytest
+
+    with pytest.raises(errors.Unavailable, match="pyarrow"):
+        parse_parquet(b"PAR1")
