@@ -123,16 +123,23 @@ def call(pdb, claims: dict, name: str, args: dict) -> dict:
     raise errors.NotFound(f"unknown tool {name}")
 
 
-async def _emcp_call(request, db, proj, claims: dict, id_, name: str, args) -> dict:
+async def _emcp_call(request, db, pdb, claims: dict, id_, name: str, args) -> dict:
     """A read-only Enterprise MCP tool for an app user (only when the owner offers them)."""
     from ..agents import _rpc
     from ..teradata import emcp as EM
 
+    proj = pdb.project
     if not isinstance(args, dict):
         return _rpc(id_, error={"code": -32602, "message": "arguments must be an object"})
     et = await run_in_threadpool(emcp_tools, request, db, proj)
     if name not in {t.name for t in et}:
         return _rpc(id_, error={"code": -32602, "message": f"unknown tool {name[:80]}"})
+    # These calls never open the project's database, where the grant (and the user's sign-out) is
+    # checked for every other tool: check it here, so a revoked app stops at once (TM-OAUTHAI-3).
+    try:
+        await run_in_threadpool(_as_user, pdb, claims, lambda conn: None)
+    except errors.Unauthorized as exc:
+        return _rpc(id_, error={"code": -32001, "message": exc.message})
     obs.note(tool=name[:64])
 
     def run():
@@ -201,7 +208,7 @@ async def handle(request, db, ref: str, token: str, msg) -> Response:
             return _rpc(id_, error={"code": -32601, "message": f"method not found: {method}"})
         name = (params or {}).get("name") if isinstance(params, dict) else None
         if isinstance(name, str) and name.startswith("tdmcp_"):
-            return await _emcp_call(request, db, pdb.project, claims, id_, name, params.get("arguments") or {})
+            return await _emcp_call(request, db, pdb, claims, id_, name, params.get("arguments") or {})
         if name not in {t[0] for t in TOOLS}:
             return _rpc(id_, error={"code": -32602, "message": f"unknown tool {name}"})
         obs.note(tool=str(name)[:64])

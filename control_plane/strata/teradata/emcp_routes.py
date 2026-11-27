@@ -274,6 +274,10 @@ def call_tool(project_id: str, name: str, body: CallIn, request: Request, db: DB
     from ...authz import EDITOR, audit
 
     proj = _project(db, ctx, project_id, EDITOR, "project.read")
+    from ...iam.enforce import check as iam_check
+
+    # As for tdmcp_* at the MCP server and in the assistant (strata:InvokeEnterpriseMcpTool): TM-OAUTHAI-2.
+    iam_check(db, ctx, "ec.emcp.tool", tenant_id=proj.tenant_id, project_id=proj.id)
     name = name if name.startswith(E.PREFIX) else E.PREFIX + name
     args_sha = E.args_digest(body.arguments)
     if body.write:
