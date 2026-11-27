@@ -109,6 +109,7 @@ class Controller:
             n += self.engine.run_once()
             n += self.refresh_dashboards()
             n += self.assistant_pass()
+            n += self.vercel_pass()
             self._deliver()
             self._ship()
             from .gateway import sync as sync_gateway
@@ -189,6 +190,17 @@ class Controller:
             return controller_pass(self.p, None if self.cells is None else self._mine)
         except Exception:  # noqa: BLE001
             log.exception("assistant pass failed")
+            return 0
+
+    def vercel_pass(self) -> int:
+        """Strata's Vercel links (strata/vercel/sync.py): a sync for any whose variables are out of
+        date (a new public URL, rotated keys or password). Never fails the pass."""
+        try:
+            from .strata.vercel.sync import drift_pass
+
+            return drift_pass(self.p, None if self.cells is None else self._mine)
+        except Exception:  # noqa: BLE001
+            log.exception("Vercel drift pass failed")
             return 0
 
     def _ship(self) -> None:

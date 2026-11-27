@@ -111,6 +111,12 @@ class Settings:
     # "Continue with Google" for Strata console accounts (strata/oauth/console.py); hidden when unset.
     google_client_id: str = ""
     google_client_secret: str = field(default="", repr=False)
+    # Strata's Vercel integration (control_plane/strata/vercel): the integration's client ID, client
+    # secret (from the deployment's secret, never logged; it also signs Vercel's webhooks) and URL
+    # slug. Unset, the integration is hidden.
+    vercel_client_id: str = ""
+    vercel_client_secret: str = field(default="", repr=False)
+    vercel_integration_slug: str = ""
     # Strata's AWS integration (control_plane/strata/aws): the API pods' own AWS identity (an IRSA
     # role that may only assume roles named StrataAccess-*), which customers' roles trust. Unset,
     # the integration is off. Partitions other than `aws` (aws-us-gov, aws-cn) are an operator's
@@ -207,6 +213,9 @@ class Settings:
             github_allow_private=_bool(e("CP_GITHUB_ALLOW_PRIVATE", "0")),
             google_client_id=e("CP_GOOGLE_CLIENT_ID", "").strip(),
             google_client_secret=e("CP_GOOGLE_CLIENT_SECRET", "").strip(),
+            vercel_client_id=e("CP_VERCEL_CLIENT_ID", "").strip(),
+            vercel_client_secret=e("CP_VERCEL_CLIENT_SECRET", "").strip(),
+            vercel_integration_slug=e("CP_VERCEL_INTEGRATION_SLUG", "").strip(),
             aws_trust_principal_arn=e("CP_AWS_TRUST_PRINCIPAL_ARN", "").strip(),
             aws_partitions=tuple(p.strip() for p in e("CP_AWS_PARTITIONS", "aws").split(",") if p.strip()) or ("aws",),
             aws_sts_region=e("CP_AWS_STS_REGION", "").strip(),

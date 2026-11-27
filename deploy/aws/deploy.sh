@@ -405,6 +405,11 @@ control_plane_secret() {
     v="$(secret_field cp-github "$k" 2>/dev/null || true)"
     [ -n "$v" ] && github+="$k=$(printf '%s' "$v" | awk 'BEGIN { ORS = "\\n" } 1' | sed 's/\\n$//')"$'\n'
   done
+  # Strata's Vercel integration: likewise an optional secret of its own (cp-vercel), carried over.
+  for k in CP_VERCEL_CLIENT_ID CP_VERCEL_INTEGRATION_SLUG CP_VERCEL_CLIENT_SECRET; do
+    v="$(secret_field cp-vercel "$k" 2>/dev/null || true)"
+    [ -n "$v" ] && github+="$k=$v"$'\n'
+  done
   env_file() {
     printf 'CP_ADMIN_TOKEN=%s\nCP_MASTER_KEY=%s\nCP_DATABASE_URL=%s\nCP_METRICS_TOKEN=%s\n' \
       "$admin" "$master" "$db" "$metrics"

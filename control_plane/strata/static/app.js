@@ -77,6 +77,7 @@
     ops: '<path d="M3.5 12h4l2.5-6 4 12 2.5-6h4"/>',
     github: '<path d="M9 19c-4.3 1.4-4.3-2.5-6-3M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/>',
     terminal: '<rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="m7 9.5 3 2.5-3 2.5M12.5 15H17"/>',
+    vercel: '<path d="M12 4.5 20.5 19h-17z"/>',
     cloud: '<path d="M7 18.5h10.5a4 4 0 0 0 .6-7.95A6 6 0 0 0 6.6 9.1 4.75 4.75 0 0 0 7 18.5z"/>',
     grid: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="4" rx="1.5"/><rect x="13.5" y="10.5" width="7" height="10" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/>'
   };
@@ -252,6 +253,17 @@
         setSession: setSession, go: go, enc: enc, pwField: pwField, Halt: Halt });
     }
     return axModule;
+  }
+
+  // The Vercel integration (vercel.js, loaded before this file).
+  let vxModule = null;
+  function VX() {
+    if (!vxModule && window.StrataVercel) {
+      vxModule = window.StrataVercel({ h: h, mount: mount, icon: icon, enc: enc, cap: cap, cp: cp, acct: acct, busy: busy, toast: toast,
+        modal: modal, confirmBox: confirmBox, errorBox: errorBox, loading: loading, fmtDate: fmtDate, fmtAgo: fmtAgo, sleep: sleep,
+        local: local, S: S, ApiError: ApiError, Halt: Halt, setTitle: setTitle, authLayout: authLayout, alive: alive, go: go });
+    }
+    return vxModule;
   }
 
   function copyText(text, label) {
@@ -464,6 +476,7 @@
     [/^\/dashboard\/verify\/?$/, rVerify],
     [/^\/dashboard\/github\/(callback|setup)\/?$/, rGitHub],
     [/^\/dashboard\/google\/callback\/?$/, rGoogle],
+    [/^\/dashboard\/vercel\/callback\/?$/, function (my) { return VX().callback(my); }],
     [/^\/dashboard\/new-org\/?$/, rNewOrg],
     [/^\/dashboard\/account\/security\/?$/, rSecurity],
     [/^\/dashboard\/org\/([^/]+)\/?$/, rOrg],
@@ -1259,7 +1272,7 @@
     const host = h('div', { class: 'card' }, loading());
     appPage(me, org, [h('span', { class: 'crumb-name', text: 'Settings' })], h('div', { class: 'narrow-page' },
       h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Organization settings' }), h('p', { class: 'muted', text: org.name + ' · ' + (org.plan === 'pro' ? 'Pro plan' : 'Free plan') + ' · ' + org.region }))),
-      host));
+      host, VX() ? VX().orgCard(org) : null));
     const st = await acct('/orgs/' + enc(org.id) + '/settings');
     if (!alive(my)) return;
     const owner = st.role === 'owner';
@@ -7573,6 +7586,8 @@
     githubCard(ctx, ghHost);
     const awsHost = h('div', { class: 'card', id: 'aws' }, h('h2', { text: 'Integrations · AWS' }), loading());
     awsCard(ctx, awsHost);
+    const vcHost = h('div', { class: 'card', id: 'vercel', hidden: true });
+    if (VX()) VX().projectCard(ctx, vcHost);
     const info = [['Name', p.name], ['Project ID', p.id], ['Organization', ctx.org.name], ['Region', p.region || ctx.org.region], ['Plan', (p.plan || ctx.org.plan) === 'pro' ? 'Pro (pay as you go)' : 'Free'], ['Created', fmtDate(p.created_at, true)], ['Status', null]];
     mount(el,
       h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Settings' }), h('p', { class: 'muted', text: 'Project details, integrations, API keys, the assistant\'s memory and lifecycle.' }))),
@@ -7580,7 +7595,7 @@
         return h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: r[0] }), h('div', { class: 'kv-v' }, r[1] === null ? projectBadge(p.state) : h('span', { class: r[0] === 'Project ID' ? 'mono' : '', text: r[1] }),
           r[0] === 'Project ID' ? copyBtn(p.id, 'Project ID', 'btn-xs') : null));
       })), p.state_reason ? h('p', { class: 'small muted mt-s', text: cap(p.state_reason) }) : null),
-      ghHost, awsHost,
+      ghHost, awsHost, vcHost,
       h('div', { class: 'card' }, h('h2', { text: 'API keys' }),
         h('p', { class: 'small muted' }, 'Key generation ', h('strong', { text: String(api.generation || 1) }), '. Rotate the keys if the service_role key may have leaked.'),
         keysHost, h('div', { class: 'row' }, rotateBtn)),

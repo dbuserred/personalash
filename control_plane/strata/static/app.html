@@ -883,11 +883,25 @@
     .team-table td.actions-col::before { content: none; }
     .team-table tbody tr:hover td { background: none; }
   }
+  /* the Vercel integration (vercel.js) */
+  .vc-list { list-style: none; margin: 12px 0; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+  .vc-item { display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; border-bottom: 1px solid var(--border); min-width: 0; }
+  .vc-item:last-child { border-bottom: 0; }
+  .vc-item .grow { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 4px; }
+  .vc-acts { flex: 0 0 auto; flex-wrap: wrap; justify-content: flex-end; }
+  .vc-keys { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .vc-keys code { overflow-wrap: anywhere; }
+  .vc-results { display: flex; flex-direction: column; gap: 2px; max-height: 220px; overflow-y: auto; margin-top: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 10px; }
+  .vc-proj { gap: 8px; padding: 4px 0; min-width: 0; }
+  .vc-fs { border: 0; margin: 0; padding: 0; min-width: 0; }
+  .vc-fs legend { font-weight: 600; font-size: 13px; margin-bottom: 6px; padding: 0; }
+  @media (max-width: 640px) { .vc-item { flex-direction: column; } .vc-acts { justify-content: flex-start; } }
 </style>
 </head>
 <body>
 <div id="app"><noscript>The Strata dashboard needs JavaScript.</noscript></div>
 <script src="/strata-static/auth-methods.js"></script>
+<script src="/strata-static/vercel.js"></script>
 <script src="/strata-static/app.js"></script>
 </body>
 </html>

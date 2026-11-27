@@ -1289,6 +1289,142 @@ in a new tab; it's a credential, so it isn't logged or kept.
   (`aws-us-gov`, `aws-cn`): `CP_AWS_PARTITIONS`, operators only.
 - **Security:** TM-AWS-1 to TM-AWS-9 in the [threat model](threat-model.md).
 
+## Vercel
+
+Connect your Vercel teams to an organization, then link Strata projects to Vercel projects. Strata
+sets your project's URL and anon key as environment variables in each linked Vercel project and
+keeps them up to date: when you rotate the API keys, when the server's public URL changes, and when
+you link another project. One Strata project can feed several Vercel projects (a site and an admin
+app, say). What Vercel documents and what Strata assumes: [vercel.md](vercel.md). Threats:
+TM-VERCEL-* in [threat-model.md](threat-model.md).
+
+### 1. Create the Vercel integration (operator, once)
+
+In Vercel: **Integrations Console** (your team's **Settings → Integrations → Integrations
+Console**, or `vercel.com/dashboard/integrations/console`) → **Create**. With
+`https://strata.example.com` as your `CP_PUBLIC_URL`:
+
+| Field | Value |
+|---|---|
+| Name and URL slug | e.g. `Strata (yourcompany)`; the slug becomes `CP_VERCEL_INTEGRATION_SLUG` |
+| Redirect URL | `https://strata.example.com/dashboard/vercel/callback` |
+| Webhook URL | `https://strata.example.com/strata/v1/vercel/webhook`, with the events **Integration configuration removed** and **Project removed** |
+| API scopes | (as the console names them) **Projects: Read**, **Project environment variables: Read and write**, **Teams: Read**. Nothing else. |
+
+Then note the integration's **Client (Integration) ID** and **Client Secret**. The client secret
+also signs Vercel's webhooks, so there is no separate webhook secret.
+
+### 2. Configure the server (operator)
+
+| Setting | What |
+|---|---|
+| `CP_VERCEL_CLIENT_ID` | The integration's client ID |
+| `CP_VERCEL_CLIENT_SECRET` | The client secret (secret: in the deployment's secret, never in plain config; never logged) |
+| `CP_VERCEL_INTEGRATION_SLUG` | The slug in `vercel.com/integrations/<slug>` |
+| `CP_PUBLIC_URL` | Should be set: it is the URL Vercel projects get (`<CP_PUBLIC_URL>/p/<project>`). Changing it later (a CloudFront domain, say) re-syncs every link. |
+
+With any of the three unset, nothing about Vercel appears in the dashboard. On AWS: a `cp-vercel`
+secret that deploys carry over (`deploy/aws/README.md`); with Helm: `config` for the ID and slug,
+`secrets` for the client secret.
+
+### 3. Install it (organization owner)
+
+**Organization settings → Integrations · Vercel → Install Vercel integration.** Vercel asks which
+team (or your personal account) and which projects the integration may see; then it sends you back
+to Strata, which lists the team as **Connected**. Install it on as many teams as you like.
+
+If Vercel doesn't pass Strata's security check back (it sometimes leaves it out), Strata asks you
+to confirm the team by name: confirm only if you just installed it yourself.
+
+**Uninstall** stops every link through that team and asks Vercel to remove the integration (Vercel
+then removes the variables the integration created). Removing the integration in Vercel's own
+dashboard does the same in Strata, through the webhook.
+
+### 4. Link a Vercel project (organization owner)
+
+On the Strata project: **Settings → Integrations · Vercel → Link Vercel project**. Pick the team,
+search and tick one or more Vercel projects, choose the environments (Production, Preview,
+Development) and the variable names, then **Link**. A sync runs as an operation (it is on the
+**Operations** page, with Retry if it fails); each link shows **Synced** or **Failed** with the
+reason. **Sync now** runs it again; **Unlink** removes exactly the variables Strata created there.
+
+Strata never overwrites a variable you set yourself: if, say, `STRATA_URL` is already in the Vercel
+project, the link fails saying so. Remove yours in Vercel (or keep it and unlink), then **Sync now**.
+
+### What appears in Vercel
+
+| Variable | Value | Type | Environments |
+|---|---|---|---|
+| `NEXT_PUBLIC_STRATA_URL`, `STRATA_URL` | `https://strata.example.com/p/<project>` | encrypted | the ones you chose |
+| `NEXT_PUBLIC_STRATA_ANON_KEY`, `STRATA_ANON_KEY` | the anon key (safe in browsers: row-level security applies) | encrypted | the ones you chose |
+| With **Supabase names**: `NEXT_PUBLIC_SUPABASE_URL`, `SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `SUPABASE_ANON_KEY` | the same URL and anon key | encrypted | the ones you chose |
+| Only if you tick **Also share the service_role key**: `STRATA_SERVICE_ROLE_KEY` (or `SUPABASE_SERVICE_ROLE_KEY`) | the service_role key: bypasses row-level security, server code only | sensitive | production and preview only |
+| Only if you tick **Also share the database URL**: `STRATA_DATABASE_URL` (or `POSTGRES_URL`) | `postgresql://…` of the main database (or the branch below) | sensitive | production and preview only |
+| With a Strata branch mapped: `STRATA_BRANCH` | e.g. `pr-123` | encrypted | that git branch's previews |
+
+Secrets never get a `NEXT_PUBLIC_` name (Next.js puts those in the JavaScript sent to browsers).
+Sharing them is recorded in the audit log. New values reach your app at its next deployment:
+redeploy in Vercel after rotating keys.
+
+**One git branch's previews.** Under **Preview deployments of one git branch**, give a git branch
+(e.g. `feature/login`): the variables are set for that branch's preview deployments only (Vercel's
+`gitBranch`). Optionally name a Strata branch too, such as a pull request's `pr-123` from the
+GitHub integration: `STRATA_BRANCH` is set, and the database URL (if shared) is that branch's.
+The REST and auth API always serve `main`.
+
+### Using them in Next.js
+
+With supabase-js (tick **Supabase names**, or pass Strata's names):
+
+```js
+// lib/supabase.js
+import { createClient } from '@supabase/supabase-js';
+
+export const supabase = createClient(
+  process.env.NEXT_PUBLIC_SUPABASE_URL,      // or NEXT_PUBLIC_STRATA_URL
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY, // or NEXT_PUBLIC_STRATA_ANON_KEY
+);
+
+// in a page or component
+const { data, error } = await supabase.from('todos').select('*');
+```
+
+With `fetch`, in a server component or route handler:
+
+```js
+// app/todos/page.js
+export default async function Todos() {
+  const res = await fetch(`${process.env.STRATA_URL}/rest/v1/todos?select=*`, {
+    headers: { apikey: process.env.STRATA_ANON_KEY },
+    cache: 'no-store',
+  });
+  const todos = await res.json();
+  return <ul>{todos.map((t) => <li key={t.id}>{t.title}</li>)}</ul>;
+}
+```
+
+Server-only code that must bypass row-level security (an admin job, a webhook handler) reads
+`process.env.STRATA_SERVICE_ROLE_KEY`, if you shared it; never import it into a client component.
+To run locally, `vercel env pull .env.local` fetches the Development variables (sensitive ones are
+not pulled).
+
+### How it works
+
+- Installing is Vercel's install flow (`vercel.com/integrations/<slug>/new`) with a state bound to
+  the organization and the owner (single use, 10 minutes); Strata exchanges Vercel's code for the
+  installation's access token (`POST /v2/oauth/access_token`) and keeps it in the secret store,
+  write-only. Every call goes to `https://api.vercel.com` only.
+- Variables are written with `POST /v10/projects/<id>/env?upsert=true`; Strata records the IDs
+  Vercel returns, and only those are ever updated or deleted.
+- A sync (`strata.vercel.sync`) and an unlink (`strata.vercel.unlink`) are durable operations:
+  transient Vercel errors wait and retry; anything else fails the operation, and **Retry** on the
+  Operations page runs it again. Rotating the API keys queues a sync at once; the controller
+  re-syncs any link whose keys, URL, password or options changed since its last sync.
+- The webhook (`/strata/v1/vercel/webhook`) checks Vercel's signature before reading the body,
+  handles each event once, and acts only on **integration configuration removed** (the
+  installation and its links stop) and **project removed** (that project's links go).
+- Deleting a Strata project unlinks its Vercel projects (their Strata variables are removed).
+
 ## Dashboards
 
 The **Dashboards** page (right after Analytics in the sidebar) holds a project's dashboards: cards

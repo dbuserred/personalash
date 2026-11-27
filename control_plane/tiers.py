@@ -185,7 +185,22 @@ STORES: dict[str, StoreTier] = {
                                       "failover restarts", "n/a"),
     "strata_oauth_states": StoreTier("control", "strata", "local only: an end user's provider sign-in in flight "
                                      "during failover restarts", "n/a"),
+    # Vercel (strata/vercel): an install in flight during failover restarts.
+    "strata_vercel_states": StoreTier("control", "strata", "local only: a Vercel install in flight during "
+                                      "failover restarts", "n/a"),
 }
+
+# Vercel (strata/vercel): installations (the token is in the secret store, by reference) and links
+# are configuration; deliveries dedupe webhooks (a replay inside the shipping window is handled
+# again, and every handler is idempotent).
+STORES.update({
+    "strata_vercel_installations": StoreTier(1, "strata", "asynchronous shipping",
+                                             "test_tier1_shipping_within_rpo", "updated_at", 60),
+    "strata_vercel_links": StoreTier(1, "strata", "asynchronous shipping", "test_tier1_shipping_within_rpo",
+                                     "updated_at", 60),
+    "strata_vercel_deliveries": StoreTier(1, "strata", "asynchronous shipping",
+                                          "test_tier1_shipping_within_rpo", "received_at", 60),
+})
 
 TIER0 = frozenset(t for t, s in STORES.items() if s.tier == 0)
 SHIPPED = {t: s for t, s in STORES.items() if s.tier in (1, 2) and s.watermark}
