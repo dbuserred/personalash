@@ -352,8 +352,32 @@ def _wake(request: Request, db, ep: Resource) -> None:
                      tenant_id=ep.tenant_id)
     out = connect(ConnectIn(endpoint_id=ep.id, user=ep.outputs["user"], password=pw), request, db)
     if isinstance(out, JSONResponse):  # resuming, or not available yet
+        # Logged as a wake wait (not an error), under the caller's real role: the key or token is
+        # checked here because the handler that would check it never runs (strata/obs.py).
+        obs.note(outcome=obs.WAKING)
+        if not obs.noted().get("role"):
+            obs.note(role=_peek_role(request, db, ep))
         raise errors.Unavailable("the project's database is waking up", retry_after=2,
                                  next_step="Retry in a couple of seconds.")
+
+
+def _peek_role(request: Request, db, ep: Resource) -> str | None:
+    """The role the request's API key (and user token) would be served as, for its log entry;
+    None when it carries none, or none that is valid. Never raises."""
+    from types import SimpleNamespace
+
+    try:
+        if not (request.headers.get("apikey") or request.headers.get("authorization")):
+            return None
+        proj = db.get(Project, ep.project_id)
+        row, secret = project_secret(db, request.app.state.platform, proj, create=False)
+        if row is None or not secret:
+            return None
+        who = _caller(SimpleNamespace(secret=secret, project=proj, generation=row.generation),
+                      request.headers.get("apikey"), request.headers.get("authorization"), False)
+        return who.role
+    except Exception:  # noqa: BLE001 - only for the log entry: an invalid key is simply not a role
+        return None
 
 
 _sleep = time.sleep  # tests replace it to run the controller while a client waits
@@ -452,6 +476,9 @@ def bootstrap(backend, database: str, owner: str, login: str) -> None:
     # ACCESS SHARE, or own anything (TM-AI-3). Set on every bootstrap, so existing projects get it.
     backend._run(f'ALTER ROLE "{ro}" NOLOGIN NOINHERIT BYPASSRLS')
     backend._run(BOOTSTRAP_SQL.format(owner=owner, anon=anon, authn=authn, ro=ro), dbname=database)
+    from .oauth.flow import bootstrap as oauth_bootstrap
+
+    oauth_bootstrap(backend, database, owner)  # identities, PKCE codes, email one-time codes (strata/oauth)
 
 
 BOOTSTRAP_SQL = r"""
@@ -645,6 +672,11 @@ Key = Annotated[str | None, Header(alias="apikey")]
 Auth = Annotated[str | None, Header()]
 
 
+class UndefinedTable(errors.ControlPlaneError):
+    """SQLSTATE 42P01 (relation does not exist)."""
+    status_code, code = 400, "undefined_table"
+
+
 def _pg_error(exc) -> errors.ControlPlaneError:
     import psycopg
 
@@ -656,7 +688,10 @@ def _pg_error(exc) -> errors.ControlPlaneError:
     if code == "57014":
         return errors.InvalidRequest(f"the statement took longer than {STATEMENT_TIMEOUT} and was cancelled",
                                      pg_code=code)
-    if code in ("42P01", "42883"):
+    if code == "42P01":
+        # A missing relation in a submitted query is a bad request, not a missing endpoint.
+        return UndefinedTable(msg, next_step="Check the table's name and schema.", pg_code=code)
+    if code == "42883":
         return errors.NotFound(msg, pg_code=code)
     if code.startswith("23"):
         return errors.Conflict(msg, pg_code=code)
@@ -1172,9 +1207,12 @@ async def auth_token(ref: str, request: Request, db: DB, grant_type: str = "pass
 
     from .endusers import EmailNotConfirmed, has_verified_factor
 
-    grants = {"password": password_grant, "refresh_token": refresh_grant}
+    from .oauth.flow import pkce_grant
+
+    grants = {"password": password_grant, "refresh_token": refresh_grant,
+              "pkce": lambda conn: pkce_grant(pdb, conn, body)}  # a provider or magic-link sign-in (strata/oauth)
     if grant_type not in grants or not isinstance(body, dict):
-        raise errors.InvalidRequest("grant_type must be password or refresh_token")
+        raise errors.InvalidRequest("grant_type must be password, refresh_token or pkce")
     out = _run(pdb, _owner(pdb), grants[grant_type])
     if isinstance(out, errors.ControlPlaneError):
         raise out
@@ -1200,13 +1238,19 @@ def auth_user(ref: str, request: Request, db: DB, apikey: Key = None, authorizat
                              (who.user_id,)).fetchone()
         return user, ended[0] if ended else None
 
-    user, ended, factors = _run(pdb, _owner(pdb), lambda conn: go(conn) + (factors_of(conn, who.user_id),))
+    from .oauth.flow import identities_of
+
+    user, ended, factors, idents = _run(pdb, _owner(pdb), lambda conn: go(conn) + (
+        factors_of(conn, who.user_id), identities_of(conn, who.user_id)))
     if user is None:
         raise errors.Unauthorized("this user no longer exists")
     if ended is not None and int(who.claims.get("iat") or 0) < int(ended):
         raise errors.Unauthorized("this session has ended", next_step="Sign in again.")
+    providers = (["email"] if not user["encrypted_password"].endswith("$") else []) + \
+        sorted({i["provider"] for i in idents})
     return {**_user_view(user), "aal": who.claims.get("aal") or "aal1", "amr": who.claims.get("amr") or [],
-            "factors": [_factor_view(f) for f in factors]}
+            "factors": [_factor_view(f) for f in factors], "identities": idents,
+            "app_metadata": {"provider": providers[0] if providers else "email", "providers": providers or ["email"]}}
 
 
 @router.post("/auth/v1/logout", status_code=204)
@@ -1239,13 +1283,16 @@ def admin_users(ref: str, request: Request, db: DB, page: int = 1, per_page: int
 
     def go(conn):
         cur = conn.execute(f"SELECT {USER_COLS}, (SELECT count(*) FROM auth.mfa_factors f WHERE f.user_id = u.id "
-                           "AND f.status = 'verified') AS verified_factors FROM auth.users u "
+                           "AND f.status = 'verified') AS verified_factors, "
+                           "(SELECT coalesce(json_agg(json_build_object('provider', i.provider, 'email', i.email, "
+                           "'last_sign_in_at', i.last_sign_in_at) ORDER BY i.created_at), '[]'::json) "
+                           "FROM auth.identities i WHERE i.user_id = u.id) AS identities FROM auth.users u "
                            "ORDER BY created_at DESC LIMIT %s OFFSET %s", (per_page, (max(page, 1) - 1) * per_page))
         users = []
         for r in cur.fetchall():
             u = dict(zip([c.name for c in cur.description], r))
             users.append({**_user_view(u), "mfa_enabled": u["verified_factors"] > 0,
-                          "factors": int(u["verified_factors"])})
+                          "factors": int(u["verified_factors"]), "identities": u["identities"] or []})
         total = conn.execute("SELECT count(*) FROM auth.users").fetchone()[0]
         return {"users": users, "total": total}
 
@@ -1554,6 +1601,9 @@ def purge(db, platform, proj: Project) -> None:
 
     remove_aws(db, proj.id)  # its AWS connection (a role ARN and ExternalId) and linked resources
     purge_terminal(db, proj.id)  # terminal scripts, variables and history
+    from .oauth.config import purge as purge_providers
+
+    purge_providers(db, proj.id)  # sign-in providers (and their secrets) and sign-ins in flight
     shutil.rmtree(Path(platform.settings.data_dir) / "strata" / proj.id, ignore_errors=True)
 
 

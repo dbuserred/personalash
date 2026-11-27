@@ -453,6 +453,7 @@
     [/^\/dashboard\/sign-up\/?$/, rSignUp],
     [/^\/dashboard\/verify\/?$/, rVerify],
     [/^\/dashboard\/github\/(callback|setup)\/?$/, rGitHub],
+    [/^\/dashboard\/google\/callback\/?$/, rGoogle],
     [/^\/dashboard\/new-org\/?$/, rNewOrg],
     [/^\/dashboard\/account\/security\/?$/, rSecurity],
     [/^\/dashboard\/org\/([^/]+)\/?$/, rOrg],
@@ -560,6 +561,17 @@
   const STATE_KIND = { ready: 'ok', creating: 'info', resuming: 'info', updating: 'info', scaling: 'info', onboarding: 'info', suspending: 'warn', suspended: 'warn', degraded: 'warn', unavailable: 'danger', deleting: 'danger', failed: 'danger' };
   const STATE_LABEL = { ready: 'Active', suspended: 'Paused', suspending: 'Pausing', creating: 'Setting up', resuming: 'Waking up', onboarding: 'Setting up' };
   function stateBadge(state) { return h('span', { class: 'badge ' + (STATE_KIND[state] || ''), text: STATE_LABEL[state] || cap(state || 'unknown') }); }
+  // A project's badge: a suspended project is its Postgres database asleep (scale to zero), which
+  // wakes on the next request; "Paused" read as if nothing worked, analytics included. null: the
+  // usual state badge.
+  function projectStateInfo(state, analyticsActive) {
+    if (state !== 'suspended') return null;
+    return { label: 'Database sleeping' + (analyticsActive ? ' · Analytics active' : ''), title: 'Wakes on the next request', kind: 'info' };
+  }
+  function projectBadge(state, analyticsActive) {
+    const s = projectStateInfo(state, analyticsActive);
+    return s ? h('span', { class: 'badge ' + s.kind, title: s.title, text: s.label }) : stateBadge(state);
+  }
 
   function appPage(me, org, crumbs, body) {
     dropShell();
@@ -662,6 +674,7 @@
     });
     mount(card, h('h1', { text: 'Create your account' }), h('p', { class: 'muted', text: 'Start building on Strata in a couple of minutes.' }), form,
       githubSignIn('', err),
+      googleSignIn('', err),
       h('p', { class: 'auth-alt' }, 'Already have an account? ', h('a', { href: '/dashboard/sign-in', text: 'Sign in' })));
     authLayout(card);
   }
@@ -715,6 +728,7 @@
       flash(),
       h('h1', { text: 'Welcome back' }), h('p', { class: 'muted', text: 'Sign in to your Strata account.' }), form,
       githubSignIn(next, err),
+      googleSignIn(next, err),
       h('p', { class: 'auth-alt' }, "Don't have an account? ", h('a', { href: '/dashboard/sign-up', text: 'Sign up' })));
     authLayout(card);
   }
@@ -804,6 +818,60 @@
       host.hidden = false;
     });
     return host;
+  }
+
+  // Continue with Google: shown only when the operator set CP_GOOGLE_CLIENT_ID/SECRET
+  // (GET /strata/v1/google/config). The same rules as GitHub: MFA still applies.
+  let gConfig = null;
+  async function googleConfig() {
+    if (gConfig) return gConfig;
+    try { gConfig = await request('/strata/v1/google/config'); } catch (e) { return { signin: false }; }
+    return gConfig;
+  }
+  function googleSignIn(next, err) {
+    const host = h('div', { class: 'gh-signin', hidden: true });
+    Promise.all([googleConfig(), githubConfig()]).then(function (c) {
+      if (!c[0].signin) return;
+      const btn = h('button', { class: 'btn btn-block', type: 'button', id: 'google-signin', 'data-busy': 'Opening Google…' }, icon('globe'), h('span', { text: 'Continue with Google' }));
+      btn.addEventListener('click', function () {
+        busy(btn, async function () {
+          const r = await request('/strata/v1/google/signin', { method: 'POST' });
+          if (!/^https:\/\//.test(r.authorization_url || '')) throw new Error("Google sign-in isn't available");
+          if (safeNext(next)) session.set('strata.google.next', next); else session.del('strata.google.next');
+          location.assign(r.authorization_url);
+          await sleep(5000); // leaving the page
+        }, err);
+      });
+      mount(host, c[1].signin ? null : h('div', { class: 'or-line', role: 'presentation' }, h('span', { text: 'or' })), btn);
+      host.hidden = false;
+    });
+    return host;
+  }
+  async function rGoogle(my) {
+    setTitle('Google');
+    const p = new URLSearchParams(location.search);
+    const card = h('div', { class: 'auth-card' }, loading('Finishing with Google…'));
+    authLayout(card);
+    const state = p.get('state');
+    const back = h('div', { class: 'row' }, h('a', { class: 'btn btn-primary', href: '/dashboard/sign-in', text: 'Back to sign in' }));
+    if (p.get('error') || !state) {
+      mount(card, h('h1', { text: "Google didn't finish" }), h('p', { class: 'muted', text: p.get('error') === 'access_denied' ? 'The sign-in was cancelled on Google.' : 'This link is incomplete. Start again from Strata.' }), back);
+      return;
+    }
+    const body = { state: state, code: p.get('code') || undefined };
+    history.replaceState(null, '', '/dashboard/google/callback');
+    const next = safeNext(session.get('strata.google.next'));
+    session.del('strata.google.next');
+    try {
+      const r = await request('/strata/v1/google/callback', { method: 'POST', body: body });
+      if (!alive(my)) return;
+      if (r && r.session) { clearAll(); setSession(r.session, r.account); toast('Signed in with Google'); go(next || '/dashboard', true); return; }
+      if (r && r.mfa_required && r.challenge) { mfaStep(card, r.challenge, next || '/dashboard'); return; }
+      throw new ApiError(500, { error: { message: 'Unexpected reply from the server' } });
+    } catch (e) {
+      if (e instanceof Halt || !alive(my)) return;
+      mount(card, h('h1', { text: "We couldn't finish with Google" }), errorBox(e), back);
+    }
   }
 
   // Back from GitHub: a sign-in, or a project connecting its repository (installing the app, then
@@ -1331,7 +1399,7 @@
     items.sort(function (a, b) { return String(b.created_at).localeCompare(String(a.created_at)); });
     const grid = h('div', { class: 'project-grid' }, items.map(function (p) {
       return h('a', { class: 'project-card', href: '/dashboard/org/' + enc(org.id) + '/project/' + enc(p.id) },
-        h('div', { class: 'row between nowrap-row' }, h('h3', { class: 'ellipsis', text: p.name }), stateBadge(p.state)),
+        h('div', { class: 'row between nowrap-row' }, h('h3', { class: 'ellipsis', text: p.name }), projectBadge(p.state)),
         h('div', { class: 'project-meta' },
           h('span', null, icon('globe'), h('span', { text: p.region || org.region })),
           h('span', { text: 'Created ' + fmtDate(p.created_at) })),
@@ -1457,7 +1525,7 @@
       const a = h('a', { href: base + (t[0] === 'overview' ? '' : '/' + t[0]), class: 'side-link' }, icon(t[2]), h('span', { text: t[1] }));
       links[t[0]] = a; return a;
     }));
-    const badgeHost = h('span', null, stateBadge(p.state));
+    const badgeHost = h('span', null, projectBadge(p.state));
     const content = h('section', { class: 'content' });
     const projCrumb = h('span', { class: 'crumb-project' }, h('span', { class: 'crumb-name', text: p.name }), badgeHost);
     const menuBtn = h('button', { class: 'btn btn-sm side-toggle', type: 'button', 'aria-label': 'Project menu', onclick: function () { document.body.classList.toggle('side-open'); } }, icon('menu'), h('span', { class: 'side-toggle-label', text: 'Menu' }));
@@ -1474,7 +1542,21 @@
     mount(app, root);
     shell = { key: ctx.orgId + '/' + ctx.pid, root: root, content: content, links: links, ctx: ctx, badgeHost: badgeHost, base: base, tabName: root.querySelector('.mobile-tab-name'), ai: ai, panel: panel, term: null };
     ctx.base = base;
-    ctx.setState = function (state) { ctx.project.state = state; mount(badgeHost, stateBadge(state)); };
+    // The header badge also says when the database sleeps while an analytics session runs.
+    let headerSeq = 0;
+    ctx.refreshBadge = function () {
+      const my = ++headerSeq, state = ctx.project.state;
+      mount(badgeHost, projectBadge(state, ctx.analyticsActive));
+      listResources(ctx).then(function (items) {
+        if (my !== headerSeq || !badgeHost.isConnected) return;
+        const main = items.find(function (r) { return r.service === 'mercury' && r.kind === 'endpoint' && r.name === 'main-rw'; });
+        ctx.analyticsActive = items.some(function (r) { return r.service === 'analytics' && r.kind === 'session' && r.state === 'ready'; });
+        const sleeping = state === 'suspended' || (state === 'ready' && main && main.state === 'suspended');
+        mount(badgeHost, projectBadge(sleeping ? 'suspended' : state, ctx.analyticsActive));
+      }, function () { /* the plain state badge stays */ });
+    };
+    ctx.setState = function (state) { ctx.project.state = state; ctx.refreshBadge(); };
+    ctx.refreshBadge();
   }
 
   function showTab(tab, my) {
@@ -2168,7 +2250,7 @@
       h('div', { class: 'page-head' }, h('div', null, h('h1', { text: p.name }), h('p', { class: 'muted', text: 'Everything you need to connect an app to this project.' }))),
       pausedNote,
       h('div', { class: 'stats' },
-        stat('Status', stateBadge(p.state)), stat('Region', p.region || ctx.org.region), stat('Plan', p.plan === 'pro' || ctx.org.plan === 'pro' ? 'Pro' : 'Free'), stat('Created', fmtDate(p.created_at))),
+        stat('Status', projectBadge(p.state)), stat('Region', p.region || ctx.org.region), stat('Plan', p.plan === 'pro' || ctx.org.plan === 'pro' ? 'Pro' : 'Free'), stat('Created', fmtDate(p.created_at))),
       h('div', { class: 'card' }, h('h2', { text: 'Connect to your project' }), h('p', { class: 'muted small', text: 'Use the project URL and the anon key in your app. Row-level security decides what each request can see.' }), keyRows(api)),
       tryIt,
       h('div', { class: 'card' }, h('h2', { text: 'Quick start' }),
@@ -2793,6 +2875,7 @@
     const list = h('div', null, loading('Loading users…'));
     const pager = h('div', { class: 'pager' });
     const settingsHost = h('div', { class: 'card' }, loading('Loading sign-up settings…'));
+    const providersHost = h('div', { class: 'card', id: 'providers' }, loading('Loading sign-in providers…'));
     let page = 1;
     const PER = 50;
     mount(el,
@@ -2803,6 +2886,7 @@
           h('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: addUser }, icon('plus'), h('span', { text: 'Add user' })))),
       h('div', { class: 'card flush' }, list, pager),
       settingsHost,
+      providersHost,
       h('div', { class: 'card' },
         h('h2', { text: 'Protect data with policies' }),
         h('p', { class: 'small' }, 'When a signed-in user calls your API, their access token identifies them, and ', h('code', { text: 'auth.uid()' }),
@@ -2844,6 +2928,7 @@
       mount(settingsHost, h('h2', { text: 'Sign-up settings' }), form);
     }
     loadSettings();
+    providersCard(ctx, providersHost);
 
     async function load() {
       mount(list, loading('Loading users…'));
@@ -2861,10 +2946,11 @@
         return;
       }
       mount(list, h('div', { class: 'grid-wrap borderless' }, h('table', { class: 'grid' },
-        h('thead', null, h('tr', null, h('th', { text: 'Email' }), h('th', { text: 'User ID' }), h('th', { text: 'Confirmed' }), h('th', { text: 'MFA' }), h('th', { text: 'Created' }), h('th', { text: 'Last sign-in' }), h('th', { class: 'actions-col' }, h('span', { class: 'sr-only', text: 'Actions' })))),
+        h('thead', null, h('tr', null, h('th', { text: 'Email' }), h('th', { text: 'Signs in with' }), h('th', { text: 'User ID' }), h('th', { text: 'Confirmed' }), h('th', { text: 'MFA' }), h('th', { text: 'Created' }), h('th', { text: 'Last sign-in' }), h('th', { class: 'actions-col' }, h('span', { class: 'sr-only', text: 'Actions' })))),
         h('tbody', null, users.map(function (u) {
           return h('tr', null,
             h('td', null, h('span', { class: 'cell strong', text: u.email || '—' })),
+            h('td', null, h('span', { class: 'cell prov-badges' }, (u.identities || []).length ? u.identities.map(function (i) { return h('span', { class: 'badge plain', title: i.last_sign_in_at ? 'Last sign-in ' + fmtDate(i.last_sign_in_at, true) : '', text: i.provider }); }) : h('span', { class: 'small muted', text: 'email' }))),
             h('td', null, h('span', { class: 'cell mono small muted', text: u.id })),
             h('td', { title: u.email_confirmed_at ? fmtDate(u.email_confirmed_at, true) : 'Waiting for the user to open the confirmation link' },
               u.email_confirmed_at ? h('span', { class: 'badge ok', text: 'Confirmed' }) : h('span', { class: 'badge warn', text: 'Waiting' })),
@@ -2910,6 +2996,128 @@
     }
     load();
   };
+
+  // ---------------------------------------------------------------- authentication: sign-in providers
+  // Built-in providers (with setup help from the server), custom OAuth 2.0 / OIDC providers, and the
+  // implicit-flow switch. Client secrets are write-only: the server only says whether one is set.
+  async function providersCard(ctx, host) {
+    const path = '/strata/v1/projects/' + enc(ctx.pid) + '/auth/providers';
+    let v;
+    try { v = await cp(ctx.orgId, path); }
+    catch (e) { if (e instanceof Halt) throw e; if (host.isConnected) mount(host, h('h2', { text: 'Sign-in providers' }), errorBox(e)); return; }
+    if (!host.isConnected) return;
+    draw(v);
+
+    function callbackField(id) {
+      return h('div', { class: 'field' }, h('label', { for: id, text: 'Callback URL' }),
+        h('div', { class: 'copy-line' }, h('input', { type: 'text', id: id, class: 'mono', readOnly: true, value: v.callback_url, spellcheck: 'false' }), copyBtn(v.callback_url, 'Callback URL')),
+        h('div', { class: 'hint', text: 'Paste this where the provider asks for the redirect (or callback) URL.' }));
+    }
+    function draw(nv) {
+      v = nv;
+      const lim = v.custom_limit || {};
+      const full = lim.limit != null && lim.used >= lim.limit;
+      const implicit = h('input', { type: 'checkbox', id: 'prov-implicit', checked: !!v.allow_implicit_flow });
+      implicit.addEventListener('change', async function () {
+        try { draw(await cp(ctx.orgId, path, { method: 'PATCH', body: { allow_implicit_flow: implicit.checked } })); toast('Saved'); }
+        catch (e) { if (e instanceof Halt) return; implicit.checked = !implicit.checked; toast(errText(e), 'error'); }
+      });
+      mount(host,
+        h('h2', { text: 'Sign-in providers' }),
+        h('p', { class: 'small muted', text: 'Let your users sign in with an account they already have. Create an app at the provider, paste the Callback URL there, then enter its client ID and secret here. Your app sends users to /auth/v1/authorize?provider=… (see the API docs).' }),
+        callbackField('prov-callback'),
+        h('div', { class: 'prov-list', role: 'list', 'aria-label': 'Built-in providers' }, v.providers.map(function (p) { return row(p, false); })),
+        h('h3', { class: 'mt', text: 'Custom providers' }),
+        h('p', { class: 'small muted', text: 'Any OAuth 2.0 or OpenID Connect provider. ' + (lim.limit != null ? lim.used + ' of ' + lim.limit + ' used on the ' + lim.plan + ' plan' + (full ? ': upgrade to Pro for more.' : '.') : 'Unlimited on your plan.') }),
+        v.custom.length ? h('div', { class: 'prov-list', role: 'list', 'aria-label': 'Custom providers' }, v.custom.map(function (p) { return row(p, true); })) : null,
+        h('button', { class: 'btn btn-sm', type: 'button', id: 'prov-add-custom', disabled: full, onclick: function () { editor(null, true); } }, icon('plus'), h('span', { text: 'Add a custom provider' })),
+        h('label', { class: 'check mt', for: 'prov-implicit' }, implicit, h('span', { text: 'Allow the implicit flow' })),
+        h('p', { class: 'small muted mt-s', text: 'Off: apps get a one-time code they exchange with their PKCE verifier (recommended). On: apps that ask without a code_challenge get tokens in the URL fragment.' }));
+    }
+    function row(p, custom) {
+      const status = p.enabled ? h('span', { class: 'badge ok', text: 'On' }) : p.configured ? h('span', { class: 'badge', text: 'Off' }) : h('span', { class: 'badge plain', text: 'Not set up' });
+      return h('div', { class: 'prov-row', role: 'listitem' },
+        h('div', { class: 'prov-name' }, h('strong', { text: p.name }), h('span', { class: 'small muted mono', text: p.provider })),
+        status,
+        h('button', { class: 'btn btn-sm', type: 'button', 'aria-label': (p.configured ? 'Edit ' : 'Set up ') + p.name, text: p.configured ? 'Edit' : 'Set up', onclick: function () { editor(p, custom); } }));
+    }
+    function input(f, id, cur) {
+      if (f.kind === 'bool') return h('input', { type: 'checkbox', id: id, checked: cur == null ? !!f.default : !!cur });
+      if (f.kind === 'select') return h('select', { id: id }, f.options.map(function (o) { return h('option', { value: o[0], text: o[1], selected: (cur == null ? f.default : cur) === o[0] }); }));
+      return h('input', { type: 'text', id: id, inputmode: f.kind === 'url' ? 'url' : null, value: cur == null ? '' : String(cur), placeholder: f.placeholder || '', autocomplete: 'off', spellcheck: 'false', autocapitalize: 'off' });
+    }
+    function fieldEl(f, id, el) {
+      if (f.kind === 'bool') return h('div', { class: 'field' }, h('label', { class: 'check', for: id }, el, h('span', { text: f.label })), f.help ? h('div', { class: 'hint', text: f.help }) : null);
+      return h('div', { class: 'field' }, h('label', { for: id, text: f.label + (f.required ? '' : ' (optional)') }), el, f.help ? h('div', { class: 'hint', text: f.help }) : null);
+    }
+    function editor(p, custom) {
+      const isNew = !p;
+      const spec = custom ? { fields: v.custom_catalog.fields, steps: v.custom_catalog.steps, client_id_label: 'Client ID', secret_label: 'Client secret', secret_help: '' } : p;
+      const cfg = (p && p.config) || {};
+      const err = h('div', { class: 'form-error' });
+      const slug = custom && isNew ? h('input', { type: 'text', id: 'pe-slug', placeholder: 'acme', autocomplete: 'off', spellcheck: 'false', autocapitalize: 'off' }) : null;
+      const enabled = h('input', { type: 'checkbox', id: 'pe-enabled', checked: p ? (p.enabled || !p.configured) : true });
+      const cid = h('input', { type: 'text', id: 'pe-client-id', value: (p && p.client_id) || '', autocomplete: 'off', spellcheck: 'false', autocapitalize: 'off' });
+      const secretProps = { id: 'pe-secret', autocomplete: 'new-password', spellcheck: 'false', autocapitalize: 'off', placeholder: p && p.secret_set ? 'Saved. Leave blank to keep it.' : '' };
+      const secret = spec.secret_multiline ? h('textarea', Object.assign({ rows: '4', class: 'mono' }, secretProps)) : h('input', Object.assign({ type: 'password' }, secretProps));
+      const inputs = {};
+      const fieldEls = spec.fields.map(function (f) { inputs[f.name] = input(f, 'pe-f-' + f.name, cfg[f.name]); return { f: f, el: fieldEl(f, 'pe-f-' + f.name, inputs[f.name]) }; });
+      const advanced = function (n) { return custom && /^map_|^token_auth$|^pkce$|^scopes$/.test(n); };
+      function sync() { // custom: show the URLs that apply to the chosen type
+        if (!custom) return;
+        const t = inputs.type.value;
+        fieldEls.forEach(function (x) {
+          const n = x.f.name;
+          x.el.hidden = (t === 'oidc' && /^(authorization|token|userinfo)_url$/.test(n)) || (t === 'oauth2' && n === 'issuer');
+        });
+      }
+      if (custom) inputs.type.addEventListener('change', sync);
+      const main = fieldEls.filter(function (x) { return !advanced(x.f.name); }).map(function (x) { return x.el; });
+      const adv = custom ? h('details', { class: 'prov-adv' }, h('summary', { text: 'Scopes, PKCE and attribute mapping' }),
+        fieldEls.filter(function (x) { return advanced(x.f.name); }).map(function (x) { return x.el; })) : null;
+      sync();
+      const save = h('button', { class: 'btn btn-primary', type: 'submit', text: 'Save', 'data-busy': 'Saving…' });
+      const remove = p && (p.configured || custom) ? h('button', { class: 'btn btn-ghost danger-text', type: 'button', text: 'Remove' }) : null;
+      const form = h('form', { novalidate: true, class: 'stack' },
+        h('div', { class: 'notice' }, h('strong', { text: custom ? 'Register Strata with your provider' : 'Where to create the app' }),
+          custom ? null : h('p', { class: 'small', text: p.console }), h('p', { class: 'small', text: spec.steps })),
+        callbackField('pe-callback'),
+        slug ? h('div', { class: 'field' }, h('label', { for: 'pe-slug', text: 'Identifier' }), slug, h('div', { class: 'hint', text: 'Lowercase letters, digits and dashes. Your app signs in with provider=custom:<identifier>.' })) : null,
+        h('label', { class: 'check', for: 'pe-enabled' }, enabled, h('span', { text: 'Enabled' })),
+        h('div', { class: 'field' }, h('label', { for: 'pe-client-id', text: spec.client_id_label || 'Client ID' }), cid),
+        h('div', { class: 'field' }, h('label', { for: 'pe-secret', text: spec.secret_label || 'Client secret' }), secret,
+          h('div', { class: 'hint', text: (spec.secret_help ? spec.secret_help + ' ' : '') + 'Stored encrypted and never shown again.' })),
+        main, adv, err);
+      const m = modal({ title: (custom ? (isNew ? 'Add a custom provider' : p.name) : p.name) + (custom && isNew ? '' : ' sign-in'), body: form, wide: true,
+        foot: [remove, h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: function () { m.close(); } }), save] });
+      async function submit(e) {
+        if (e) e.preventDefault();
+        busy(save, async function () {
+          let name = p ? p.provider : '';
+          if (slug) {
+            const s = slug.value.trim().toLowerCase();
+            if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(s)) throw new ApiError(422, { error: { message: 'Choose an identifier: lowercase letters, digits and dashes' } });
+            name = 'custom:' + s;
+          }
+          const config = {};
+          spec.fields.forEach(function (f) { const el = inputs[f.name]; config[f.name] = f.kind === 'bool' ? el.checked : el.value.trim(); });
+          const body = { enabled: enabled.checked, client_id: cid.value.trim(), config: config };
+          if (secret.value.trim()) body.client_secret = secret.value;
+          const out = await cp(ctx.orgId, path + '/' + enc(name), { method: 'PUT', body: body });
+          secret.value = '';
+          m.close(); toast((p ? p.name : config.name || 'Provider') + ' saved'); draw(out);
+        }, err);
+      }
+      form.addEventListener('submit', submit);
+      save.addEventListener('click', submit);
+      if (remove) remove.addEventListener('click', async function () {
+        const ok = await confirmBox({ title: 'Remove ' + p.name + '?', danger: true, confirmText: 'Remove', message: 'Users can no longer sign in with it, and its client secret is deleted. Users who signed in with it keep their accounts.' });
+        if (!ok) return;
+        try { draw(await cp(ctx.orgId, path + '/' + enc(p.provider), { method: 'DELETE' })); m.close(); toast(p.name + ' removed'); }
+        catch (e2) { if (!(e2 instanceof Halt)) mount(err, errorBox(e2)); }
+      });
+    }
+  }
 
   // ---------------------------------------------------------------- tab: storage
   TAB_FN.storage = async function (ctx, el) {
@@ -3181,6 +3389,12 @@
       example('Sign in', 'Exchange an email and password for an access token.',
         'curl -X POST "' + U + '/auth/v1/token?grant_type=password" \\\n' + curlH + ' \\\n  -H "Content-Type: application/json" \\\n  -d \'{"email": "someone@example.com", "password": "a-strong-password"}\'',
         jsHead + "\nconst res = await fetch(`${STRATA_URL}/auth/v1/token?grant_type=password`, {\n  method: 'POST',\n  headers: { apikey: STRATA_ANON_KEY, 'Content-Type': 'application/json' },\n  body: JSON.stringify({ email: 'someone@example.com', password: 'a-strong-password' }),\n});\nconst session = await res.json(); // { access_token, refresh_token, user, ... }"),
+      example('Sign in with a provider (Google, GitHub, …)', 'Turn the provider on under Authentication → Sign-in providers. Send the user to /authorize with a PKCE challenge; they come back to redirect_to with ?code=, which you exchange with the verifier you kept.',
+        '# 1. Open in the browser (CHALLENGE = base64url(sha256(VERIFIER))):\n# ' + U + '/auth/v1/authorize?provider=google&redirect_to=http://localhost:3000&code_challenge=$CHALLENGE&code_challenge_method=S256\n# 2. Exchange the ?code= you land with:\ncurl -X POST "' + U + '/auth/v1/token?grant_type=pkce" \\\n' + curlH + ' \\\n  -H "Content-Type: application/json" \\\n  -d \'{"auth_code": "\'$CODE\'", "code_verifier": "\'$VERIFIER\'"}\'',
+        jsHead + "\n// Before: location.assign(`${STRATA_URL}/auth/v1/authorize?provider=google&redirect_to=${encodeURIComponent(location.origin + '/auth/callback')}&code_challenge=${challenge}&code_challenge_method=S256`)\n// On /auth/callback:\nconst code = new URLSearchParams(location.search).get('code');\nconst res = await fetch(`${STRATA_URL}/auth/v1/token?grant_type=pkce`, {\n  method: 'POST',\n  headers: { apikey: STRATA_ANON_KEY, 'Content-Type': 'application/json' },\n  body: JSON.stringify({ auth_code: code, code_verifier: sessionStorage.getItem('pkce_verifier') }),\n});\nconst session = await res.json();"),
+      example('Magic link or one-time code', 'Emails a sign-in link and a 6-digit code (the same reply for every address). Verify the code the user types:',
+        'curl -X POST "' + U + '/auth/v1/otp" \\\n' + curlH + ' \\\n  -H "Content-Type: application/json" \\\n  -d \'{"email": "someone@example.com"}\'\n\ncurl -X POST "' + U + '/auth/v1/verify" \\\n  -H "Content-Type: application/json" \\\n  -d \'{"type": "email", "email": "someone@example.com", "token": "123456"}\'',
+        jsHead + "\nawait fetch(`${STRATA_URL}/auth/v1/otp`, {\n  method: 'POST',\n  headers: { apikey: STRATA_ANON_KEY, 'Content-Type': 'application/json' },\n  body: JSON.stringify({ email: 'someone@example.com' }),\n});\nconst res = await fetch(`${STRATA_URL}/auth/v1/verify`, {\n  method: 'POST',\n  headers: { 'Content-Type': 'application/json' },\n  body: JSON.stringify({ type: 'email', email: 'someone@example.com', token: '123456' }),\n});\nconst session = await res.json();"),
       example('Get the signed-in user', null,
         'curl "' + U + '/auth/v1/user" \\\n' + curlH + ' \\\n  -H "Authorization: Bearer $ACCESS_TOKEN"',
         jsHead + "\nconst res = await fetch(`${STRATA_URL}/auth/v1/user`, {\n  headers: { apikey: STRATA_ANON_KEY, Authorization: `Bearer ${session.access_token}` },\n});\nconst user = await res.json();"),
@@ -4253,6 +4467,13 @@
 
   // ---------------------------------------------------------------- tab: engines
   const CORE_ENGINES = ['mercury'];
+  // Strata's own REST, Storage and Auth are part of every project (strata/dataplane.py), not
+  // platform engines to enable: their generic cards say so instead of offering Enable or Disable.
+  const BUILT_IN_ENGINES = {
+    data_api: 'Powers your project\'s REST API (/rest/v1): every table, with row-level security.',
+    storage: 'Powers file buckets and uploads (/storage/v1), public or behind your policies.',
+    auth: 'Powers sign-up, sign-in and user sessions for your app (/auth/v1).'
+  };
   function fmtLimit(k, v) {
     const label = k.replace(/_s$/, '').replace(/_bytes$/, '').replace(/_/g, ' ');
     if (/_bytes$/.test(k)) return v ? label + ': ' + fmtBytes(v) : null;
@@ -4287,6 +4508,14 @@
         const usedBy = catalog.filter(function (o) { return (o.dependencies || []).indexOf(c.service) >= 0 && enabled[o.service]; }).map(function (o) { return o.display_name; });
         const transitional = res && res.state !== 'ready' && res.state !== 'failed' && res.state !== 'degraded';
         let action;
+        const builtIn = BUILT_IN_ENGINES[c.service];
+        if (builtIn) {
+          return h('div', { class: 'engine-card on' },
+            h('div', { class: 'engine-top' }, h('div', { class: 'link-icon' }, icon(c.service === 'storage' ? 'storage' : c.service === 'auth' ? 'users' : 'table')),
+              h('div', { class: 'grow', style: { minWidth: '0' } }, h('h3', { text: c.display_name }), h('div', { class: 'mono small muted', text: c.service }))),
+            h('div', { class: 'engine-tags' }, h('span', { class: 'badge ok', text: 'Built in — always on' })),
+            h('p', { class: 'small muted', text: builtIn }));
+        }
         if (CORE_ENGINES.indexOf(c.service) >= 0) action = h('span', { class: 'small muted', text: 'Always on: your project database runs here.' });
         else if (res) {
           action = h('button', { class: 'btn btn-sm', type: 'button', 'data-busy': 'Disabling…', disabled: transitional || usedBy.length > 0, title: usedBy.length ? 'Disable ' + usedBy.join(', ') + ' first' : null }, icon('pause'), h('span', { text: 'Disable' }));
@@ -4302,7 +4531,7 @@
             res ? stateBadge(res.state) : h('span', { class: 'badge plain', text: 'Off' })),
           h('div', { class: 'engine-tags' },
             c.entitled ? h('span', { class: 'badge plain ok', text: 'On your plan' }) : h('span', { class: 'badge plain warn', text: 'Not on your plan' }),
-            (c.dependencies || []).map(function (d) { return h('span', { class: 'badge plain' + (enabled[d] ? '' : ' info'), text: 'Needs ' + depName(d) }); }),
+            (c.dependencies || []).map(function (d) { return h('span', { class: 'badge plain' + (enabled[d] || BUILT_IN_ENGINES[d] ? '' : ' info'), text: 'Needs ' + depName(d) }); }),
             usedBy.length ? h('span', { class: 'badge plain', text: 'Used by ' + usedBy.join(', ') }) : null),
           limits.length ? h('div', { class: 'small muted engine-limits', text: limits.join(' · ') }) : null,
           c.service === 'ec' ? tdSummary(c, res) : null,
@@ -4514,11 +4743,24 @@
     return a >= 100 || digits === 0 ? String(Math.round(n)) : String(Number(n.toFixed(digits == null ? 1 : digits)));
   }
   function fmtMs(n) { return n == null ? '—' : n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + ' s' : fmtNum(n, n < 10 ? 1 : 0) + ' ms'; }
-  // The axis top: four gridline steps of 1, 2 or 5 times a power of ten.
-  function niceMax(v) {
-    if (!(v > 0)) return 4;
-    const raw = v / 4, p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p;
-    return 4 * (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p;
+  // A gridline step of 1, 2 or 5 times a power of ten, at least `raw`; a whole number when `integral`.
+  function niceStep(raw, integral) {
+    if (!(raw > 0)) return 1;
+    const p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p;
+    const step = (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p;
+    return integral ? Math.max(1, Math.round(step)) : step;
+  }
+  // The y axis: 0 to a nice top at or above `top` (and at least 1), in at most five ticks that
+  // never repeat (whole numbers for whole-number data), and the decimals their labels need.
+  // `fixed`: a preferred top, kept while the data fits under it.
+  function niceTicks(top, integral, fixed) {
+    const range = Math.max(fixed != null && top <= fixed ? fixed : top, 1);
+    const step = niceStep(range / 4, integral);
+    const max = Math.ceil(range / step - 1e-9) * step;
+    const ticks = [];
+    for (let i = 0; i * step <= max + step / 1e6 && ticks.length < 5; i++) ticks.push(Number((i * step).toPrecision(12)));
+    const digits = integral ? 0 : Math.max(0, -Math.floor(Math.log10(step) + 1e-9));
+    return { max: ticks[ticks.length - 1], ticks: ticks, digits: digits };
   }
   // A chart drawn in real pixels for its container (so text stays readable at any width), redrawn
   // when the container resizes. series: [{ name, cls, values: [number|null] }]; times: [Date].
@@ -4534,15 +4776,19 @@
       const all = [];
       o.series.forEach(function (s) { s.values.forEach(function (v) { if (v != null) all.push(v); }); });
       const top = Math.max.apply(null, all.concat([0]));
-      const max = o.max != null && top <= o.max ? o.max : niceMax(top);
+      const integral = all.every(function (v) { return Math.round(v) === v; });
+      const axis = niceTicks(top, integral, o.max);
+      const max = axis.max;
+      let labels = axis.ticks.map(function (v) { return o.fmt ? o.fmt(v) : fmtNum(v, axis.digits); });
+      if (new Set(labels).size < labels.length) labels = axis.ticks.map(function (v) { return fmtNum(v, axis.digits); });
       const x = function (i) { return L + (n <= 1 ? iw / 2 : (i + (o.bars ? 0.5 : 0)) * iw / (o.bars ? n : n - 1)); };
       const y = function (v) { return T + ih - (v / max) * ih; };
       const kids = [];
-      for (let g = 0; g <= 4; g++) {
-        const v = max * g / 4, yy = y(v);
+      axis.ticks.forEach(function (v, g) {
+        const yy = y(v);
         kids.push(svgEl('line', { x1: L, x2: W - R, y1: yy, y2: yy, class: 'chart-grid' }));
-        kids.push(svgEl('text', { x: L - 6, y: yy + 4, 'text-anchor': 'end', class: 'chart-axis' }, [o.fmt ? o.fmt(v) : fmtNum(v)]));
-      }
+        kids.push(svgEl('text', { x: L - 6, y: yy + 4, 'text-anchor': 'end', class: 'chart-axis' }, [labels[g]]));
+      });
       const ticks = Math.min(n, Math.max(2, Math.floor(iw / 90)));
       for (let k = 0; k < ticks && n; k++) {
         const i = ticks === 1 ? 0 : Math.round(k * (n - 1) / (ticks - 1));
@@ -4593,7 +4839,8 @@
       LOG_SOURCES.map(function (s) { return h('option', { value: 'strata-' + s[0], text: s[1] }); }),
       h('option', { value: 'management-api', text: 'Management API' }), h('option', { value: 'mercury', text: 'Database' }));
     const status = h('select', { id: 'lg-status', 'aria-label': 'Status' },
-      h('option', { value: '', text: 'Any status' }), h('option', { value: 'info', text: '2xx and 3xx' }), h('option', { value: 'warn', text: '4xx client errors' }), h('option', { value: 'error', text: '5xx server errors' }));
+      h('option', { value: '', text: 'Any status' }), h('option', { value: 'info', text: '2xx and 3xx' }), h('option', { value: 'warn', text: '4xx client errors' }), h('option', { value: 'error', text: '5xx server errors' }),
+      h('option', { value: 'waking', text: 'Waiting for the database to wake' }));
     const range = h('select', { id: 'lg-range', 'aria-label': 'Time range' }, LOG_RANGES.map(function (r) { return h('option', { value: r[0], text: r[1] }); }));
     const q = h('input', { type: 'search', id: 'lg-q', placeholder: 'Search path or error', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Search' });
     const auto = h('input', { type: 'checkbox', id: 'lg-auto' });
@@ -4638,11 +4885,13 @@
           const a = e.attrs || {};
           const d = parseDate(e.at);
           const req = a.path ? (a.method || '') + ' ' + a.path.replace('/p/' + ctx.pid, '') : e.message;
+          const waking = e.level === 'waking' || a.outcome === 'waking';
           const tr = h('tr', { class: 'log-row lvl-' + e.level, tabindex: '0', role: 'button', 'aria-label': 'Details for ' + req },
             h('td', { class: 'nowrap mono small', title: d ? d.toLocaleString() : '' , text: d ? d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' }) + (Date.now() - d.getTime() > 86400000 ? ' · ' + d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : '') : '' }),
             h('td', null, h('span', { class: 'type-tag', text: OBS_SOURCE_NAME[e.service] || e.service })),
-            h('td', { class: 'log-req' }, h('span', { class: 'mono small', text: req + (a.tool ? ' · ' + a.tool : '') }), a.error ? h('div', { class: 'small danger-text log-err', text: a.error }) : null),
-            h('td', null, a.status ? statusBadge(a.status) : h('span', { class: 'badge plain ' + (e.level === 'error' ? 'danger' : e.level === 'warn' ? 'warn' : ''), text: e.level })),
+            h('td', { class: 'log-req' }, h('span', { class: 'mono small', text: req + (a.tool ? ' · ' + a.tool : '') }), a.error ? h('div', { class: 'small log-err ' + (waking ? 'muted' : 'danger-text'), text: waking ? 'The database was asleep; the client retries once it is awake.' : a.error }) : null),
+            h('td', null, waking ? h('span', { class: 'badge plain', title: a.status + ' while the database woke up (scale to zero). Not counted as an error.', text: 'Waking' })
+              : a.status ? statusBadge(a.status) : h('span', { class: 'badge plain ' + (e.level === 'error' ? 'danger' : e.level === 'warn' ? 'warn' : ''), text: e.level })),
             h('td', { class: 'num mono small nowrap', text: a.latency_ms != null ? fmtMs(a.latency_ms) : '—' }),
             h('td', { class: 'hide-sm small', text: a.role || '—' }));
           const open = function () { logDetail(ctx, e); };
@@ -4699,10 +4948,10 @@
       const my = ++seq;
       const w = REPORT_WINDOWS.find(function (x) { return x[0] === win.value; }) || REPORT_WINDOWS[2];
       const step = w[3];
-      let total, whole, per;
+      let total, whole, per, wakes;
       try {
-        const res = await Promise.all([series('strata.requests', w, step), series('strata.requests', w, w[2] * 60 + 60)].concat(OBS_SOURCES.map(function (s) { return series('strata.' + s[0], w, w[2] * 60 + 60); })));
-        total = res[0]; whole = res[1][0] || null; per = res.slice(2);
+        const res = await Promise.all([series('strata.requests', w, step), series('strata.requests', w, w[2] * 60 + 60), series('strata.waking', w, w[2] * 60 + 60)].concat(OBS_SOURCES.map(function (s) { return series('strata.' + s[0], w, w[2] * 60 + 60); })));
+        total = res[0]; whole = res[1][0] || null; wakes = res[2][0] ? res[2][0].count : 0; per = res.slice(3);
       } catch (e) { if (e instanceof Halt) throw e; if (el.isConnected && my === seq) mount(chartsHost, errorBox(e, "We couldn't load the reports")); return; }
       if (!el.isConnected || my !== seq) return;
       // Buckets as the server makes them: from the window's first minute, step by step.
@@ -4719,7 +4968,8 @@
       const reqs = whole ? whole.count : 0, errs = whole ? whole.errors : 0;
       mount(statsHost,
         stat('Requests', h('span', null, fmtNum(reqs, 0), h('span', { class: 'stat-sub', text: ' · ' + w[1].toLowerCase() }))),
-        stat('Error rate (5xx)', h('span', { class: errs ? 'danger-text' : null, text: reqs ? fmtNum(100 * errs / reqs, 2) + '%' : '—' })),
+        stat('Error rate (5xx)', h('span', null, h('span', { class: errs ? 'danger-text' : null, text: reqs ? fmtNum(100 * errs / reqs, 2) + '%' : '—' }),
+          wakes ? h('span', { class: 'stat-sub', title: 'Requests answered "waking up" while the database resumed from scale to zero. They are retried, and not counted as errors or requests.', text: ' · ' + fmtNum(wakes, 0) + ' wake wait' + (wakes === 1 ? '' : 's') + ' excluded' }) : null)),
         stat('p95 latency', fmtMs(whole && whole.p95_ms)),
         stat('Database size', dbVal));
       const empty = !reqs;
@@ -5228,6 +5478,7 @@
   TAB_FN.alerts = async function (ctx, el) {
     const rulesHost = h('div', null, loading('Loading rules…'));
     const histHost = h('div', null, loading('Loading alerts…'));
+    const histTotals = h('span', { class: 'small muted' });
     const chanHost = h('div', null, loading());
     let metrics = {};
 
@@ -5307,7 +5558,7 @@
             h('td', { 'data-label': 'Rule' }, h('strong', { text: x.name }), ' ', h('span', { class: 'badge plain tiny ' + (x.severity === 'critical' ? 'danger' : x.severity === 'warning' ? 'warn' : ''), text: x.severity })),
             h('td', { class: 'small', 'data-label': 'Condition', text: ruleText(x) }),
             h('td', { class: 'num mono small', 'data-label': 'Now', text: x.last_value == null ? '—' : fmtNum(x.last_value, 2) + (k ? (k[2] === '%' ? '%' : ' ' + k[2]) : '') }),
-            h('td', { 'data-label': 'State' }, x.state === 'firing' ? h('span', { class: 'badge danger', text: 'Firing' }) : h('span', { class: 'badge ok plain', text: 'OK' })),
+            h('td', { 'data-label': 'State' }, x.state === 'firing' ? h('span', { class: 'badge danger', title: (x.open_alerts || []).length ? (x.open_alerts.length === 1 ? 'Its alert is open in History' : x.open_alerts.length + ' of its alerts are open in History') : 'Over the threshold', text: 'Firing' }) : h('span', { class: 'badge ok plain', text: 'OK' })),
             h('td', { class: 'actions-col' }, del));
         })))));
     }
@@ -5435,7 +5686,7 @@
         const k = CH_KINDS.find(function (x) { return x.kind === c.kind || (x.variants || []).some(function (v) { return v.kind === c.kind; }); });
         const name = c.label || KIND_LABEL[c.kind] || c.kind;
         const test = h('button', { class: 'btn btn-xs', type: 'button', 'data-busy': 'Sending…', text: 'Send a test' });
-        test.addEventListener('click', function () { busy(test, async function () { await cp(ctx.orgId, '/v1/tenants/' + enc(ctx.orgId) + '/notification-channels/' + enc(c.id) + ':test', { method: 'POST' }); toast(c.ticketing ? 'Test alert raised: a test ticket is opened, then resolved' : 'Test alert raised: it is delivered within seconds'); loadHistory(); }); });
+        test.addEventListener('click', function () { busy(test, async function () { await cp(ctx.orgId, '/v1/tenants/' + enc(ctx.orgId) + '/notification-channels/' + enc(c.id) + ':test', { method: 'POST' }); toast(c.ticketing ? 'Test sent: a test ticket is opened, then resolved' : 'Test sent: it is delivered within seconds, then resolves itself'); loadHistory(); setTimeout(function () { if (el.isConnected) loadHistory(); }, 5000); }); });
         const del = h('button', { class: 'btn btn-ghost btn-xs danger-text', type: 'button', 'aria-label': 'Remove channel ' + name, 'data-busy': '…' }, icon('trash'));
         del.addEventListener('click', async function () {
           const ok = await confirmBox({ title: 'Remove this ' + name + ' channel?', danger: true, confirmText: 'Remove channel', message: 'Alerts stop going to ' + c.target + '. Its stored credentials are deleted; tickets it already opened stay open in ' + name + '.' });
@@ -5470,12 +5721,15 @@
       catch (e) { if (e instanceof Halt) throw e; if (el.isConnected) mount(histHost, errorBox(e, "We couldn't load the alert history")); return; }
       if (!el.isConnected) return;
       const items = ((r && r.items) || []).slice().reverse().slice(0, 100);
+      const t = (r && r.totals) || {};
+      mount(histTotals, items.length ? (t.open || 0) + ' open · ' + (t.acknowledged ? t.acknowledged + ' acknowledged · ' : '') + (t.resolved || 0) + ' resolved' + (r.tests ? ' · tests not counted' : '') : '');
       if (!items.length) { mount(histHost, h('p', { class: 'small muted', text: 'No alerts have fired for this project.' })); return; }
       mount(histHost, h('div', { class: 'op-history' }, items.map(function (a) {
         const body = h('div', { class: 'op-item-body' });
-        const stateB = h('span', { class: 'badge ' + (a.state === 'open' ? 'danger' : a.state === 'acknowledged' ? 'warn' : 'ok plain'), text: cap(a.state) });
-        const d = h('details', { class: 'op-item' },
-          h('summary', null, h('span', { class: 'op-item-title' }, h('span', { class: 'badge plain tiny ' + (a.severity === 'critical' ? 'danger' : a.severity === 'warning' ? 'warn' : ''), text: a.severity }), ' ',
+        const stateB = h('span', { class: 'badge ' + (a.state === 'open' ? 'danger' : a.state === 'acknowledged' ? 'warn' : 'ok plain'), title: a.resolved_at ? 'Resolved ' + fmtDate(a.resolved_at, true) : null,
+          text: cap(a.state) + (a.resolved_at ? ' · ' + fmtAgo(a.resolved_at) : '') });
+        const d = h('details', { class: 'op-item' + (a.test ? ' op-item-test' : '') },
+          h('summary', null, h('span', { class: 'op-item-title' }, a.test ? h('span', { class: 'badge plain tiny', text: 'Test' }) : h('span', { class: 'badge plain tiny ' + (a.severity === 'critical' ? 'danger' : a.severity === 'warning' ? 'warn' : ''), text: a.severity }), ' ',
             h('strong', { text: a.reason }), h('span', { class: 'small muted', text: ' · ' + fmtAgo(a.created_at) }), ' ', ticketLinks(a.tickets)), stateB), body);
         d.addEventListener('toggle', async function () {
           if (!d.open) return;
@@ -5486,7 +5740,7 @@
           ['acknowledge', 'resolve'].forEach(function (act) {
             if (full.state === 'resolved' || (act === 'acknowledge' && full.state !== 'open')) return;
             const b = h('button', { class: 'btn btn-sm' + (act === 'resolve' ? ' btn-primary' : ''), type: 'button', 'data-busy': '…', text: act === 'resolve' ? 'Resolve' : 'Acknowledge' });
-            b.addEventListener('click', function () { busy(b, async function () { await cp(ctx.orgId, '/v1/alerts/' + enc(a.id) + '/actions', { method: 'POST', body: { action: act } }); toast(act === 'resolve' ? 'Alert resolved' : 'Alert acknowledged'); loadHistory(); }); });
+            b.addEventListener('click', function () { busy(b, async function () { await cp(ctx.orgId, '/v1/alerts/' + enc(a.id) + '/actions', { method: 'POST', body: { action: act } }); toast(act === 'resolve' ? 'Alert resolved' : 'Alert acknowledged'); loadHistory(); loadRules(); }); });
             acts.push(b);
           });
           mount(body,
@@ -5508,7 +5762,7 @@
       form,
       h('div', { class: 'card' }, h('div', { class: 'row between' }, h('h2', { text: 'Rules' }), h('button', { class: 'btn btn-ghost btn-xs', type: 'button', 'aria-label': 'Refresh rules', onclick: function () { loadRules(); } }, icon('refresh'))), rulesHost),
       h('div', { class: 'card' }, h('h2', { text: 'Delivery' }), h('p', { class: 'small muted', text: 'Where alerts are sent: email, a signed webhook, Slack, Microsoft Teams, or a ticket in ServiceNow, Freshservice or Jira Service Management. Failed deliveries are retried with backoff; each channel takes at most 30 messages a minute.' }), chanHost),
-      h('div', { class: 'card' }, h('div', { class: 'row between' }, h('h2', { text: 'History' }), h('button', { class: 'btn btn-ghost btn-xs', type: 'button', 'aria-label': 'Refresh alert history', onclick: function () { loadHistory(); } }, icon('refresh'))), histHost));
+      h('div', { class: 'card' }, h('div', { class: 'row between' }, h('div', { class: 'row' }, h('h2', { text: 'History' }), histTotals), h('button', { class: 'btn btn-ghost btn-xs', type: 'button', 'aria-label': 'Refresh alert history', onclick: function () { loadHistory(); } }, icon('refresh'))), histHost));
     loadChannels();
     loadHistory();
     await loadRules();
@@ -5531,6 +5785,11 @@
     const typeSel = h('select', { id: 'op-type', 'aria-label': 'Type' }, h('option', { value: '', text: 'Any type' }));
     const listHost = h('div', { class: 'op-history' }, loading('Loading operations…'));
     const live = h('div', { class: 'op-host' });
+    // Scale to zero pauses an idle database and wakes it on the next request, each time as an
+    // operation: hidden unless asked for, with a count of what is hidden.
+    const showAuto = h('input', { type: 'checkbox', id: 'op-auto' });
+    showAuto.checked = session.get('strata.ops.auto.' + ctx.pid) === '1';
+    const autoNote = h('span', { class: 'small muted', 'aria-live': 'polite' });
     const open = {};
     let names = {}, timer = null, seq = 0, sig = '';
 
@@ -5540,13 +5799,16 @@
       const params = ['limit=200'];
       if (stateSel.value) params.push('state=' + enc(stateSel.value));
       if (typeSel.value) params.push('type=' + enc(typeSel.value));
-      let ops;
+      if (!showAuto.checked) params.push('automatic=false');
+      let ops, hiddenAuto = 0;
       try {
         const res = await Promise.all([cp(ctx.orgId, projPath(ctx, '/operations?' + params.join('&'))), Object.keys(names).length ? null : listResources(ctx).catch(function () { return []; })]);
         ops = (res[0] && res[0].items) || [];
+        hiddenAuto = (res[0] && res[0].automatic_hidden) || 0;
         if (res[1]) res[1].forEach(function (r) { names[r.id] = r.name; });
       } catch (e) { if (e instanceof Halt) throw e; if (el.isConnected && my === seq) mount(listHost, errorBox(e, "We couldn't load the operations")); return; }
       if (!el.isConnected || my !== seq) return;
+      autoNote.textContent = !showAuto.checked && hiddenAuto ? hiddenAuto + ' automatic hidden' : '';
       if (!stateSel.value && !typeSel.value) {
         const keep = typeSel.value;
         const types = Array.from(new Set(ops.map(function (o) { return o.type; }))).sort();
@@ -5558,12 +5820,12 @@
       if (ops.some(function (o) { return OP_DONE.indexOf(o.state) < 0; })) timer = setTimeout(function () { if (el.isConnected) load(); }, 3000);
     }
     function draw(ops) {
-      if (!ops.length) { mount(listHost, h('p', { class: 'small muted', text: stateSel.value || typeSel.value ? 'No operations match these filters.' : 'No operations yet. Creating a branch, a backup or enabling an engine starts one.' })); return; }
+      if (!ops.length) { mount(listHost, h('p', { class: 'small muted', text: stateSel.value || typeSel.value ? 'No operations match these filters.' : autoNote.textContent ? 'Only automatic pauses and wake-ups so far. Turn on Show automatic to see them.' : 'No operations yet. Creating a branch, a backup or enabling an engine starts one.' })); return; }
       mount(listHost, ops.map(function (o) {
         const body = h('div', { class: 'op-item-body' });
         const d = h('details', { class: 'op-item', open: !!open[o.id] },
           h('summary', null, h('span', { class: 'op-item-title' }, h('strong', { text: opTitle(o, names) }),
-            h('span', { class: 'small muted' }, ' · ', h('code', { text: o.type }), ' · ' + fmtAgo(o.created_at) + (o.client ? ' · via ' + o.client : ''))), opBadge(o.state)),
+            h('span', { class: 'small muted' }, ' · ', h('code', { text: o.type }), ' · ' + fmtAgo(o.created_at) + (o.automatic ? ' · automatic' : o.client ? ' · via ' + o.client : ''))), opBadge(o.state)),
           body);
         function fill() {
           const p = opPanel(ctx, (o.steps || []).length + ' step' + ((o.steps || []).length === 1 ? '' : 's') + (o.finished_at ? ' · finished ' + fmtDate(o.finished_at, true) : ''));
@@ -5599,6 +5861,7 @@
       }));
     }
     [stateSel, typeSel].forEach(function (s) { s.addEventListener('change', function () { load(true); }); });
+    showAuto.addEventListener('change', function () { session.set('strata.ops.auto.' + ctx.pid, showAuto.checked ? '1' : '0'); load(true); });
     mount(el,
       h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Operations' }),
         h('p', { class: 'muted', text: 'Every change to this project runs as a durable operation: branches, backups and restores, engines, endpoints. Open one to see its steps and timeline; retry a failed one from the step that failed.' }))),
@@ -5608,6 +5871,8 @@
           h('div', { class: 'field' }, h('label', { for: 'op-state', text: 'State' }), stateSel),
           h('div', { class: 'field' }, h('label', { for: 'op-type', text: 'Type' }), typeSel),
           h('div', { class: 'field filter-end' }, h('button', { class: 'btn btn-sm', type: 'button', 'aria-label': 'Refresh operations', onclick: function () { load(true); } }, icon('refresh'), h('span', { text: 'Refresh' })))),
+        h('div', { class: 'row between filter-foot' },
+          h('label', { class: 'check small', title: 'Pauses of an idle database and wake-ups on a request, started by the platform (scale to zero)' }, showAuto, h('span', { text: 'Show automatic' })), autoNote),
         listHost));
     await load(true);
   };
@@ -6377,7 +6642,7 @@
     mount(el,
       h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Settings' }), h('p', { class: 'muted', text: 'Project details, integrations, API keys, the assistant\'s memory and lifecycle.' }))),
       h('div', { class: 'card' }, h('h2', { text: 'General' }), h('div', { class: 'kv-list' }, info.map(function (r) {
-        return h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: r[0] }), h('div', { class: 'kv-v' }, r[1] === null ? stateBadge(p.state) : h('span', { class: r[0] === 'Project ID' ? 'mono' : '', text: r[1] }),
+        return h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: r[0] }), h('div', { class: 'kv-v' }, r[1] === null ? projectBadge(p.state) : h('span', { class: r[0] === 'Project ID' ? 'mono' : '', text: r[1] }),
           r[0] === 'Project ID' ? copyBtn(p.id, 'Project ID', 'btn-xs') : null));
       })), p.state_reason ? h('p', { class: 'small muted mt-s', text: cap(p.state_reason) }) : null),
       ghHost, awsHost,

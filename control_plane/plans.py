@@ -43,6 +43,8 @@ class Plan:
     egress_cap_bytes: int | None = None
     unverified_egress_cap_bytes: int | None = None
     customer_managed_keys: bool = False  # CMP-02
+    # Custom sign-in providers (`custom:<slug>`) per Strata project (strata/oauth). 0 = no limit.
+    max_custom_auth_providers: int = 0
 
 
 ALL_SERVICES = frozenset({"mercury", "auth", "data_api", "storage", "analytics", "ec", "vector"})
@@ -58,6 +60,7 @@ PLANS: dict[str, Plan] = {
         services=ALL_SERVICES, restricted_egress=True,
         availability="No availability commitment. Developer private preview; free plans carry no SLA.",
         price_multiplier=0.0, egress_cap_bytes=5 * 1024 ** 3, unverified_egress_cap_bytes=100 * 1024 ** 2,
+        max_custom_auth_providers=3,
     ),
     "payg": Plan(
         "payg", paid=True, compute_cap_cu_s=None, storage_cap_bytes=None,

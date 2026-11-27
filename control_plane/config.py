@@ -11,6 +11,10 @@ def _bool(v: str) -> bool:
 @dataclass(frozen=True)
 class Settings:
     database_url: str = "sqlite:///./control_plane.db"
+    # Which deployment this is: "staging", "rehearsal", "development"... or "production". Only
+    # destructive operator tools read it (python -m control_plane wipe-projects refuses unless it
+    # names a non-production environment). Unset: unknown, treated as possibly production.
+    environment: str = ""
     # Bootstrap credential for platform operators (creates tenants, grants operator access).
     admin_token: str = ""
     # The region this regional control plane serves, and the regions it knows about.
@@ -100,6 +104,9 @@ class Settings:
     github_app_private_key: str = field(default="", repr=False)
     github_webhook_secret: str = field(default="", repr=False)
     github_allow_private: bool = False
+    # "Continue with Google" for Strata console accounts (strata/oauth/console.py); hidden when unset.
+    google_client_id: str = ""
+    google_client_secret: str = field(default="", repr=False)
     # Strata's AWS integration (control_plane/strata/aws): the API pods' own AWS identity (an IRSA
     # role that may only assume roles named StrataAccess-*), which customers' roles trust. Unset,
     # the integration is off. Partitions other than `aws` (aws-us-gov, aws-cn) are an operator's
@@ -149,6 +156,7 @@ class Settings:
         regions = tuple(r.strip() for r in e("CP_REGIONS", ",".join(cls.regions)).split(",") if r.strip())
         return cls(
             database_url=e("CP_DATABASE_URL", cls.database_url),
+            environment=e("CP_ENVIRONMENT", "").strip(),
             admin_token=e("CP_ADMIN_TOKEN", ""),
             region=e("CP_REGION", cls.region),
             regions=regions,
@@ -189,6 +197,8 @@ class Settings:
             github_app_private_key=e("CP_GITHUB_APP_PRIVATE_KEY", "").replace("\\n", "\n").strip(),
             github_webhook_secret=e("CP_GITHUB_WEBHOOK_SECRET", "").strip(),
             github_allow_private=_bool(e("CP_GITHUB_ALLOW_PRIVATE", "0")),
+            google_client_id=e("CP_GOOGLE_CLIENT_ID", "").strip(),
+            google_client_secret=e("CP_GOOGLE_CLIENT_SECRET", "").strip(),
             aws_trust_principal_arn=e("CP_AWS_TRUST_PRINCIPAL_ARN", "").strip(),
             aws_partitions=tuple(p.strip() for p in e("CP_AWS_PARTITIONS", "aws").split(",") if p.strip()) or ("aws",),
             aws_sts_region=e("CP_AWS_STS_REGION", "").strip(),

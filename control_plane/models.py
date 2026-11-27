@@ -965,6 +965,9 @@ class StrataAuthSettings(TimestampMixin, Base):
     site_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     # Origins (scheme://host[:port]) a confirmation link may send the user back to.
     redirect_urls: Mapped[list] = mapped_column(JSON, default=list)
+    # Sign-in providers may hand tokens back in the URL fragment (the implicit flow) only when this
+    # is on; the default is the PKCE code flow (strata/oauth).
+    allow_implicit_flow: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 class StrataMembership(TimestampMixin, Base):
@@ -1381,3 +1384,46 @@ class StrataAwsResource(TimestampMixin, Base):
     region: Mapped[str | None] = mapped_column(String(32), nullable=True)
     label: Mapped[str | None] = mapped_column(String(100), nullable=True)
     created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class StrataAuthProvider(TimestampMixin, Base):
+    """A sign-in provider of a project's end users (strata/oauth): a built-in one (`google`, ...)
+    or a custom one (`custom:<slug>`). The client secret (for Apple, the .p8 key) is a Secret in
+    the vault, by id, never returned. `config` holds the provider's other, non-secret fields."""
+    __tablename__ = "strata_auth_providers"
+    __table_args__ = (UniqueConstraint("project_id", "provider", name="uq_strata_auth_provider"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("aup"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    provider: Mapped[str] = mapped_column(String(64))
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    client_id: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    secret_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    config: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class StrataOauthState(Base):
+    """One end-user sign-in through a provider, in flight: single use, ten minutes, bound to the
+    project, the provider and the app's redirect_to; with the nonce and PKCE verifier sent to the
+    provider and the app's own PKCE challenge. Only the state's SHA-256 is kept."""
+    __tablename__ = "strata_oauth_states"
+    state_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    provider: Mapped[str] = mapped_column(String(64))
+    nonce: Mapped[str] = mapped_column(String(64))
+    code_verifier: Mapped[str] = mapped_column(String(128))
+    redirect_uri: Mapped[str] = mapped_column(String(500))
+    redirect_to: Mapped[str | None] = mapped_column(String(2000), nullable=True)
+    flow: Mapped[str] = mapped_column(String(16), default="pkce")  # pkce | implicit
+    code_challenge: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    consumed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StrataGoogleIdentity(TimestampMixin, Base):
+    """A Google account linked to a Strata account by signing in with Google (one each way)."""
+    __tablename__ = "strata_google_identities"
+    google_sub: Mapped[str] = mapped_column(String(255), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(32), unique=True)
+    email: Mapped[str | None] = mapped_column(String(320), nullable=True)

@@ -376,6 +376,13 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
 
     app.include_router(strata_aws.router)
     app.include_router(strata_terminal.router)
+    from .strata.oauth import config as strata_oauth_config, console as strata_oauth_console
+    from .strata.oauth import flow as strata_oauth_flow, otp as strata_oauth_otp
+
+    app.include_router(strata_oauth_config.router)
+    app.include_router(strata_oauth_console.router)
+    app.include_router(strata_oauth_flow.router)
+    app.include_router(strata_oauth_otp.router)
     app.include_router(strata_dataplane.router)
     app.include_router(strata_site.router)
     return app

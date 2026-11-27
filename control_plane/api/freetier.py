@@ -757,10 +757,16 @@ def test_channel(tenant_id: str, channel_id: str, db: DB, ctx: CTX):
     c = db.get(NotificationChannel, channel_id)
     if c is None or c.tenant_id != tenant_id or c.deleted_at is not None:
         raise errors.NotFound("channel not found")
-    a = raise_alert(db, tenant_id=tenant_id, kind="test", severity="critical",
+    # Marked as a test (kind "test"), severity info, and resolved as soon as its delivery is done
+    # (notify.finish_test): it never stays open, and History's totals leave it out.
+    a = raise_alert(db, tenant_id=tenant_id, kind="test", severity="info",
                     reason=f"test notification for channel {c.id}",
                     action_required="Nothing: this is a test from the Alerts page.",
                     project_id=c.project_id, channel_id=c.id)
+    if not db.scalars(select(Notification.id).where(Notification.alert_id == a.id)).first():
+        from ..notify import resolve
+
+        resolve(a, note="test complete: nothing to deliver")
     audit(db, ctx, "notification_channel.test", tenant_id=tenant_id, resource_id=c.id, result="ok", kind=c.kind)
     db.commit()
     return {"alert_id": a.id, "channel_id": c.id}
@@ -791,9 +797,12 @@ def get_alert(alert_id: str, db: DB, ctx: CTX):
         ch = channels.get(n.channel_id)
         v["channel_kind"], v["channel_target"] = (ch.kind, ch.target) if ch is not None else (None, None)
         deliveries.append(v)
+    from ..notify import resolved_at, rule_id_of
+
     return {"tickets": links_for(db, [a.id]).get(a.id, []),"id": a.id, "kind": a.kind, "severity": a.severity, "reason": a.reason,
             "action_required": a.action_required, "project_id": a.project_id, "resource_id": a.resource_id,
-            "state": a.state, "assignee_id": a.assignee_id, "history": a.history,
+            "state": a.state, "assignee_id": a.assignee_id, "history": a.history, "test": a.kind == "test",
+            "rule_id": rule_id_of(a), "resolved_at": resolved_at(a),
             "created_at": a.created_at.isoformat(), "updated_at": a.updated_at.isoformat(), "deliveries": deliveries}
 
 
@@ -828,10 +837,16 @@ def create_rule(project_id: str, body: RuleIn, db: DB, ctx: CTX):
 
 @router.get("/projects/{project_id}/alert-rules", tags=["observability"])
 def list_rules(project_id: str, db: DB, ctx: CTX):
-    from ..notify import METRICS, rule_view
+    from ..notify import METRICS, rule_id_of, rule_view
 
     proj = _project_for(db, ctx, project_id, VIEWER, "alert_rule.list")
-    return {"items": [rule_view(r) for r in db.scalars(select(AlertRule).where(
+    open_by_rule: dict[str, list[str]] = {}
+    for a in db.scalars(select(Alert).where(Alert.tenant_id == proj.tenant_id, Alert.project_id == proj.id,
+                                            Alert.kind == "metric", Alert.state != "resolved")
+                        .order_by(Alert.created_at)):
+        if rule_id_of(a):
+            open_by_rule.setdefault(rule_id_of(a), []).append(a.id)
+    return {"items": [rule_view(r, open_by_rule.get(r.id)) for r in db.scalars(select(AlertRule).where(
         AlertRule.project_id == proj.id, AlertRule.deleted_at.is_(None)))], "metrics": METRICS}
 
 
@@ -842,6 +857,9 @@ def delete_rule(project_id: str, rule_id: str, db: DB, ctx: CTX):
     if r is None or r.project_id != proj.id or r.deleted_at is not None:
         raise errors.NotFound("rule not found")
     r.deleted_at = clock.now()
+    from ..notify import resolve_rule_alerts
+
+    resolve_rule_alerts(db, r, note="rule deleted")  # nothing would ever clear them otherwise
     db.commit()
     return {"deleted": True}
 

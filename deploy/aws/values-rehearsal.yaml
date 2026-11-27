@@ -18,6 +18,7 @@ controller:
   pdb:
     minAvailable: 0
 config:
+  CP_ENVIRONMENT: rehearsal
   CP_DB_POOL_SIZE: "10"
   CP_DB_MAX_OVERFLOW: "10"
   CP_KEY_CHECK_INTERVAL_S: "10"

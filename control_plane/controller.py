@@ -24,6 +24,16 @@ IN_FLIGHT = ("awaiting_approval", "accepted", "running")
 MIN_IDLE_WINDOW_S = 60  # the smallest idle window a project may set (ProjectPatch: ge=60)
 
 
+def delete_backup(b: Backup, now=None) -> None:
+    """Remove one backup: its encrypted artifact file goes, its row is kept marked deleted. The
+    retention sweep (_prune_backups) and the operator's wipe-projects (control_plane/wipe.py) both
+    delete backups this way. Idempotent."""
+    path = (b.artifact or {}).get("path")
+    if path:
+        Path(path).unlink(missing_ok=True)
+    b.deleted_at, b.state = now or clock.now(), "deleted"
+
+
 class Controller:
     """`cells`: serve only these cells' tenants (HA-07). One controller per cell keeps a failure or
     bad change in one cell away from the others. `handles_global`: also run tenant-less work."""
@@ -555,10 +565,7 @@ class Controller:
         now = clock.now()
         for b in db.scalars(select(Backup).where(Backup.deleted_at.is_(None), Backup.legal_hold.is_(False),
                                                  Backup.expires_at.is_not(None), Backup.expires_at <= now)):
-            path = b.artifact.get("path")
-            if path:
-                Path(path).unlink(missing_ok=True)
-            b.deleted_at, b.state = now, "deleted"
+            delete_backup(b, now)
 
     def _retention(self, db) -> None:
         """Logs and metric points past each plan's retention. One delete per retention period, for all

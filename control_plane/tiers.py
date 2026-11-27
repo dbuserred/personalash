@@ -65,6 +65,10 @@ STORES: dict[str, StoreTier] = {
     # holds the ExternalId the customer's trust policy names: losing or rolling it back would break
     # access, or point a project at a role it was re-pointed away from. Access, so Tier 0.
     "strata_aws_connections": _t0("strata"),
+    # Sign-in providers (strata/oauth): which providers may sign a project's end users in, with
+    # which client (its secret is in the vault), and Google accounts linked to console accounts.
+    # Both decide who may sign in how: access, so Tier 0.
+    "strata_auth_providers": _t0("strata"), "strata_google_identities": _t0("strata"),
     # Tier 1: shipped asynchronously, at most 1 minute behind
     "audit_events": StoreTier(1, "audit", "asynchronous shipping", "test_tier1_shipping_within_rpo", "id", 60),
     "alerts": StoreTier(1, "observability", "asynchronous shipping", "test_tier1_shipping_within_rpo", "updated_at", 60),
@@ -154,6 +158,8 @@ STORES: dict[str, StoreTier] = {
                               "n/a"),
     "strata_github_states": StoreTier("control", "strata", "local only: a GitHub connect in flight during "
                                       "failover restarts", "n/a"),
+    "strata_oauth_states": StoreTier("control", "strata", "local only: an end user's provider sign-in in flight "
+                                     "during failover restarts", "n/a"),
 }
 
 TIER0 = frozenset(t for t, s in STORES.items() if s.tier == 0)

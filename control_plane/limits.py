@@ -230,6 +230,13 @@ def project_limits(db: Session, proj: Project, registry) -> list[dict]:
     for b in [r for r in live if r.kind == "branch"]:
         rows.append(_line("branch", b.id, "endpoints", len([r for r in live if r.parent_id == b.id]),
                           override(t, "max_endpoints_per_branch", plan.max_endpoints_per_branch)))
+    from .models import StrataAuthProvider
+
+    custom = count_live(db, StrataAuthProvider, StrataAuthProvider.project_id == proj.id,
+                        StrataAuthProvider.provider.like("custom:%"))
+    if custom or plan.max_custom_auth_providers:
+        rows.append(_line("project", proj.id, "custom_auth_providers", custom,
+                          override(t, "max_custom_auth_providers", plan.max_custom_auth_providers)))
     return rows
 
 
