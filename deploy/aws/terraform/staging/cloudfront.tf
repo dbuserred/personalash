@@ -329,7 +329,7 @@ resource "aws_wafv2_regex_pattern_set" "data_paths" {
   count       = local.cf_waf_on ? 1 : 0
   name        = "${local.name}-data-paths"
   scope       = "CLOUDFRONT"
-  description = "Paths that carry customers' own data (SQL, rows, files, SAML, webhooks)"
+  description = "Paths that carry customer data: SQL, rows, files, SAML, webhooks"
   dynamic "regular_expression" {
     for_each = local.waf_data_paths
     content {
@@ -342,7 +342,7 @@ resource "aws_wafv2_web_acl" "public" {
   provider    = aws.us_east_1
   count       = local.cf_waf_on ? 1 : 0
   name        = "${local.name}-public"
-  description = "In front of the control plane's CloudFront distribution"
+  description = "In front of the control plane CloudFront distribution"
   scope       = "CLOUDFRONT"
 
   default_action {
