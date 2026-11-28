@@ -200,7 +200,7 @@ def test_tm_infra_6_staging_names_only_its_test_vault():
 METADATA = {"169.254.169.254/32", "fd00:ec2::254/128"}
 
 
-def _check_egress(policy: dict) -> None:
+def _check_egress(policy: dict, cidrs=frozenset({"0.0.0.0/0"})) -> None:
     spec = policy["spec"]
     assert "Egress" in spec["policyTypes"], policy["metadata"]["name"]
     blocks = [p.get("ipBlock") for rule in spec.get("egress") or [] for p in rule.get("to") or []]
@@ -210,7 +210,7 @@ def _check_egress(policy: dict) -> None:
     for b in blocks:
         if b is not None:
             assert set(b.get("except") or []) & METADATA, b
-    assert {b["cidr"] for b in blocks if b} == {"0.0.0.0/0", "::/0"}
+    assert {b["cidr"] for b in blocks if b} == set(cidrs)
 
 
 def test_tm_infra_5_chart_network_policies_deny_the_metadata_service_text():
@@ -222,14 +222,24 @@ def test_tm_infra_5_chart_network_policies_deny_the_metadata_service_text():
     text = (CHART / "templates/networkpolicy.yaml").read_text()
     assert text.count("policyTypes: [Ingress, Egress]") == 2 and text.count('include "cp.egress"') == 2
     helpers = (CHART / "templates/_helpers.tpl").read_text()
-    body = re.search(r'\{\{- define "cp.egress" -\}\}\n(.*?)\{\{- end -\}\}', helpers, re.S).group(1)
-    _check_egress({"metadata": {"name": "egress"}, "spec": {"policyTypes": ["Egress"], "egress": yaml.safe_load(body)}})
+    body = re.search(r'\{\{- define "cp.egress" -\}\}\n(.*?)\{\{- end -\}\}\n', helpers, re.S).group(1)
+    # The IPv6 block is opt-in (networkPolicy.ipv6): render the template's two outcomes by hand.
+    ipv6 = re.search(r'\{\{- if \.Values\.networkPolicy\.ipv6 \}\}\n(.*?)\{\{- end \}\}\n', body, re.S)
+    assert ipv6, "the IPv6 ipBlock must be behind networkPolicy.ipv6"
+    without = body.replace(ipv6.group(0), "")
+    with_v6 = body.replace(ipv6.group(0), ipv6.group(1))
+    for text_, cidrs in ((without, {"0.0.0.0/0"}), (with_v6, {"0.0.0.0/0", "::/0"})):
+        _check_egress({"metadata": {"name": "egress"}, "spec": {"policyTypes": ["Egress"], "egress": yaml.safe_load(text_)}},
+                      cidrs)
 
 
 @pytest.mark.skipif(shutil.which("helm") is None, reason="helm is not installed")
-@pytest.mark.parametrize("values", [["-f", "deploy/aws/values-staging.yaml"],
-                                    ["-f", "deploy/helm/control-plane/values-kind.yaml"]])
-def test_tm_infra_5_chart_network_policies_deny_the_metadata_service_rendered(values):
+@pytest.mark.parametrize("values,cidrs", [
+    (["-f", "deploy/aws/values-staging.yaml"], {"0.0.0.0/0"}),
+    (["-f", "deploy/helm/control-plane/values-kind.yaml"], {"0.0.0.0/0"}),
+    (["-f", "deploy/aws/values-staging.yaml", "--set", "networkPolicy.ipv6=true"], {"0.0.0.0/0", "::/0"}),
+])
+def test_tm_infra_5_chart_network_policies_deny_the_metadata_service_rendered(values, cidrs):
     import yaml
 
     out = subprocess.run(["helm", "template", "cp", str(CHART), *values,
@@ -238,7 +248,18 @@ def test_tm_infra_5_chart_network_policies_deny_the_metadata_service_rendered(va
     pols = {d["metadata"]["name"]: d for d in yaml.safe_load_all(out) if d and d["kind"] == "NetworkPolicy"}
     assert {"cp-control-plane-api", "cp-control-plane-controller"} <= set(pols)
     for name in ("cp-control-plane-api", "cp-control-plane-controller"):
-        _check_egress(pols[name])
+        _check_egress(pols[name], cidrs)
+
+
+def test_staging_network_policies_have_no_ipv6_block_on_an_ipv4_cluster():
+    """Staging's EKS clusters are IPv4 only. An IPv6 ipBlock there made the VPC CNI's network policy
+    agent fail every map update ("egress map write: unable to update map: invalid argument"), so no
+    new API or controller pod could start (FailedCreatePodSandbox) after the first deploy."""
+    assert "ipv6: false" in (CHART / "values.yaml").read_text()
+    staging = (ROOT / "deploy/aws/values-staging.yaml").read_text()
+    assert "ipv6: true" not in staging
+    tf = "\n".join(p.read_text() for p in (ROOT / "deploy/aws/terraform").rglob("*.tf"))
+    assert "ip_family" not in tf or 'ip_family = "ipv4"' in tf
 
 
 def test_every_tm_infra_row_names_tests_that_exist():
