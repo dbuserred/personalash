@@ -228,12 +228,33 @@ def collect(platform) -> str:
         out.metric("cp_usage_outbox", "gauge", "Usage events held while metering is impaired.",
                    db.scalar(select(func.count()).select_from(UsageOutbox)) or 0)
 
-        # -- recovery drills (HA-09)
+        # -- recovery drills (HA-09); the restore drill has metrics of its own, below
+        from .drills import ENGINE_RESTORE, SCENARIOS
+
         for scenario, last in db.execute(select(RecoveryTest.scenario, func.max(RecoveryTest.started_at))
-                                         .where(RecoveryTest.region == s.region, RecoveryTest.passed.is_(True))
+                                         .where(RecoveryTest.region == s.region, RecoveryTest.passed.is_(True),
+                                                RecoveryTest.scenario.in_(SCENARIOS))
                                          .group_by(RecoveryTest.scenario)):
             out.metric("cp_drill_last_pass_timestamp_seconds", "gauge", "When each recovery drill last passed.",
                        _ts(last), scenario=scenario)
+
+        # -- restore drills: the engine's real backups restored (docs/runbooks/restore-drills.md).
+        # Absent until a drill has run; CPRestoreDrillStale then goes by the CronJob's age.
+        restores = select(RecoveryTest).where(RecoveryTest.region == s.region,
+                                              RecoveryTest.scenario == ENGINE_RESTORE)
+        last_run = db.scalars(restores.order_by(RecoveryTest.started_at.desc())).first()
+        if last_run is not None:
+            last_ok = db.scalars(restores.where(RecoveryTest.passed.is_(True))
+                                 .order_by(RecoveryTest.started_at.desc())).first()
+            if last_ok is not None:
+                out.metric("cp_restore_drill_last_success_timestamp", "gauge",
+                           "When the newest passing restore drill finished.",
+                           _ts(last_ok.started_at) + (last_ok.duration_s or 0.0))
+            out.metric("cp_restore_drill_duration_seconds", "gauge",
+                       "How long the newest restore drill took, from creating the cluster to verified (the RTO).",
+                       last_run.duration_s or 0.0)
+            out.metric("cp_restore_drill_last_run_success", "gauge",
+                       "1 if the newest restore drill passed, else 0.", 1 if last_run.passed else 0)
 
         # -- size (context for every other number)
         out.metric("cp_tenants", "gauge", "Tenants not deleted.",

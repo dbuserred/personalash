@@ -33,3 +33,8 @@ The drill records why, in `details.error` and in its measurements against the ta
 | An error like `no such table` | The sandbox itself; see the drill code's `_sandbox`. This has happened once, under Helm (fixed). |
 
 A failing drill blocks launch readiness until it passes again. Fix the release, not the drill.
+
+These drills never touch the real backups. The weekly **restore drill** does: it restores the
+engine's archive into a throwaway cluster and is recorded beside them (`engine_restore` in
+`GET /v1/platform/recovery-tests`, and the report's "Restore drill"), without counting toward
+launch readiness. See [restore-drills](restore-drills.md).

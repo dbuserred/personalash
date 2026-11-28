@@ -64,8 +64,9 @@ def test_rules_only_use_metrics_the_control_plane_exports(settings):
         metrics._cache.clear()
         text = c.get("/metrics", headers={"Authorization": "Bearer t"}).text
     exported = {line.split("{")[0].split(" ")[0] for line in text.splitlines() if line and not line.startswith("#")}
-    # drill timestamps exist once a drill has run; everything else must be there from the start
-    missing = used - exported - {"cp_drill_last_pass_timestamp_seconds"}
+    # drill timestamps exist once a drill has run (the restore drill's too); everything else must be
+    # there from the start
+    missing = used - exported - {"cp_drill_last_pass_timestamp_seconds", "cp_restore_drill_last_success_timestamp"}
     assert not missing, f"rules use metrics /metrics doesn't export: {sorted(missing)}"
 
 

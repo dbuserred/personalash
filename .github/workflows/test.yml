@@ -294,8 +294,9 @@ jobs:
         run: |
           missing=0
           engine="$(sed -n 's/^ENGINE_IMAGE="\${ENGINE_IMAGE:-\(.*\)}".*/\1/p' deploy/aws/deploy.sh)"
-          # The mail relay's images (deploy.sh mail): MAILPIT_IMAGE and POSTFIX_IMAGE.
-          engine="$engine $(sed -n 's/^\(MAILPIT\|POSTFIX\)_IMAGE="\${[A-Z_]*:-\(.*\)}".*/\2/p' deploy/aws/deploy.sh)"
+          # The mail relay's images (deploy.sh mail): MAILPIT_IMAGE and POSTFIX_IMAGE; and the External
+          # Secrets Operator's (staging): ESO_IMAGE.
+          engine="$engine $(sed -n 's/^\(MAILPIT\|POSTFIX\|ESO\)_IMAGE="\${[A-Z_]*:-\(.*\)}".*/\2/p' deploy/aws/deploy.sh)"
           # Monitoring, the staging fixtures and the rehearsal's Valkey (deploy/aws/k8s/valkey.yaml), and
           # the Valkey CI's pytest service and kind deploy use (deploy/ci/valkey.yaml, the same pin).
           monitoring="$(grep -rhoE 'image: [^ {]+' deploy/monitoring deploy/aws/k8s deploy/ci/valkey.yaml 2>/dev/null \
@@ -361,13 +362,20 @@ jobs:
           grep -q 'CP_STANDBY' /tmp/standby.yaml && ! grep -q 'CP_STANDBY' /tmp/primary.yaml
           grep -q 'claimName: cp-control-plane-data' /tmp/primary.yaml
           grep -q 'name: cp-mail-env' /tmp/primary.yaml  # the mail relay's settings (deploy/aws/mail.py)
+          # With the External Secrets Operator: the cluster-made half of the secrets, read after cp-secrets.
+          helm template cp $C -f deploy/aws/values-staging.yaml --set-string 'secrets.extraSecrets[0]=cp-secrets-cluster' \
+            > /tmp/eso.yaml
+          [ "$(grep -c 'name: cp-secrets-cluster' /tmp/eso.yaml)" -ge 3 ] && ! grep -q 'cp-secrets-cluster' /tmp/primary.yaml
       - name: Scripts and manifests parse
         run: |
           pip install -q pyyaml
           bash -n deploy/aws/deploy.sh
           python3 -c "import sys,yaml; [list(yaml.safe_load_all(open(f))) for f in sys.argv[1:]]" \
             deploy/aws/k8s/*.yaml deploy/monitoring/k8s/*.yaml deploy/monitoring/rules/*.yaml
-          python3 -m py_compile deploy/aws/k8s/canary.py deploy/aws/mail.py
+          python3 -m py_compile deploy/aws/k8s/canary.py deploy/aws/mail.py deploy/aws/k8s/restore_drill.py \
+            deploy/aws/external_secrets.py
+          bash -n deploy/aws/shutdown.sh
+          python3 -c "import json; json.load(open('renovate.json'))"
       - name: Alert rules (promtool) and Alertmanager config (amtool)
         run: |
           python3 deploy/monitoring/tests/generate.py /w/deploy/monitoring/rules > /tmp/rules_test.yaml

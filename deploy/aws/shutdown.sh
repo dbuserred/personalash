@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Stop paying for staging: pause it (resumable in minutes) or destroy it (close to zero).
 #
-#   deploy/aws/shutdown.sh status                 what is running in both regions, and roughly what it costs
+#   deploy/aws/shutdown.sh status                 what is running in both regions, and roughly what it costs;
+#                                                 after a destroy, anything still left behind
 #   deploy/aws/shutdown.sh pause                  nodes to zero, load balancers deleted, the stores stopped
 #   deploy/aws/shutdown.sh resume                 nodes and stores back; then run the staging workflow
 #   deploy/aws/shutdown.sh destroy [--keep-backups] [--yes]
 #                                                 delete everything Terraform made in both regions,
 #                                                 after removing what Kubernetes made (load balancers,
-#                                                 disks), then list anything left behind
+#                                                 disks), then list anything left behind (with how to
+#                                                 remove each) and fail if there is any
 #
 # What each leaves running:
 #   pause   ~ $215/month: the two EKS control planes and two NAT gateways keep charging (AWS has no
@@ -46,8 +48,12 @@ load_config() {
   fi
 }
 have_config() { [ -n "${CFG_FILE:-}" ]; }
-region_of() { cfg "c['regions']['$1']['region']"; }
-cluster_of() { cfg "c['regions']['$1']['cluster']"; }
+# Without a deploy config (destroyed, or never applied) the regions and clusters are Terraform's
+# defaults (terraform/staging/variables.tf), or CP_PRIMARY_REGION / CP_RECOVERY_REGION.
+default_region() { [ "$1" = primary ] && echo "${CP_PRIMARY_REGION:-us-east-1}" || echo "${CP_RECOVERY_REGION:-us-east-2}"; }
+default_cluster() { [ "$1" = primary ] && echo "cp-$ENV_NAME-${CP_PRIMARY_SHORT:-use1}" || echo "cp-$ENV_NAME-${CP_RECOVERY_SHORT:-use2}"; }
+region_of() { if have_config; then cfg "c['regions']['$1']['region']"; else default_region "$1"; fi; }
+cluster_of() { if have_config; then cfg "c['regions']['$1']['cluster']"; else default_cluster "$1"; fi; }
 
 use_cluster() {  # use_cluster <slot>: false when the cluster is gone or unreachable
   aws eks update-kubeconfig --region "$(region_of "$1")" --name "$(cluster_of "$1")" \
@@ -215,35 +221,90 @@ keep_backups() {
   done
 }
 
+# Everything that still bills after a destroy, in both regions, each with the command that removes
+# it. Prints nothing but a summary when there is none; returns 1 when there is any. The order is the
+# order to remove them in: node groups and their Auto Scaling groups first (they start instances
+# again), then the instances, the clusters, and the network's NAT gateways and addresses.
 leftovers() {
   log "checking for anything left behind"
   local found=0
+  ids() { tr '\t' '\n' | sed '/^$/d; /^None$/d' | sort -u; }
+  left() {  # left <slot> <what> <id> <how to remove it>
+    warn "$1 ($r): $2 $3 is still there"
+    printf '      remove: %s\n' "$4" >&2
+    found=1
+  }
   for slot in "${SLOTS[@]}"; do
-    local r cl; r="$(region_of "$slot")"; cl="$(cluster_of "$slot")"
-    local lbs vols nats eips
-    lbs=$(aws elbv2 describe-load-balancers --region "$r" --query "LoadBalancers[?contains(LoadBalancerName, 'k8s-')].LoadBalancerArn" --output text 2>/dev/null || true)
-    vols=$(aws ec2 describe-volumes --region "$r" --filters "Name=tag:kubernetes.io/cluster/$cl,Values=owned" "Name=status,Values=available" \
-      --query 'Volumes[].VolumeId' --output text 2>/dev/null || true)
-    nats=$(aws ec2 describe-nat-gateways --region "$r" --filter "Name=state,Values=available" "Name=tag:Name,Values=cp-$ENV_NAME*" \
-      --query 'NatGateways[].NatGatewayId' --output text 2>/dev/null || true)
-    eips=$(aws ec2 describe-addresses --region "$r" --query 'Addresses[?AssociationId==null].AllocationId' --output text 2>/dev/null || true)
-    for kind in "load balancer:$lbs" "unattached disk:$vols" "NAT gateway:$nats" "unattached Elastic IP:$eips"; do
-      local what="${kind%%:*}" ids="${kind#*:}"
-      for id in $ids; do warn "$slot ($r): $what $id is still there"; found=1; done
+    local r cl id
+    r="$(region_of "$slot")"; cl="$(cluster_of "$slot")"
+    local status ngs asgs inst lbs vols nats eips dbs
+    status="$(aws eks describe-cluster --region "$r" --name "$cl" --query cluster.status --output text 2>/dev/null || true)"
+    ngs="$(aws eks list-nodegroups --region "$r" --cluster-name "$cl" --query 'nodegroups[]' --output text 2>/dev/null | ids || true)"
+    # A managed node group's Auto Scaling group (eks-<group>-<id>) keeps starting nodes until it goes.
+    asgs="$(aws autoscaling describe-auto-scaling-groups --region "$r" --filters "Name=tag:eks:cluster-name,Values=$cl" \
+      --query "AutoScalingGroups[?starts_with(AutoScalingGroupName, 'eks-')].AutoScalingGroupName" --output text 2>/dev/null | ids || true)"
+    # Nodes, however they are tagged: by EKS, by Kubernetes, or by the node security group's name.
+    inst="$({ aws ec2 describe-instances --region "$r" --filters "Name=tag:eks:cluster-name,Values=$cl" \
+                "Name=instance-state-name,Values=pending,running,stopping,stopped" --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null
+              aws ec2 describe-instances --region "$r" --filters "Name=tag-key,Values=kubernetes.io/cluster/$cl" \
+                "Name=instance-state-name,Values=pending,running,stopping,stopped" --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null
+              aws ec2 describe-instances --region "$r" --filters "Name=instance.group-name,Values=cp-$ENV_NAME-*" \
+                "Name=instance-state-name,Values=pending,running,stopping,stopped" --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null
+            } | ids || true)"
+    lbs="$(aws elbv2 describe-load-balancers --region "$r" --query \
+      "LoadBalancers[?contains(LoadBalancerName, 'k8s-') || starts_with(LoadBalancerName, 'cp-')].LoadBalancerArn" --output text 2>/dev/null | ids || true)"
+    vols="$({ aws ec2 describe-volumes --region "$r" --filters "Name=status,Values=available" "Name=tag-key,Values=kubernetes.io/cluster/$cl" \
+                --query 'Volumes[].VolumeId' --output text 2>/dev/null
+              aws ec2 describe-volumes --region "$r" --filters "Name=status,Values=available" "Name=tag:eks:cluster-name,Values=$cl" \
+                --query 'Volumes[].VolumeId' --output text 2>/dev/null
+              aws ec2 describe-volumes --region "$r" --filters "Name=status,Values=available" "Name=tag-key,Values=kubernetes.io/created-for/pvc/name" \
+                --query 'Volumes[].VolumeId' --output text 2>/dev/null
+            } | ids || true)"
+    nats="$(aws ec2 describe-nat-gateways --region "$r" --filter "Name=state,Values=pending,available,deleting,failed" \
+      "Name=tag:Name,Values=cp-$ENV_NAME*" --query 'NatGateways[].NatGatewayId' --output text 2>/dev/null | ids || true)"
+    eips="$(aws ec2 describe-addresses --region "$r" --query 'Addresses[?AssociationId==null].AllocationId' --output text 2>/dev/null | ids || true)"
+    dbs="$(aws rds describe-db-instances --region "$r" \
+      --query "DBInstances[?starts_with(DBInstanceIdentifier, 'cp-$ENV_NAME')].DBInstanceIdentifier" --output text 2>/dev/null | ids || true)"
+    for id in $ngs; do
+      left "$slot" "EKS node group" "$id" "aws eks delete-nodegroup --region $r --cluster-name $cl --nodegroup-name $id (then wait: aws eks wait nodegroup-deleted --region $r --cluster-name $cl --nodegroup-name $id)"
+    done
+    for id in $asgs; do
+      left "$slot" "Auto Scaling group" "$id" "aws autoscaling delete-auto-scaling-group --region $r --auto-scaling-group-name $id --force-delete (EC2 console → Auto Scaling groups → $id → Delete)"
+    done
+    for id in $inst; do
+      left "$slot" "EC2 instance" "$id" "aws ec2 terminate-instances --region $r --instance-ids $id (after its Auto Scaling group is gone, or it starts another; EC2 console → Instances → $id → Instance state → Terminate)"
+    done
+    case "$status" in ""|None) ;; *)
+      left "$slot" "EKS cluster" "$cl ($status)" "aws eks delete-cluster --region $r --name $cl (after its node groups)" ;;
+    esac
+    for id in $lbs; do
+      left "$slot" "load balancer" "$id" "aws elbv2 delete-load-balancer --region $r --load-balancer-arn $id"
+    done
+    for id in $dbs; do
+      left "$slot" "RDS instance" "$id" "aws rds delete-db-instance --region $r --db-instance-identifier $id --skip-final-snapshot --delete-automated-backups"
+    done
+    for id in $vols; do
+      left "$slot" "unattached disk" "$id" "aws ec2 delete-volume --region $r --volume-id $id"
+    done
+    for id in $nats; do
+      left "$slot" "NAT gateway" "$id" "aws ec2 delete-nat-gateway --region $r --nat-gateway-id $id (one in state deleting is going: check again in a few minutes)"
+    done
+    for id in $eips; do
+      left "$slot" "unattached Elastic IP" "$id" "aws ec2 release-address --region $r --allocation-id $id (after its NAT gateway is deleted)"
     done
   done
-  local cfs
+  local cfs r=global
   cfs=$(aws cloudfront list-distributions --query "DistributionList.Items[?Comment=='cp-$ENV_NAME'].Id" \
-    --output text 2>/dev/null || true)
+    --output text 2>/dev/null | ids || true)
   for id in $cfs; do
-    case "$id" in None|"") continue ;; esac
-    warn "CloudFront distribution $id is still there (disable it, wait until Deployed, then delete it)"; found=1
+    left edge "CloudFront distribution" "$id" "disable it, wait until Deployed, then delete it: CloudFront console → Distributions → $id → Disable, then Delete (or: aws cloudfront get-distribution-config --id $id, set Enabled false, update-distribution --if-match <ETag>, then delete-distribution --id $id --if-match <new ETag>)"
   done
   if [ "$found" = 0 ]; then
     log "nothing left behind. What remains: the Terraform state bucket, lock table and CI role (bootstrap/)."
-  else
-    warn "delete these in the AWS console (or with the AWS CLI) so they stop billing"
+    return 0
   fi
+  warn "the resources above still bill: remove them (in that order) with the commands shown, or in the AWS console"
+  return 1
 }
 
 destroy() {
@@ -263,9 +324,11 @@ destroy() {
   [ -n "${YES:-}" ] && tf+=(-auto-approve)
   [ -n "${TF_VAR_FILE:-}" ] && tf+=(-var-file="$TF_VAR_FILE")
   terraform "${tf[@]}"
-  have_config && leftovers || true
-  log "destroyed. To bring staging back: terraform apply in $TF_DIR, then the staging workflow."
+  local rc=0
+  leftovers || rc=$?
   log "This machine (if it's an EC2 instance) still bills while running: stop it from the EC2 console."
+  [ "$rc" = 0 ] || die "terraform destroy finished, but the resources listed above are still there (and billing)"
+  log "destroyed. To bring staging back: terraform apply in $TF_DIR, then the staging workflow."
 }
 
 cmd="${1:-}"; shift || true
@@ -278,9 +341,19 @@ for a in "$@"; do
   esac
 done
 case "$cmd" in
-  status|pause|resume)
-    load_config; have_config || die "no deploy config in SSM (/cp-$ENV_NAME/deploy-config, $CONFIG_REGION): nothing deployed?"
+  status)
+    load_config
+    if have_config; then
+      status
+    else
+      # After a destroy (or before the first apply) there is no deploy config: say so, and still
+      # look for anything a destroy left behind.
+      log "$ENV_NAME is not deployed (destroyed or never applied): no deploy config in SSM (/cp-$ENV_NAME/deploy-config, $CONFIG_REGION)"
+      leftovers || true
+    fi ;;
+  pause|resume)
+    load_config; have_config || die "$ENV_NAME is not deployed (destroyed or never applied): nothing to $cmd"
     "$cmd" ;;
   destroy) load_config; destroy ;;
-  *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

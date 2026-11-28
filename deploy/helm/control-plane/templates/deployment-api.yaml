@@ -67,6 +67,12 @@ spec:
           envFrom:
             - secretRef:
                 name: {{ include "cp.secret" . }}
+            {{- range .Values.secrets.extraSecrets }}
+            # More credentials, e.g. those made in the cluster when the main secret comes from
+            # Secrets Manager (External Secrets Operator; deploy/aws/README.md, "Secrets").
+            - secretRef:
+                name: {{ . }}
+            {{- end }}
             {{- with .Values.mail.envConfigMap }}
             # The mail relay's settings (CP_SMTP_*, CP_MAIL_MODE): deploy/aws/mail.py.
             - configMapRef:
