@@ -1,0 +1,89 @@
+# The restore drill (k8s/restore_drill.py; docs/runbooks/restore-drills.md): weekly, in the region
+# that writes, restore the engine's newest backup into a throwaway cluster, check its canary, delete
+# it and report. In the standby region the CronJob is suspended: `deploy.sh restore-drill recovery`
+# starts a run there by hand (restoring from the writer's archive). deploy.sh fills in the
+# placeholders; nothing here is secret.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cp-restore-drill
+  labels: {app.kubernetes.io/part-of: cp-restore-drill}
+---
+# Only what the drill needs: make, watch and delete CloudNativePG clusters in this namespace (it only
+# ever touches engine-restore-drill), and read two secrets: the engine's superuser (to write and read
+# the canary) and the drill cluster's own.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cp-restore-drill
+  labels: {app.kubernetes.io/part-of: cp-restore-drill}
+rules:
+  - apiGroups: [postgresql.cnpg.io]
+    resources: [clusters]
+    verbs: [create]
+  - apiGroups: [postgresql.cnpg.io]
+    resources: [clusters]
+    resourceNames: [engine-restore-drill]
+    verbs: [get, delete]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [engine-superuser, engine-restore-drill-superuser]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cp-restore-drill
+  labels: {app.kubernetes.io/part-of: cp-restore-drill}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: cp-restore-drill}
+subjects:
+  - {kind: ServiceAccount, name: cp-restore-drill}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: restore-drill
+  labels: {app.kubernetes.io/part-of: cp-restore-drill}
+spec:
+  schedule: "17 4 * * 0"          # Sundays 04:17 UTC, after the 03:00 base backup
+  suspend: __SUSPEND__
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 4
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 4200   # the restore (READY_TIMEOUT_S) plus cleanup
+      template:
+        metadata:
+          labels: {app.kubernetes.io/part-of: cp-restore-drill}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: cp-restore-drill
+          securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
+          containers:
+            - name: drill
+              image: __IMAGE__
+              imagePullPolicy: __PULL__
+              command: ["python", "/drill/restore_drill.py"]
+              env:
+                - {name: NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+                - {name: MODE, value: "__MODE__"}
+                - {name: REGION, value: "__REGION__"}
+                - {name: SOURCE_PATH, value: "__SOURCE_PATH__"}
+                - {name: DRILL_ROLE_ARN, value: "__ROLE_ARN__"}
+                - {name: ENGINE_IMAGE, value: "__ENGINE_IMAGE__"}
+                - {name: STORAGE_CLASS, value: "__STORAGE_CLASS__"}
+                - {name: STORAGE_SIZE, value: "__STORAGE_SIZE__"}
+                - {name: REPORT_URL, value: "__REPORT_URL__"}
+                - name: CP_ADMIN_TOKEN
+                  valueFrom: {secretKeyRef: {name: cp-secrets, key: CP_ADMIN_TOKEN}}
+                - {name: PYTHONUNBUFFERED, value: "1"}
+              securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+              resources:
+                requests: {cpu: 20m, memory: 64Mi}
+              volumeMounts:
+                - {name: drill, mountPath: /drill}
+          volumes:
+            - name: drill
+              configMap: {name: restore-drill}

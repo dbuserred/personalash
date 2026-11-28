@@ -3,6 +3,12 @@ injects the failure, measures against the targets, and is recorded for the regio
 
     python -m control_plane drill region_loss
     POST /v1/platform/drills {"scenario": "zone_loss"}
+
+Restore drills are recorded here too, under the scenario `engine_restore`: the proof that the
+engine's real backups restore. They don't run in a sandbox: a weekly CronJob in the region that
+writes (deploy/aws/k8s/restore_drill.py, `deploy.sh restore-drill`) restores the newest base
+backup and WAL from the object store into a throwaway CloudNativePG cluster, checks a canary table
+written just before, and reports here (POST /v1/platform/restore-drills).
 """
 from __future__ import annotations
 
@@ -27,6 +33,12 @@ TARGETS = {
                                 "resume_within_allowance": True},
 }
 SCENARIOS = tuple(TARGETS)
+
+# The restore drill (docs/runbooks/restore-drills.md): what a passing one shows, and how often.
+ENGINE_RESTORE = "engine_restore"
+RESTORE_TARGETS = {"canary_rows_match": True, "checksum_match": True, "fresh_canary_restored": True,
+                   "rto_s": 3600}
+RESTORE_EVERY_DAYS = 8  # a weekly drill, with a day's slack (CPRestoreDrillStale)
 
 
 def _sandbox(base: Settings, d: Path, **overrides) -> Settings:
@@ -284,8 +296,40 @@ def run_drill(platform, scenario: str) -> RecoveryTest:
     return rec
 
 
+def record_restore(platform, passed: bool, rto_s: float, measured: dict, details: dict) -> RecoveryTest:
+    """A restore drill's result, as the drill job reported it. Kept apart from the HA-09 scenarios:
+    it never counts toward launch readiness, and has its own alert (CPRestoreDrillStale)."""
+    from datetime import timedelta
+
+    started = clock.now() - timedelta(seconds=max(0.0, float(rto_s)))
+    rec = RecoveryTest(region=platform.settings.region, scenario=ENGINE_RESTORE, started_at=started,
+                       duration_s=round(float(rto_s), 3), passed=bool(passed), targets=RESTORE_TARGETS,
+                       measured=measured, details=details)
+    with platform.sessions() as db:
+        db.add(rec)
+        db.commit()
+        db.refresh(rec)
+        db.expunge(rec)
+    return rec
+
+
+def restore_record(db, region: str) -> dict:
+    """The newest restore drill, and the newest that passed (`restore_drill` in the record)."""
+    now = clock.now()
+    q = select(RecoveryTest).where(RecoveryTest.region == region, RecoveryTest.scenario == ENGINE_RESTORE)
+    last = db.scalars(q.order_by(RecoveryTest.started_at.desc())).first()
+    ok = db.scalars(q.where(RecoveryTest.passed.is_(True)).order_by(RecoveryTest.started_at.desc())).first()
+    return {"last_run": last.started_at.isoformat() if last else None,
+            "last_run_passed": bool(last and last.passed),
+            "last_pass": ok.started_at.isoformat() if ok else None,
+            "rto_s": ok.duration_s if ok else None,
+            "current": bool(ok and (now - clock.as_utc(ok.started_at)).total_seconds()
+                            <= RESTORE_EVERY_DAYS * 86400)}
+
+
 def record(db, region: str) -> dict:
-    """HA-09: a passing test per scenario before launch, and a quarterly record afterwards."""
+    """HA-09: a passing test per scenario before launch, and a quarterly record afterwards. The
+    restore drill is reported beside it (`restore_drill`), never as one of the scenarios."""
     now = clock.now()
     out = {}
     for s in SCENARIOS:
@@ -294,4 +338,5 @@ def record(db, region: str) -> dict:
                           .order_by(RecoveryTest.started_at.desc())).first()
         out[s] = {"last_pass": last.started_at.isoformat() if last else None,
                   "current": bool(last and (now - last.started_at).days <= 92)}
-    return {"region": region, "scenarios": out, "launch_ready": all(v["current"] for v in out.values())}
+    return {"region": region, "scenarios": out, "launch_ready": all(v["current"] for v in out.values()),
+            "restore_drill": restore_record(db, region)}

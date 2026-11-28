@@ -45,6 +45,12 @@ module "primary" {
   enable_network_policy = var.enable_network_policy
   enable_valkey         = var.enable_valkey
   valkey_node_type      = var.valkey_node_type
+  enable_restore_drills = var.enable_restore_drills
+
+  # The External Secrets Operator reads this region's copy of the credentials secret, and only that
+  # (external_secrets.tf).
+  enable_external_secrets      = var.enable_external_secrets
+  external_secrets_secret_arns = [local.control_plane_secret_arns.primary]
 
   # After a failover the recovery region writes; to fail back, this region's engine follows the
   # recovery region's archive until it is promoted again (docs/runbooks/region-failover.md).
@@ -74,6 +80,10 @@ module "recovery" {
   enable_network_policy = var.enable_network_policy
   enable_valkey         = var.enable_valkey
   valkey_node_type      = var.valkey_node_type
+  enable_restore_drills = var.enable_restore_drills
+
+  enable_external_secrets      = var.enable_external_secrets
+  external_secrets_secret_arns = [local.control_plane_secret_arns.recovery]
 
   # Its engine runs as a replica of the primary's, restored from the primary's archive (and is
   # promoted in a failover).
@@ -268,6 +278,10 @@ locals {
     mail = local.mail_config
     # Shared limits (valkey.tf): whether each region has a Valkey. Its address and token are in the secret.
     valkey = local.valkey_config
+    # cp-secrets synced by the External Secrets Operator (external_secrets.tf), and the weekly
+    # restore drill (restore_drill.tf). Their roles are per region, below.
+    external_secrets = local.external_secrets_config
+    restore_drill    = local.restore_drill_config
     regions = {
       primary = {
         region        = var.primary_region
@@ -277,6 +291,8 @@ locals {
         engine_bucket = module.primary.engine_backup_bucket
         engine_role   = module.primary.engine_role_arn
         lb_role       = module.primary.lb_controller_role_arn
+        eso_role      = module.primary.external_secrets_role_arn
+        drill_role    = module.primary.restore_drill_role_arn
         vpc_id        = module.primary.vpc_id
         vpc_cidr      = var.primary_cidr
       }
@@ -288,6 +304,8 @@ locals {
         engine_bucket = module.recovery.engine_backup_bucket
         engine_role   = module.recovery.engine_role_arn
         lb_role       = module.recovery.lb_controller_role_arn
+        eso_role      = module.recovery.external_secrets_role_arn
+        drill_role    = module.recovery.restore_drill_role_arn
         vpc_id        = module.recovery.vpc_id
         vpc_cidr      = var.recovery_cidr
       }

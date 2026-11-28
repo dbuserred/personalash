@@ -301,6 +301,28 @@ def run_drill(body: DrillIn, request: Request, ctx: CTX):
     return _drill_view(go(_p(request), body.scenario))
 
 
+class RestoreDrillIn(BaseModel):
+    passed: bool
+    rto_s: float
+    measured: dict = {}
+    details: dict = {}
+
+
+@router.post("/platform/restore-drills", tags=["platform"])
+def restore_drill(body: RestoreDrillIn, request: Request, ctx: CTX):
+    """A restore drill's result, as deploy/aws/k8s/restore_drill.py reports it: the engine's newest
+    backup restored into a throwaway cluster, its canary checked, and the time that took (the RTO)."""
+    import json
+
+    from ..drills import record_restore
+
+    require_platform(ctx)
+    if body.rto_s < 0 or len(json.dumps(body.measured)) + len(json.dumps(body.details)) > 8000:
+        raise errors.InvalidRequest("rto_s must not be negative, and measured and details must be small",
+                                    next_step="Send the drill's own result (deploy/aws/k8s/restore_drill.py).")
+    return _drill_view(record_restore(_p(request), body.passed, body.rto_s, body.measured, body.details))
+
+
 @router.get("/platform/recovery-tests", tags=["platform"])
 def recovery_tests(request: Request, db: DB, ctx: CTX):
     from ..drills import record

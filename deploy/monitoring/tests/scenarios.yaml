@@ -102,6 +102,33 @@
     'cp_drill_last_pass_timestamp_seconds{scenario="zone_loss"}': '0x90'
   fires: {CPRecoveryDrillsStale: 70m}
 
+# Restore drills: 691200 s is 8 days. Times before the test starts are negative.
+- name: a restore drill that last passed 9 days ago warns
+  series:
+    'cp_restore_drill_last_success_timestamp': '-777600x90'
+  fires: {CPRestoreDrillStale: 70m}
+- name: a restore drill that passed this week does not
+  series:
+    'cp_restore_drill_last_success_timestamp': '-86400x90'
+  quiet: {CPRestoreDrillStale: 90m}
+- name: a drill CronJob 9 days old that never passed warns
+  series:
+    'kube_cronjob_created{namespace="cp",cronjob="restore-drill"}': '-777600x90'
+    'kube_cronjob_spec_suspend{namespace="cp",cronjob="restore-drill"}': '0x90'
+  fires: {CPRestoreDrillStale: 70m}
+- name: a new drill CronJob, a suspended one (the standby) or none at all (kind) does not
+  series:
+    'kube_cronjob_created{namespace="cp",cronjob="restore-drill"}': '-3600x90'
+    'kube_cronjob_created{namespace="other",cronjob="restore-drill"}': '-777600x90'
+    'kube_cronjob_spec_suspend{namespace="cp",cronjob="restore-drill"}': '0x90'
+    'kube_cronjob_spec_suspend{namespace="other",cronjob="restore-drill"}': '1x90'
+  quiet: {CPRestoreDrillStale: 90m}
+- name: a suspended drill CronJob 9 days old does not
+  series:
+    'kube_cronjob_created{namespace="cp",cronjob="restore-drill"}': '-777600x90'
+    'kube_cronjob_spec_suspend{namespace="cp",cronjob="restore-drill"}': '1x90'
+  quiet: {CPRestoreDrillStale: 90m}
+
 - name: two failed canary runs in half an hour page
   series:
     'kube_job_status_failed{namespace="cp",job_name="canary-1"}': '1x10'

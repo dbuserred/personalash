@@ -1,0 +1,117 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Dependency updates (deploy/aws/README.md, Dependency updates). Nothing is adopted before it is two weeks old, images and actions stay pinned by digest, and updates come grouped: one PR a month per ecosystem for minor and patch, majors one at a time.",
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
+  "timezone": "UTC",
+  "schedule": ["* * * * 0,6"],
+  "minimumReleaseAge": "14 days",
+  "internalChecksFilter": "strict",
+  "pinDigests": true,
+  "prConcurrentLimit": 5,
+  "prHourlyLimit": 2,
+  "branchConcurrentLimit": 5,
+  "labels": ["dependencies"],
+  "dependencyDashboard": true,
+  "automerge": false,
+  "rebaseWhen": "conflicted",
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "labels": ["dependencies", "security"],
+    "minimumReleaseAge": "14 days",
+    "schedule": ["at any time"]
+  },
+  "osvVulnerabilityAlerts": true,
+  "enabledManagers": ["pep621", "dockerfile", "github-actions", "terraform", "custom.regex"],
+  "pep621": {
+    "managerFilePatterns": ["/^pyproject\\.toml$/"]
+  },
+  "terraform": {
+    "managerFilePatterns": ["/^deploy/aws/terraform/.+\\.tf$/"]
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Images deploy.sh deploys: NAME_IMAGE=\"${NAME_IMAGE:-image:tag@sha256:digest}\"",
+      "managerFilePatterns": ["/^deploy/aws/deploy\\.sh$/"],
+      "matchStrings": [
+        "[A-Z_]+_IMAGE=\"\\$\\{[A-Z_]+:-(?<depName>[a-z0-9][a-z0-9./_-]*):(?<currentValue>[A-Za-z0-9][A-Za-z0-9._-]*)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?\\}\""
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Helm charts deploy.sh installs, each under a '# renovate:' comment naming its repository",
+      "managerFilePatterns": ["/^deploy/aws/deploy\\.sh$/"],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>helm) registryUrl=(?<registryUrl>\\S+) depName=(?<depName>\\S+)\\n[A-Z_]+_CHART_VERSION=\"\\$\\{[A-Z_]+:-(?<currentValue>[0-9][^}\"]*)\\}\""
+      ]
+    },
+    {
+      "customType": "regex",
+      "description": "image: lines in the manifests (placeholders such as __IMAGE__ don't match)",
+      "managerFilePatterns": ["/^deploy/.+\\.ya?ml$/"],
+      "matchStrings": [
+        "image:\\s*[\"']?(?<depName>[a-z0-9][a-z0-9./_-]*):(?<currentValue>[A-Za-z0-9][A-Za-z0-9._-]*)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?[\"']?"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Images CI runs with docker run (Trivy, promtool, amtool)",
+      "managerFilePatterns": ["/^\\.github/workflows/.+\\.ya?ml$/"],
+      "matchStrings": [
+        "TRIVY: (?<depName>aquasec/trivy):(?<currentValue>[0-9][A-Za-z0-9._-]*)",
+        "(?<depName>prom/(?:prometheus|alertmanager)):(?<currentValue>v[0-9][A-Za-z0-9._-]*)"
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Python packages: minor and patch together, once a month",
+      "matchManagers": ["pep621"],
+      "matchUpdateTypes": ["minor", "patch", "pin", "pinDigest", "digest"],
+      "groupName": "Python dependencies (minor and patch)",
+      "schedule": ["* * 1-7 * 0,6"]
+    },
+    {
+      "description": "Dockerfile base images: once a month",
+      "matchManagers": ["dockerfile"],
+      "matchUpdateTypes": ["minor", "patch", "pin", "pinDigest", "digest"],
+      "groupName": "Docker base images (minor and patch)",
+      "schedule": ["* * 1-7 * 0,6"]
+    },
+    {
+      "description": "GitHub Actions: pinned by commit SHA (the version in a comment), once a month",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["minor", "patch", "pin", "pinDigest", "digest"],
+      "groupName": "GitHub Actions (minor and patch)",
+      "schedule": ["* * 1-7 * 0,6"]
+    },
+    {
+      "description": "Charts and images deploy.sh and the manifests deploy: once a month",
+      "matchManagers": ["custom.regex"],
+      "matchUpdateTypes": ["minor", "patch", "pin", "pinDigest", "digest"],
+      "groupName": "Deployed charts and images (minor and patch)",
+      "schedule": ["* * 1-7 * 0,6"]
+    },
+    {
+      "description": "Terraform providers and modules: once a month",
+      "matchManagers": ["terraform"],
+      "matchUpdateTypes": ["minor", "patch", "pin", "pinDigest", "digest"],
+      "groupName": "Terraform providers and modules (minor and patch)",
+      "schedule": ["* * 1-7 * 0,6"]
+    },
+    {
+      "description": "Majors: one PR each, read the release notes first",
+      "matchUpdateTypes": ["major"],
+      "labels": ["dependencies", "major"],
+      "dependencyDashboardApproval": false
+    },
+    {
+      "description": "The engine stays on Postgres 17: no newer than the image's pg_dump (deploy.sh ENGINE_IMAGE)",
+      "matchPackageNames": ["ghcr.io/cloudnative-pg/postgresql"],
+      "allowedVersions": "/^17\\./"
+    }
+  ]
+}

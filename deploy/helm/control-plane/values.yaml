@@ -103,6 +103,11 @@ secrets:
   #   CP_VALKEY_URL: rediss://master.cp-staging-use1-valkey.xxxxxx.use1.cache.amazonaws.com:6379/0
   #   CP_VALKEY_TOKEN: "<generated; never commit it>"
   values: {}
+  # More secrets every pod reads as environment, after the main one (envFrom). AWS staging with the
+  # External Secrets Operator: cp-secrets holds what comes from Secrets Manager (the operator owns
+  # it), and cp-secrets-cluster what deploy.sh makes in the cluster (the engine's URL, the data-plane
+  # token, the assistant's and integrations' keys).
+  extraSecrets: []
 
 # Backup artifacts, sealed data and analytics sessions. Every pod must see the same files, so the
 # volume is ReadWriteMany (or replace with object storage).

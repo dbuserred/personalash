@@ -50,6 +50,18 @@ m7i.large nodes, four RDS db.t4g.medium instances (two Multi-AZ pairs), two NAT 
 EFS and S3, about $19 for the two Valkey caches (shared limits), plus about $10 for WAF (CloudFront itself is about $0 at staging's traffic). This is an estimate from list prices, so check it with the AWS Pricing Calculator for
 your account. Run `terraform destroy` when you don't need it.
 
+Every optional piece is a Terraform variable. What each one adds a month:
+
+| Variable | Default | What it adds | About a month |
+|---|---|---|---|
+| `enable_valkey` | on | an ElastiCache Valkey per region ([Shared limits](#shared-limits)) | $19 |
+| `enable_waf` | on | WAF in front of CloudFront ([HTTPS](#https)) | $10, plus $0.60 per million requests |
+| `enable_waf_logging` | off | WAF's request log in CloudWatch Logs | per GB logged |
+| `enable_pg_endpoint` | off | two Network Load Balancers per region ([Postgres endpoint](#postgres-endpoint)) | $64 for both regions, plus LCUs |
+| `enable_external_secrets` | on | the External Secrets Operator's IAM role per region ([Secrets](#secrets)) | $0 (IAM); its reads are about $0.01 |
+| `enable_restore_drills` | on | a read-only IAM role per region for the weekly [restore drill](#restore-drills) | $0 (IAM); the drills themselves a few cents |
+| `alert_email` / `enable_uptime_checks` | off / on with `alert_email` | a Route 53 health check of the public `/healthz`, a CloudWatch alarm, an SNS email ([Uptime checks](#uptime-checks)) | $2.60–4.85 |
+
 ## Set it up
 
 You need Terraform 1.10 or newer, the AWS CLI, kubectl and Helm 3. Use a dedicated AWS account if
@@ -84,7 +96,9 @@ replication.
    terraform apply staging.plan
    ```
 
-   Narrow `api_allowed_cidrs` to your own and CI's egress addresses if you can.
+   Narrow `api_allowed_cidrs` to your own and CI's egress addresses if you can. To be emailed when
+   the public address stops answering, add `-var alert_email=you@example.com` (see
+   [Uptime checks](#uptime-checks)); AWS then emails you a link you must click to confirm.
 
    Run the apply inside `tmux` (or with `nohup`): it takes 35–45 minutes. If the session dies,
    Terraform dies with it. If that happens, see [If an apply is interrupted](#if-an-apply-is-interrupted).
@@ -553,7 +567,8 @@ What it adds, per region (`terraform/modules/region/valkey.tf`):
 
 The address and token go into the credentials secret in Secrets Manager (`PRIMARY_VALKEY_URL`,
 `PRIMARY_VALKEY_TOKEN`, and the same for `RECOVERY_`); `deploy.sh` copies the region's own pair into
-`cp-secrets` (`CP_VALKEY_URL`, `CP_VALKEY_TOKEN`), which the pods read as environment variables. Neither
+`cp-secrets` (`CP_VALKEY_URL`, `CP_VALKEY_TOKEN`; with the External Secrets Operator, the operator does,
+see [Secrets](#secrets)), which the pods read as environment variables. Neither
 is in the deploy config, an output or a command line. Each region has its own cache: limits are
 regional, and every key starts with `cp:<region>:`.
 
@@ -573,6 +588,137 @@ Turn it off: `terraform apply -var enable_valkey=false`, then deploy both region
 without `CP_VALKEY_URL` and keep their own limits. On kind, `deploy.sh rehearsal` runs a Valkey in
 the cluster instead (`k8s/valkey.yaml`, with a generated token).
 
+## Secrets
+
+The generated credentials (operator and metrics tokens, the platform key, the stores' URLs,
+CloudFront's origin secret, the Valkey address and token) live in one Secrets Manager secret,
+`cp-staging/control-plane`, replicated to us-east-2. **The External Secrets Operator** brings them
+into each cluster's `cp-secrets` and keeps it in step (`enable_external_secrets`, on by default):
+
+- **What it is:** [External Secrets Operator](https://external-secrets.io), installed by `deploy.sh`
+  in both regions from its Helm chart (`ESO_CHART_VERSION`, 2.15.0; image pinned by tag and
+  digest, `ESO_IMAGE`), in namespace `external-secrets`. It reconciles only the `cp` namespace.
+- **Its identity:** IRSA, like every other pod identity here. Its role in each region
+  (`terraform/modules/region/external_secrets.tf`) may call `secretsmanager:GetSecretValue` and
+  `DescribeSecret` on that region's copy of this deployment's secret, by exact ARN: no wildcard and
+  no other secret. The secret uses Secrets Manager's AWS managed key, so no KMS permission is
+  needed (`external_secrets_kms_key_arns` is there for a customer managed key).
+- **What deploy.sh renders** ([`external_secrets.py`](external_secrets.py)): a `SecretStore`
+  (Secrets Manager in the region, the operator's own identity) and an `ExternalSecret` that owns
+  `cp-secrets`, mapping each key from the secret's properties for the region and its role (its
+  own store; the other's as replica in the writer; its own Valkey). It refreshes every
+  `external_secrets_refresh_interval` (1 hour).
+- **What stays with deploy.sh:** what is made in the cluster (the engine's superuser URL, the
+  data-plane token, the assistant's and GitHub/Vercel keys, the pooler's password) goes to
+  `cp-secrets-cluster`, which the pods read too (the chart's `secrets.extraSecrets`). The mail
+  relay's SES credentials and DKIM key are separate secrets: `deploy.sh mail` copies them when the
+  mode is set, and the operator can't read them. The writer's deploy still reads the secret itself
+  to create the directory database and seed the standby's store.
+- **Rotating a value:** change it in Secrets Manager (or `terraform apply -replace=…`), then
+  `deploy/aws/deploy.sh rotate` (both regions; or `rotate primary`). It asks the operator to sync
+  now, refreshes Prometheus' copy of the metrics token and restarts the API and controller pods,
+  which read their secrets at start. Without `rotate`, the new value reaches `cp-secrets` within the
+  refresh interval, and the pods at the next deploy (a checksum of the secrets is a pod
+  annotation, so a changed value restarts them). A new `CP_ORIGIN_SECRET` also needs a deploy of the
+  writer: the load balancer's rule and CloudFront's header carry it.
+- **Fallback:** `terraform apply -var enable_external_secrets=false`, then deploy both regions:
+  the operator lets go of `cp-secrets` and `deploy.sh` writes it on every deploy, from Secrets
+  Manager, through an env file, as before. The kind rehearsal (no AWS) always works that way.
+
+No value is ever on a command line or in a log: the operator writes the Kubernetes Secret itself,
+and `deploy.sh` passes what it handles on stdin or through file descriptors.
+
+**Cost:** nothing for the IAM roles; the operator's three pods (controller, webhook, cert
+controller) take about 30m CPU and 200 MiB on the existing nodes; at a 1-hour refresh, about 1,500
+`GetSecretValue` calls a month in both regions, under a cent.
+
+## Uptime checks
+
+The in-cluster alerts can't page when a whole region or cluster is down, so the public address is
+also checked from outside, two ways:
+
+1. **Route 53 health check** (`terraform/staging/uptime.tf`): every 30 seconds, from AWS's checkers
+   on several continents, `GET https://<CloudFront address or your own name>/healthz`, expecting
+   `200` with `"status":"ok"` in the body. It goes through CloudFront, the way people do: the load
+   balancer accepts only CloudFront's requests (origin lockdown), so it can't be checked directly.
+   `/healthz` needs no sign-in and CloudFront never caches it (the default behaviour uses
+   `CachingDisabled`). After three failed minutes a CloudWatch alarm (us-east-1, where Route 53's
+   metrics are) emails `alert_email` through SNS, and again when it recovers.
+   - **Turn it on:** `terraform apply -var alert_email=you@example.com` (it is on whenever
+     `alert_email` is set; `enable_uptime_checks = true` checks without email, `false` turns it off).
+     It needs CloudFront (`enable_cloudfront`, the default).
+   - **Confirm the email:** AWS sends "AWS Notification - Subscription Confirmation" to that
+     address. Click its link, or nothing is delivered (`terraform output uptime_check` shows what is
+     checked and where alarms go).
+   - **Cost:** about **$2.50 a month** for the check ($0.50, plus $1 each for HTTPS and string
+     matching; $4.75 if AWS bills CloudFront as a non-AWS endpoint) and $0.10 for the alarm; SNS
+     email is free at this volume. A CloudWatch Synthetics canary would do the same for about $10 a
+     month (every 5 minutes) plus its Lambda and S3, so the health check is the cheaper fit for a
+     page that only has to answer.
+   - `shutdown.sh pause` makes the alarm fire (nothing answers until resume).
+2. **A scheduled GitHub workflow** ([`.github/workflows/uptime.yml`](../../.github/workflows/uptime.yml)),
+   free and independent of AWS: every 15 minutes it fetches `<STAGING_URL>/healthz` (three tries).
+   While it fails, one open issue labelled `uptime` says so; it closes itself once the check
+   passes. **Turn it on:** add the repository variable `STAGING_URL` (Settings → Secrets and
+   variables → Actions → Variables), the address `deploy/aws/deploy.sh url` prints. Unset, the
+   workflow skips. It needs no secrets: the job's own token may only write issues. GitHub can run
+   scheduled workflows late and pauses them after 60 days without repository activity.
+
+## Restore drills
+
+Backups count only if they restore. Every week (Sundays 04:17 UTC) a CronJob in the region that
+writes ([`k8s/restore_drill.py`](k8s/restore_drill.py), [`k8s/restore-drill-cronjob.yaml`](k8s/restore-drill-cronjob.yaml)):
+
+1. writes a canary row (`cp_restore_canary` in the engine's `postgres` database), switches WAL and
+   waits for the archiver to ship it;
+2. restores the engine's newest base backup and every archived WAL file from S3 into a throwaway
+   CloudNativePG cluster, `engine-restore-drill` (one instance, a 50 GB volume, no backups of its
+   own), whose IAM role may only read the archives (`terraform/modules/region/restore_drill.tf`);
+3. checks the canary rows there (count and md5 the same, the fresh row present), measures the RTO
+   (creating the cluster to the verified answer; target one hour), and deletes the cluster;
+4. records the result with the HA-09 drills (`engine_restore` in `/v1/platform/recovery-tests`;
+   `deploy.sh report` shows it), and `/metrics` exports `cp_restore_drill_last_success_timestamp`,
+   `cp_restore_drill_duration_seconds` and `cp_restore_drill_last_run_success`.
+   **CPRestoreDrillStale** warns when none has passed in 8 days
+   ([runbook](../../docs/runbooks/restore-drills.md)).
+
+By hand: `deploy/aws/deploy.sh restore-drill` (the writer), or `restore-drill recovery` to restore
+the writer's archive in the standby region, the region-loss case (recorded through the writer).
+`--store` also restores the control plane's own store, RDS, to its latest restorable time as a
+throwaway single-AZ instance, checks it against the live store from inside an API pod and deletes
+it; that needs an operator's AWS credentials (RDS restore and delete), so it isn't in the weekly
+job. The four HA-09 drills (zone, region, dependency loss, data-plane independence) still run in
+sandboxes; this is the one that touches the real backups, and it doesn't count toward launch
+readiness. The kind rehearsal has no object store, so CI tests the drill's logic and manifests
+offline (`tests/test_restore_drill.py`).
+
+**Cost:** IAM only for the role (`enable_restore_drills`, on by default). A drill keeps a 50 GB gp3
+volume and a small pod for about half an hour a week, plus S3 requests: a few cents a month.
+`--store` runs a `db.t4g.medium` for 15–30 minutes: about $0.05 a run.
+
+## Dependency updates
+
+[`renovate.json`](../../renovate.json) configures [Renovate](https://docs.renovatebot.com) for
+the Python packages (`pyproject.toml`), the Dockerfile's base image, the GitHub Actions (kept pinned
+by commit SHA, the version in a comment), the Helm charts and images `deploy.sh` and the manifests
+deploy (the `# renovate:` comments and the `*_IMAGE` pins), and the Terraform providers and modules.
+
+- Nothing is proposed before it is **14 days old** (`minimumReleaseAge`, the repository's rule), and
+  images and actions stay **pinned by digest** (`pinDigests`).
+- Minor and patch updates come **grouped**, one PR per ecosystem on the first weekend of the month;
+  majors come one PR each. PRs open on weekends only, at most 2 an hour and 5 open at once.
+- **Security fixes** (GitHub's alerts and OSV) open at any time, still after 14 days.
+- Nothing merges itself: CI runs on each PR, then a person reads and merges it. The Dependency
+  Dashboard issue lists what is waiting.
+
+**Install it (once, by a repository admin; nothing in the repository can do this):** open
+[github.com/apps/renovate](https://github.com/apps/renovate), choose **Configure**, pick the
+account, and under **Repository access** select **Only select repositories** with this repository.
+Renovate then reads `renovate.json` on the default branch; its first PR, if any, comes on the next
+weekend. To pause it, uninstall the app or set `"enabled": false` in `renovate.json`.
+`tests/test_renovate.py` checks the rules and runs the custom managers' patterns against the files
+they read, since the Renovate CLI isn't run in CI.
+
 ## Stop paying for it
 
 [`shutdown.sh`](shutdown.sh) stops the bill. It works on both regions, and asks you to type a
@@ -580,9 +726,9 @@ confirmation before changing anything.
 
 | Command | What it does | What still bills |
 |---|---|---|
-| `deploy/aws/shutdown.sh status` | Lists what's running in each region (nodes, NAT gateways, load balancers, disks, RDS, Valkey), CloudFront and WAF, and a rough monthly cost. Changes nothing. | – |
+| `deploy/aws/shutdown.sh status` | Lists what's running in each region (nodes, NAT gateways, load balancers, disks, RDS, Valkey), CloudFront and WAF, and a rough monthly cost. Changes nothing. After a destroy it says `staging is not deployed (destroyed or never applied)` and lists anything still left behind. | – |
 | `deploy/aws/shutdown.sh pause` | <ul><li>Deletes the load balancers.</li><li>Scales the node groups to 0.</li><li>Stops the RDS stores.</li></ul> Bring it back with `shutdown.sh resume`, then the staging workflow (about 10 minutes). | **About $225/month** (plus about $19 for the Valkey caches). AWS can't stop EKS control planes, NAT gateways or ElastiCache. RDS **starts itself again after 7 days**: pause again then, or destroy. CloudFront stays (about $0 idle; it answers `502` until the next deploy) and so does WAF (about $10). |
-| `deploy/aws/shutdown.sh destroy [--keep-backups]` | <ol><li>Deletes what Kubernetes created in AWS: load balancers, database disks.</li><li>Runs `terraform destroy` on both regions. It disables the CloudFront distribution, waits, then deletes it and its WAF: about 15 minutes of the run.</li><li>Checks for anything left behind that still bills.</li></ol> Recreate with `terraform apply` and the staging workflow (about 30 minutes). | **About $0–2/month:** the Terraform state bucket, its lock table and the CI role (`terraform/bootstrap`). With `--keep-backups`, also the engine backup buckets. |
+| `deploy/aws/shutdown.sh destroy [--keep-backups]` | <ol><li>Deletes what Kubernetes created in AWS: load balancers, database disks.</li><li>Runs `terraform destroy` on both regions. It disables the CloudFront distribution, waits, then deletes it and its WAF: about 15 minutes of the run.</li><li>Checks for anything left behind that still bills: running EC2 instances of either cluster (by `eks:cluster-name`, `kubernetes.io/cluster/<name>` or the `cp-staging-*` node security group), the node groups' `eks-*` Auto Scaling groups, EKS clusters and node groups, NAT gateways not yet deleted, load balancers, unattached cluster disks, Elastic IPs, RDS instances and CloudFront. Each is printed with the command that removes it, and the destroy fails until none is left.</li></ol> Recreate with `terraform apply` and the staging workflow (about 30 minutes). | **About $0–2/month:** the Terraform state bucket, its lock table and the CI role (`terraform/bootstrap`). With `--keep-backups`, also the engine backup buckets. |
 
 - **Order:** run `destroy` from the same machine and Terraform setup you ran `apply` with. Set
   `TF_VAR_FILE` if you used a var file.
@@ -600,6 +746,8 @@ confirmation before changing anything.
 | Alerts | Prometheus and Alertmanager run in each region (`cp-monitoring`); see [`../monitoring`](../monitoring/README.md). Every alert links its runbook in [`docs/runbooks`](../../docs/runbooks/README.md). To send alerts to Slack or a webhook (PagerDuty, Opsgenie), add the repository secrets `ALERT_SLACK_WEBHOOK_URL` or `ALERT_WEBHOOK_URL`. |
 | The control plane's store | `deploy/aws/deploy.sh sql primary` (psql inside an API pod, with its credentials) |
 | Recovery drills | Console → Platform → Run, or `POST /v1/platform/drills`. Each runs in its own process. |
+| Restore drill | Weekly by itself; `deploy/aws/deploy.sh restore-drill [primary\|recovery] [--store]` by hand. See [Restore drills](#restore-drills). |
+| Rotate a secret | Change it in Secrets Manager, then `deploy/aws/deploy.sh rotate`. See [Secrets](#secrets). |
 | Strata's sample datasets | `deploy/aws/deploy.sh datasets [--image <tag>]` builds the shared catalog (NYC taxi 2024, TPC-H and TPC-DS at scale 1, as Iceberg tables in the `datasets` bucket from `terraform/staging/datasets.tf`). It builds once in the region that writes, with the write role, then mirrors the current snapshot read-only onto each region's volume, with the read role. It takes about 30 minutes the first time. A repeat run skips datasets that are up to date. See [docs/strata.md](../../docs/strata.md#sample-datasets-and-getting-started). |
 | Strata's GitHub integration | In each region, create a secret `cp-github` in namespace `cp` with `CP_GITHUB_APP_ID`, `CP_GITHUB_APP_SLUG`, `CP_GITHUB_CLIENT_ID`, and the secrets `CP_GITHUB_CLIENT_SECRET`, `CP_GITHUB_APP_PRIVATE_KEY` (the App's `.pem`) and `CP_GITHUB_WEBHOOK_SECRET`: `kubectl -n cp create secret generic cp-github --from-literal=CP_GITHUB_APP_ID=… --from-file=CP_GITHUB_APP_PRIVATE_KEY=app.pem …`. The next deploy carries them into `cp-secrets` (the private key with `\n` escapes). Never commit real values. Creating the App and its permissions: [docs/strata.md](../../docs/strata.md#github-integration). |
 | Strata's Vercel integration | In each region, create a secret `cp-vercel` in namespace `cp` with `CP_VERCEL_CLIENT_ID`, `CP_VERCEL_INTEGRATION_SLUG` and the secret `CP_VERCEL_CLIENT_SECRET` (from Vercel's Integrations Console): `kubectl -n cp create secret generic cp-vercel --from-literal=CP_VERCEL_CLIENT_ID=… --from-literal=CP_VERCEL_INTEGRATION_SLUG=… --from-literal=CP_VERCEL_CLIENT_SECRET=…`. The next deploy carries them into `cp-secrets`. Never commit real values. Without them nothing about Vercel shows. `CP_PUBLIC_URL` should be set: it is the URL linked Vercel projects get. Creating the integration (Redirect URL, webhook URL and events, scopes): [docs/strata.md](../../docs/strata.md#vercel). |
@@ -788,14 +936,11 @@ have been seen, for example in a log:
 cd deploy/aws/terraform/staging
 terraform apply -var deployer_role_arn=$ARN -replace=random_password.admin_token
 cd ../../../..
-deploy/aws/deploy.sh primary  --image <deployed tag>    # rewrites cp-secrets from the new value
-deploy/aws/deploy.sh recovery --image <deployed tag>
-for ctx in cp-staging-primary cp-staging-recovery; do
-  kubectl --context $ctx -n cp rollout restart deploy/cp-control-plane-api deploy/cp-control-plane-controller
-done
+deploy/aws/deploy.sh rotate     # both regions: cp-secrets synced now, the pods restarted
 ```
 
-The pods read the token at start, hence the restart. The old token stops working once every pod
+The pods read the token at start, hence the restart. (With `enable_external_secrets = false`,
+`rotate` rewrites `cp-secrets` from Secrets Manager itself; a deploy of each region does the same.) The old token stops working once every pod
 has restarted. Get the new one with
 `kubectl --context cp-primary -n cp get secret cp-secrets -o jsonpath='{.data.CP_ADMIN_TOKEN}' | base64 -d`.
 
@@ -810,12 +955,13 @@ images are deleted along with everything else.
 | | |
 |---|---|
 | `terraform/bootstrap` | State bucket, GitHub OIDC provider, deploy role |
-| `terraform/modules/region` | One region: VPC, EKS, EFS, KMS, engine backup bucket and role, RDS store, the Valkey for shared limits (`valkey.tf`) |
-| `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, the sample datasets bucket and its roles (`datasets.tf`), the API pods' role for Strata's AWS integration (`aws_integration.tf`), CloudFront, WAF and your own domain's certificate and DNS (`cloudfront.tf`), Amazon SES and email DNS (`mail.tf`), whether the Postgres endpoint is on (`pg_endpoint.tf`), and whether each region has a Valkey (`valkey.tf`) |
-| `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project |
+| `terraform/modules/region` | One region: VPC, EKS, EFS, KMS, engine backup bucket and role, RDS store, the Valkey for shared limits (`valkey.tf`), the External Secrets Operator's role (`external_secrets.tf`) and the restore drill's (`restore_drill.tf`) |
+| `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, the sample datasets bucket and its roles (`datasets.tf`), the API pods' role for Strata's AWS integration (`aws_integration.tf`), CloudFront, WAF and your own domain's certificate and DNS (`cloudfront.tf`), Amazon SES and email DNS (`mail.tf`), whether the Postgres endpoint is on (`pg_endpoint.tf`), whether each region has a Valkey (`valkey.tf`), the External Secrets Operator (`external_secrets.tf`), restore drills (`restore_drill.tf`), and the uptime check with its alarm and email (`uptime.tf`) |
+| `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project, rotate secrets, run a restore drill |
+| `external_secrets.py` | The External Secrets Operator's `SecretStore` and `ExternalSecret` for each region and role (`deploy.sh` renders them) |
 | `mail.py` | Outbound email: the mail server for each mode (Mailpit, or Postfix to SES or direct), its Service and NetworkPolicy, the control plane's SMTP settings, and `mail check`'s DNS checks (`deploy.sh mail` renders them) |
 | `pg_endpoint.py` | The Postgres endpoint's poolers, load balancer annotations and NetworkPolicy (`deploy.sh` renders them; off unless `enable_pg_endpoint`) |
 | `edge.py` | The public edge: the load balancer's annotations (CloudFront only, with the secret header), the public address, and pointing CloudFront's origin at the writer's load balancer |
 | `engine_purge.py` | `wipe-projects --purge-engine-backups`: one region's engine archive emptied of everything older than a fresh base backup |
 | `values-staging*.yaml`, `values-rehearsal.yaml` | Chart values for staging, its standby, and the CI rehearsal |
-| `k8s/` | Tour Job, canary, the test tenant's Vault, the sample datasets' build and sync Jobs, and the rehearsal's Valkey |
+| `k8s/` | Tour Job, canary, the restore drill (`restore_drill.py` and its CronJob), the test tenant's Vault, the sample datasets' build and sync Jobs, and the rehearsal's Valkey |

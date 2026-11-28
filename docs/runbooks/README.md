@@ -17,6 +17,7 @@ Alerts are defined in [`deploy/monitoring/rules`](../../deploy/monitoring/rules)
 | CPCustomerKeyCutoffSlow | page | [customer-key-cutoff](customer-key-cutoff.md) |
 | CPWriterFenced | page | [region-failover](region-failover.md) |
 | CPRecoveryDrillsStale | warning | [recovery-drills](recovery-drills.md) |
+| CPRestoreDrillStale | warning | [restore-drills](restore-drills.md) |
 | CPNotificationsStuck, CPUsageHeldBack | warning | [delivery-backlog](delivery-backlog.md) |
 | CPCanaryFailing | page | [canary-failing](canary-failing.md) |
 | CPCanaryNotRunning | warning | [canary-failing](canary-failing.md) |

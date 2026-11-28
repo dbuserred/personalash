@@ -151,6 +151,21 @@ groups:
         annotations:
           summary: A recovery drill hasn't passed this quarter; the region is not launch-ready.
           runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/recovery-drills.md
+      - alert: CPRestoreDrillStale
+        # The weekly restore drill (deploy/aws/k8s/restore_drill.py) hasn't passed in 8 days: either
+        # the newest pass is older, or none has passed since the CronJob was made over 8 days ago.
+        # Where no drill is scheduled (the kind rehearsal, a suspended CronJob) it stays quiet.
+        expr: |
+          (time() - max(cp_restore_drill_last_success_timestamp) > 8 * 86400)
+          or
+          (absent(cp_restore_drill_last_success_timestamp)
+            and on () (time() - max(kube_cronjob_created{namespace="cp", cronjob="restore-drill"}
+              and on (namespace, cronjob) (kube_cronjob_spec_suspend == 0)) > 8 * 86400))
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: No restore drill has passed in 8 days; nothing shows that the engine's backups still restore.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/restore-drills.md
 
   - name: cp-delivery
     rules:
