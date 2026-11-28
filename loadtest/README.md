@@ -22,6 +22,49 @@ python -m loadtest --db postgresql+psycopg://postgres:postgres@localhost/cp_load
 It writes `loadtest-report.md` and `.json`, and exits non-zero if a budget is missed. CI runs it at
 20,000 projects on every change (the `loadtest` job).
 
+## Real-world load test: 10,000 tenants, 1,000,000 databases
+
+`python -m loadtest.realworld` (`realworld.py`) runs a fleet the way production traffic would use it:
+
+| | Default |
+|---|---|
+| Tenants / databases | 10,000 / 1,000,000. Sizes follow a power law (`--skew 0.9`): the largest tenant has about 63,000 databases (a database per customer), the median about 30 |
+| Active tenants | Exactly 500 at any time. Each stays about 15 min (log-normal), then another takes its place, picked with a bias to bigger tenants |
+| Active databases | Up to 2,000 running at any time. An active tenant works on about c×√(its size) databases at once, each for about 4 min; tenants want 1.2× the ceiling, so it stays full |
+| How a database wakes | A connection: `/v1/dataplane/connect` resumes it (202, then retries until ready). While in use: a new connection about every 2 min and an activity report every 60 s. Afterwards the controller's idle check suspends it (idle window 60 s) |
+| Management API | Each active tenant about every 30 s: project, resources, health, metrics, backups, the project list (90%); manual backups, idle-window updates, new projects (10%) |
+
+The ceiling is enforced as a client fleet would hit it: a new database session waits while
+in-use plus not-yet-suspended databases are at 2,000. A sampler reads the store every 10 s and checks
+the real number of running endpoints against it.
+
+The engine is simulated (`fleet_controller.py`): the seeder writes the million databases to the
+store only, so the controller starts with an in-memory Mercury in which every seeded database
+exists. Everything else is the real control plane: admission, capacity, operations, metering, idle
+suspension and the data path's connection decisions.
+
+```bash
+createdb cp_rw
+python -m loadtest.realworld --db postgresql+psycopg://postgres:postgres@localhost/cp_rw --minutes 20
+# again on the same fleet, without seeding (about 10 min at full size):
+python -m loadtest.realworld --db postgresql+psycopg://postgres:postgres@localhost/cp_rw --reuse --minutes 20
+```
+
+- **What it checks:** running databases never above the ceiling; 500 tenants active throughout;
+  the ceiling kept at least 85% full; management p99 (reads 750 ms, changes 500 ms); connecting to
+  a running database p99 500 ms; waking a database p95 10 s with none timing out; the controller's
+  cycle p95 10 s; no 5xx.
+- **What it writes:** `loadtest-realworld-report.md` and `.json`, with every request type's
+  latency, the wake time, and the active counts over time. It exits non-zero if a budget is missed.
+- **Scaling:** `--scale 0.1` runs the same shape at 1/10 (1,000 tenants, 100,000 databases, 50 active
+  tenants, 200 running). CI runs it at `--scale 0.01` with sessions shortened to fit 4 minutes.
+- **Machine:** at full size, seeding takes about 10 minutes and about 10 GB of Postgres. The load
+  (about 100 requests/s plus a controller over a million databases) wants more than a laptop: on
+  AWS, a `c7i.4xlarge` (16 vCPU) with Postgres on the same machine, and `--workers 8`.
+- **Its manifest** (`--manifest`, default `loadtest-realworld-fleet.json`) holds the run's master
+  key and every tenant's token, so `--reuse` can run again. It is written readable by you only;
+  delete it with the test database.
+
 ## Results at 100,000 projects
 
 Machine: 4 vCPU, with Postgres 16, the load generator, 3 API workers and the controller all

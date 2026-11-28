@@ -12,6 +12,8 @@ Rows are built from the models' own columns, so the schema stays the migrations'
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import json
 import random
 import time
@@ -35,10 +37,21 @@ def _flush(conn, model, rows: list) -> None:
     rows.clear()
 
 
+def endpoint_password(password_key: bytes, endpoint_id: str) -> str:
+    """A seeded endpoint's password, derived so a load generator can connect to any of a million
+    endpoints without the seeder handing it a million secrets."""
+    return hmac.new(password_key, endpoint_id.encode(), hashlib.sha256).hexdigest()[:32]
+
+
 def seed(url: str, master_key: str, tenants: int, per_tenant: int, active_share: float = 0.02,
          region: str = "us-east-1", plan: str = "payg", sample_tokens: int = 200, cells: int = 4,
-         seed_: int = 1) -> dict:
+         seed_: int = 1, sizes: list[int] | None = None, project_policy: dict | None = None,
+         password_key: bytes | None = None, progress=None) -> dict:
+    """`sizes`, when given, is the number of projects of each tenant (one entry per tenant) instead of
+    `per_tenant` for all. `password_key` derives each endpoint's password (endpoint_password)."""
     rng = random.Random(seed_)
+    if sizes is not None and len(sizes) != tenants:
+        raise ValueError("sizes needs one entry per tenant")
     engine = make_engine(url)
     migrate.upgrade(engine)
     from control_plane.plans import get_plan
@@ -69,11 +82,12 @@ def seed(url: str, master_key: str, tenants: int, per_tenant: int, active_share:
             for scope_type, scope_id in (("tenant", tid), ("workspace", wid)):
                 rows[RoleBinding].append(dict(id=new_id("rb"), tenant_id=tid, principal_id=uid, scope_type=scope_type,
                                               scope_id=scope_id, role="owner", **base))
-            for pi in range(per_tenant):
+            for pi in range(per_tenant if sizes is None else sizes[ti]):
                 pid = new_id("prj")
                 rows[Project].append(dict(id=pid, tenant_id=tid, workspace_id=wid, name=f"p{pi}", region=region,
                                           isolation="shared", state="ready", state_changed_at=now,
-                                          publishable_key=new_publishable_key(), regulated=False, policy={},
+                                          publishable_key=new_publishable_key(), regulated=False,
+                                          policy=dict(project_policy or {}),
                                           uniq_key=f"p{pi}", template={}, **base))
                 if tokens and tokens[-1]["tenant_id"] == tid:
                     tokens[-1]["projects"].append(pid)
@@ -94,8 +108,9 @@ def seed(url: str, master_key: str, tenants: int, per_tenant: int, active_share:
                                                    **({"pitr_since": now.isoformat()} if pitr else {})}}),
                 ]
                 sec = new_id("sec")
+                pw = endpoint_password(password_key, ep) if password_key else new_id("pw")
                 rows[Secret].append(dict(id=sec, tenant_id=tid, project_id=pid, region=region, name=f"{ep}/password",
-                                         version=1, value_enc=vault.encrypt_str(new_id("pw")), **base))
+                                         version=1, value_enc=vault.encrypt_str(pw), **base))
                 active = rng.random() < active_share
                 counts["active_endpoints"] += active
                 rows[Resource].append(dict(
@@ -115,10 +130,12 @@ def seed(url: str, master_key: str, tenants: int, per_tenant: int, active_share:
                                          expires_at=now + timedelta(days=7), legal_hold=False, **base))
                 counts["projects"] += 1
                 counts["resources"] += 4
+                if len(rows[Resource]) >= 20000:  # inside the loop: one tenant can have 100,000 projects
+                    for m in rows:
+                        _flush(conn, m, rows[m])
+                    if progress:
+                        progress(counts)
             counts["tenants"] += 1
-            if len(rows[Resource]) >= 20000:
-                for m in rows:
-                    _flush(conn, m, rows[m])
         for m in rows:
             _flush(conn, m, rows[m])
     engine.dispose()
