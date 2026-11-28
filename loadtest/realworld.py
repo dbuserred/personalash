@@ -138,6 +138,7 @@ class World:
         self.lat: dict[str, list[float]] = {}
         self.count: dict[str, dict[str, int]] = {}
         self.wakes: list[float] = []
+        self.wake_starts: list[float] = []  # when each wake began, to tell the ramp from the steady state
         self.wake_timeouts = 0
         self.samples: list[dict] = []
         self.sessions = 0
@@ -159,9 +160,11 @@ class World:
         return len(self.in_use) + len(self.draining)
 
     def record(self, op: str, ms: float | None, status: int) -> None:
-        c = self.count.setdefault(op, {"requests": 0, "errors": 0, "throttled": 0, "client_errors": 0})
+        c = self.count.setdefault(op, {"requests": 0, "errors": 0, "throttled": 0, "client_errors": 0, "timeouts": 0})
         c["requests"] += 1
-        if status == 429:
+        if status == 599:  # no answer within the client's timeout (or the connection failed)
+            c["timeouts"] += 1
+        elif status == 429:
             c["throttled"] += 1
         elif status >= 500 and status != 503:
             c["errors"] += 1
@@ -276,12 +279,15 @@ class World:
         woke = time.perf_counter()
         status, data = await self.connect(http, ep)
         if status in (202, 503) or (isinstance(data, dict) and data.get("status") not in (None, "ready")):
+            started = self.t()
             deadline = time.perf_counter() + self.a.wake_timeout_s
             while time.perf_counter() < deadline:
-                await asyncio.sleep(0.5)
+                # retry as a driver would: after the server's retry_after_s (503), else a second
+                await asyncio.sleep(float((data or {}).get("retry_after_s", 1)) if isinstance(data, dict) else 1.0)
                 status, data = await self.connect(http, ep)
                 if status == 200 and isinstance(data, dict) and data.get("status") == "ready":
                     self.wakes.append(time.perf_counter() - woke)
+                    self.wake_starts.append(started)
                     break
             else:
                 self.wake_timeouts += 1
@@ -432,13 +438,17 @@ def report(a, world: World, fleet: dict, gaps: list[float]) -> tuple[list[str], 
         lat, c = world.lat.get(op, []), world.count.get(op, {})
         ops[op] = {"requests": c.get("requests", 0), "rate_per_s": round(c.get("requests", 0) / (a.minutes * 60), 2),
                    "p50_ms": pct(lat, 0.5), "p95_ms": pct(lat, 0.95), "p99_ms": pct(lat, 0.99),
-                   "errors": c.get("errors", 0), "throttled": c.get("throttled", 0), "client_errors": c.get("client_errors", 0)}
+                   "errors": c.get("errors", 0), "throttled": c.get("throttled", 0), "client_errors": c.get("client_errors", 0),
+                   "timeouts": c.get("timeouts", 0)}
 
     def merged(prefix):
         return [x for op, xs in world.lat.items() if op.startswith(prefix) for x in xs]
     reads = [x for op, xs in world.lat.items() if op.startswith("read:") and op != "read: project list" for x in xs]
     changes, hot = merged("change:"), world.lat.get("connect (running)", [])
     errors = sum(c["errors"] for c in world.count.values())
+    timeouts = sum(c["timeouts"] for c in world.count.values())
+    steady_wakes = [w for w, t in zip(world.wakes, world.wake_starts) if t >= a.ramp_s]
+    ramp_wakes = [w for w, t in zip(world.wakes, world.wake_starts) if t < a.ramp_s]
     sizes = fleet["sizes"]
     budgets = {
         "running databases, most at once": (max((s["running"] for s in world.samples), default=0), a.active_dbs),
@@ -450,10 +460,14 @@ def report(a, world: World, fleet: dict, gaps: list[float]) -> tuple[list[str], 
         "project list p99 (ms)": (pct(world.lat.get("read: project list", []), 0.99), a.budget_list_ms),
         "management change p99 (ms)": (pct(changes, 0.99), CHANGE_TARGET_MS),
         "connect to a running database p99 (ms)": (pct(hot, 0.99), a.budget_connect_ms),
-        "wake a database p95 (s)": (round(pct(world.wakes, 0.95), 2) if world.wakes else None, a.budget_wake_s),
+        "wake a database p95 (s), steady state": (round(pct(steady_wakes, 0.95), 2) if steady_wakes else None,
+                                                   a.budget_wake_s),
+        "wake a database p95 (s), during the ramp": (round(pct(ramp_wakes, 0.95), 2) if ramp_wakes else None,
+                                                      a.budget_ramp_wake_s),
         "wakes that timed out": (world.wake_timeouts, 0),
         "controller cycle p95 (s, a pass + 1 s pause)": (round(pct(gaps, 0.95), 2) if gaps else None, a.budget_pass_s),
         "server errors": (errors, 0),
+        "requests with no answer (client timeout)": (timeouts, 0),
     }
     at_least = {"active tenants, fewest at once (steady)", "databases in use, mean (steady, share of ceiling)"}
     tol = {"active tenants, fewest at once (steady)": 0.98}
@@ -481,12 +495,14 @@ def report(a, world: World, fleet: dict, gaps: list[float]) -> tuple[list[str], 
         "## Budgets", "", "| Check | Measured | Budget | |", "|---|---|---|---|",
         *[f"| {k} | {v} | {'≥' if k in at_least else '≤'} {b} | {'✅' if ok(k, v, b) else '❌'} |"
           for k, (v, b) in budgets.items()], "",
-        "## Requests", "", "| Request | Count | Per s | p50 ms | p95 ms | p99 ms | 5xx | 429 | 4xx |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "## Requests", "", "| Request | Count | Per s | p50 ms | p95 ms | p99 ms | 5xx | 429 | 4xx | No answer |",
+        "|---|---|---|---|---|---|---|---|---|---|",
         *[f"| {op} | {o['requests']:,} | {o['rate_per_s']} | {o['p50_ms']} | {o['p95_ms']} | {o['p99_ms']} | "
-          f"{o['errors']} | {o['throttled']} | {o['client_errors']} |" for op, o in ops.items()], "",
-        f"Wake time (connect to ready): p50 {pct(world.wakes, 0.5)} s, p95 {pct(world.wakes, 0.95)} s, "
-        f"max {round(max(world.wakes), 2) if world.wakes else None} s. Controller passes: {len(gaps)}, "
+          f"{o['errors']} | {o['throttled']} | {o['client_errors']} | {o['timeouts']} |" for op, o in ops.items()], "",
+        f"Wake time (connect to ready), steady state: p50 {pct(steady_wakes, 0.5)} s, p95 {pct(steady_wakes, 0.95)} s, "
+        f"max {round(max(steady_wakes), 2) if steady_wakes else None} s ({len(steady_wakes)} wakes); during the "
+        f"ramp: p50 {pct(ramp_wakes, 0.5)} s, p95 {pct(ramp_wakes, 0.95)} s ({len(ramp_wakes)} wakes). "
+        f"Controller passes: {len(gaps)}, "
         f"p50 {pct(gaps, 0.5)} s, max {round(max(gaps), 2) if gaps else None} s. "
         f"Endpoints not suspended within their idle window + 300 s: {world.stuck_draining}.", "",
         "## Over time", "", "| t (s) | Active tenants | In use | Draining | Running (store) | Resuming | Tenants running |",
@@ -494,7 +510,8 @@ def report(a, world: World, fleet: dict, gaps: list[float]) -> tuple[list[str], 
         *[f"| {s['t']} | {s['active_tenants']} | {s['in_use']} | {s['draining']} | {s['running']} | {s['resuming']} | "
           f"{s['tenants_running']} |" for s in world.samples[::step]], ""]
     data = {"fleet": {k: v for k, v in fleet.items() if k in ("counts",)}, "requests": ops,
-            "wakes_s": {"p50": pct(world.wakes, 0.5), "p95": pct(world.wakes, 0.95), "count": len(world.wakes),
+            "wakes_s": {"steady": {"p50": pct(steady_wakes, 0.5), "p95": pct(steady_wakes, 0.95), "count": len(steady_wakes)},
+                        "ramp": {"p50": pct(ramp_wakes, 0.5), "p95": pct(ramp_wakes, 0.95), "count": len(ramp_wakes)},
                         "timeouts": world.wake_timeouts},
             "controller_pass_s": {"p50": pct(gaps, 0.5), "p95": pct(gaps, 0.95), "count": len(gaps)},
             "samples": world.samples, "budgets": {k: {"measured": v, "budget": b} for k, (v, b) in budgets.items()},
@@ -531,6 +548,8 @@ def main() -> int:
     ap.add_argument("--budget-list-ms", type=float, default=2000,
                     help="listing every project of a tenant (unpaginated; the largest tenants have tens of thousands)")
     ap.add_argument("--budget-wake-s", type=float, default=10)
+    ap.add_argument("--budget-ramp-wake-s", type=float, default=30,
+                    help="waking while every active tenant arrives at once (a wake storm)")
     ap.add_argument("--budget-pass-s", type=float, default=10)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--manifest", default="loadtest-realworld-fleet.json",

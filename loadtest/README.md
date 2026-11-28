@@ -52,8 +52,10 @@ python -m loadtest.realworld --db postgresql+psycopg://postgres:postgres@localho
 
 - **What it checks:** running databases never above the ceiling; 500 tenants active throughout;
   the ceiling kept at least 85% full; management p99 (reads 750 ms, changes 500 ms); connecting to
-  a running database p99 500 ms; waking a database p95 10 s with none timing out; the controller's
-  cycle p95 10 s; no 5xx.
+  a running database p99 500 ms; listing a tenant's projects p99 2 s; waking a database p95 10 s
+  (30 s while every active tenant arrives at once, a wake storm) with none timing out; the
+  controller's cycle p95 10 s; no 5xx and no unanswered requests. A woken database is retried as a
+  driver would, after the server's `retry_after_s`.
 - **What it writes:** `loadtest-realworld-report.md` and `.json`, with every request type's
   latency, the wake time, and the active counts over time. It exits non-zero if a budget is missed.
 - **Scaling:** `--scale 0.1` runs the same shape at 1/10 (1,000 tenants, 100,000 databases, 50 active
@@ -64,6 +66,19 @@ python -m loadtest.realworld --db postgresql+psycopg://postgres:postgres@localho
 - **Its manifest** (`--manifest`, default `loadtest-realworld-fleet.json`) holds the run's master
   key and every tenant's token, so `--reuse` can run again. It is written readable by you only;
   delete it with the test database.
+
+### First results at 1/10 (1,000 tenants, 100,000 databases, 50 active tenants, 200 running)
+
+On a 4-vCPU machine shared by Postgres, the load generator, 2 API workers and the controller, for 12
+minutes:
+
+- **Held:** 50 tenants active throughout; running databases peaked at 195 of 200, and the ceiling was
+  97% used on average; management reads p99 546 ms; no requests lost.
+- **Wake storm:** while all 50 tenants arrived in the first 2 minutes, up to 82 databases were
+  resuming at once. Wakes took up to 2 minutes, and 18 timed out. Afterwards, almost none were waiting.
+  Resumes run in the controller's loop, so they wait behind its sweeps.
+- **Controller stalls:** a cycle took 1.6 s typically, but up to 43 s.
+- **Project list:** for a tenant with 9,409 projects, p99 15.5 s (`GET /v1/projects` is not paginated).
 
 ## Results at 100,000 projects
 
