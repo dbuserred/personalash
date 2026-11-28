@@ -168,7 +168,7 @@ resource "aws_secretsmanager_secret" "control_plane" {
   provider                = aws.primary
   name                    = "${local.name}/control-plane"
   description             = "Control plane credentials for ${var.environment} (deploy.sh reads them)"
-  recovery_window_in_days = 7
+  recovery_window_in_days = 0 # staging: a destroy frees the name at once, so the next apply can create it again
   replica {
     region = var.recovery_region
   }

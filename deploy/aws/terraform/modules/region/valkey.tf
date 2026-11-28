@@ -32,7 +32,7 @@ resource "aws_elasticache_subnet_group" "valkey" {
 resource "aws_security_group" "valkey" {
   count       = var.enable_valkey ? 1 : 0
   name        = "${var.name}-valkey"
-  description = "Valkey from the cluster's nodes only"
+  description = "Valkey from the cluster nodes only"
   vpc_id      = module.vpc.vpc_id
   tags        = local.tags
 }
@@ -40,7 +40,7 @@ resource "aws_security_group" "valkey" {
 resource "aws_vpc_security_group_ingress_rule" "valkey_from_nodes" {
   count                        = var.enable_valkey ? 1 : 0
   security_group_id            = aws_security_group.valkey[0].id
-  description                  = "Valkey from the EKS nodes (the VPC CNI gives pods their node's security groups)"
+  description                  = "Valkey from the EKS nodes (the VPC CNI gives pods the node security groups)"
   referenced_security_group_id = module.eks.node_security_group_id
   ip_protocol                  = "tcp"
   from_port                    = 6379
