@@ -366,6 +366,9 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     from .strata import dashboards as strata_dashboards
 
     app.include_router(strata_dashboards.router)
+    from .strata import notebooks as strata_notebooks
+
+    app.include_router(strata_notebooks.router)
 
     from .strata import datasets as strata_datasets
 

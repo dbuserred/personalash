@@ -200,7 +200,9 @@ def _no_pdb(name: str) -> bool:
     """Tools that don't use the project's Postgres (so it isn't woken for them)."""
     from .functions.ai import NAMES as FN_NAMES
 
-    return name.startswith(("teradata_", "tdmcp_", "dbt_")) or name in FN_NAMES
+    from .notebooks import TOOL_NAMES as NB_NAMES
+
+    return name.startswith(("teradata_", "tdmcp_", "dbt_")) or name in FN_NAMES or name in NB_NAMES
 
 
 class _Limiter(shared.Window):

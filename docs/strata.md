@@ -2106,6 +2106,9 @@ Guardrail examples:
 - **MCP** (agent tokens and AWS sign-ins), **the assistant** and **the terminal**: each tool call or
   `sql` command is checked (`strata:ExecuteSql`, `strata:ListTables`, `strata:ApplyMigration`, …);
   opening the terminal is `strata:UseTerminal`.
+- **Notebooks**: `strata:RunNotebook` and then the cell's engine action: `strata:ExecuteSql` for
+  read-only SQL, `strata:RevealKeys` for SQL that changes data (the SQL editor's rule),
+  `strata:QueryTeradata` or `strata:ExecuteTeradataStatement` for Teradata.
 - **OAuth apps' tokens** on a project's REST API, storage and MCP: `strata:CallDataApi` and
   `strata:CallMcpServer` (guardrails and the app's cap; keys: `strata:OAuthClientId`,
   `strata:OAuthScopes`, time).
@@ -2203,6 +2206,116 @@ queries return `numeric`/`DECIMAL` values as their exact text (`"806663.00"`), a
 names its columns' types, and the grids right-align numeric columns. Importing a table into
 analytics keeps `numeric(p,s)` columns as `DECIMAL(p,s)`. The REST API is unchanged: JSON numbers,
 as PostgREST returns them.
+
+## Notebooks
+
+The **Notebooks** page (after the SQL editor in the sidebar) keeps queries and notes together, like
+a Jupyter notebook or saved SQL snippets taken further. A notebook is an ordered list of cells:
+
+| Cell | Runs | Who may run it |
+|---|---|---|
+| **SQL (Postgres)** | One statement, read-only, on the project's `main` database | Viewers and up |
+| **SQL** with **Allow changes** | As the project's owner, several statements allowed (as in the SQL editor) | Editors (and `strata:RevealKeys`) |
+| **Analytics (DuckDB)** | On one of the project's analytics sessions (the latest unless the cell names one), with the shared NYC taxi, TPC-H and TPC-DS datasets readable; read-only unless **Allow changes** | Editors, as on the Analytics page |
+| **Teradata** | On the Teradata system attached to Elastic Compute (only when one is); read-only unless **Allow changes** | Editors, with `strata:QueryTeradata` / `strata:ExecuteTeradataStatement` |
+| **Markdown** | Never: notes, headings, lists, `code`, quotes and http(s) links. HTML in it is shown as text | — |
+
+There are **no Python cells**. Strata has no general-purpose sandbox for running code (the dbt
+runner's sandbox runs dbt and nothing else), and a notebook isn't a good enough reason to add a
+new way to run arbitrary code next to the platform. Notebooks run queries only.
+
+**Working with a notebook.**
+- **New notebook**, **Import .ipynb**, and on each card **Duplicate** and **Delete**. Click the title
+  to rename it. Changes save themselves a second after you stop typing ("Saved · version 4").
+- Add cells with the **+ SQL / Analytics / Teradata / Markdown** bars between cells; move cells up and
+  down, change their type, delete them. Double-click a Markdown cell (or **Edit**) to change it.
+- **Run** a cell (or Ctrl/⌘+Enter in it), or **Run all**: the cells run one after another, in order,
+  and stop at the first error, which is shown in its cell (with the SQLSTATE or Teradata error code
+  and the next step). **Cancel** stops the run: no further cell starts, and the page stops waiting
+  for the one in flight. A statement already sent still finishes on the server within its time
+  limit (15 s for SQL, 30 s for analytics, Teradata's request deadline); nothing is left running
+  beyond it.
+- Each result shows its row count, how long it took, and whether it was cut ("truncated": more rows
+  than the cap, or values longer than 64 KB). Results are a table, or a quick **Line** or **Bar**
+  chart (the dashboards' charts) with the X and Y columns you pick.
+- **Add to dashboard** (SQL and Analytics cells) makes a dashboard with the cell's query as its
+  widget, with the chart you picked (the dashboards' `:from-query`). Dashboards don't take
+  parameters, so a cell with `{{name}}` placeholders has to be written out first.
+- **Export** as `.ipynb` (nbformat 4) or `.sql`. In `.ipynb`, Markdown cells are markdown cells and
+  the others are code cells tagged with the cell metadata `strata_kind` (`sql`, `analytics`,
+  `teradata`); parameters and the title are in the notebook's `metadata.strata`. Exports carry no
+  results. The `.sql` file is the cells in order, each kind and the Markdown as comments.
+
+**Parameters.** Define parameters at the top (name, type: text, number or date, and a default) and
+use them in any SQL, Analytics or Teradata cell as `{{name}}`. The value you type in "Run with" is
+for your runs in this tab; empty means the default. Values are **bound as query parameters**:
+`{{name}}` becomes `$1` for Postgres and DuckDB and `?` for Teradata, and the value travels separately,
+so it can't change the SQL (`Paris' or '1'='1` is compared as text). Numbers and dates are checked
+before anything runs. Because a parameter is a value:
+
+- write `city = {{city}}`, not `city = '{{city}}'`; a placeholder inside quotes, a quoted identifier
+  or a `$$` body is refused (`name like '%' || {{q}} || '%'` works);
+- a parameter can't stand for a table or column name;
+- a cell with parameters runs one statement, even with **Allow changes**;
+- don't mix `{{name}}` with your own `$1` or `?` markers in one cell. `{{...}}` in a comment is left
+  alone.
+
+**Saved results.** With **Save results with the notebook** on (the default), each cell's last
+result is kept with it: the first 100 rows and at most 256 KB of JSON (the cell says "first 100
+rows kept"), and when it was saved ("results saved 3 min ago"), or its error. Results are saved
+from editors' runs of the cell's saved text; a viewer's run, or a run of text not saved yet, is
+shown but not saved. Changing a cell's text clears its saved result. **Clear outputs** removes them
+all; turning saving off does too. Saved results may contain whatever the query returned, so they
+are as sensitive as the data: anyone who can read the project can read them.
+
+**Two tabs, two people.** Every save names the version it started from. If someone else (or another
+tab) saved first, the save is refused (409) and the page says so, keeping your edits: **Load the
+latest** or **Save mine over it**. Nothing is overwritten silently.
+
+**Import.** An `.ipynb` file of up to 2 MB, nbformat 4. Markdown cells stay Markdown; code cells
+tagged `strata_kind` keep their kind; untagged code cells are SQL in a SQL notebook (kernel or
+language `sql`), and in another language (a Python notebook) become a Markdown code block, kept but
+never run. Raw cells, unknown cell types and every output are ignored. Nothing runs on import.
+
+**Limits.** 200 notebooks a project, 200 cells a notebook, 100 KB a cell, 2 MB of cells in all, 50
+parameters; 60 cell runs a minute per project (shared by every API server of the region). Results
+come back like the SQL editor's: at most 1,000 rows and 4 MB (Teradata and analytics have their own
+caps), each value up to 64 KB.
+
+**Who can do what.** Viewers open, export and run read-only SQL cells (`strata:GetNotebook`,
+`strata:RunNotebook`, `strata:ExecuteSql`). Editors and owners also create, change, import,
+duplicate and delete notebooks and clear their results (`strata:ManageNotebooks`), and run Analytics,
+Teradata and **Allow changes** cells. Writes follow the SQL editor's rules: it runs with the
+project's service key, which only editors can reveal, so a notebook's writing SQL needs editor
+access and `strata:RevealKeys`, runs as the owner, and its SQL's digest and first 200 characters go
+to the audit trail. Every run is audited (`notebook.run`: the cell, kind, whether it writes, the
+parameter names and a SHA-256 of the SQL; never parameter values). An identity bound to a
+non-production environment is refused, and another project's or organization's notebook is 404.
+
+**Where they live.** Notebooks and cells are control-plane rows (`strata_notebooks`,
+`strata_notebook_cells`, recovery tier 1 like dashboards), not tables in the project's database.
+Cells run on `main`. Deleting the project deletes its notebooks.
+
+**AI.** The assistant and MCP agents can read notebooks with `list_notebooks` and `get_notebook`
+(`strata:GetNotebook`): titles, parameters and cells, never saved results. They can't change or run
+them.
+
+API (organization token):
+
+| Method and path | |
+|---|---|
+| `GET /strata/v1/projects/{id}/notebooks` | List (without cells), with the limits and whether you can edit |
+| `POST /strata/v1/projects/{id}/notebooks` | Create: `{title, params: [{name, type, default}], cells: [{kind, source, options}], save_outputs}` |
+| `GET /strata/v1/projects/{id}/notebooks/{nbk}` | Get, with cells and saved results |
+| `PUT .../notebooks/{nbk}` | Save it whole: `{version, title, params, cells: [{id?, kind, source, options: {writes, session_id, chart, x, y}}], save_outputs}`; 409 with `details.current_version` if `version` is stale |
+| `PATCH .../notebooks/{nbk}` | `{version, title?, save_outputs?}` |
+| `DELETE .../notebooks/{nbk}` | Delete |
+| `POST .../notebooks/{nbk}:duplicate` | Copy (without results) |
+| `POST .../notebooks/{nbk}:clear-outputs` | Remove every saved result |
+| `POST .../notebooks/{nbk}/cells/{nbc}:run` | `{params: {name: value}}`; `source`, `kind`, `options` to run unsaved text (not saved) |
+| `POST .../notebooks/{nbk}:run` | Run every saved cell in order, stopping at the first error: `{results, stopped_at, ran}` |
+| `GET .../notebooks/{nbk}/export?format=ipynb\|sql` | The file |
+| `POST .../notebooks:import?title=` | The `.ipynb` file as the body |
 
 ## Transformations (dbt)
 

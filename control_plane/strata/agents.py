@@ -38,7 +38,7 @@ from .. import clock, errors
 from ..api.deps import CTX, DB
 from ..crypto import sha256
 from ..models import Delegation, Principal, Project, StrataAgentToken
-from . import obs, teradata as TD, tools as T
+from . import notebooks as NB, obs, teradata as TD, tools as T
 from .teradata import emcp as EM
 
 manage = APIRouter(prefix="/strata/v1", tags=["strata"])
@@ -148,7 +148,7 @@ READ_TOOLS = [
     ("get_project_info", "The project's name, region, state, API URL and anon key (safe for browsers).", {}, []),
     ("list_storage_buckets", "List storage buckets, whether each is public, and how many files it holds.", {}, []),
     ("generate_typescript_types", "TypeScript types for the tables in public, for a typed client.", {}, []),
-]
+] + NB.TOOLS
 WRITE_TOOLS = [
     ("apply_migration", "Apply a schema change (DDL, or data changes) in one transaction, recorded as a named "
                         "migration. Enable row-level security on new tables.",
@@ -195,6 +195,8 @@ def call_tool(request: Request, db, pdb, proj: Project, name: str, args: dict, *
         out = EM.call(request, db, proj, name, args, write=mode == "read_write",
                       role="assistant" if actor == "assistant" else "agent")
         return EM.as_data(out) if actor == "assistant" else out
+    if name in NB.TOOL_NAMES:
+        return NB.call_tool(db, proj, name, args)
     if name == "list_tables":
         return T.list_tables(pdb)
     if name == "execute_sql":
@@ -407,7 +409,8 @@ async def _handle(request: Request, db, t: StrataAgentToken, proj: Project, msg:
 
             # The organization's IAM policies, if any, decide each tool call (strata:ExecuteSql, ...).
             tool_check(db, actor, name, tenant_id=proj.tenant_id, project_id=proj.id, level=getattr(t, "level", 2))
-            pdb = None if name.startswith(("teradata_", EM.PREFIX)) else project_db_waiting(request, db, proj.id)
+            pdb = None if name.startswith(("teradata_", EM.PREFIX)) or name in NB.TOOL_NAMES \
+                else project_db_waiting(request, db, proj.id)
             result = call_tool(request, db, pdb, proj, name, args, mode=t.mode, actor=f"agent:{t.name}")
             audit(db, actor, f"mcp.{name}", tenant_id=proj.tenant_id, project_id=proj.id, result="ok",
                   delegation_id=t.delegation_id, person_id=t.person_id, **what)

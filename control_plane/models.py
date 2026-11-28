@@ -1081,6 +1081,43 @@ class StrataWidget(TimestampMixin, Base):
     error: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
 
+class StrataNotebook(TimestampMixin, Base):
+    """A project's notebook (strata/notebooks.py): an ordered list of SQL, Analytics (DuckDB),
+    Teradata and Markdown cells, with `{{name}}` parameters bound as query parameters.
+
+    Kept in the control plane like dashboards: a branch reset or restore of main doesn't take a
+    notebook back in time. `version` is the optimistic-concurrency counter: every save names the
+    version it started from, and a stale one is refused (409) instead of overwriting."""
+    __tablename__ = "strata_notebooks"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("nbk"))
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    title: Mapped[str] = mapped_column(String(200))
+    params: Mapped[list] = mapped_column(JSON, default=list)  # [{"name", "type", "default"}]
+    save_outputs: Mapped[bool] = mapped_column(Boolean, default=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    updated_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class StrataNotebookCell(TimestampMixin, Base):
+    """One cell of a notebook: its kind, source and options, and (when the notebook saves
+    outputs) its last result, capped at 100 rows and 256 KB of JSON."""
+    __tablename__ = "strata_notebook_cells"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("nbc"))
+    notebook_id: Mapped[str] = mapped_column(String(32), index=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    project_id: Mapped[str] = mapped_column(String(32))
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    kind: Mapped[str] = mapped_column(String(16), default="sql")  # sql | analytics | teradata | markdown
+    source: Mapped[str] = mapped_column(Text, default="")
+    options: Mapped[dict] = mapped_column(JSON, default=dict)  # {"writes", "session_id", "chart", "x", "y"}
+    output: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    output_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    output_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    output_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+
+
 class StrataTeradataConnection(TimestampMixin, Base):
     """The Teradata Database system a Strata project's Elastic Compute runs on, when its owner
     attached one. The password is in the regional secret store (by reference); nothing here is
