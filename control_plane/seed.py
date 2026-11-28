@@ -31,6 +31,12 @@ class NewerLease(Exception):
     pass
 
 
+class NothingToCopy(NotEmpty):
+    """The writer's store has no schema yet (a brand-new deployment: its control plane, which
+    migrates it, is installed after the seeding step). There is nothing to copy; the standby's
+    store gets its schema from its own control plane, like the writer's."""
+
+
 def _lease_epoch(engine) -> int:
     """The highest writer-lease epoch a store holds (0 when it holds none)."""
     from .models import WriterLease
@@ -57,6 +63,14 @@ def seed_recovery(primary_url: str, replica_url: str, directory_url: str, settin
     from .directory import Deletion, Directory, DirectoryEntry
     from .models import Operation, Project, Tenant
     from .rebuild import rebuild
+
+    source = make_engine(primary_url, require_tls=settings.require_db_tls)
+    try:
+        migrated = "tenants" in inspect(source).get_table_names()
+    finally:
+        source.dispose()
+    if not migrated:
+        raise NothingToCopy("the writer's store has no schema yet (a new deployment): nothing to copy")
 
     target = make_engine(replica_url, require_tls=settings.require_db_tls)
     wiped: list[str] = []

@@ -214,8 +214,10 @@ k8s_cleanup() {  # k8s_cleanup <slot>
 
 keep_backups() {
   log "keeping the engine backup buckets (removed from Terraform's state, so destroy leaves them)"
+  # The buckets and their settings only: the IAM policy that reads them has a fixed name, so a kept
+  # policy would stop the next apply (EntityAlreadyExists). Destroy deletes it; apply recreates it.
   local addr
-  for addr in $(terraform -chdir="$TF_DIR" state list 2>/dev/null | grep 'engine_backups' || true); do
+  for addr in $(terraform -chdir="$TF_DIR" state list 2>/dev/null | grep -E '\.aws_s3_bucket[a-z_]*\.engine_backups$' || true); do
     terraform -chdir="$TF_DIR" state rm "$addr" >/dev/null
     echo "  kept: $addr"
   done

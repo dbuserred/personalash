@@ -312,6 +312,24 @@ def test_a_confirmed_change_costs_few_round_trips_to_the_recovery_region(pair):
     assert rows[(pids[0],)]["state"] == "deleting"
 
 
+def test_seeding_a_brand_new_deployment_has_nothing_to_copy(tmp_path, settings):
+    """A first deploy (both stores just created) seeds before the writer's control plane has
+    migrated its store: there is nothing to copy, and --if-empty says so instead of failing on
+    the first missing table. The standby's store is left untouched."""
+    from sqlalchemy import create_engine, inspect
+
+    from control_plane.seed import NotEmpty, NothingToCopy, seed_recovery
+
+    writer, standby = f"sqlite:///{tmp_path}/writer.db", f"sqlite:///{tmp_path}/standby.db"
+    directory = f"sqlite:///{tmp_path}/directory.db"
+    for url in (writer, standby):
+        create_engine(url).connect().close()  # empty databases, as RDS creates them
+    with pytest.raises(NothingToCopy) as exc:
+        seed_recovery(writer, standby, directory, settings)
+    assert isinstance(exc.value, NotEmpty)  # the CLI's --if-empty treats it as "nothing to do"
+    assert inspect(create_engine(standby)).get_table_names() == []
+
+
 def test_a_new_recovery_region_is_seeded_from_the_primary(tmp_path, settings):
     """Moving the recovery region (staging: us-west-2 -> us-east-2) starts with an empty recovery
     store and an empty global directory. Seeding copies every confirmed write and re-registers
