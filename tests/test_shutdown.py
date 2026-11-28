@@ -55,6 +55,7 @@ elif tool == "terraform" and "destroy" in a:
     open(os.environ["FAKE_LOG"] + ".destroyed", "w").close()
 elif tool == "terraform" and "state" in a and "list" in a:
     print("module.primary.aws_s3_bucket.engine_backups\nmodule.primary.aws_eks_cluster.this\n"
+          "module.primary.aws_iam_policy.engine_backups\n"
           "module.recovery.aws_s3_bucket_versioning.engine_backups")
 '''
 
@@ -118,6 +119,7 @@ def test_destroy_removes_kubernetes_made_resources_then_terraform_keeping_backup
         < first("terraform -chdir")
     tf = [c for c in calls if c.startswith("terraform")]
     kept = [c for c in tf if " state rm " in c]
+    # The buckets only: their IAM policy has a fixed name and would block the next apply if kept.
     assert [c.split()[-1] for c in kept] == ["module.primary.aws_s3_bucket.engine_backups",
                                              "module.recovery.aws_s3_bucket_versioning.engine_backups"]
     destroy = [c for c in tf if " destroy " in c or c.endswith(" destroy -input=false")]
