@@ -45,6 +45,13 @@
 #   deploy/aws/deploy.sh mail status [primary|recovery]  mode, queue, last delivery errors, SES quota
 #   deploy/aws/deploy.sh mail ui     [primary|recovery]  Mailpit's inbox at http://localhost:8025 (port-forward)
 #   deploy/aws/deploy.sh mail check  [relay|direct] [primary|recovery]  what is still missing (DNS, AWS)
+#   deploy/aws/deploy.sh rotate    [both|primary|recovery]  after a secret changed in Secrets Manager: sync
+#                                   cp-secrets now (External Secrets Operator) and restart the control plane
+#   deploy/aws/deploy.sh restore-drill [primary|recovery] [--store]
+#                                   restore the engine's newest backup into a throwaway cluster, check its
+#                                   canary, delete it, record the RTO (weekly by itself, in the writer);
+#                                   --store also restores the control plane's RDS store to a throwaway
+#                                   instance and checks it (operator credentials; docs/runbooks/restore-drills.md)
 #
 # The tour, tokens, operator-token, report and console-service always use the region that writes.
 #
@@ -57,13 +64,22 @@ HERE="$ROOT/deploy/aws"
 CHART="$ROOT/deploy/helm/control-plane"
 ENV_NAME="${CP_ENV:-staging}"
 CONFIG_REGION="${CP_CONFIG_REGION:-us-east-1}"   # where to read the deploy config from (it is in both)
+# Charts and images are pinned here; Renovate proposes updates once they are two weeks old
+# (renovate.json reads the "# renovate:" comments and the *_IMAGE pins).
+# renovate: datasource=helm registryUrl=https://cloudnative-pg.github.io/charts depName=cloudnative-pg
 CNPG_CHART_VERSION="${CNPG_CHART_VERSION:-0.23.0}"
 ENGINE_IMAGE="${ENGINE_IMAGE:-ghcr.io/cloudnative-pg/postgresql:17.12-system-trixie}"  # major 17: not newer than the image's pg_dump; "system" has barman-cloud for backups, and pgvector
+# renovate: datasource=helm registryUrl=https://aws.github.io/eks-charts depName=aws-load-balancer-controller
 LBC_CHART_VERSION="${LBC_CHART_VERSION:-1.13.0}"  # eks/aws-load-balancer-controller
 # Outbound email (deploy/aws/mail.py): pinned by tag and digest.
 MAILPIT_IMAGE="${MAILPIT_IMAGE:-axllent/mailpit:v1.33.1@sha256:aef2aacc11f075ec0fb6874275ee4a421e688e11a96ebb296134d1735c7761ce}"
 POSTFIX_IMAGE="${POSTFIX_IMAGE:-boky/postfix:v5.2.1-alpine@sha256:f88cc3667ca4f48e0f96edc63fb1689b8f47430724b383938908449d17aa060b}"
 export MAILPIT_IMAGE POSTFIX_IMAGE
+# External Secrets Operator (staging; terraform/staging/external_secrets.tf): chart 2.15.0 and its
+# image, released 2026-11-10, pinned by tag and digest.
+# renovate: datasource=helm registryUrl=https://charts.external-secrets.io depName=external-secrets
+ESO_CHART_VERSION="${ESO_CHART_VERSION:-2.15.0}"
+ESO_IMAGE="${ESO_IMAGE:-ghcr.io/external-secrets/external-secrets:v2.15.0@sha256:6888f243e5f8f7592c6d7fae2a5547c9e33531441b47b53807b9093b25a00e31}"
 NS=cp
 
 log() { printf '\033[1m==> %s\033[0m\n' "$*"; }
@@ -438,11 +454,17 @@ pg_url() {  # pg_url <driver> <user> <password> <host> <db>
 # ---- the control plane -------------------------------------------------------------------------
 
 # cp-secrets: the credentials each control plane gets. Which store URLs depends on its role.
+# With the External Secrets Operator (eso_on), the half that comes from Secrets Manager is the
+# operator's: it owns cp-secrets and keeps it in step (external_secrets_sync), and what is made here
+# in the cluster goes to cp-secrets-cluster, which the pods read too. Without it (the kind
+# rehearsal, or enable_external_secrets = false) everything goes into cp-secrets, as before.
 control_plane_secret() {
-  local mode=$1 eng_user eng_pw admin master metrics db replica="" directory="" origin="" valkey="" valkey_token=""
+  local mode=$1 eng_user eng_pw admin="" master="" metrics="" db="" replica="" directory="" origin="" valkey="" valkey_token=""
   eng_user="$(secret_field engine-superuser username)"
   eng_pw="$(secret_field engine-superuser password)"
-  if [ "$mode" = rehearsal ]; then
+  if eso_on "$mode"; then
+    :  # the credentials secret's values: the operator's (external_secrets_sync, below)
+  elif [ "$mode" = rehearsal ]; then
     admin="rehearsal-admin-token"
     master="$(python3 -c "import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())")"
     metrics="$(python3 -c "import secrets;print(secrets.token_urlsafe(32))")"
@@ -487,7 +509,8 @@ control_plane_secret() {
   fi
   local engine_url dataplane
   engine_url="$(pg_url postgresql "$eng_user" "$eng_pw" engine-rw.$NS.svc:5432 postgres)"
-  dataplane="$(secret_field cp-secrets CP_DATAPLANE_TOKEN 2>/dev/null || true)"
+  dataplane="$(secret_field cp-secrets-cluster CP_DATAPLANE_TOKEN 2>/dev/null || true)"
+  [ -n "$dataplane" ] || dataplane="$(secret_field cp-secrets CP_DATAPLANE_TOKEN 2>/dev/null || true)"
   [ -n "$dataplane" ] || dataplane="$(python3 -c "import secrets;print(secrets.token_urlsafe(32))")"
   # Strata's AI assistant: its key lives in its own secret (assistant-key) and is carried over.
   local anthropic
@@ -508,8 +531,8 @@ control_plane_secret() {
   # The Postgres endpoint's auth_query user (pg_endpoint above): the control plane sets its password.
   local pooler_auth
   pooler_auth="$(secret_field engine-pooler-auth password 2>/dev/null || true)"
-  env_file() {
-    printf 'CP_ADMIN_TOKEN=%s\nCP_MASTER_KEY=%s\nCP_DATABASE_URL=%s\nCP_METRICS_TOKEN=%s\n' \
+  env_file() {  # env_file [cluster]: everything, or (cluster) only what is made in the cluster
+    [ "${1:-}" = cluster ] || printf 'CP_ADMIN_TOKEN=%s\nCP_MASTER_KEY=%s\nCP_DATABASE_URL=%s\nCP_METRICS_TOKEN=%s\n' \
       "$admin" "$master" "$db" "$metrics"
     printf 'CP_MERCURY_ADMIN_URL=%s\nCP_DATAPLANE_TOKEN=%s\n' "$engine_url" "$dataplane"
     [ -n "$replica" ] && printf 'CP_REPLICA_URL=%s\n' "$replica"
@@ -521,8 +544,124 @@ control_plane_secret() {
     [ -n "$valkey" ] && printf 'CP_VALKEY_URL=%s\nCP_VALKEY_TOKEN=%s\n' "$valkey" "$valkey_token"
     true
   }
+  if eso_on "$mode"; then
+    kubectl create secret generic cp-secrets-cluster -n "$NS" --from-env-file=<(env_file cluster) --dry-run=client -o yaml \
+      | kubectl apply -f -
+    external_secrets_sync "$mode"
+    return
+  fi
+  [ "$mode" = rehearsal ] || external_secrets_off
   kubectl create secret generic cp-secrets -n "$NS" --from-env-file=<(env_file) --dry-run=client -o yaml \
     | kubectl apply -f -
+}
+
+# ---- secrets from Secrets Manager: the External Secrets Operator (external_secrets.py) ----------------
+# Terraform's enable_external_secrets (on by default) makes the operator's IAM role in each region
+# (eso_role in the deploy config); with it, deploys install the operator and let it own cp-secrets.
+# The kind rehearsal has no AWS: it keeps writing cp-secrets itself.
+
+eso_role() { cfg "(c['regions']['$1'].get('eso_role') or '')" 2>/dev/null || true; }
+
+eso_on() {  # eso_on <mode>: succeeds if the operator syncs cp-secrets here
+  [ "$1" != rehearsal ] || return 1
+  [ "$(cfg "str(bool((c.get('external_secrets') or {}).get('enabled'))).lower()" 2>/dev/null)" = true ] || return 1
+  [ -n "$(eso_role "$1")" ]
+}
+
+external_secrets_operator() {  # external_secrets_operator <primary|recovery>
+  local role
+  role="$(eso_role "$1")"
+  log "External Secrets Operator (chart $ESO_CHART_VERSION)"
+  helm repo add external-secrets https://charts.external-secrets.io >/dev/null 2>&1 || true
+  helm repo update external-secrets >/dev/null
+  # Pinned by tag and digest (the same image for the controller, its webhook and cert controller).
+  # It reconciles only the control plane's namespace, with RBAC scoped to it.
+  helm upgrade --install external-secrets external-secrets/external-secrets --version "$ESO_CHART_VERSION" \
+    --namespace external-secrets --create-namespace \
+    --set installCRDs=true --set-string scopedNamespace="$NS" --set scopedRBAC=true \
+    --set-string image.repository="${ESO_IMAGE%%:*}" --set-string image.tag="${ESO_IMAGE#*:}" \
+    --set-string webhook.image.repository="${ESO_IMAGE%%:*}" --set-string webhook.image.tag="${ESO_IMAGE#*:}" \
+    --set-string certController.image.repository="${ESO_IMAGE%%:*}" --set-string certController.image.tag="${ESO_IMAGE#*:}" \
+    --set serviceAccount.create=true --set-string serviceAccount.name=external-secrets \
+    --set-string "serviceAccount.annotations.eks\.amazonaws\.com/role-arn=$role" \
+    --wait --timeout 10m \
+    || die "the External Secrets Operator didn't install; if chart $ESO_CHART_VERSION doesn't exist, set ESO_CHART_VERSION (or terraform apply -var enable_external_secrets=false)"
+}
+
+eso_status() { kubectl get externalsecret -n "$NS" cp-secrets -o json 2>/dev/null | python3 "$HERE/external_secrets.py" status 2>/dev/null || echo "Unknown -"; }
+
+# Ask the operator to read Secrets Manager now, and wait until it has (a newer refreshTime, Ready).
+external_secrets_refresh() {
+  local before now
+  before="$(eso_status)"
+  kubectl annotate externalsecret -n "$NS" cp-secrets --overwrite "force-sync=$(date +%s)" >/dev/null
+  for _ in $(seq 60); do
+    now="$(eso_status)"
+    case "$now" in True*) [ "${now#* }" != "${before#* }" ] && return 0 ;; esac
+    sleep 5
+  done
+  die "cp-secrets wasn't synced from Secrets Manager in 5 minutes ($now): kubectl -n $NS describe externalsecret cp-secrets (deploy/aws/README.md, \"Secrets\")"
+}
+
+external_secrets_sync() {  # external_secrets_sync <primary|recovery>: in the current cluster
+  local mode=$1 role=writer dir owner
+  [ "$mode" = "$WRITER" ] || role=standby
+  dir="$(mktemp -d)"
+  python3 "$HERE/external_secrets.py" manifests "$CFG_FILE" "$mode" "$role" ${AS_WRITER:+--as-writer} >"$dir/es.json"
+  # A cp-secrets that deploy.sh wrote (before the operator) is replaced by the operator's own: its
+  # cluster-made half is in cp-secrets-cluster by now, and running pods keep their environment.
+  owner="$(kubectl get secret -n "$NS" cp-secrets -o jsonpath='{.metadata.ownerReferences[?(@.kind=="ExternalSecret")].name}' 2>/dev/null || true)"
+  if [ -z "$owner" ] && kubectl get secret -n "$NS" cp-secrets >/dev/null 2>&1; then
+    log "cp-secrets: handing it to the External Secrets Operator"
+    kubectl delete secret -n "$NS" cp-secrets >/dev/null
+  fi
+  kubectl apply -f "$dir/es.json" >/dev/null
+  rm -rf "$dir"
+  log "cp-secrets: synced from Secrets Manager by the External Secrets Operator ($role)"
+  external_secrets_refresh
+}
+
+# enable_external_secrets = false after it was on: the operator lets go of cp-secrets (orphaned, so
+# it stays until it is rewritten just after) and deploy.sh writes it again, as before.
+external_secrets_off() {
+  [ -n "$(kubectl get externalsecret -n "$NS" cp-secrets -o name 2>/dev/null || true)" ] || return 0
+  log "cp-secrets: written by deploy.sh again (the External Secrets Operator stops syncing it)"
+  kubectl delete externalsecret -n "$NS" cp-secrets --cascade=orphan >/dev/null
+  kubectl delete secretstore -n "$NS" aws-secrets-manager --ignore-not-found >/dev/null
+  kubectl delete secret -n "$NS" cp-secrets-cluster --ignore-not-found >/dev/null
+}
+
+# A hash of what the pods read from their secrets, as a pod annotation: a changed value (a rotation
+# the operator synced, a new store password) restarts them on the next deploy. Reveals nothing.
+secrets_checksum() {
+  { kubectl get secret -n "$NS" cp-secrets -o json 2>/dev/null; printf '\0'
+    kubectl get secret -n "$NS" cp-secrets-cluster -o json 2>/dev/null; } | python3 "$HERE/external_secrets.py" checksum 2>/dev/null || true
+}
+
+# deploy.sh rotate: after changing a value in Secrets Manager (or terraform apply -replace=...), get
+# it into the pods without a full deploy. With the operator: sync now; without: rewrite cp-secrets.
+# Then the metrics token Prometheus scrapes with, and a rolling restart of the control plane.
+# CP_ORIGIN_SECRET (CloudFront's header) also lives on the load balancer and CloudFront: rotate that
+# with a deploy of the writer instead.
+rotate() {  # rotate [both|primary|recovery]
+  local which=${1:-both} slot slots
+  case "$which" in both) slots="primary recovery" ;; primary|recovery) slots=$which ;;
+    *) die "usage: deploy/aws/deploy.sh rotate [both|primary|recovery]" ;; esac
+  load_config
+  load_topology lenient
+  for slot in $slots; do
+    use_cluster "$slot"
+    log "$slot: secrets from Secrets Manager into the pods"
+    if eso_on "$slot"; then external_secrets_refresh; else control_plane_secret "$slot"; fi
+    kubectl create secret generic cp-metrics-token -n cp-monitoring \
+      --from-file=metrics-token=<(secret_field cp-secrets CP_METRICS_TOKEN) --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+    kubectl rollout restart -n cp-monitoring deploy/prometheus >/dev/null 2>&1 || true
+    kubectl rollout restart -n "$NS" deploy/cp-control-plane-api deploy/cp-control-plane-controller >/dev/null
+    kubectl rollout status -n "$NS" deploy/cp-control-plane-api --timeout=10m >/dev/null
+    kubectl rollout status -n "$NS" deploy/cp-control-plane-controller --timeout=10m >/dev/null
+    log "$slot: the control plane restarted with the current secrets"
+  done
+  log "a new CP_ORIGIN_SECRET needs a deploy of the writer as well (the load balancer's rule, CloudFront's header)"
 }
 
 # The recovery region's store holds two databases: the replica (created with the instance) and the
@@ -692,6 +831,14 @@ control_plane() {
   local vk_sum
   vk_sum="$(secret_field cp-secrets CP_VALKEY_URL 2>/dev/null | sha256sum | cut -c1-12 || true)"
   [ -z "$vk_sum" ] || sets+=(--set-string "podAnnotations.shared-limits=$vk_sum")
+  if [ "$mode" != rehearsal ]; then
+    # The pods read their secrets at start: a changed value (synced by the External Secrets
+    # Operator, or a rotation) restarts them. With the operator they also read cp-secrets-cluster.
+    local sec_sum
+    sec_sum="$(secrets_checksum)"
+    [ -z "$sec_sum" ] || sets+=(--set-string "podAnnotations.secrets-checksum=$sec_sum")
+    if eso_on "$mode"; then sets+=(--set-string "secrets.extraSecrets[0]=cp-secrets-cluster"); fi
+  fi
   local role=writer; [ "$mode" != rehearsal ] && [ "$mode" != "$WRITER" ] && role=standby
   log "control plane ($mode, the $role) $image"
   helm upgrade --install cp "$CHART" -n "$NS" "${values[@]}" "${sets[@]}" --wait --timeout 15m
@@ -725,6 +872,124 @@ fixtures() {
   kubectl create configmap canary -n "$NS" --from-file=canary.py="$HERE/k8s/canary.py" --dry-run=client -o yaml \
     | kubectl apply -f -
   sed "s#__IMAGE__#$1#; s#__PULL__#$2#" "$HERE/k8s/canary-cronjob.yaml" | kubectl apply -n "$NS" -f -
+}
+
+# ---- restore drills (k8s/restore_drill.py; docs/runbooks/restore-drills.md) ---------------------------
+# Weekly, in the region that writes: the engine's newest backup restored from S3 into a throwaway
+# cluster (engine-restore-drill), its canary checked, the cluster deleted, the result and RTO recorded
+# (cp_restore_drill_* on /metrics, `deploy.sh report`). The standby region gets the same CronJob
+# suspended: a run there, by hand, restores from the writer's archive. Off without the drill's IAM
+# role (Terraform enable_restore_drills); the kind rehearsal has no object store to restore from.
+
+drill_role() { cfg "(c['regions']['$1'].get('drill_role') or '')" 2>/dev/null || true; }
+
+restore_drill_manifest() {  # restore_drill_manifest <slot> <image>: the CronJob, for this region and role
+  local slot=$1 image=$2 suspend=false mode=writer report="http://cp-control-plane:8080" source=$WRITER size
+  if [ "$slot" != "$WRITER" ]; then suspend=true; mode=standby; report=""; fi
+  size="$(kubectl get cluster -n "$NS" engine -o jsonpath='{.spec.storage.size}' 2>/dev/null || true)"
+  sed "s#__IMAGE__#$image#; s#__PULL__#IfNotPresent#; s#__SUSPEND__#$suspend#; s#__MODE__#$mode#; s#__REGION__#$(region_of "$slot")#; s#__SOURCE_PATH__#s3://$(cfg "c['regions']['$source']['engine_bucket']")/engine#; s#__ROLE_ARN__#$(drill_role "$slot")#; s#__ENGINE_IMAGE__#$ENGINE_IMAGE#; s#__STORAGE_CLASS__#cp-gp3#; s#__STORAGE_SIZE__#${size:-50Gi}#; s#__REPORT_URL__#$report#" \
+    "$HERE/k8s/restore-drill-cronjob.yaml"
+}
+
+restore_drill_cronjob() {  # restore_drill_cronjob <slot> <image>: in the current cluster
+  local slot=$1 image=$2
+  if [ -z "$(drill_role "$slot")" ]; then
+    kubectl delete cronjob -n "$NS" restore-drill --ignore-not-found >/dev/null
+    log "restore drill: off (terraform apply with enable_restore_drills = true makes its role)"
+    return 0
+  fi
+  log "restore drill: weekly CronJob ($([ "$slot" = "$WRITER" ] && echo "runs here" || echo "suspended: the writer runs it"))"
+  kubectl create configmap restore-drill -n "$NS" --from-file=restore_drill.py="$HERE/k8s/restore_drill.py" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  restore_drill_manifest "$slot" "$image" | kubectl apply -n "$NS" -f - >/dev/null
+}
+
+restore_drill() {  # restore_drill [primary|recovery] [--store]
+  load_config
+  load_topology lenient
+  local slot=${1:-$WRITER} job status="" result rc=0
+  case "$slot" in primary|recovery) ;; *) die "usage: deploy/aws/deploy.sh restore-drill [primary|recovery] [--store]" ;; esac
+  use_cluster "$slot"
+  kubectl get cronjob -n "$NS" restore-drill >/dev/null 2>&1 \
+    || die "no restore-drill CronJob in the $slot region: deploy it first (with enable_restore_drills = true in Terraform)"
+  job="restore-drill-$(date +%s)"
+  log "restore drill in the $slot region ($(region_of "$slot")), from the $WRITER region's archive: $job (up to an hour)"
+  kubectl create job -n "$NS" "$job" --from=cronjob/restore-drill >/dev/null
+  for _ in $(seq 860); do
+    status="$(kubectl get job -n "$NS" "$job" -o jsonpath='{.status.conditions[?(@.status=="True")].type}' 2>/dev/null || true)"
+    case "$status" in *Complete*|*Failed*) break ;; esac
+    sleep 5
+  done
+  result="$(kubectl logs -n "$NS" "job/$job" --tail=-1 2>/dev/null | grep '^RESTORE-DRILL-' || true)"
+  printf '%s\n' "$result" | grep -v '^RESTORE-DRILL-RESULT ' || true
+  if [ "$slot" != "$WRITER" ] && [ -n "$result" ]; then
+    # Recorded where writes go: the standby's control plane serves nothing until promoted.
+    use_cluster "$WRITER"
+    grep '^RESTORE-DRILL-RESULT ' <<<"$result" | sed 's/^RESTORE-DRILL-RESULT //' \
+      | kubectl exec -i -n "$NS" deploy/cp-control-plane-api -c api -- python -c '
+import json, os, sys, urllib.request
+body = json.loads(sys.stdin.read())
+body["details"]["recorded_by"] = "deploy.sh restore-drill"
+req = urllib.request.Request("http://127.0.0.1:8080/v1/platform/restore-drills", method="POST", data=json.dumps(body).encode(),
+                             headers={"Authorization": "Bearer " + os.environ["CP_ADMIN_TOKEN"], "Content-Type": "application/json"})
+urllib.request.urlopen(req, timeout=30).read()' || log "the result couldn't be recorded in the $WRITER region (above: how it went)"
+  fi
+  case "$status" in *Complete*) log "restore drill passed ($slot)" ;; *) rc=1 ;; esac
+  if [ -n "$STORE_DRILL" ]; then use_cluster "$slot"; restore_drill_store "$slot" || rc=1; fi
+  [ "$rc" = 0 ] || die "restore drill failed (${status:-timed out}): docs/runbooks/restore-drills.md; kubectl -n $NS logs job/$job"
+}
+
+# --store: the control plane's own store (RDS, 7 days of automated backups) restored to its latest
+# restorable time as a throwaway single-AZ instance in the same subnets and security group, checked
+# from inside an API pod against the live store (the same migration, the same tables), then deleted.
+# Runs with this machine's AWS credentials (rds:RestoreDBInstanceToPointInTime, DescribeDBInstances,
+# DeleteDBInstance, AddTagsToResource), which the deploy role doesn't have. About $0.07 a run.
+restore_drill_store() {  # restore_drill_store <slot>: in the current cluster
+  local slot=$1 r src drill info subnets sgs pg addr t0 rc=0
+  r="$(region_of "$slot")"
+  src="$(cfg "c['regions']['$slot']['cluster']")-store"
+  drill="$src-drill"
+  log "store restore drill: $src to its latest restorable time, as $drill ($r; 10-20 minutes)"
+  info="$(aws rds describe-db-instances --region "$r" --db-instance-identifier "$src" --output text \
+    --query 'DBInstances[0].[DBSubnetGroup.DBSubnetGroupName, DBParameterGroups[0].DBParameterGroupName, join(`,`, VpcSecurityGroups[].VpcSecurityGroupId)]')" \
+    || die "can't read $src (an operator's AWS credentials are needed for --store)"
+  read -r subnets pg sgs <<<"$info"
+  case "$subnets $sgs" in *None*|" "*|*" ") die "can't read $src's subnet group and security groups" ;; esac
+  aws rds delete-db-instance --region "$r" --db-instance-identifier "$drill" --skip-final-snapshot \
+    --delete-automated-backups >/dev/null 2>&1 && aws rds wait db-instance-deleted --region "$r" --db-instance-identifier "$drill" || true
+  t0=$SECONDS
+  aws rds restore-db-instance-to-point-in-time --region "$r" --source-db-instance-identifier "$src" \
+    --target-db-instance-identifier "$drill" --use-latest-restorable-time --db-subnet-group-name "$subnets" \
+    --db-parameter-group-name "$pg" --vpc-security-group-ids ${sgs//,/ } --no-multi-az --no-publicly-accessible \
+    --no-deletion-protection --tags Key=cp:restore-drill,Value=true >/dev/null
+  aws rds wait db-instance-available --region "$r" --db-instance-identifier "$drill" || rc=1
+  addr="$(aws rds describe-db-instances --region "$r" --db-instance-identifier "$drill" \
+    --query 'DBInstances[0].Endpoint.Address' --output text 2>/dev/null || true)"
+  case "$addr" in ""|None) rc=1 ;; esac
+  if [ "$rc" = 0 ]; then
+    # The pod's own store URL, with the host swapped: the restored instance has the same users and
+    # passwords. Only the host name crosses the command line.
+    kubectl exec -i -n "$NS" deploy/cp-control-plane-api -c api -- env DRILL_HOST="$addr" python - <<'PY' || rc=1
+import os, sys, urllib.parse as u
+import psycopg
+live = os.environ["CP_DATABASE_URL"].replace("+psycopg", "")
+p = u.urlsplit(live)
+drill = p._replace(netloc=p.netloc.rsplit("@", 1)[0] + "@" + os.environ["DRILL_HOST"] + (f":{p.port}" if p.port else "")).geturl()
+q = ("SELECT (SELECT version_num FROM alembic_version LIMIT 1), "
+     "(SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'), (SELECT count(*) FROM tenants)")
+got = {}
+for name, url in (("live", live), ("restored", drill)):
+    with psycopg.connect(url, sslmode="require", connect_timeout=20) as c:
+        got[name] = c.execute(q).fetchone()
+print(f"  live: migration {got['live'][0]}, {got['live'][1]} tables, {got['live'][2]} tenants")
+print(f"  restored: migration {got['restored'][0]}, {got['restored'][1]} tables, {got['restored'][2]} tenants")
+sys.exit(0 if got["live"][:2] == got["restored"][:2] and got["restored"][2] > 0 else 1)
+PY
+  fi
+  log "store restore drill: $([ "$rc" = 0 ] && echo passed || echo FAILED), RTO $((SECONDS - t0)) s; deleting $drill"
+  aws rds delete-db-instance --region "$r" --db-instance-identifier "$drill" --skip-final-snapshot \
+    --delete-automated-backups >/dev/null || log "delete $drill by hand: aws rds delete-db-instance --region $r --db-instance-identifier $drill --skip-final-snapshot"
+  return "$rc"
 }
 
 # ---- monitoring (deploy/monitoring) ------------------------------------------------------------
@@ -1127,6 +1392,7 @@ deploy() {
     valkey_standin
   else
     storage_classes "$mode"
+    if eso_on "$mode"; then external_secrets_operator "$mode"; fi
   fi
   engine "$mode"
   [ "$mode" = rehearsal ] && wait_cluster store
@@ -1162,6 +1428,7 @@ deploy() {
   else
     kubectl delete cronjob -n "$NS" canary --ignore-not-found >/dev/null  # the canary probes the writer
   fi
+  [ "$mode" = rehearsal ] || restore_drill_cronjob "$mode" "$image"
   log "deployed ($mode)"
 }
 
@@ -1264,16 +1531,21 @@ assistant_key() {  # assistant_key [both|primary|recovery|remove]
   fi
   case "$which" in both|remove) set -- primary recovery ;; primary|recovery) set -- "$which" ;;
     *) die "usage: deploy/aws/deploy.sh assistant-key [both|primary|recovery|remove]" ;; esac
+  local target
   for mode in "$@"; do
     use_cluster "$mode"
+    # With the External Secrets Operator, cp-secrets is the operator's: the key joins the half made
+    # in the cluster, cp-secrets-cluster (the next deploy writes it there too).
+    target=cp-secrets
+    if eso_on "$mode"; then target=cp-secrets-cluster; fi
     if [ "$which" = remove ]; then
       kubectl delete secret -n "$NS" cp-assistant --ignore-not-found >/dev/null
-      kubectl patch secret -n "$NS" cp-secrets --type json \
+      kubectl patch secret -n "$NS" "$target" --type json \
         -p '[{"op":"remove","path":"/data/ANTHROPIC_API_KEY"}]' >/dev/null 2>&1 || true
     else
       kubectl create secret generic cp-assistant -n "$NS" --from-file=ANTHROPIC_API_KEY=<(printf '%s' "$key") \
         --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-      kubectl patch secret -n "$NS" cp-secrets --type merge --patch-file <(python3 -c '
+      kubectl patch secret -n "$NS" "$target" --type merge --patch-file <(python3 -c '
 import base64, json, sys
 print(json.dumps({"data": {"ANTHROPIC_API_KEY": base64.b64encode(sys.stdin.read().strip().encode()).decode()}}))' \
         < <(printf '%s' "$key")) >/dev/null
@@ -1417,6 +1689,14 @@ print("\n## Recovery drills\n")
 for name, s in rec["scenarios"].items():
     print(f"- {name}: {'passed ' + s['last_pass'][:10] if s['last_pass'] else 'not run'}{'' if s['current'] else ' (not current)'}")
 print(f"\nLaunch ready: {'yes' if rec['launch_ready'] else 'no'}")
+rd = rec.get("restore_drill") or {}
+print("\n## Restore drill (the engine's backups restored)\n")
+if rd.get("last_pass"):
+    print(f"- last passed {rd['last_pass'][:10]}, RTO {rd['rto_s']:.0f} s{'' if rd['current'] else ' (over 8 days ago)'}")
+else:
+    print("- no restore drill has passed yet (deploy/aws/deploy.sh restore-drill)")
+if rd.get("last_run") and not rd.get("last_run_passed"):
+    print(f"- the newest run, {rd['last_run'][:10]}, FAILED: docs/runbooks/restore-drills.md")
 PY
 }
 
@@ -1768,7 +2048,7 @@ proxy() {
 }
 
 cmd="${1:-}"; shift || true
-image=""; pos=(); inject=""; query=""; WIPE_YES=""; WIPE_FLAGS=""; PURGE_ENGINE=""
+image=""; pos=(); inject=""; query=""; WIPE_YES=""; WIPE_FLAGS=""; PURGE_ENGINE=""; STORE_DRILL=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --image) image="$2"; shift 2 ;;
@@ -1778,6 +2058,7 @@ while [ $# -gt 0 ]; do
     --inject) inject=--inject; shift ;;
     -c) query="$2"; shift 2 ;;
     --as-writer) AS_WRITER=1; shift ;;
+    --store) STORE_DRILL=1; shift ;;
     *) arg="$1"; pos+=("$1"); shift ;;
   esac
 done
@@ -1807,5 +2088,7 @@ case "$cmd" in
   datasets) datasets ;;
   mail) mail_cmd "${pos[@]}" ;;
   cloudfront) load_config; load_topology lenient; use_cluster "$WRITER"; cloudfront_origin "$WRITER" ;;
-  *) sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  rotate) rotate "${arg:-both}" ;;
+  restore-drill) restore_drill "${arg:-}" ;;
+  *) sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

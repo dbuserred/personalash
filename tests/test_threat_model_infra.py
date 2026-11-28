@@ -239,3 +239,18 @@ def test_tm_infra_5_chart_network_policies_deny_the_metadata_service_rendered(va
     assert {"cp-control-plane-api", "cp-control-plane-controller"} <= set(pols)
     for name in ("cp-control-plane-api", "cp-control-plane-controller"):
         _check_egress(pols[name])
+
+
+def test_every_tm_infra_row_names_tests_that_exist():
+    """Each TM-INFRA row of docs/threat-model.md names its regression tests, and they exist."""
+    doc = (ROOT / "docs/threat-model.md").read_text()
+    rows = re.findall(r"^\| (TM-INFRA-\d+) \|.*$", doc, re.M)
+    assert len(rows) == 10, rows
+    defined = set()
+    for f in (ROOT / "tests").glob("test_*.py"):
+        defined |= set(re.findall(r"^def (test_\w+)", f.read_text(), re.M))
+    for line in re.findall(r"^\| TM-INFRA-\d+ \|.*$", doc, re.M):
+        named = re.findall(r"`(test_\w+?)\*?`", line)
+        assert named, line[:40]
+        for t in named:
+            assert t in defined or any(d.startswith(t) for d in defined), (line[:14], t)

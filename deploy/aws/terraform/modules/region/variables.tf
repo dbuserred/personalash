@@ -151,3 +151,27 @@ variable "tags" {
   type    = map(string)
   default = {}
 }
+
+variable "enable_restore_drills" {
+  description = "An IAM role for the weekly restore drill's throwaway cluster (read-only on the engine archives; restore_drill.tf)."
+  type        = bool
+  default     = false
+}
+
+variable "enable_external_secrets" {
+  description = "An IAM role (IRSA) for the External Secrets Operator, reading only external_secrets_secret_arns (external_secrets.tf)."
+  type        = bool
+  default     = false
+}
+
+variable "external_secrets_secret_arns" {
+  description = "This region's copies of the secrets the operator may read: exact ARNs, no wildcards."
+  type        = list(string)
+  default     = []
+}
+
+variable "external_secrets_kms_key_arns" {
+  description = "Customer managed keys those secrets are encrypted under (none for the AWS managed aws/secretsmanager key)."
+  type        = list(string)
+  default     = []
+}

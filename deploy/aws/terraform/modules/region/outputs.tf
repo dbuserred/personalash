@@ -83,3 +83,13 @@ output "valkey_token" {
   value     = one(random_password.valkey[*].result)
   sensitive = true
 }
+
+# The restore drill (restore_drill.tf): null without enable_restore_drills.
+output "restore_drill_role_arn" {
+  value = one(module.restore_drill_irsa[*].iam_role_arn)
+}
+
+# External Secrets Operator (external_secrets.tf): null without enable_external_secrets.
+output "external_secrets_role_arn" {
+  value = one(module.external_secrets_irsa[*].iam_role_arn)
+}

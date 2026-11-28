@@ -513,7 +513,9 @@ failure on staging's single node is an outage until ElastiCache replaces it; pro
 A threat-model pass over AWS staging's Terraform (`deploy/aws/terraform`), the Helm chart, the
 deploy scripts and the GitHub workflows. Each row's test is in `tests/test_threat_model_infra.py`
 (Terraform and workflows read as text; the chart rendered with `helm template` where helm is
-installed). Rows marked *apply* need `terraform apply` (and the chart a deploy) to take effect.
+installed); TM-INFRA-7 to 10 (the secrets operator, dependency updates, uptime checks, restore
+drills) in the tests of those features, which `test_every_tm_infra_row_names_tests_that_exist`
+checks. Rows marked *apply* need `terraform apply` (and the chart a deploy) to take effect.
 
 | ID | Severity | Finding | Fix |
 |---|---|---|---|
@@ -523,6 +525,10 @@ installed). Rows marked *apply* need `terraform apply` (and the chart a deploy) 
 | TM-INFRA-3 | Low | **Actions pinned by moving tags.** Whoever controls a tag of `aws-actions/configure-aws-credentials`, `azure/setup-helm` or `actions/checkout` runs code in the staging jobs, which hold the deploy role (cluster admin on both clusters, the credentials secret). | Every action is pinned by commit SHA (the tag in a comment); update them deliberately. `test_tm_infra_3_third_party_actions_are_pinned_by_commit`. Guards: `test_workflows_take_no_untrusted_event_text_into_scripts`, `test_the_deploy_role_trusts_only_the_protected_environment`. |
 | TM-INFRA-5 | Low | **The node role from a pod** (chart). The EKS module lets IMDSv2 answer two hops away, so any process in an API or controller pod (a dbt run without namespaces, TM-DBT-1) could fetch the node role's credentials (ECR, the VPC CNI's network-interface rights). The chart's NetworkPolicies were ingress only. | The API and controller policies add egress: every pod, and every address except `169.254.169.254/32` and `fd00:ec2::254/128`. The pods use their own IRSA role, never the node's. Enforced only with `enable_network_policy` (below). `test_tm_infra_5_chart_network_policies_deny_the_metadata_service_*`. |
 | TM-INFRA-6 | High | **Tenants could reach in-cluster services** (*deploy*). With `CP_ALLOW_PRIVATE_WEBHOOKS=1` (staging, for its test Vault) every private address was allowed for every host name, on a deployment anyone can sign up to: an alert webhook or a telemetry collector with headers of the tenant's choosing could call Prometheus, Alertmanager, the API pods' internal ports or the test Vault with its dev root token. `CP_PRIVATE_HOSTS` now names the only hosts allowed a private address (`outbound.resolve`, which every outbound path including Teradata uses); staging names just `vault.cp-testing.svc`. | `test_tm_infra_6_private_mode_is_limited_to_the_named_hosts`, `test_tm_infra_6_staging_names_only_its_test_vault` |
+| TM-INFRA-7 | Medium | **An operator that reads secrets** (*apply*, design). Syncing `cp-secrets` from Secrets Manager (External Secrets Operator) needs AWS read access in the cluster. With the usual `secretsmanager:GetSecretValue` on `*`, anything able to create a `SecretStore` or `ExternalSecret` could read every secret in the account: the mail relay's SES credentials, the DKIM key, other environments' generated passwords. | One IRSA role per region (`modules/region/external_secrets.tf`), trusted only by `external-secrets:external-secrets`, allowed only `GetSecretValue`/`DescribeSecret` on that region's copy of this deployment's credentials secret by exact ARN (a precondition refuses wildcards); `kms:Decrypt` only for a customer managed key and only via Secrets Manager (the secret uses the AWS managed key, so none is granted). The operator reconciles only the `cp` namespace (`scopedNamespace`, `scopedRBAC`); the mail secrets stay outside its reach. `test_terraform_role_reads_only_this_deployments_secret_by_exact_arn`, `test_the_operator_is_pinned_and_scanned`, `test_manifests_hold_no_secret_values`. |
+| TM-INFRA-8 | Low | **Automatic dependency updates as a way in.** A bot that proposes every new release brings hijacked packages and moved tags in during the first days, when most are caught and yanked, and could turn digest pins back into tags. | Renovate (`renovate.json`): nothing younger than 14 days (`minimumReleaseAge`, security fixes included; `internalChecksFilter: strict`), images and actions stay pinned by digest and commit SHA (`pinDigests`, `helpers:pinGitHubActionDigests`), no automerge, grouped monthly PRs that run CI (pip-audit, Trivy) and wait for a person. `test_two_weeks_digests_and_security_updates`, `test_actions_stay_pinned_by_sha_with_their_version_comment`. |
+| TM-INFRA-9 | Low | **No alert when the whole region is down.** Prometheus and Alertmanager run in the cluster they watch: a lost region, cluster or edge pages nobody. | A Route 53 health check of the public `/healthz` through CloudFront with a CloudWatch alarm to SNS email (`terraform/staging/uptime.tf`), and a scheduled workflow that opens an issue (`.github/workflows/uptime.yml`, the job token may only write issues; `STAGING_URL` reaches the script through the environment). `/healthz` needs no credential and says only what it always said (region, role, release digest, limits mode). `test_route53_checks_healthz_over_https_through_cloudfront_with_a_string_match`, `test_the_workflow_checks_every_15_minutes_only_with_staging_url_and_no_secrets`. |
+| TM-INFRA-10 | Medium | **Backups never shown to restore.** A broken archive (permissions, a lifecycle rule, a WAL gap) would surface only in a disaster, when the recovery point and time promised couldn't be met. | A weekly restore drill (`deploy/aws/k8s/restore_drill.py`): a fresh canary row archived, the newest backup restored into a throwaway cluster whose IAM role is read-only on the archives (it never archives, so it can't write to what it tests), rows and checksum compared, the cluster deleted, the RTO recorded; `CPRestoreDrillStale` after 8 days. Its Role reads only the two superuser secrets it needs, and gets or deletes only `engine-restore-drill`. `test_a_good_backup_passes_and_the_throwaway_cluster_is_deleted`, `test_terraform_gives_the_drill_cluster_read_only_access_to_the_archives`, `test_the_cronjob_and_its_rbac_are_minimal`. |
 
 ## Open, accepted or documented
 
@@ -662,6 +668,18 @@ installed). Rows marked *apply* need `terraform apply` (and the chart a deploy) 
     the node's role without NetworkPolicies, once the CSI drivers are confirmed to work without IMDS.
   - The EKS API endpoints are public (`api_allowed_cidrs = ["0.0.0.0/0"]`, IAM-authenticated), since
     GitHub's runners have no fixed addresses; narrow it where deploys come from known addresses.
+  - External Secrets Operator (TM-INFRA-7): a `SecretStore` without credentials uses the operator's
+    own role, so whoever may create one in `cp` (cluster admins, the deploy role) can read the
+    credentials secret through it. They can already read `cp-secrets` itself; the role reaches no
+    other secret. The writer's deploy still reads the secret directly (directory database, seeding
+    the standby), with the deploy role's existing `cp-staging/*` read.
+  - Restore drills (TM-INFRA-10): Kubernetes can't limit `create` to one name, so the drill's Role may
+    create any CloudNativePG cluster in `cp`; the job runs only our image and script, with no tenant
+    input. The canary table sits in the engine's `postgres` database, readable by a role with
+    `pg_read_all_data` that may connect there; it holds random tokens and timestamps only.
+  - Renovate (TM-INFRA-8) is a GitHub App with write access to the repositories it is installed on;
+    install it on this repository only ("Only select repositories"), and keep branch protection so
+    its PRs need CI and a review.
 
 ## Dependencies and images
 
@@ -706,4 +724,15 @@ installed). Rows marked *apply* need `terraform apply` (and the chart a deploy) 
 - **The engine image's** one High (CVE-2026-124851, libzstd) is fixed in Debian; the
   `17.12-system-trixie` tag is rebuilt upstream, so the next engine rollout picks it up.
 - **GitHub Actions:** every action the workflows use is pinned by commit SHA, with its tag in a
-  comment (TM-INFRA-3); bump them deliberately, after reading the change.
+  comment (TM-INFRA-3); bump them deliberately, after reading the change. Renovate proposes the
+  bumps, keeping the SHA pins.
+- **External Secrets Operator** (staging, TM-INFRA-7): chart 2.15.0 and
+  `ghcr.io/external-secrets/external-secrets:v2.15.0`, pinned by tag and digest (released
+  2026-11-10), the same image for the controller, webhook and cert controller; scanned with the
+  others (`ESO_IMAGE` in the security job).
+- **Updates** (TM-INFRA-8): Renovate (`renovate.json`) proposes them for pip, the Dockerfile, the
+  actions, the charts and images in `deploy.sh` and the manifests, and Terraform, never before a
+  release is 14 days old, digests kept, grouped monthly, majors apart, merged by a person after
+  CI. The repository's own rule (two weeks, tag and digest for images, exact versions for charts)
+  is what it enforces; the app must be installed by hand (deploy/aws/README.md, "Dependency
+  updates").

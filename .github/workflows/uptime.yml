@@ -1,0 +1,70 @@
+name: uptime
+
+# An outside check of staging's public address, from GitHub's runners, every 15 minutes: GET
+# <STAGING_URL>/healthz, three tries. While it fails, one open issue labelled `uptime` says so (made
+# on the first failure, its text updated after); once it answers again the issue gets a comment and
+# is closed. Inert until the repository variable STAGING_URL is set (deploy/aws/README.md, "Uptime
+# checks"), e.g. https://dXXXX.cloudfront.net (`deploy/aws/deploy.sh url`). No secrets: the job's own
+# token, allowed to write issues and nothing else. Route 53's health check (terraform/staging/
+# uptime.tf) is the primary check; this one costs nothing and needs no AWS. GitHub may run scheduled
+# workflows late, and pauses them on repositories without activity for 60 days.
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  healthz:
+    if: vars.STAGING_URL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      STAGING_URL: ${{ vars.STAGING_URL }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: GET /healthz, and open, update or close the issue
+        run: |
+          url="${STAGING_URL%/}/healthz"
+          case "$url" in https://*) ;; *) echo "::error::STAGING_URL must start with https://"; exit 1 ;; esac
+          ok=false; detail=""
+          for try in 1 2 3; do
+            code="$(curl -sS -o body.txt -w '%{http_code}' --max-time 15 "$url" 2>err.txt || true)"
+            if [ "$code" = 200 ] && grep -q '"status":"ok"' body.txt; then ok=true; break; fi
+            detail="try $try: HTTP ${code:-000} $(head -c 200 body.txt 2>/dev/null | tr -cd '[:print:]') $(head -c 200 err.txt | tr -cd '[:print:]')"
+            echo "$detail"
+            [ "$try" = 3 ] || sleep 20
+          done
+          open="$(gh issue list --label uptime --state open --json number --jq '.[0].number // empty')"
+          if [ "$ok" = true ]; then
+            echo "$url answers"
+            if [ -n "$open" ]; then
+              gh issue comment "$open" --body "Answering again at $(date -u +%FT%TZ) (\`/healthz\` 200)."
+              gh issue close "$open"
+            fi
+            exit 0
+          fi
+          {
+            echo "Staging's public \`/healthz\` didn't answer \`200\` with \`\"status\":\"ok\"\` (three tries, 20 s apart)."
+            echo
+            echo "- Address: $url"
+            echo "- Last checked: $(date -u +%FT%TZ)"
+            echo "- Last answer: \`$detail\`"
+            echo
+            echo "What to do: [docs/runbooks/api-down.md](../blob/main/docs/runbooks/api-down.md). This issue closes itself once the check passes again."
+          } > issue.md
+          if [ -n "$open" ]; then
+            gh issue edit "$open" --body-file issue.md
+          else
+            gh label create uptime --color B60205 --description "Staging's public address isn't answering" 2>/dev/null || true
+            gh issue create --title "Staging is down: /healthz failing" --label uptime --body-file issue.md
+          fi
+          exit 1
