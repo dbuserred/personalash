@@ -1,0 +1,90 @@
+# The capacity test (loadtest/capacity.py): a separate control plane in its own namespace,
+# cp-capacity, on the staging cluster's nodes, with its own database (cp_capacity) on staging's RDS
+# instance, so it measures this hardware without touching staging's data. deploy.sh capacity fills
+# in the placeholders, and `capacity stop` deletes the namespace and the database. The engine behind
+# it is simulated (loadtest/fleet_controller.py).
+apiVersion: v1
+kind: Service
+metadata: {name: cp-cap-api}
+spec:
+  selector: {app: cp-cap-api}
+  ports: [{port: 8080, targetPort: 8080}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: cp-cap-api}
+spec:
+  replicas: __API_REPLICAS__
+  selector: {matchLabels: {app: cp-cap-api}}
+  template:
+    metadata: {labels: {app: cp-cap-api}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: api
+          image: __IMAGE__
+          args: ["serve"]                 # the image runs python -m control_plane
+          env:
+            - name: CP_DATABASE_URL
+              valueFrom: {secretKeyRef: {name: cp-cap, key: CP_DATABASE_URL}}
+            - {name: CP_REQUIRE_DB_TLS, value: "1"}
+            - name: CP_MASTER_KEY
+              valueFrom: {secretKeyRef: {name: cp-cap, key: CP_MASTER_KEY}}
+            - name: CP_ADMIN_TOKEN
+              valueFrom: {secretKeyRef: {name: cp-cap, key: CP_ADMIN_TOKEN}}
+            - {name: CP_AUTO_MIGRATE, value: "0"}
+            - {name: CP_CONTROLLER_INTERVAL, value: "0"}
+            - {name: CP_WORKERS, value: "__WORKERS__"}
+            - {name: CP_HOST, value: "0.0.0.0"}
+            - {name: CP_PORT, value: "8080"}
+            - {name: CP_DATA_DIR, value: /tmp/cp}
+            - {name: PYTHONPATH, value: /opt/lt}
+            - {name: PYTHONUNBUFFERED, value: "1"}
+          readinessProbe: {httpGet: {path: /healthz, port: 8080}, periodSeconds: 5}
+          resources: {requests: {cpu: 250m, memory: 512Mi}}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: loadtest, mountPath: /opt/lt/loadtest}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        - {name: loadtest, configMap: {name: cp-cap-loadtest}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: cp-cap-controller}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: cp-cap-controller}}
+  template:
+    metadata: {labels: {app: cp-cap-controller}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: controller
+          image: __IMAGE__
+          command: ["python", "-m", "loadtest.fleet_controller"]
+          env:
+            - name: CP_DATABASE_URL
+              valueFrom: {secretKeyRef: {name: cp-cap, key: CP_DATABASE_URL}}
+            - {name: CP_REQUIRE_DB_TLS, value: "1"}
+            - name: CP_MASTER_KEY
+              valueFrom: {secretKeyRef: {name: cp-cap, key: CP_MASTER_KEY}}
+            - name: CP_ADMIN_TOKEN
+              valueFrom: {secretKeyRef: {name: cp-cap, key: CP_ADMIN_TOKEN}}
+            - {name: CP_AUTO_MIGRATE, value: "0"}
+            - {name: CP_CONTROLLER_INTERVAL, value: "0"}
+            - {name: CP_WORKERS, value: "__WORKERS__"}
+            - {name: CP_HOST, value: "0.0.0.0"}
+            - {name: CP_PORT, value: "8080"}
+            - {name: CP_DATA_DIR, value: /tmp/cp}
+            - {name: PYTHONPATH, value: /opt/lt}
+            - {name: PYTHONUNBUFFERED, value: "1"}
+          resources: {requests: {cpu: 250m, memory: 512Mi}}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: loadtest, mountPath: /opt/lt/loadtest}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        - {name: loadtest, configMap: {name: cp-cap-loadtest}}

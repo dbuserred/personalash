@@ -46,7 +46,8 @@ def endpoint_password(password_key: bytes, endpoint_id: str) -> str:
 def seed(url: str, master_key: str, tenants: int, per_tenant: int, active_share: float = 0.02,
          region: str = "us-east-1", plan: str = "payg", sample_tokens: int = 200, cells: int = 4,
          seed_: int = 1, sizes: list[int] | None = None, project_policy: dict | None = None,
-         password_key: bytes | None = None, progress=None) -> dict:
+         password_key: bytes | None = None, progress=None, users_per_tenant: int = 0,
+         agents_per_tenant: int = 0) -> dict:
     """`sizes`, when given, is the number of projects of each tenant (one entry per tenant) instead of
     `per_tenant` for all. `password_key` derives each endpoint's password (endpoint_password)."""
     rng = random.Random(seed_)
@@ -62,7 +63,7 @@ def seed(url: str, master_key: str, tenants: int, per_tenant: int, active_share:
     t0 = time.perf_counter()
     rows: dict = {m: [] for m in (Tenant, Workspace, Principal, Credential, RoleBinding, Project, Resource, Secret,
                                   Backup)}
-    tokens, counts = [], {"tenants": 0, "projects": 0, "resources": 0, "active_endpoints": 0}
+    tokens, counts = [], {"tenants": 0, "projects": 0, "resources": 0, "active_endpoints": 0, "users": 0, "agents": 0}
     base = dict(created_at=now, updated_at=now)
     with engine.begin() as conn:
         for ti in range(tenants):
@@ -82,6 +83,24 @@ def seed(url: str, master_key: str, tenants: int, per_tenant: int, active_share:
             for scope_type, scope_id in (("tenant", tid), ("workspace", wid)):
                 rows[RoleBinding].append(dict(id=new_id("rb"), tenant_id=tid, principal_id=uid, scope_type=scope_type,
                                               scope_id=scope_id, role="owner", **base))
+            # More people (editors of the tenant) and agents (workload identities, editors of the
+            # workspace), each with an API token, as a team using the platform has.
+            for kind, n in (("user", users_per_tenant), ("agent", agents_per_tenant)):
+                for k in range(n):
+                    mid = new_id("usr" if kind == "user" else "agt")
+                    rows[Principal].append(dict(id=mid, tenant_id=tid, kind=kind, name=f"{kind} {k} of {ti}",
+                                                email=f"{kind}{k}.t{ti}@load.example" if kind == "user" else None,
+                                                status="active", auth_source="email" if kind == "user" else "token",
+                                                **base))
+                    plaintext_m, prefix_m, digest_m = new_api_token()
+                    rows[Credential].append(dict(id=new_id("cred"), principal_id=mid, tenant_id=tid, name="load",
+                                                 prefix=prefix_m, secret_hash=digest_m, **base))
+                    scope = ("tenant", tid) if kind == "user" else ("workspace", wid)
+                    rows[RoleBinding].append(dict(id=new_id("rb"), tenant_id=tid, principal_id=mid, scope_type=scope[0],
+                                                  scope_id=scope[1], role="editor", **base))
+                    if tokens and tokens[-1]["tenant_id"] == tid:
+                        tokens[-1].setdefault("members", []).append(plaintext_m)
+                    counts["users" if kind == "user" else "agents"] += 1
             for pi in range(per_tenant if sizes is None else sizes[ti]):
                 pid = new_id("prj")
                 rows[Project].append(dict(id=pid, tenant_id=tid, workspace_id=wid, name=f"p{pi}", region=region,

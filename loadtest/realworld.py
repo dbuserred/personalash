@@ -105,6 +105,14 @@ def lognormal(rng: random.Random, median: float, sigma: float = 0.8, lo: float =
     return max(lo, min(x, hi if hi is not None else median * 10))
 
 
+def body(r: httpx.Response):
+    """The JSON body, or None: an error page (a 500 from a proxy, say) is still that status."""
+    try:
+        return r.json()
+    except ValueError:
+        return None
+
+
 def pct(xs: list[float], q: float) -> float | None:
     if not xs:
         return None
@@ -115,12 +123,11 @@ def pct(xs: list[float], q: float) -> float | None:
 # ---- the simulation ------------------------------------------------------------------------------
 
 class World:
-    def __init__(self, a, sizes: list[int], tenants: list[dict], password_key: bytes, seeded_at: str, store_url: str):
+    def __init__(self, a, sizes: list[int], tenants: list[dict], password_key: bytes, store_url: str):
         self.a = a
         self.sizes = sizes
         self.tenants = tenants
         self.password_key = password_key
-        self.seeded_at = seeded_at
         self.rng = random.Random(a.seed)
         # Tenants want a little more than the ceiling, so it stays full as in a busy fleet.
         self.c = calibrate(sizes, a.active_tenants, round(a.active_dbs * a.demand))
@@ -182,17 +189,16 @@ class World:
 
     async def endpoints(self, ti: int) -> list[tuple[str, str, str]]:
         """(endpoint, project, branch) of a tenant's seeded databases, from the store."""
-        from datetime import datetime
-
         from sqlalchemy import text
 
-        seeded = datetime.fromisoformat(self.seeded_at)
-
         def q():
+            # Seeded projects are named p<n>; the ones the workload creates (rw-...) have passwords
+            # the load generator doesn't know.
             with self.store.connect() as conn:
                 return [tuple(r) for r in conn.execute(text(
-                    "select id, project_id, parent_id from resources where tenant_id = :t and kind = 'endpoint' "
-                    "and deleted_at is null and created_at <= :s"), {"t": self.tenants[ti]["tenant_id"], "s": seeded})]
+                    "select r.id, r.project_id, r.parent_id from resources r join projects p on p.id = r.project_id "
+                    "where r.tenant_id = :t and r.kind = 'endpoint' and r.deleted_at is null "
+                    "and p.name not like 'rw-%'"), {"t": self.tenants[ti]["tenant_id"]})]
         return await asyncio.to_thread(q)
 
     async def sample(self) -> None:
@@ -234,16 +240,15 @@ class World:
 
     # requests
     async def call(self, http: httpx.AsyncClient, op: str, method: str, path: str, *, token: str,
-                   body: dict | None = None, change: bool = False) -> tuple[int, dict | None]:
+                   payload: dict | None = None, change: bool = False) -> tuple[int, dict | None]:
         headers = {"Authorization": f"Bearer {token}", "X-Client": "sdk"}
         if change:
             headers["Idempotency-Key"] = uuid.uuid4().hex
         t0 = time.perf_counter()
         try:
-            r = await http.request(method, path, json=body, headers=headers)
-            status = r.status_code
-            data = r.json() if r.headers.get("content-type", "").startswith("application/json") else None
-        except (httpx.HTTPError, ValueError):
+            r = await http.request(method, path, json=payload, headers=headers)
+            status, data = r.status_code, body(r)
+        except httpx.HTTPError:
             status, data = 599, None
         self.record(op, (time.perf_counter() - t0) * 1000, status)
         return status, data
@@ -251,12 +256,12 @@ class World:
     async def connect(self, http, ep: str) -> tuple[int, dict | None]:
         from .seed import endpoint_password
 
-        body = {"endpoint_id": ep, "user": f"e_{ep[4:]}", "password": endpoint_password(self.password_key, ep)}
+        creds = {"endpoint_id": ep, "user": f"e_{ep[4:]}", "password": endpoint_password(self.password_key, ep)}
         t0 = time.perf_counter()
         try:
-            r = await http.post("/v1/dataplane/connect", json=body, headers={"Authorization": f"Bearer {self.a.admin_token}"})
-            status, data = r.status_code, (r.json() if r.content else None)
-        except (httpx.HTTPError, ValueError):
+            r = await http.post("/v1/dataplane/connect", json=creds, headers={"Authorization": f"Bearer {self.a.admin_token}"})
+            status, data = r.status_code, body(r)
+        except httpx.HTTPError:
             status, data = 599, None
         ms = (time.perf_counter() - t0) * 1000
         st = (data or {}).get("status") if isinstance(data, dict) else None
@@ -330,8 +335,10 @@ class World:
                 taken.discard(ep[0])
 
     async def management(self, http, ti: int, eps: list, until: float) -> None:
-        tok = self.tenants[ti]
+        tenant = self.tenants[ti]
+        tokens = [tenant["token"], *tenant.get("members", [])]
         while time.monotonic() < until and self.running():
+            tok = {**tenant, "token": self.rng.choice(tokens)}  # the owner, a member or an agent
             await asyncio.sleep(min(self.rng.expovariate(1 / self.a.mgmt_interval_s), max(0.0, until - time.monotonic())))
             if time.monotonic() >= until or not self.running():
                 return
@@ -341,14 +348,14 @@ class World:
                 c = self.rng.random()
                 if c < 0.5:
                     await self.call(http, "change: manual backup", "POST", f"/v1/projects/{pid}/backups",
-                                    token=tok["token"], body={"resource_id": br}, change=True)
+                                    token=tok["token"], payload={"resource_id": br}, change=True)
                 elif c < 0.8:
                     await self.call(http, "change: idle window", "PATCH", f"/v1/projects/{pid}",
-                                    token=tok["token"], body={"idle_window_s": self.a.idle_window_s})
+                                    token=tok["token"], payload={"idle_window_s": self.a.idle_window_s})
                 elif self.used() < self.a.active_dbs:  # a new project starts a database: only under the ceiling
                     self.draining[f"new:{uuid.uuid4().hex}"] = time.monotonic()
                     status, _ = await self.call(http, "change: new project", "POST", "/v1/projects", token=tok["token"],
-                                                body={"workspace_id": tok["workspace_id"], "name": f"rw-{uuid.uuid4().hex[:10]}"},
+                                                payload={"workspace_id": tok["workspace_id"], "name": f"rw-{uuid.uuid4().hex[:10]}"},
                                                 change=True)
                     self.projects_created += status in (200, 201, 202)
             else:
@@ -394,10 +401,29 @@ async def heartbeat_watch(world: World, path: Path) -> list[float]:
     return gaps
 
 
-async def simulate(world: World, url: str, heartbeat: Path) -> list[float]:
+async def store_heartbeat_watch(world: World) -> list[float]:
+    """Each controller replica records its last pass's duration in the store (controller_heartbeats)."""
+    from sqlalchemy import text
+
+    def q():
+        with world.store.connect() as conn:
+            return conn.execute(text("select replica, last_pass_at, last_pass_s from controller_heartbeats")).all()
+    passes, seen = [], {}
+    while world.running():
+        for replica, at, secs in await asyncio.to_thread(q):
+            if at is not None and seen.get(replica) != at:
+                if replica in seen and secs is not None:
+                    passes.append(float(secs))
+                seen[replica] = at
+        await asyncio.sleep(0.5)
+    return passes
+
+
+async def simulate(world: World, url: str, heartbeat: Path | None) -> list[float]:
+    """Runs the workload; returns the controller's pass times (from its heartbeat file, or the store)."""
     limits = httpx.Limits(max_connections=world.a.connections, max_keepalive_connections=world.a.connections)
     async with httpx.AsyncClient(base_url=url, timeout=60, limits=limits) as http:
-        watch = asyncio.create_task(heartbeat_watch(world, heartbeat))
+        watch = asyncio.create_task(heartbeat_watch(world, heartbeat) if heartbeat else store_heartbeat_watch(world))
         sampler = asyncio.create_task(world.sample())
         await asyncio.gather(*(world.tenant_slot(http, s) for s in range(world.a.active_tenants)))
         await sampler
@@ -519,14 +545,8 @@ def report(a, world: World, fleet: dict, gaps: list[float]) -> tuple[list[str], 
     return lines, data, passed
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(prog="python -m loadtest.realworld", description=__doc__.split("\n\n")[0])
-    ap.add_argument("--db", required=True, help="the control plane's store (Postgres)")
-    ap.add_argument("--tenants", type=int, default=10_000)
-    ap.add_argument("--databases", type=int, default=1_000_000)
-    ap.add_argument("--active-tenants", type=int, default=500)
-    ap.add_argument("--active-dbs", type=int, default=2_000)
-    ap.add_argument("--scale", type=float, default=1.0, help="multiply the four counts above (0.01 for CI)")
+def add_workload_args(ap: argparse.ArgumentParser) -> None:
+    """The workload's shape and budgets (shared with loadtest.capacity)."""
     ap.add_argument("--skew", type=float, default=0.9, help="power-law exponent of tenant sizes")
     ap.add_argument("--minutes", type=float, default=20)
     ap.add_argument("--ramp-s", type=float, default=180, help="active tenants arrive over this long at the start")
@@ -551,6 +571,17 @@ def main() -> int:
     ap.add_argument("--budget-ramp-wake-s", type=float, default=30,
                     help="waking while every active tenant arrives at once (a wake storm)")
     ap.add_argument("--budget-pass-s", type=float, default=10)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="python -m loadtest.realworld", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--db", required=True, help="the control plane's store (Postgres)")
+    ap.add_argument("--tenants", type=int, default=10_000)
+    ap.add_argument("--databases", type=int, default=1_000_000)
+    ap.add_argument("--active-tenants", type=int, default=500)
+    ap.add_argument("--active-dbs", type=int, default=2_000)
+    ap.add_argument("--scale", type=float, default=1.0, help="multiply the four counts above (0.01 for CI)")
+    add_workload_args(ap)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--manifest", default="loadtest-realworld-fleet.json",
                     help="seeding writes the fleet here; --reuse reads it instead of seeding again")
@@ -604,7 +635,7 @@ def main() -> int:
             time.sleep(0.5)
         print(f"running: {a.active_tenants:,} active tenants, up to {a.active_dbs:,} running databases, "
               f"{a.minutes:g} min ...", flush=True)
-        world = World(a, fleet["sizes"], fleet["tenants"], password_key, fleet["seeded_at"], a.db)
+        world = World(a, fleet["sizes"], fleet["tenants"], password_key, a.db)
         gaps = asyncio.run(simulate(world, url, heartbeat))
     finally:
         for p in (api, controller):

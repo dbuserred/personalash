@@ -1,0 +1,37 @@
+# A step of the capacity test (deploy.sh capacity): __NAME__ runs `__CMD__` against the
+# namespace's control plane (k8s/capacity.yaml). The store's URL stays in the environment.
+apiVersion: batch/v1
+kind: Job
+metadata: {name: __NAME__}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: __DEADLINE__
+  template:
+    metadata: {labels: {app: __NAME__}}
+    spec:
+      restartPolicy: Never
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: run
+          image: __IMAGE__
+          workingDir: /tmp
+          command: [__CMD__]
+          env:
+            - name: CP_DATABASE_URL
+              valueFrom: {secretKeyRef: {name: cp-cap, key: CP_DATABASE_URL}}
+            - {name: CP_REQUIRE_DB_TLS, value: "1"}
+            - name: CP_MASTER_KEY
+              valueFrom: {secretKeyRef: {name: cp-cap, key: CP_MASTER_KEY}}
+            - name: CP_ADMIN_TOKEN
+              valueFrom: {secretKeyRef: {name: cp-cap, key: CP_ADMIN_TOKEN}}
+            - {name: CP_AUTO_MIGRATE, value: "0"}
+            - {name: PYTHONPATH, value: /opt/lt}
+            - {name: PYTHONUNBUFFERED, value: "1"}
+          resources: {requests: {cpu: __CPU__, memory: 2Gi}}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: loadtest, mountPath: /opt/lt/loadtest}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        - {name: loadtest, configMap: {name: cp-cap-loadtest}}
