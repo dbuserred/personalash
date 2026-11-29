@@ -93,7 +93,9 @@ topologySpreadConstraints:
     - ipBlock:
         cidr: "0.0.0.0/0"
         except: ["169.254.169.254/32"]
+{{- if .Values.networkPolicy.ipv6 }}
     - ipBlock:
         cidr: "::/0"
         except: ["fd00:ec2::254/128"]
+{{- end }}
 {{- end -}}

@@ -265,9 +265,18 @@ def allowance_row(db: Session, tenant_id: str, region: str, period: str) -> Allo
     al = db.scalars(select(Allowance).where(Allowance.tenant_id == tenant_id, Allowance.region == region,
                                             Allowance.period == period)).first()
     if al is None:
-        al = Allowance(tenant_id=tenant_id, region=region, period=period, granted_cu_s=0.0)
-        db.add(al)
-        db.flush()
+        from sqlalchemy.exc import IntegrityError
+
+        try:
+            with db.begin_nested():  # a savepoint: losing the race below rolls back only this insert
+                al = Allowance(tenant_id=tenant_id, region=region, period=period, granted_cu_s=0.0)
+                db.add(al)
+                db.flush()
+        except IntegrityError:
+            # Another request made the row at the same moment (a tenant's first connections of the
+            # month, arriving together): use theirs.
+            al = db.scalars(select(Allowance).where(Allowance.tenant_id == tenant_id, Allowance.region == region,
+                                                    Allowance.period == period)).one()
     return al
 
 

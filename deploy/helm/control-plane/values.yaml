@@ -143,6 +143,11 @@ networkPolicy:
   enabled: true
   # Who may reach the API; the controller accepts no connections at all.
   apiIngressFrom: []   # e.g. [{namespaceSelector: {matchLabels: {name: ingress-nginx}}}]
+  # Add an IPv6 egress block (::/0, except EC2's IPv6 metadata address). Only for IPv6 or dual-stack
+  # clusters: on an IPv4-only EKS cluster the VPC CNI's network policy agent can't write an IPv6
+  # prefix into its IPv4 map ("egress map write: unable to update map: invalid argument"), and every
+  # new API or controller pod then fails to start (FailedCreatePodSandbox).
+  ipv6: false
 
 migrations:
   enabled: true        # run `migrate` as a pre-install / pre-upgrade hook

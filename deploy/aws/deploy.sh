@@ -45,6 +45,11 @@
 #   deploy/aws/deploy.sh mail status [primary|recovery]  mode, queue, last delivery errors, SES quota
 #   deploy/aws/deploy.sh mail ui     [primary|recovery]  Mailpit's inbox at http://localhost:8025 (port-forward)
 #   deploy/aws/deploy.sh mail check  [relay|direct] [primary|recovery]  what is still missing (DNS, AWS)
+#   deploy/aws/deploy.sh capacity <start|status|report|stop> [--fleet-steps …] [--activity-steps …]
+#                                   staging only: find the control plane's limits on this hardware: a
+#                                   separate control plane (namespace cp-capacity, database cp_capacity on
+#                                   the store) under the real-world workload, growing until a budget is
+#                                   missed (loadtest/README.md, "Capacity test"); stop deletes both
 #   deploy/aws/deploy.sh rotate    [both|primary|recovery]  after a secret changed in Secrets Manager: sync
 #                                   cp-secrets now (External Secrets Operator) and restart the control plane
 #   deploy/aws/deploy.sh restore-drill [primary|recovery] [--store]
@@ -2036,6 +2041,117 @@ datasets() {
   log "datasets: ready. Analytics sessions in both regions see the new snapshot on their next query."
 }
 
+# ---- the capacity test (loadtest/capacity.py; loadtest/README.md, "Capacity test") -------------------
+# A separate control plane in its own namespace (cp-capacity) on the writer's cluster, with its own
+# database (cp_capacity) on the writer's store, so it measures this hardware without touching
+# staging's data. It finds the largest fleet, and the most activity, that meet every budget.
+CAP_NS=cp-capacity
+
+store_query() {  # store_query <sql>: run one statement on the control plane's store (from its API pod)
+  kubectl exec -n "$NS" deploy/cp-control-plane-api -c api -- \
+    sh -c 'exec psql "$(printf %s "$CP_DATABASE_URL" | sed "s/+psycopg//")" -tAc "$1"' psql "$1"
+}
+
+capacity_job() {  # capacity_job <name> <command, as a JSON list's items> <deadline s> <cpu>
+  local image
+  image="$(kubectl get deploy -n "$CAP_NS" cp-cap-api -o jsonpath='{.spec.template.spec.containers[0].image}')"
+  kubectl delete job -n "$CAP_NS" "$1" --ignore-not-found >/dev/null
+  sed "s#__NAME__#$1#g; s#__CMD__#$2#g; s#__DEADLINE__#$3#; s#__CPU__#$4#; s#__IMAGE__#$image#" \
+    "$HERE/k8s/capacity-job.yaml" | kubectl apply -n "$CAP_NS" -f - >/dev/null
+}
+
+capacity_wait() {  # capacity_wait <job> <timeout s>
+  local status="" i
+  for i in $(seq $(( $2 / 5 ))); do
+    status="$(kubectl get job -n "$CAP_NS" "$1" -o jsonpath='{.status.conditions[?(@.status=="True")].type}' 2>/dev/null || true)"
+    case "$status" in *Complete*|*Failed*) break ;; esac
+    sleep 5
+  done
+  case "$status" in
+    *Complete*) return 0 ;;
+    *) kubectl logs -n "$CAP_NS" "job/$1" --tail=40 || true; die "capacity: job $1 didn't finish (${status:-timed out})" ;;
+  esac
+}
+
+capacity_start() {
+  kubectl get namespace "$CAP_NS" >/dev/null 2>&1 \
+    && die "a capacity test is already set up: deploy/aws/deploy.sh capacity status (or capacity stop first)"
+  local x opts="" image url master admin
+  for x in "$@"; do  # options go into a manifest: plain words, numbers and lists only
+    case "$x" in *[!A-Za-z0-9_.,=-]*|"") die "capacity: unexpected characters in option '$x'" ;; esac
+    opts+=", \"$x\""
+  done
+  image="$(kubectl get deploy -n "$NS" cp-control-plane-api -o jsonpath='{.spec.template.spec.containers[0].image}')"
+  log "capacity test: its own database, cp_capacity, on the control plane's store"
+  if [ "$(store_query "select count(*) from pg_database where datname = 'cp_capacity'")" != 1 ]; then
+    store_query "create database cp_capacity" >/dev/null
+  fi
+  # The store's URL, pointing at cp_capacity, goes from secret to secret: never on a command line.
+  url="$(secret_field cp-secrets CP_DATABASE_URL | python3 -c '
+import sys, urllib.parse as u
+p = u.urlsplit(sys.stdin.read().strip())
+q = dict(u.parse_qsl(p.query))
+q.setdefault("sslmode", "require")
+print(u.urlunsplit(p._replace(path="/cp_capacity", query=u.urlencode(q))))')"
+  master="$(python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
+  admin="$(python3 -c 'import secrets; print("cap-" + secrets.token_urlsafe(24))')"
+  kubectl create namespace "$CAP_NS" >/dev/null
+  kubectl create secret generic cp-cap -n "$CAP_NS" \
+    --from-env-file=<(printf 'CP_DATABASE_URL=%s\nCP_MASTER_KEY=%s\nCP_ADMIN_TOKEN=%s\n' "$url" "$master" "$admin") >/dev/null
+  unset url master admin
+  kubectl create configmap cp-cap-loadtest -n "$CAP_NS" \
+    $(for f in "$ROOT"/loadtest/*.py; do printf -- '--from-file=%s ' "$f"; done) >/dev/null
+  sed "s#__IMAGE__#$image#g; s#__API_REPLICAS__#${CAP_API_REPLICAS:-2}#; s#__WORKERS__#${CAP_WORKERS:-2}#g" \
+    "$HERE/k8s/capacity.yaml" | kubectl apply -n "$CAP_NS" -f - >/dev/null
+  log "capacity test: migrating cp_capacity"
+  capacity_job cap-migrate '"python", "-m", "control_plane", "migrate"' 1800 250m
+  capacity_wait cap-migrate 1800
+  kubectl rollout status -n "$CAP_NS" deploy/cp-cap-api deploy/cp-cap-controller --timeout=10m
+  capacity_job cp-capacity "\"python\", \"-m\", \"loadtest.capacity\", \"--url\", \"http://cp-cap-api:8080\", \"--store-limit-gb\", \"${CAP_STORE_GB:-50}\"$opts" \
+    172800 "${CAP_CPU:-500m}"
+  log "capacity test started. It runs for hours; the report grows after each stage:"
+  log "  deploy/aws/deploy.sh capacity status   (progress)"
+  log "  deploy/aws/deploy.sh capacity report   (writes capacity-report.md here)"
+  log "  deploy/aws/deploy.sh capacity stop     (deletes the namespace and the cp_capacity database)"
+}
+
+capacity_report() {
+  local pod out="capacity-report.md"
+  pod="$(kubectl get pods -n "$CAP_NS" -l app=cp-capacity -o name 2>/dev/null | head -1)"
+  [ -n "$pod" ] || die "no capacity test here (deploy/aws/deploy.sh capacity start)"
+  if kubectl logs -n "$CAP_NS" "$pod" --tail=-1 | sed -n '/^=====CAPACITY REPORT=====$/,/^=====END CAPACITY REPORT=====$/p' \
+      | sed '1d;$d' > "$out" && [ -s "$out" ]; then
+    log "the final report: $out"
+  elif kubectl exec -n "$CAP_NS" "$pod" -- cat /tmp/capacity-report.md > "$out" 2>/dev/null && [ -s "$out" ]; then
+    log "the report so far (the test is still running): $out"
+  else
+    rm -f "$out"; die "no report yet: the first stage hasn't finished (deploy/aws/deploy.sh capacity status)"
+  fi
+}
+
+capacity_stop() {
+  log "capacity test: deleting namespace $CAP_NS and database cp_capacity"
+  kubectl delete namespace "$CAP_NS" --ignore-not-found --wait=true >/dev/null
+  store_query "drop database if exists cp_capacity with (force)" >/dev/null
+  log "capacity test removed"
+}
+
+capacity_cmd() {  # capacity <start|status|report|stop> [loadtest.capacity options]
+  local sub=${1:-status}
+  shift || true
+  use_writer
+  case "$sub" in
+    start) capacity_start "$@" ;;
+    status)
+      kubectl get namespace "$CAP_NS" >/dev/null 2>&1 || die "no capacity test here (deploy/aws/deploy.sh capacity start)"
+      kubectl get pods -n "$CAP_NS"
+      kubectl logs -n "$CAP_NS" job/cp-capacity --tail="${CAP_TAIL:-40}" 2>/dev/null || true ;;
+    report) capacity_report ;;
+    stop) capacity_stop ;;
+    *) die "usage: deploy/aws/deploy.sh capacity <start|status|report|stop> [options]" ;;
+  esac
+}
+
 proxy() {
   if [ -n "${1:-}" ]; then
     load_config
@@ -2086,6 +2202,7 @@ case "$cmd" in
   url) load_config; load_topology lenient; use_cluster "${arg:-$WRITER}"; u="$(public_url "${arg:-$WRITER}")"
        [ -n "$u" ] && echo "$u" || die "no load balancer address yet (deploy, after terraform apply)" ;;
   datasets) datasets ;;
+  capacity) capacity_cmd "${pos[@]}" ;;
   mail) mail_cmd "${pos[@]}" ;;
   cloudfront) load_config; load_topology lenient; use_cluster "$WRITER"; cloudfront_origin "$WRITER" ;;
   rotate) rotate "${arg:-both}" ;;

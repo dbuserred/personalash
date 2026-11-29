@@ -22,6 +22,104 @@ python -m loadtest --db postgresql+psycopg://postgres:postgres@localhost/cp_load
 It writes `loadtest-report.md` and `.json`, and exits non-zero if a budget is missed. CI runs it at
 20,000 projects on every change (the `loadtest` job).
 
+## Real-world load test: 10,000 tenants, 1,000,000 databases
+
+`python -m loadtest.realworld` (`realworld.py`) runs a fleet the way production traffic would use it:
+
+| | Default |
+|---|---|
+| Tenants / databases | 10,000 / 1,000,000. Sizes follow a power law (`--skew 0.9`): the largest tenant has about 63,000 databases (a database per customer), the median about 30 |
+| Active tenants | Exactly 500 at any time. Each stays about 15 min (log-normal), then another takes its place, picked with a bias to bigger tenants |
+| Active databases | Up to 2,000 running at any time. An active tenant works on about c×√(its size) databases at once, each for about 4 min; tenants want 1.2× the ceiling, so it stays full |
+| How a database wakes | A connection: `/v1/dataplane/connect` resumes it (202, then retries until ready). While in use: a new connection about every 2 min and an activity report every 60 s. Afterwards the controller's idle check suspends it (idle window 60 s) |
+| Management API | Each active tenant about every 30 s: project, resources, health, metrics, backups, the project list (90%); manual backups, idle-window updates, new projects (10%) |
+
+The ceiling is enforced as a client fleet would hit it: a new database session waits while
+in-use plus not-yet-suspended databases are at 2,000. A sampler reads the store every 10 s and checks
+the real number of running endpoints against it.
+
+The engine is simulated (`fleet_controller.py`): the seeder writes the million databases to the
+store only, so the controller starts with an in-memory Mercury in which every seeded database
+exists. Everything else is the real control plane: admission, capacity, operations, metering, idle
+suspension and the data path's connection decisions.
+
+```bash
+createdb cp_rw
+python -m loadtest.realworld --db postgresql+psycopg://postgres:postgres@localhost/cp_rw --minutes 20
+# again on the same fleet, without seeding (about 10 min at full size):
+python -m loadtest.realworld --db postgresql+psycopg://postgres:postgres@localhost/cp_rw --reuse --minutes 20
+```
+
+- **What it checks:** running databases never above the ceiling; 500 tenants active throughout;
+  the ceiling kept at least 85% full; management p99 (reads 750 ms, changes 500 ms); connecting to
+  a running database p99 500 ms; listing a tenant's projects p99 2 s; waking a database p95 10 s
+  (30 s while every active tenant arrives at once, a wake storm) with none timing out; the
+  controller's cycle p95 10 s; no 5xx and no unanswered requests. A woken database is retried as a
+  driver would, after the server's `retry_after_s`.
+- **What it writes:** `loadtest-realworld-report.md` and `.json`, with every request type's
+  latency, the wake time, and the active counts over time. It exits non-zero if a budget is missed.
+- **Scaling:** `--scale 0.1` runs the same shape at 1/10 (1,000 tenants, 100,000 databases, 50 active
+  tenants, 200 running). CI runs it at `--scale 0.01` with sessions shortened to fit 4 minutes.
+- **Machine:** at full size, seeding takes about 10 minutes and about 10 GB of Postgres. The load
+  (about 100 requests/s plus a controller over a million databases) wants more than a laptop: on
+  AWS, a `c7i.4xlarge` (16 vCPU) with Postgres on the same machine, and `--workers 8`.
+- **Its manifest** (`--manifest`, default `loadtest-realworld-fleet.json`) holds the run's master
+  key and every tenant's token, so `--reuse` can run again. It is written readable by you only;
+  delete it with the test database.
+
+## Capacity test: the limits of this hardware
+
+`python -m loadtest.capacity` (`capacity.py`) finds how big a fleet, and how much activity, a
+deployment can carry. It runs the real-world workload above against a control plane that is already
+running, in two staircases:
+
+1. **The fleet grows:** 250,000 → 500,000 → 1M → 2M → 4M → 8M databases (`--fleet-steps`), 100 per
+   tenant on average, with 3 people and 1 agent per tenant, each with an API token. After seeding each
+   step it runs 10 minutes of workload (500 tenants and up to 2,000 databases active) and checks every
+   budget. It stops at the first step that misses one, or that would fill more than 85% of the
+   store's disk (`--store-limit-gb`).
+2. **Activity grows** on that fleet: 4,000 → 8,000 → 16,000 → 32,000 running databases
+   (`--activity-steps`), one active tenant per four, until a budget is missed.
+
+The report names the limits: the largest fleet (tenants, databases, people, agents), and the most
+running databases and active tenants, that met every budget, and what the next step up missed.
+
+**On staging's hardware** (EKS m7i.large nodes, RDS db.t4g.medium store):
+
+```bash
+deploy/aws/deploy.sh capacity start            # sets it up and starts it (it runs for hours)
+deploy/aws/deploy.sh capacity status           # progress
+deploy/aws/deploy.sh capacity report           # writes capacity-report.md (so far, or final)
+deploy/aws/deploy.sh capacity stop             # deletes everything it made
+```
+
+- **Kept apart from staging:** a separate control plane (API, controller) in its own namespace,
+  `cp-capacity`, on the cluster's nodes, with its own database, `cp_capacity`, on the store's RDS
+  instance. Staging's data is untouched; staging is slower while it runs, since they share the hardware.
+- **The engine is simulated** (`fleet_controller.py`), as in the real-world test: the limits are the
+  control plane's (store, API, controller). How many real Postgres databases the engine nodes hold is
+  a separate question.
+- **Options** go after `start`, e.g. `capacity start --fleet-steps 250000,500000,1000000 --stage-minutes 15`.
+  `CAP_API_REPLICAS` (2), `CAP_WORKERS` (2 per replica), `CAP_CPU` (the generator's request, 500m) and
+  `CAP_STORE_GB` (the RDS disk, 50) are environment variables.
+- **Disk:** each seeded database takes about 5 KB of store, so 4 million take about 20 GB. RDS grows
+  its disk by itself past 50 GB, and a grown disk is never shrunk (and is billed), so the test stops
+  before 85% of `CAP_STORE_GB`.
+- **The store URL** goes from secret to secret (`cp-secrets` to `cp-cap`), never on a command line.
+
+### First results at 1/10 (1,000 tenants, 100,000 databases, 50 active tenants, 200 running)
+
+On a 4-vCPU machine shared by Postgres, the load generator, 2 API workers and the controller, for 12
+minutes:
+
+- **Held:** 50 tenants active throughout; running databases peaked at 195 of 200, and the ceiling was
+  97% used on average; management reads p99 546 ms; no requests lost.
+- **Wake storm:** while all 50 tenants arrived in the first 2 minutes, up to 82 databases were
+  resuming at once. Wakes took up to 2 minutes, and 18 timed out. Afterwards, almost none were waiting.
+  Resumes run in the controller's loop, so they wait behind its sweeps.
+- **Controller stalls:** a cycle took 1.6 s typically, but up to 43 s.
+- **Project list:** for a tenant with 9,409 projects, p99 15.5 s (`GET /v1/projects` is not paginated).
+
 ## Results at 100,000 projects
 
 Machine: 4 vCPU, with Postgres 16, the load generator, 3 API workers and the controller all

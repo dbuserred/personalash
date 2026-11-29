@@ -249,3 +249,39 @@ def test_operators_list_active_tenants_newest_first(client, signup, run, admin):
     # A tenant still sees only itself, whatever it asks for.
     mine = client.get("/v1/tenants", params={"active": "false"}, headers=old.h).json()["items"]
     assert [t["id"] for t in mine] == [old.tenant_id]
+
+
+def test_allowance_row_survives_a_tenants_first_connections_racing(client, platform, signup):
+    """Two of a tenant's first connections of the month arrive together: both look for its allowance
+    row, find none, and insert one. The loser hit the unique constraint and the connection got a 500
+    (found by loadtest/capacity.py). Now it uses the row the winner made."""
+    from sqlalchemy import select
+
+    from control_plane.metering import allowance_row, period_of
+    from control_plane.models import Allowance
+    from control_plane import clock
+
+    dev = signup()
+    period = period_of(clock.now())
+    with platform.sessions() as db:
+        winner = allowance_row(db, dev.tenant_id, "test-race-region", period)
+        db.commit()
+        winner_id = winner.id
+    with platform.sessions() as db:
+        real_scalars = db.scalars
+        calls = {"n": 0}
+
+        class Missed:  # the first lookup ran before the winner committed: it saw nothing
+            def first(self):
+                return None
+
+        def scalars(stmt, *a, **kw):
+            calls["n"] += 1
+            return Missed() if calls["n"] == 1 else real_scalars(stmt, *a, **kw)
+        db.scalars = scalars
+        got = allowance_row(db, dev.tenant_id, "test-race-region", period)
+        assert got.id == winner_id
+        db.commit()  # the session is still usable: only the savepoint was rolled back
+        rows = real_scalars(select(Allowance).where(Allowance.tenant_id == dev.tenant_id,
+                                                    Allowance.region == "test-race-region")).all()
+        assert len(rows) == 1

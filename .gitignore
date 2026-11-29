@@ -13,3 +13,6 @@ terraform-provider-cp/terraform-provider-cp
 *.tfstate*
 demo/.env
 .demo-state.json
+loadtest-realworld-fleet.json
+loadtest-realworld-report.*
+loadtest-realworld-data/

@@ -221,14 +221,24 @@ jobs:
           python -m loadtest --db postgresql+psycopg://postgres:postgres@localhost:5432/cp_load \
             --tenants 2000 --projects-per-tenant 10 --concurrency 4 --seconds 45 --after-cold-pass \
             --report loadtest-report.md --json loadtest-report.json
+      - name: Real-world load test, at 1/100 of its size
+        # The shape of loadtest/realworld.py (10,000 tenants, 1,000,000 databases, 500 tenants and
+        # up to 2,000 databases active) at 1/100: 100 tenants, 10,000 databases, 5 active tenants,
+        # 20 running databases, with sessions shortened so tenants and databases turn over in 4 min.
+        run: |
+          PGPASSWORD=postgres psql -h localhost -U postgres -c "create database cp_rw"
+          python -m loadtest.realworld --db postgresql+psycopg://postgres:postgres@localhost:5432/cp_rw \
+            --scale 0.01 --minutes 4 --ramp-s 30 --tenant-session-s 60 --db-session-s 30 --mgmt-interval-s 5 \
+            --heartbeat-s 10 --connects-per-min 4 --workers 1 --manifest "$RUNNER_TEMP/rw-fleet.json" \
+            --report loadtest-realworld-report.md --json loadtest-realworld-report.json
       - name: Summary
         if: always()
-        run: cat loadtest-report.md >> "$GITHUB_STEP_SUMMARY" || true
+        run: cat loadtest-report.md loadtest-realworld-report.md >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: loadtest-report
-          path: loadtest-report.*
+          path: loadtest*-report.*
 
   demo:
     # The laptop demo exactly as a presenter runs it: `demo/demo.sh` brings up the Docker Compose
