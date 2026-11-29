@@ -22,6 +22,9 @@ class Settings:
     regions: tuple[str, ...] = ("us-east-1", "us-west-2")
     # Seconds between background controller passes; 0 disables the loop (tests drive it).
     controller_interval: float = 1.0
+    # The controller's express lane (controller.EXPRESS: database wakes) checks for new work this
+    # often, in its own thread, apart from the pass. 0 = off (wakes then wait for the next pass).
+    express_interval_s: float = 0.2
     max_attempts: int = 5
     backoff_base: float = 1.0
     auto_migrate: bool = True
@@ -171,6 +174,11 @@ class Settings:
     # rebalancing and cap alerts, the full gateway sync) run at most this often rather than on every
     # controller pass. 0 = every pass (tests).
     sweep_every_s: float = 30.0
+    # Backups, point-in-time restore and retention read every branch of the fleet; they are due
+    # hours apart, so they run this often rather than every sweep (0 = with every sweep).
+    backup_sweep_every_s: float = 300.0
+    # The gateway sync reads only endpoints changed lately; every this often it reads them all.
+    gateway_full_sync_every_s: float = 600.0
     workers: int = 1  # API processes
     # An API process without a controller flushes its SLI counters this often (0 = only at exit).
     flush_interval_s: float = 10.0
@@ -214,6 +222,7 @@ class Settings:
             region=e("CP_REGION", cls.region),
             regions=regions,
             controller_interval=float(e("CP_CONTROLLER_INTERVAL", cls.controller_interval)),
+            express_interval_s=float(e("CP_EXPRESS_INTERVAL_S", cls.express_interval_s)),
             max_attempts=int(e("CP_MAX_ATTEMPTS", cls.max_attempts)),
             backoff_base=float(e("CP_BACKOFF_BASE", cls.backoff_base)),
             auto_migrate=_bool(e("CP_AUTO_MIGRATE", "1")),
@@ -283,6 +292,8 @@ class Settings:
             host=e("CP_HOST", cls.host),
             port=int(e("CP_PORT", str(cls.port))),
             sweep_every_s=float(e("CP_SWEEP_EVERY_S", "30")),
+            backup_sweep_every_s=float(e("CP_BACKUP_SWEEP_EVERY_S", "300")),
+            gateway_full_sync_every_s=float(e("CP_GATEWAY_FULL_SYNC_EVERY_S", "600")),
             workers=int(e("CP_WORKERS", "1")),
             flush_interval_s=float(e("CP_FLUSH_INTERVAL_S", "10")),
             db_pool_size=int(e("CP_DB_POOL_SIZE", "20")),

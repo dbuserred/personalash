@@ -48,7 +48,7 @@ done by hand.
 | One replica wedged | `kubectl -n cp delete pod <name>`. Its leases expire and another replica resumes its operations exactly once. |
 | `UniqueViolation` in `ship` (shipping to the recovery region) | A row in the recovery store clashes with the writer's on a unique key. Since the fix for this, shipping replaces the clashing row; on an older release, upgrade. |
 | `UniqueViolation` on `uq_idempotency` in `run_schedules` | Two replicas took the same scheduled run. Since the fix for this, a replica skips schedules another holds; on an older release, upgrade. |
-| Passes slow from volume | Raise `CP_SWEEP_EVERY_S` and `CP_METER_EVERY_S` (periodic work runs less often), or add cells. |
+| Passes slow from volume | Raise `CP_SWEEP_EVERY_S`, `CP_BACKUP_SWEEP_EVERY_S` and `CP_METER_EVERY_S` (periodic work runs less often), or add cells. Database wakes don't wait for a pass: they run on the express lane (`CP_EXPRESS_INTERVAL_S`). |
 
 ## Verify
 

@@ -107,6 +107,22 @@ deploy/aws/deploy.sh capacity stop             # deletes everything it made
   before 85% of `CAP_STORE_GB`.
 - **The store URL** goes from secret to secret (`cp-secrets` to `cp-cap`), never on a command line.
 
+### First results on staging's hardware (3 × m7i.large nodes, RDS db.t4g.medium store)
+
+Two runs of `deploy.sh capacity`, on a fleet of 250,000 databases (2,500 tenants, 7,500 people, 2,500
+agents):
+
+| Activity | Mgmt reads p99 | Connect p99 | Controller cycle p95 | Wake p95 | 5xx |
+|---|---|---|---|---|---|
+| 500 tenants, 2,000 running | 31 s | 32 s | 195 s | timed out (1,978) | 0 |
+| 50 tenants, 200 running | 252 ms | 113 ms | 168 s | 110 s (173 timed out) | 0 |
+
+- **The store is the first limit at high activity:** the RDS db.t4g.medium ran at 50–65% CPU with peaks
+  of 93%, spending its burst credits. Production needs a non-burstable instance (db.m7g.large or larger).
+- **The controller was the limit at any activity:** its cycle grew with the fleet, not the load, and
+  wakes waited for it. Fixed (below): on a local store at 250,000 databases a steady pass went from
+  9–16 s to 0.7–0.9 s, and wakes no longer wait for a pass at all. Re-measured on staging after deploy.
+
 ### First results at 1/10 (1,000 tenants, 100,000 databases, 50 active tenants, 200 running)
 
 On a 4-vCPU machine shared by Postgres, the load generator, 2 API workers and the controller, for 12
@@ -145,6 +161,9 @@ The first run at this scale took about **750 s per controller pass** (75 s at 10
 | Problem | Cause | Fix |
 |---|---|---|
 | Backups sweep, 35 s per pass at 10k | 2–3 queries per branch, every pass | Two aggregate queries; periodic (`CP_SWEEP_EVERY_S`) |
+| **Wakes waited for the whole pass** (capacity test on staging: controller cycle about 170 s at 250,000 databases, wake p95 110 s, 173 wakes timed out at only 50 active tenants) | A resume ran only when the pass got to its operations, after the sweeps | An **express lane**: the controller runs database wakes (`resource.resume`, `project.resume`) in their own thread every 0.2 s (`CP_EXPRESS_INTERVAL_S`); the lease decides which loop runs one |
+| Backups and point-in-time sweeps read all 250,000 branches every 30 s (3.6–5.9 s locally) | Due hours apart, but run with every sweep | Their own beat, `CP_BACKUP_SWEEP_EVERY_S` (300 s) |
+| Gateway sync 3–6 s a pass at 250,000 databases | Read every endpoint to find the changed ones, then copied all 250,000 to the gateway | Reads only endpoints changed lately (index `resources (kind, updated_at)`, 120 s look-back, a full read every `CP_GATEWAY_FULL_SYNC_EVERY_S`) and pushes only the changes: 4.7 s → 0.3 s |
 | Gateway sync, 18 s | Every endpoint password decrypted, one query each, every pass | Hash cache by secret version; incremental by `updated_at`; batched loads |
 | Journaling check, 14 s | Plan looked up per branch (two queries) | One plan map per sweep |
 | Periodic sweeps loading 100,000 objects | Full ORM rows for every branch | One lightweight column scan shared by both sweeps |

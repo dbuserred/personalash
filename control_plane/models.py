@@ -96,6 +96,7 @@ class Resource(TimestampMixin, Base):
     __table_args__ = (
         UniqueConstraint("tenant_id", "uniq_key", name="uq_resource_name"),
         Index("ix_resources_project_kind", "project_id", "kind"),
+        Index("ix_resources_kind_updated", "kind", "updated_at"),  # the gateway's incremental sync
     )
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("res"))
     tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
