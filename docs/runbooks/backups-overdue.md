@@ -50,7 +50,7 @@ from the change journal back to the last good backup.
 
 ## Mitigate
 
-Fix the cause, and the next controller sweep (`CP_SWEEP_EVERY_S`) schedules the missing backups.
+Fix the cause, and the next backup sweep (`CP_BACKUP_SWEEP_EVERY_S`, every 5 minutes) schedules the missing backups.
 To take one now for a customer: `POST /v1/projects/{id}/backups {"resource_id": "<branch>"}`.
 
 ## Verify

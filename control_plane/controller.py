@@ -34,6 +34,13 @@ def delete_backup(b: Backup, now=None) -> None:
     b.deleted_at, b.state = now or clock.now(), "deleted"
 
 
+# Operations someone is waiting on, in seconds: a database waking for a connection. The express
+# lane runs them as soon as they are accepted, in its own loop, so a wake never waits behind a pass
+# of the sweeps (which takes longer the bigger the fleet: minutes at 250,000 databases on a small
+# store, as loadtest/capacity.py measured). The main pass runs them too; the lease decides who does.
+EXPRESS = frozenset({"resource.resume", "project.resume"})
+
+
 class Controller:
     """`cells`: serve only these cells' tenants (HA-07). One controller per cell keeps a failure or
     bad change in one cell away from the others. `handles_global`: also run tenant-less work."""
@@ -43,6 +50,8 @@ class Controller:
         self.cells = cells
         self.handles_global = handles_global
         self.engine = Engine(platform.sessions, platform, cells=cells, handles_global=handles_global)
+        self.express = Engine(platform.sessions, platform, cells=cells, handles_global=handles_global,
+                              types=EXPRESS)
         self._last_tier2 = None
         self._last_run: dict = {}
         self.on_pass = None  # e.g. flush SLI counters
@@ -93,6 +102,19 @@ class Controller:
                 db.commit()
         except Exception:  # noqa: BLE001 - the heartbeat must never break a pass
             log.exception("controller heartbeat failed")
+
+    def express_once(self) -> int:
+        """The express lane (EXPRESS): wakes accepted since the last call, run now. A standby or
+        fenced control plane runs nothing, as in a pass."""
+        from .replication import Fenced
+
+        rep = self.p.replicator
+        if self.p.standby or (rep is not None and rep.fenced):
+            return 0
+        try:
+            return self.express.run_once()
+        except Fenced:
+            return 0
 
     def _run_once(self) -> int:
         from .replication import Fenced
@@ -361,9 +383,9 @@ class Controller:
         t = db.get(Tenant, tenant_id)
         return t is not None and t.cell in self.cells
 
-    def _due(self, name: str) -> bool:
-        """Periodic work runs at most every `sweep_every_s` (0 = every pass)."""
-        every = self.p.settings.sweep_every_s
+    def _due(self, name: str, every: float | None = None) -> bool:
+        """Periodic work runs at most every `every` seconds (default `sweep_every_s`; 0 = every pass)."""
+        every = self.p.settings.sweep_every_s if every is None else every
         now = clock.now()
         last = self._last_run.get(name)
         if every > 0 and last is not None and (now - last).total_seconds() < every:
@@ -396,7 +418,11 @@ class Controller:
             n += self._meter_and_renew(db)
             n += self._idle(db)
             n += self._expire(db)
-            if self._due("periodic"):
+            # Every branch of the fleet is read for these, so they run on their own, slower beat:
+            # a backup is due hours apart, and at 250,000 databases reading them all every sweep
+            # took seconds a pass on a local store and far longer on a small RDS instance.
+            st = self.p.settings
+            if self._due("backups", 0 if st.sweep_every_s <= 0 else max(st.backup_sweep_every_s, st.sweep_every_s)):
                 plans = self._plans(db)
                 branches = self._branches(db)
                 changed = self._pitr(db, plans, branches)
@@ -406,6 +432,7 @@ class Controller:
                 n += changed + self._backups(db, plans, branches)
                 self._prune_backups(db)
                 self._retention(db)
+            if self._due("periodic"):
                 from .metering import AllowanceBook, period_of
 
                 book = AllowanceBook(db, period_of(clock.now()))

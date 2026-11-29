@@ -27,17 +27,29 @@ def bench(url: str, master_key: str, passes: int = 3, **settings_kw) -> dict:
     ctl = app.state.controller
     timings: dict[str, list[float]] = {p: [] for p in PARTS}
     timings.update({"engine": [], "gateway_sync": [], "tenant_loop": [], "total": []})
+    # Queries per part: each is a round trip to the store, about 1 ms on RDS against about 0.1 ms
+    # on a local Postgres, so a part with many runs far slower in a deployment than here.
+    queries: dict[str, list[int]] = {k: [] for k in timings}
+    counter = {"n": 0}
+    from sqlalchemy import event
+
+    store_engine = app.state.platform.sessions.kw["bind"]
+
+    @event.listens_for(store_engine, "before_cursor_execute")
+    def _count(*_a, **_kw):
+        counter["n"] += 1
 
     def wrap(obj, name, key):
         fn = getattr(obj, name)
 
         @functools.wraps(fn)
         def timed(*a, **kw):
-            t = time.perf_counter()
+            t, q = time.perf_counter(), counter["n"]
             try:
                 return fn(*a, **kw)
             finally:
                 timings[key].append(time.perf_counter() - t)
+                queries[key].append(counter["n"] - q)
         setattr(obj, name, timed)
 
     for p in PARTS:
@@ -49,11 +61,12 @@ def bench(url: str, master_key: str, passes: int = 3, **settings_kw) -> dict:
     real_sync = gmod.sync
 
     def timed_sync(platform):
-        t = time.perf_counter()
+        t, q = time.perf_counter(), counter["n"]
         try:
             return real_sync(platform)
         finally:
             timings["gateway_sync"].append(time.perf_counter() - t)
+            queries["gateway_sync"].append(counter["n"] - q)
     gmod.sync = timed_sync
     real_rebalance, real_cap = cmod.rebalance, cmod.cap_alerts
     loop = {"t": 0.0}
@@ -75,16 +88,24 @@ def bench(url: str, master_key: str, passes: int = 3, **settings_kw) -> dict:
     try:
         for _ in range(passes):
             loop["t"] = 0.0
-            t = time.perf_counter()
+            t, q = time.perf_counter(), counter["n"]
             ctl.run_once()
             timings["total"].append(time.perf_counter() - t)
+            queries["total"].append(counter["n"] - q)
             timings["tenant_loop"].append(loop["t"])
     finally:
         gmod.sync, cmod.rebalance, cmod.cap_alerts = real_sync, real_rebalance, real_cap
         app.state.close()
     # The first pass does one-off work (allowances, PITR, schedules); report it and the steady state.
-    return {k: {"first_s": round(v[0], 3), "steady_s": round(statistics.median(v[1:]), 3) if len(v) > 1 else None}
-            for k, v in timings.items() if v}
+    out = {}
+    for k, v in timings.items():
+        if not v:
+            continue
+        q = queries.get(k) or []
+        out[k] = {"first_s": round(v[0], 3), "steady_s": round(statistics.median(v[1:]), 3) if len(v) > 1 else None,
+                  "first_queries": q[0] if q else None,
+                  "steady_queries": int(statistics.median(q[1:])) if len(q) > 1 else None}
+    return out
 
 
 def main() -> None:

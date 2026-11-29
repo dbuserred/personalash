@@ -285,3 +285,66 @@ def test_allowance_row_survives_a_tenants_first_connections_racing(client, platf
         rows = real_scalars(select(Allowance).where(Allowance.tenant_id == dev.tenant_id,
                                                     Allowance.region == "test-race-region")).all()
         assert len(rows) == 1
+
+
+def test_a_database_wakes_on_the_express_lane_without_waiting_for_a_pass(client, app, dev, run, admin):
+    """A connection to a suspended database starts a resume; the controller's express lane runs
+    it on its own (controller.EXPRESS), so the wake doesn't wait for a pass of the sweeps, which at
+    250,000 databases on a small store took minutes (loadtest/capacity.py). Other work isn't on it."""
+    from control_plane import clock
+    from control_plane.controller import EXPRESS
+
+    pid, _ = dev.create_project(run=run)
+    ep = dev.one(pid, "endpoint")
+    creds = client.post(f"/v1/projects/{pid}/resources/{ep['id']}/credentials:reveal", headers=dev.h).json()
+    ctl = app.state.controller
+    client.post(f"/v1/projects/{pid}:suspend", headers=dev.h)
+    assert ctl.express_once() == 0  # a suspend is not express work: it waits for a pass
+    run()
+    assert dev.one(pid, "endpoint")["state"] == "suspended"
+
+    body = {"endpoint_id": ep["id"], "user": creds["user"], "password": creds["password"]}
+    r = client.post("/v1/dataplane/connect", json=body, headers=admin)
+    assert r.status_code == 202 and r.json()["status"] == "resuming"
+    for _ in range(20):  # the express lane alone: no ctl.run_once()
+        ctl.express_once()
+        r = client.post("/v1/dataplane/connect", json=body, headers=admin)
+        if r.status_code == 200:
+            break
+        clock.advance(1)
+    assert r.status_code == 200 and r.json()["status"] == "ready"
+    assert dev.one(pid, "endpoint")["state"] == "ready"
+    assert {"resource.resume", "project.resume"} == set(EXPRESS)
+
+
+def test_the_gateway_sync_reads_only_changed_endpoints_and_still_sees_every_change(client, app, dev, run, platform):
+    """At 250,000 databases, reading every endpoint for each gateway sync took seconds a pass
+    (loadtest/capacity.py). Syncs between full ones now read only endpoints changed lately (an index
+    on resources (kind, updated_at)); a suspend, a resume and a deletion still reach the gateway."""
+    from control_plane import clock
+    from control_plane.gateway import _MARKS
+
+    pid, _ = dev.create_project(run=run)
+    ep = dev.one(pid, "endpoint")
+    gw = platform.gateway
+    assert gw.endpoints[ep["id"]].state == "ready"
+    full_at = _MARKS[id(platform)]["full_at"]
+    assert full_at is not None
+
+    client.post(f"/v1/projects/{pid}:suspend", headers=dev.h)
+    clock.advance(5)
+    run()
+    assert gw.endpoints[ep["id"]].state == "suspended"
+    client.post(f"/v1/projects/{pid}:resume", headers=dev.h)
+    clock.advance(5)
+    run()
+    assert gw.endpoints[ep["id"]].state == "ready"
+    assert _MARKS[id(platform)]["full_at"] == full_at  # every one of those syncs was incremental
+
+    client.delete(f"/v1/projects/{pid}", headers=dev.h)
+    clock.advance(5)
+    run()
+    assert ep["id"] not in gw.endpoints
+    clock.advance(platform.settings.gateway_full_sync_every_s + 1)
+    run()
+    assert _MARKS[id(platform)]["full_at"] > full_at  # and a full one still comes round

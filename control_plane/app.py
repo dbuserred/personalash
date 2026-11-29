@@ -120,6 +120,19 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
 
             thread = threading.Thread(target=loop, name="controller", daemon=True)
             thread.start()
+            if settings.express_interval_s > 0:
+                def express_loop():  # wakes run here, never behind a pass (controller.EXPRESS)
+                    while not stop.is_set():
+                        try:
+                            busy = controller.express_once()
+                        except Exception:  # noqa: BLE001 - keep the lane alive
+                            log.exception("express lane failed")
+                            busy = 0
+                        if not busy:
+                            stop.wait(settings.express_interval_s)
+
+                express = threading.Thread(target=express_loop, name="express", daemon=True)
+                express.start()
         elif settings.flush_interval_s > 0:
             # An API-only process (the controller runs elsewhere) still records its SLI counters.
             def flush_loop():

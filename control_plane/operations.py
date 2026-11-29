@@ -314,7 +314,7 @@ class W:
 
 class Engine:
     def __init__(self, sessions, platform, lease_s: float = 30.0, batch: int = 50,
-                 cells: set[str] | None = None, handles_global: bool = True):
+                 cells: set[str] | None = None, handles_global: bool = True, types: frozenset[str] | None = None):
         self.sessions = sessions
         self.p = platform
         self.cells = cells  # HA-07: None = every cell
@@ -324,6 +324,7 @@ class Engine:
         self.worker_id = f"{socket.gethostname()}:{uuid.uuid4().hex[:8]}"
         self.fault_hook: Callable[[Operation, str], None] | None = None
         self.api_runner = False  # True: an API process's engine for API_RUN operations
+        self.types = types  # None: every type; else only these (the controller's express lane)
 
     # -- scheduling
     def runnable(self) -> list[str]:
@@ -339,6 +340,7 @@ class Engine:
                     or_(Operation.next_attempt_at.is_(None), Operation.next_attempt_at <= now),
                     or_(Operation.lease_until.is_(None), Operation.lease_until < now),
                     *([Operation.type.notin_(list(API_RUN))] if API_RUN and not self.api_runner else []),
+                    *([Operation.type.in_(list(self.types))] if self.types is not None else []),
                 ).order_by(Operation.created_at).limit(self.batch * 20)).all()
             by_tenant: dict[str | None, list[str]] = {}
             served = None

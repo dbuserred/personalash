@@ -18,7 +18,7 @@ import hashlib
 import threading
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from pydantic import BaseModel
 
@@ -100,6 +100,28 @@ class Gateway:
             for e in endpoints:
                 if e.endpoint_id in self.offline_resumed:
                     continue  # we resumed it offline; reconciliation tells the control plane first
+                self.endpoints[e.endpoint_id] = e
+            for a in allowances:
+                cur = self.allowances.get(a.tenant_id)
+                if cur is not None and cur.period == a.period:
+                    a.overrun_used_cu_s = cur.overrun_used_cu_s
+                self.allowances[a.tenant_id] = a
+            self.synced_at = clock.now()
+
+    def apply_changes(self, changed: list[EndpointView], removed: set, allowances: list[TenantAllowance],
+                      cut_tenants: set | None = None) -> None:
+        """An incremental sync: only the endpoints that changed or went away (apply_snapshot's
+        rules for each), so a sync of a big fleet doesn't copy every endpoint each time."""
+        self._reachable()
+        with self._lock:
+            if cut_tenants is not None:
+                self.cut_tenants = set(cut_tenants)
+            for eid in removed:
+                if eid not in self.offline_resumed:
+                    self.endpoints.pop(eid, None)
+            for e in changed:
+                if e.endpoint_id in self.offline_resumed:
+                    continue
                 self.endpoints[e.endpoint_id] = e
             for a in allowances:
                 cur = self.allowances.get(a.tenant_id)
@@ -260,6 +282,10 @@ def issue_slice(plan) -> float:
 
 _HASHES: dict[int, dict] = {}  # per platform: (tenant, secret ref with version) -> password hash
 _VIEWS: dict[int, dict] = {}  # per platform: endpoint id -> (updated_at, EndpointView)
+_MARKS: dict[int, dict] = {}  # per platform: when the last sync, and the last full one, read the store
+# A change committed after a sync started can carry an updated_at from before it: each incremental
+# sync reads this far back as well (and a full one runs every gateway_full_sync_every_s).
+SYNC_LOOKBACK = timedelta(seconds=120)
 
 
 def _prime(db, platform, cache: dict, endpoints: list) -> None:
@@ -299,19 +325,37 @@ def sync(platform) -> None:
     with platform.sessions() as db:
         cache = _HASHES.setdefault(id(platform), {})
         views = _VIEWS.setdefault(id(platform), {})
+        mark = _MARKS.setdefault(id(platform), {"since": None, "full_at": None})
         # Incremental: only endpoints changed since the last sync are loaded and rebuilt (at 100,000
-        # endpoints a full rebuild costs seconds); unchanged views are reused.
+        # endpoints a full rebuild costs seconds); unchanged views are reused. Which ones changed is
+        # read from (kind, updated_at), with a look-back for transactions that committed late, and
+        # every gateway_full_sync_every_s every endpoint is read again, as at the first sync.
+        now = clock.now()
+        every = platform.settings.gateway_full_sync_every_s
+        full = (mark["since"] is None or every <= 0 or mark["full_at"] is None
+                or (now - mark["full_at"]).total_seconds() >= every)
         live: dict[str, EndpointView] = {}
         changed = []
-        for rid, upd, state in db.execute(select(Resource.id, Resource.updated_at, Resource.state).where(
-                Resource.deleted_at.is_(None), Resource.kind == "endpoint")):
-            if state not in ("ready", "suspended"):
+        if full:
+            rows = db.execute(select(Resource.id, Resource.updated_at, Resource.state, Resource.deleted_at).where(
+                Resource.deleted_at.is_(None), Resource.kind == "endpoint"))
+        else:
+            live = {rid: hit[1] for rid, hit in views.items()}
+            rows = db.execute(select(Resource.id, Resource.updated_at, Resource.state, Resource.deleted_at).where(
+                Resource.kind == "endpoint", Resource.updated_at >= mark["since"] - SYNC_LOOKBACK))
+        for rid, upd, state, deleted in rows:
+            if deleted is not None or state not in ("ready", "suspended"):
+                live.pop(rid, None)
                 continue
             hit = views.get(rid)
             if hit is not None and hit[0] == upd:
                 live[rid] = hit[1]
             else:
+                live.pop(rid, None)
                 changed.append(rid)
+        mark["since"] = now
+        if full:
+            mark["full_at"] = now
         endpoints = []
         for i in range(0, len(changed), 1000):
             endpoints.extend(db.scalars(select(Resource).where(Resource.id.in_(changed[i:i + 1000]))))
@@ -320,6 +364,7 @@ def sync(platform) -> None:
         parents = {}
         for i in range(0, len(parent_ids), 1000):
             parents.update({x.id: x for x in db.scalars(select(Resource).where(Resource.id.in_(parent_ids[i:i + 1000])))})
+        rebuilt: list[EndpointView] = []
         for r in endpoints:
             ref = r.outputs.get("secret_refs", {}).get("password")
             if not ref:
@@ -340,12 +385,15 @@ def sync(platform) -> None:
                                 max(r.current_cu, float(r.spec.get("max_cu", 1))))
             views[r.id] = (r.updated_at, view)
             live[r.id] = view
-        for rid in [k for k in views if k not in live]:
+            rebuilt.append(view)
+        removed = {k for k in views if k not in live}
+        for rid in removed:
             views.pop(rid)
         # Each view is pushed as a copy: the gateway changes its own (an offline resume marks it ready).
+        # A full sync pushes them all; an incremental one only what changed.
         import copy
 
-        eps = [copy.copy(v) for v in live.values()]
+        eps = [copy.copy(v) for v in (live.values() if full else rebuilt)]
         period = period_of(clock.now())
         allowances = []
         from .metering import AllowanceBook
@@ -368,7 +416,10 @@ def sync(platform) -> None:
         cut = set(db.scalars(select(TenantKey.tenant_id).where(TenantKey.state.in_(("revoked", "sealing", "sealed",
                                                                                     "restoring")))))
         try:
-            gw.apply_snapshot(eps, allowances, cut)
+            if full:
+                gw.apply_snapshot(eps, allowances, cut)
+            else:
+                gw.apply_changes(eps, removed, allowances, cut)
         except errors.ControlPlaneError:
             db.rollback()
             return

@@ -64,6 +64,20 @@ def main(argv: list[str]) -> None:
         from pathlib import Path
 
         heartbeat = os.environ.get("CP_HEARTBEAT_FILE")  # a liveness probe checks it is recent
+        express = None
+        if settings.express_interval_s > 0:
+            def express_loop():  # wakes run here, never behind a pass (controller.EXPRESS)
+                while not stop.is_set():
+                    try:
+                        busy = ctl.express_once()
+                    except Exception:  # noqa: BLE001 - keep the lane alive; the work is retried
+                        logging.exception("express lane failed")
+                        busy = 0
+                    if not busy:
+                        stop.wait(settings.express_interval_s)
+
+            express = threading.Thread(target=express_loop, name="express", daemon=True)
+            express.start()
         while not stop.is_set():
             try:
                 ctl.run_once()
@@ -72,6 +86,8 @@ def main(argv: list[str]) -> None:
             except Exception:  # noqa: BLE001 - keep the controller alive; the pass is retried
                 logging.exception("controller pass failed")
             stop.wait(interval)
+        if express is not None:
+            express.join(timeout=30)  # it finishes the wake it is running
         app.state.close()
     elif cmd in ("migrate", "downgrade"):
         from alembic import command
