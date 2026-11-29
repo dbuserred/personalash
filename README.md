@@ -335,6 +335,7 @@ python -m control_plane controller   # the controller alone
 | `CP_WORKERS` | `1` | API processes |
 | `CP_SWEEP_EVERY_S` / `CP_METER_EVERY_S` | `30` / `60` | How often periodic sweeps and metering run (scale) |
 | `CP_BACKUP_SWEEP_EVERY_S` | `300` | How often the backup, point-in-time-restore and retention sweeps read every branch (they are due hours apart) |
+| `CP_BACKUP_MAX_PER_SWEEP` | `2000` | At most this many automatic backups start per sweep, the longest-waiting first. A database idle since its last backup gets none: it can't have changed |
 | `CP_GATEWAY_FULL_SYNC_EVERY_S` | `600` | The gateway sync reads only endpoints changed lately; this often it reads them all |
 | `CP_EXPRESS_INTERVAL_S` | `0.2` | How often the controller's express lane looks for database wakes, apart from its pass (`0` = off) |
 | `CP_DB_POOL_SIZE` / `CP_DB_MAX_OVERFLOW` | `20` / `30` | Postgres connection pool per process |

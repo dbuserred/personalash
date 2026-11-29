@@ -116,12 +116,17 @@ agents):
 |---|---|---|---|---|---|
 | 500 tenants, 2,000 running | 31 s | 32 s | 195 s | timed out (1,978) | 0 |
 | 50 tenants, 200 running | 252 ms | 113 ms | 168 s | 110 s (173 timed out) | 0 |
+| 50 tenants, 200 running, after the express lane | 255 ms | 194 ms | 224 s | 119 s (171 timed out) | 1 |
 
 - **The store is the first limit at high activity:** the RDS db.t4g.medium ran at 50–65% CPU with peaks
   of 93%, spending its burst credits. Production needs a non-burstable instance (db.m7g.large or larger).
 - **The controller was the limit at any activity:** its cycle grew with the fleet, not the load, and
   wakes waited for it. Fixed (below): on a local store at 250,000 databases a steady pass went from
-  9–16 s to 0.7–0.9 s, and wakes no longer wait for a pass at all. Re-measured on staging after deploy.
+  9–16 s to 0.7–0.9 s, and wakes no longer wait for a pass at all.
+- **Re-measured on staging, the cycle was still 224 s** (wake p95 118 s): the controller was
+  submitting an hourly backup for every one of the 250,000 databases, idle or not, and in the
+  simulated engine they all failed and were retried. Idle databases are no longer backed up again
+  until they're used (below). To be re-measured.
 
 ### First results at 1/10 (1,000 tenants, 100,000 databases, 50 active tenants, 200 running)
 
@@ -163,6 +168,7 @@ The first run at this scale took about **750 s per controller pass** (75 s at 10
 | Backups sweep, 35 s per pass at 10k | 2–3 queries per branch, every pass | Two aggregate queries; periodic (`CP_SWEEP_EVERY_S`) |
 | **Wakes waited for the whole pass** (capacity test on staging: controller cycle about 170 s at 250,000 databases, wake p95 110 s, 173 wakes timed out at only 50 active tenants) | A resume ran only when the pass got to its operations, after the sweeps | An **express lane**: the controller runs database wakes (`resource.resume`, `project.resume`) in their own thread every 0.2 s (`CP_EXPRESS_INTERVAL_S`); the lease decides which loop runs one |
 | Backups and point-in-time sweeps read all 250,000 branches every 30 s (3.6–5.9 s locally) | Due hours apart, but run with every sweep | Their own beat, `CP_BACKUP_SWEEP_EVERY_S` (300 s) |
+| **Every database backed up every interval, idle or not** (capacity test on staging, after the express lane: controller cycle still 224 s, wakes 118 s; logs full of failing backups) | Hourly on paid plans, 250,000 backups an hour, nearly all of databases suspended since their last backup; one sweep submitting them took 1,054 s locally | A database whose computes have all been suspended since its last good backup isn't backed up again (nor counted overdue) until used; at most `CP_BACKUP_MAX_PER_SWEEP` (2,000) start a sweep, longest-waiting first. The same sweep: 7.2 s, 0 submitted. The simulated engine (fleet_controller.py) can now back up seeded databases |
 | Gateway sync 3–6 s a pass at 250,000 databases | Read every endpoint to find the changed ones, then copied all 250,000 to the gateway | Reads only endpoints changed lately (index `resources (kind, updated_at)`, 120 s look-back, a full read every `CP_GATEWAY_FULL_SYNC_EVERY_S`) and pushes only the changes: 4.7 s → 0.3 s |
 | Gateway sync, 18 s | Every endpoint password decrypted, one query each, every pass | Hash cache by secret version; incremental by `updated_at`; batched loads |
 | Journaling check, 14 s | Plan looked up per branch (two queries) | One plan map per sweep |

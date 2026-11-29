@@ -277,7 +277,7 @@ def _backups_overdue(platform, db, now: datetime) -> tuple[int, int]:
     from .billing import effective
     from .models import Backup, Project, Resource, Tenant
 
-    from .controller import GONE_TENANT_STATES
+    from .controller import GONE_TENANT_STATES, branch_computes, unchanged_since_backup
 
     plans = {pid: effective(pplan or tplan, paid) for pid, pplan, tplan, paid in db.execute(
         select(Project.id, Project.plan, Tenant.plan, Tenant.paid_opt_in)
@@ -286,9 +286,11 @@ def _backups_overdue(platform, db, now: datetime) -> tuple[int, int]:
     last = dict(db.execute(select(Backup.resource_id, func.max(Backup.created_at))
                            .where(Backup.state == "ready", Backup.deleted_at.is_(None))
                            .group_by(Backup.resource_id)).all())
+    compute = branch_computes(db)
     covered = overdue = 0
-    for rid, pid, service, created, observed in db.execute(
-            select(Resource.id, Resource.project_id, Resource.service, Resource.created_at, Resource.observed)
+    for rid, pid, service, created, observed, changed in db.execute(
+            select(Resource.id, Resource.project_id, Resource.service, Resource.created_at, Resource.observed,
+                   Resource.state_changed_at)
             .where(Resource.deleted_at.is_(None), Resource.kind == "branch", Resource.state == "ready")):
         if (observed or {}).get("sealed"):
             continue  # sealed at a customer-key cutoff: it can't be backed up until the key is back
@@ -300,6 +302,8 @@ def _backups_overdue(platform, db, now: datetime) -> tuple[int, int]:
         if plan is None or not adapter.manifest.backup_coverage:
             continue
         covered += 1
+        if unchanged_since_backup(changed, compute.get(rid), last.get(rid)):
+            continue  # idle since its last backup: nothing new to back up (the sweep skips it too)
         since = clock.as_utc(last.get(rid) or created)
         if (now - since).total_seconds() > 2 * plan.backup_interval_s:
             overdue += 1

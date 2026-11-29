@@ -6,7 +6,7 @@ import logging
 from datetime import timedelta
 from pathlib import Path
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, func, select
 
 from . import clock, errors
 from .authz import SYSTEM
@@ -39,6 +39,35 @@ def delete_backup(b: Backup, now=None) -> None:
 # of the sweeps (which takes longer the bigger the fleet: minutes at 250,000 databases on a small
 # store, as loadtest/capacity.py measured). The main pass runs them too; the lease decides who does.
 EXPRESS = frozenset({"resource.resume", "project.resume"})
+
+
+def branch_computes(db) -> dict:
+    """Per branch: how many of its computes are running, and when any of them last changed state.
+    A database whose computes have all been suspended since its last good backup cannot have
+    changed (nothing writes to it without a running compute), so it needs no new backup and isn't
+    overdue: an idle fleet costs nothing (scale to zero). Used by the backup sweep and the
+    cp_backups_overdue metric alike."""
+    return {pid: (running, changed) for pid, running, changed in db.execute(
+        select(Resource.parent_id,
+               func.sum(case((Resource.state == "suspended", 0), else_=1)),
+               func.max(Resource.state_changed_at))
+        .where(Resource.deleted_at.is_(None), Resource.kind.in_(("endpoint", "session")))
+        .group_by(Resource.parent_id)).all()}
+
+
+def unchanged_since_backup(branch_changed, compute, last_ready) -> bool:
+    """True when the branch has a good backup taken after its computes last changed state, none is
+    running now, and the branch itself (a restore) hasn't changed since. A branch with no compute at
+    all keeps its schedule: we can't tell."""
+    if compute is None or last_ready is None:
+        return False
+    running, changed = compute
+    if running or changed is None:
+        return False
+    last_ready = clock.as_utc(last_ready)
+    if branch_changed is not None and clock.as_utc(branch_changed) > last_ready:
+        return False
+    return last_ready >= clock.as_utc(changed)
 
 
 class Controller:
@@ -397,7 +426,7 @@ class Controller:
         """Ready branches as plain rows: the periodic sweeps read a few columns of every branch, and
         loading 100,000 full ORM objects costs more than the work itself."""
         return db.execute(select(Resource.id, Resource.tenant_id, Resource.workspace_id, Resource.project_id,
-                                 Resource.service, Resource.region, Resource.observed)
+                                 Resource.service, Resource.region, Resource.observed, Resource.state_changed_at)
                           .where(Resource.deleted_at.is_(None), Resource.kind == "branch",
                                  Resource.state == "ready")).all()
 
@@ -536,6 +565,11 @@ class Controller:
         last_any = dict(db.execute(select(Backup.resource_id, func.max(Backup.created_at))
                                    .where(Backup.deleted_at.is_(None), Backup.state.in_(("ready", "creating")))
                                    .group_by(Backup.resource_id)).all())
+        last_ready = dict(db.execute(select(Backup.resource_id, func.max(Backup.created_at))
+                                     .where(Backup.deleted_at.is_(None), Backup.state == "ready")
+                                     .group_by(Backup.resource_id)).all())
+        compute = branch_computes(db)
+        due = []
         for br in (branches if branches is not None else self._branches(db)):
             adapter = self.p.registry.get(br.service)
             plan = plans.get(br.project_id)
@@ -548,6 +582,14 @@ class Controller:
             if last is not None and clock.as_utc(last) > now - timedelta(seconds=plan.backup_interval_s) \
                     and not needs_base:
                 continue
+            if not needs_base and self._unchanged_since_backup(br, compute.get(br.id), last_ready.get(br.id)):
+                continue
+            due.append((clock.as_utc(last) if last is not None else None, br, needs_base))
+        # The longest-waiting first, and only so many a sweep: a fleet that all comes due at once (a
+        # migration, an outage) is caught up over a few sweeps instead of flooding the store.
+        due.sort(key=lambda d: (d[0] is not None, d[0] or now))
+        for _, br, needs_base in due[:max(1, self.p.settings.backup_max_per_sweep)]:
+            plan = plans[br.project_id]
             slot = int(now.timestamp() // plan.backup_interval_s)
             key = f"autobackup:{br.id}:{slot}"
             if needs_base:
@@ -623,6 +665,10 @@ class Controller:
                                    trigger="event"):
                 n += 1
         return n
+
+    @staticmethod
+    def _unchanged_since_backup(br, compute, last_ready) -> bool:
+        return unchanged_since_backup(getattr(br, "state_changed_at", None), compute, last_ready)
 
     @staticmethod
     def _needs_pitr_base(br: Resource, last_backup) -> bool:

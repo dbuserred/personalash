@@ -28,6 +28,19 @@ class FleetPostgres(mercury.SimulatedPostgres):
     def database_exists(self, name: str) -> bool:
         return True
 
+    def _seeded(self, name: str) -> None:
+        """A seeded database exists, empty, the first time the engine touches it (a backup of one
+        that was used failed with KeyError and was retried every pass)."""
+        self.databases.setdefault(name, {"owner": "", "rows": {}, "pitr": False, "journal": []})
+
+    def dump(self, name: str) -> bytes:
+        self._seeded(name)
+        return super().dump(name)
+
+    def dump_point(self, name: str):
+        self._seeded(name)
+        return super().dump_point(name)
+
 
 def main() -> None:
     mercury.SimulatedPostgres = FleetPostgres

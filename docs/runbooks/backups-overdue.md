@@ -50,7 +50,7 @@ from the change journal back to the last good backup.
 
 ## Mitigate
 
-Fix the cause, and the next backup sweep (`CP_BACKUP_SWEEP_EVERY_S`, every 5 minutes) schedules the missing backups.
+Fix the cause, and the next backup sweep (`CP_BACKUP_SWEEP_EVERY_S`, every 5 minutes) schedules the missing backups, at most `CP_BACKUP_MAX_PER_SWEEP` (2,000) a sweep, the longest-waiting first: a large backlog drains over several sweeps. A database whose computes have all been suspended since its last good backup isn't backed up again, and isn't counted as overdue, until it is used: it can't have changed.
 To take one now for a customer: `POST /v1/projects/{id}/backups {"resource_id": "<branch>"}`.
 
 ## Verify

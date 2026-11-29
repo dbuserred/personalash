@@ -177,6 +177,8 @@ class Settings:
     # Backups, point-in-time restore and retention read every branch of the fleet; they are due
     # hours apart, so they run this often rather than every sweep (0 = with every sweep).
     backup_sweep_every_s: float = 300.0
+    # At most this many automatic backups start per sweep, the longest-waiting first.
+    backup_max_per_sweep: int = 2000
     # The gateway sync reads only endpoints changed lately; every this often it reads them all.
     gateway_full_sync_every_s: float = 600.0
     workers: int = 1  # API processes
@@ -293,6 +295,7 @@ class Settings:
             port=int(e("CP_PORT", str(cls.port))),
             sweep_every_s=float(e("CP_SWEEP_EVERY_S", "30")),
             backup_sweep_every_s=float(e("CP_BACKUP_SWEEP_EVERY_S", "300")),
+            backup_max_per_sweep=int(e("CP_BACKUP_MAX_PER_SWEEP", "2000")),
             gateway_full_sync_every_s=float(e("CP_GATEWAY_FULL_SYNC_EVERY_S", "600")),
             workers=int(e("CP_WORKERS", "1")),
             flush_interval_s=float(e("CP_FLUSH_INTERVAL_S", "10")),
