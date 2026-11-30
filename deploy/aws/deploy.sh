@@ -2054,7 +2054,9 @@ store_query() {  # store_query <sql>: run one statement on the control plane's s
 
 capacity_job() {  # capacity_job <name> <command, as a JSON list's items> <deadline s> <cpu>
   local image
-  image="$(kubectl get deploy -n "$CAP_NS" cp-cap-api -o jsonpath='{.spec.template.spec.containers[0].image}')"
+  # Staging's image, the one the test's API and controller run: the migration job runs before they
+  # exist, so it is read from staging's deployment, not from the test's.
+  image="$(kubectl get deploy -n "$NS" cp-control-plane-api -o jsonpath='{.spec.template.spec.containers[0].image}')"
   kubectl delete job -n "$CAP_NS" "$1" --ignore-not-found >/dev/null
   sed "s#__NAME__#$1#g; s#__CMD__#$2#g; s#__DEADLINE__#$3#; s#__CPU__#$4#; s#__IMAGE__#$image#" \
     "$HERE/k8s/capacity-job.yaml" | kubectl apply -n "$CAP_NS" -f - >/dev/null

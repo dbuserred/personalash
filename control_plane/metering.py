@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from . import clock, errors
@@ -348,7 +348,7 @@ class Admission:
         self.settings = settings
 
     def check(self, db: Session, *, tenant: Tenant, project: Project, region: str, need_cu_s: float,
-              what: str, environment_id: str | None = None) -> None:
+              what: str, environment_id: str | None = None, resource: Resource | None = None) -> None:
         """Raise unless the chargeable work is covered. Allocates nothing on refusal (FIN-02)."""
         from .keys import require_key
 
@@ -360,12 +360,20 @@ class Admission:
             pass  # a cap-suspended project may resume only once allowance returns; checked below
         plan = project_plan(db, project)
         if what == "resume":
-            resuming = db.scalar(select(func.count()).select_from(Resource).where(
-                Resource.tenant_id == tenant.id, Resource.state == "resuming", Resource.deleted_at.is_(None)))
+            # A new wake (resource None) is refused while the tenant is already waking its plan's
+            # limit. A wake already accepted (its resource is "resuming") counts only the wakes ahead
+            # of it in arrival order, not itself: counting itself, the last one in refused itself,
+            # and a refused wake went back to the end of the line and could lose for minutes.
+            ahead = [Resource.tenant_id == tenant.id, Resource.state == "resuming", Resource.deleted_at.is_(None)]
+            if resource is not None and resource.state == "resuming":
+                ahead += [Resource.id != resource.id,
+                          or_(Resource.state_changed_at < resource.state_changed_at,
+                              and_(Resource.state_changed_at == resource.state_changed_at, Resource.id < resource.id))]
+            resuming = db.scalar(select(func.count()).select_from(Resource).where(*ahead))
             if resuming >= plan.max_concurrent_resumes:
-                raise errors.QuotaExceeded("too many concurrent resumes", scope=tenant.id,
-                                           next_step="Retry shortly.", retry_after=5,
-                                           limit=plan.max_concurrent_resumes, used=resuming)
+                raise errors.ResumesBusy("too many concurrent resumes", scope=tenant.id,
+                                         next_step="Retry shortly.", retry_after=5,
+                                         limit=plan.max_concurrent_resumes, used=resuming)
         period = period_of(clock.now())
         issue_allowances(db, tenant, self.settings, period)
         al = allowance_row(db, tenant.id, region, period)
