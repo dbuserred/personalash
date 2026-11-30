@@ -427,3 +427,31 @@ def test_automatic_backups_start_at_most_a_set_number_a_sweep_longest_waiting_fi
     assert sorted(seen) == sorted(pids)  # each database once, over three sweeps
     with platform.sessions() as db:
         assert ctl._backups(db) == 0
+
+
+def test_placing_a_wake_reads_the_running_computes_once(client, dev, run, app, platform):
+    """Found by the capacity test at 250,000 databases: choosing a host for a wake read every
+    resource once per host (11 reads, 3.6 s a wake on a local store), filtering on current_cu > 0
+    with no index for it. Now one read, over a partial index of the running computes only."""
+    from sqlalchemy import event, inspect, select
+
+    from control_plane.models import Resource
+
+    pid, _ = dev.create_project(run=run)
+    cap = platform.capacity
+    assert cap.hosts > 1
+    with platform.sessions() as db:
+        ep = db.scalars(select(Resource).where(Resource.project_id == pid, Resource.kind == "endpoint")).one()
+        ep.placement = {}  # no current host: a fresh placement
+        bind = db.get_bind()
+        seen = []
+        listener = lambda *a: seen.append(a[2])  # noqa: E731
+        event.listen(bind, "before_cursor_execute", listener)
+        try:
+            host = cap._pick_host(db, ep, None, None, "substrate")
+        finally:
+            event.remove(bind, "before_cursor_execute", listener)
+        assert host and len([s for s in seen if "FROM resources" in s]) == 1
+        names = {i["name"] for i in inspect(bind).get_indexes("resources")}
+        assert "ix_resources_running" in names
+        db.rollback()

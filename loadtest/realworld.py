@@ -620,8 +620,9 @@ def main() -> int:
     api = subprocess.Popen([sys.executable, "-m", "control_plane", "serve"],
                            env={**env, "CP_CONTROLLER_INTERVAL": "0", "CP_WORKERS": str(a.workers)},
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    controller_log = open(work / "controller.log", "w")  # its slow-pass breakdowns (controller.SLOW_PASS_S)
     controller = subprocess.Popen([sys.executable, "-m", "loadtest.fleet_controller"], env=env,
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                  stdout=controller_log, stderr=subprocess.STDOUT)
     try:
         url = f"http://127.0.0.1:{port}"
         for _ in range(600):
@@ -645,6 +646,7 @@ def main() -> int:
                 p.wait(120)
             except subprocess.TimeoutExpired:
                 p.kill()
+        controller_log.close()
     lines, data, passed = report(a, world, fleet, gaps)
     Path(a.report).write_text("\n".join(lines))
     Path(a.json).write_text(json.dumps(data, indent=2))

@@ -138,7 +138,11 @@ class Capacity:
                  and zone_of(res.region, h) != avoid_zone]
         if not hosts:
             raise errors.CapacityExhausted("no healthy hosts", scope=res.region, retry_after=60)
-        loads = {h: self.allocated(db, res.region, exclude=res.id, host=h) for h in hosts}
+        loads = dict.fromkeys(hosts, 0.0)  # every host's load from one read, not one read per host
+        for r in self._holding(db, res.region, res.id):
+            h = (r.placement or {}).get("host")
+            if h in loads:
+                loads[h] += r.current_cu
         return min(loads, key=lambda h: (loads[h], h))
 
     def release(self, res: Resource) -> None:

@@ -99,16 +99,36 @@ class Controller:
             self._ensure_schedules()
 
     # -- public ----------------------------------------------------------------------------------
+    SLOW_PASS_S = 5.0  # a pass this long logs where its time went
+
     def run_once(self) -> int:
         import time as _time
 
         started, ok = _time.perf_counter(), False
+        self._parts: dict[str, float] = {}
         try:
             n = self._run_once()
             ok = True
             return n
         finally:
-            self._heartbeat(_time.perf_counter() - started, ok)
+            elapsed = _time.perf_counter() - started
+            if elapsed >= self.SLOW_PASS_S:
+                top = sorted(self._parts.items(), key=lambda kv: -kv[1])[:8]
+                log.warning("slow controller pass: %.1f s (%s)", elapsed,
+                            ", ".join(f"{k} {v:.1f} s" for k, v in top))
+            self._heartbeat(elapsed, ok)
+
+    def _timed(self, name: str, fn, *args):
+        """Runs one part of a pass, adding its time to the pass's breakdown (SLOW_PASS_S)."""
+        import time as _time
+
+        t = _time.perf_counter()
+        try:
+            return fn(*args)
+        finally:
+            parts = getattr(self, "_parts", None)
+            if parts is not None:
+                parts[name] = parts.get(name, 0.0) + _time.perf_counter() - t
 
     def _heartbeat(self, elapsed_s: float, ok: bool) -> None:
         """Record that this replica finished a pass (or failed one), for /metrics and its alerts."""
@@ -154,21 +174,22 @@ class Controller:
         try:
             if self._harden_pending:
                 self._harden_databases()
-            n = self.dispatch_events()
-            n += self.run_schedules()
+            t = self._timed
+            n = t("events", self.dispatch_events)
+            n += t("schedules", self.run_schedules)
             n += self.sweep()
-            n += self.engine.run_once()
-            n += self.refresh_dashboards()
-            n += self.pipelines_pass()
-            n += self.assistant_pass()
-            n += self.vercel_pass()
-            n += self.dbt_pass()
-            self._deliver()
-            self._ship()
+            n += t("operations", self.engine.run_once)
+            n += t("dashboards", self.refresh_dashboards)
+            n += t("pipelines", self.pipelines_pass)
+            n += t("assistant", self.assistant_pass)
+            n += t("vercel", self.vercel_pass)
+            n += t("dbt", self.dbt_pass)
+            t("deliver", self._deliver)
+            t("ship", self._ship)
             from .gateway import sync as sync_gateway
 
             if self._due("gateway"):
-                sync_gateway(self.p)
+                t("gateway", sync_gateway, self.p)
             if self.on_pass:
                 self.on_pass()
         except Fenced:
@@ -443,38 +464,41 @@ class Controller:
 
     def sweep(self) -> int:
         n = 0
+        t = self._timed
         with self.p.sessions() as db:
-            n += self._meter_and_renew(db)
-            n += self._idle(db)
-            n += self._expire(db)
+            n += t("meter", self._meter_and_renew, db)
+            n += t("idle", self._idle, db)
+            n += t("expire", self._expire, db)
             # Every branch of the fleet is read for these, so they run on their own, slower beat:
             # a backup is due hours apart, and at 250,000 databases reading them all every sweep
             # took seconds a pass on a local store and far longer on a small RDS instance.
             st = self.p.settings
             if self._due("backups", 0 if st.sweep_every_s <= 0 else max(st.backup_sweep_every_s, st.sweep_every_s)):
-                plans = self._plans(db)
-                branches = self._branches(db)
-                changed = self._pitr(db, plans, branches)
+                plans = t("plans", self._plans, db)
+                branches = t("branches", self._branches, db)
+                changed = t("pitr", self._pitr, db, plans, branches)
                 if changed:  # journaling just started somewhere: those branches need a base backup now
                     db.flush()
-                    branches = self._branches(db)
-                n += changed + self._backups(db, plans, branches)
-                self._prune_backups(db)
-                self._retention(db)
+                    branches = t("branches", self._branches, db)
+                n += changed + t("backups", self._backups, db, plans, branches)
+                t("prune backups", self._prune_backups, db)
+                t("retention", self._retention, db)
             if self._due("periodic"):
                 from .metering import AllowanceBook, period_of
 
-                book = AllowanceBook(db, period_of(clock.now()))
-                for t in db.scalars(select(Tenant).where(Tenant.state == "ready")):
-                    rebalance(db, t, self.p.settings, book)
-                    cap_alerts(db, t, self.p.settings, book)
-            release_stale_keys(db)
-            self.p.ledger.drain_outbox(db)
+                def periodic():
+                    book = AllowanceBook(db, period_of(clock.now()))
+                    for ten in db.scalars(select(Tenant).where(Tenant.state == "ready")):
+                        rebalance(db, ten, self.p.settings, book)
+                        cap_alerts(db, ten, self.p.settings, book)
+                t("allowances", periodic)
+            t("stale keys", release_stale_keys, db)
+            t("ledger", self.p.ledger.drain_outbox, db)
             from .notify import evaluate_rules
 
-            n += evaluate_rules(db, lambda tid: self._mine(db, tid))
-            n += self._keys(db)
-            db.commit()
+            n += t("alert rules", evaluate_rules, db, lambda tid: self._mine(db, tid))
+            n += t("keys", self._keys, db)
+            t("commit", db.commit)
         return n
 
     def _in_flight(self, db) -> set:

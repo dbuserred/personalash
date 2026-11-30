@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import (JSON, BigInteger, Boolean, Float, ForeignKey, Index, Integer, String, Text, event,
-                        UniqueConstraint)
+                        UniqueConstraint, text)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from . import clock
@@ -97,6 +97,10 @@ class Resource(TimestampMixin, Base):
         UniqueConstraint("tenant_id", "uniq_key", name="uq_resource_name"),
         Index("ix_resources_project_kind", "project_id", "kind"),
         Index("ix_resources_kind_updated", "kind", "updated_at"),  # the gateway's incremental sync
+        # Only the running computes (current_cu > 0), a few hundred among a million rows: placement,
+        # metering and the idle sweep read them on every wake and every pass.
+        Index("ix_resources_running", "region", postgresql_where=text("current_cu > 0"),
+              sqlite_where=text("current_cu > 0")),
     )
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_id("res"))
     tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
