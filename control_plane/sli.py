@@ -56,17 +56,34 @@ class SliRecorder:
             row[1] += int(good)
 
     def flush(self, db: Session) -> None:
+        """Adds this process's counts to the shared rows. Several API processes flush at once, so
+        each row is one atomic insert-or-add (two processes reading "no row yet" both inserted it:
+        uq_sli_minute), taken in a fixed order (in different orders they deadlocked)."""
         with self._lock:
             buf, self._buf = self._buf, {}
-        for (cls, minute), (total, good) in buf.items():
-            row = db.scalars(select(SliCounter).where(SliCounter.region == self.region,
-                                                      SliCounter.function_class == cls,
-                                                      SliCounter.minute == minute)).first()
-            if row is None:
-                db.add(SliCounter(region=self.region, function_class=cls, minute=minute, total=total, good=good))
-            else:
-                row.total += total
-                row.good += good
+        dialect = db.get_bind().dialect.name
+        if dialect == "postgresql":
+            from sqlalchemy.dialects.postgresql import insert
+        elif dialect == "sqlite":
+            from sqlalchemy.dialects.sqlite import insert
+        else:  # pragma: no cover - the store is Postgres, tests use SQLite too
+            insert = None
+        for (cls, minute), (total, good) in sorted(buf.items()):
+            if insert is None:
+                row = db.scalars(select(SliCounter).where(SliCounter.region == self.region,
+                                                          SliCounter.function_class == cls,
+                                                          SliCounter.minute == minute)).first()
+                if row is None:
+                    db.add(SliCounter(region=self.region, function_class=cls, minute=minute, total=total, good=good))
+                else:
+                    row.total += total
+                    row.good += good
+                continue
+            stmt = insert(SliCounter).values(region=self.region, function_class=cls, minute=minute,
+                                             total=total, good=good)
+            db.execute(stmt.on_conflict_do_update(
+                index_elements=[SliCounter.region, SliCounter.function_class, SliCounter.minute],
+                set_={"total": SliCounter.total + stmt.excluded.total, "good": SliCounter.good + stmt.excluded.good}))
 
 
 def report(db: Session, settings, month: str) -> dict:

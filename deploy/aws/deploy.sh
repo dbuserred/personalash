@@ -2101,11 +2101,12 @@ print(u.urlunsplit(p._replace(path="/cp_capacity", query=u.urlencode(q))))')"
   unset url master admin
   kubectl create configmap cp-cap-loadtest -n "$CAP_NS" \
     $(for f in "$ROOT"/loadtest/*.py; do printf -- '--from-file=%s ' "$f"; done) >/dev/null
-  sed "s#__IMAGE__#$image#g; s#__API_REPLICAS__#${CAP_API_REPLICAS:-2}#; s#__WORKERS__#${CAP_WORKERS:-2}#g" \
-    "$HERE/k8s/capacity.yaml" | kubectl apply -n "$CAP_NS" -f - >/dev/null
   log "capacity test: migrating cp_capacity"
   capacity_job cap-migrate '"python", "-m", "control_plane", "migrate"' 1800 250m
   capacity_wait cap-migrate 1800
+  # Only now: started before the migration, they failed on missing tables and restarted.
+  sed "s#__IMAGE__#$image#g; s#__API_REPLICAS__#${CAP_API_REPLICAS:-2}#; s#__WORKERS__#${CAP_WORKERS:-2}#g" \
+    "$HERE/k8s/capacity.yaml" | kubectl apply -n "$CAP_NS" -f - >/dev/null
   kubectl rollout status -n "$CAP_NS" deploy/cp-cap-api deploy/cp-cap-controller --timeout=10m
   capacity_job cp-capacity "\"python\", \"-m\", \"loadtest.capacity\", \"--url\", \"http://cp-cap-api:8080\", \"--store-limit-gb\", \"${CAP_STORE_GB:-50}\"$opts" \
     172800 "${CAP_CPU:-500m}"
