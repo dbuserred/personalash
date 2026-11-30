@@ -1,5 +1,6 @@
 import os
 import uuid
+from datetime import timedelta
 
 import pytest
 from cryptography.fernet import Fernet
@@ -20,9 +21,22 @@ def auth(token, client="api", **extra):
     return {"Authorization": f"Bearer {token}", "X-Client": client, **extra}
 
 
+def _away_from_month_end() -> None:
+    """Tests move the clock forward by minutes to weeks, and many read "this month's" usage or
+    invoice. Started in the last days of a month, they crossed into the next one and failed
+    (30 November). So a test that starts late in a month starts on the 2nd of the next, 01:00 UTC
+    instead. CP_TEST_MONTH_START=1 always does, to check the suite doesn't mind the jump."""
+    now = clock.now()
+    if now.day < 25 and os.environ.get("CP_TEST_MONTH_START") != "1":
+        return
+    first_next = (now.replace(day=1) + timedelta(days=32)).replace(day=2, hour=1, minute=0, second=0, microsecond=0)
+    clock.advance((first_next - now).total_seconds())
+
+
 @pytest.fixture(autouse=True)
 def _clock():
     clock.reset()
+    _away_from_month_end()
     yield
     clock.reset()
 
