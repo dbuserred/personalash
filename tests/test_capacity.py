@@ -74,3 +74,14 @@ def test_the_test_control_plane_is_kept_apart_from_staging():
         for doc in yaml.safe_load_all((K8S / name).read_text().replace("__CMD__", '"python"')):
             if doc:
                 assert "namespace" not in doc["metadata"], "deploy.sh applies them into cp-capacity"
+
+
+def test_start_migrates_before_the_api_and_reads_nothing_from_it_until_then():
+    """The test's API and controller start after the migration (before it, they failed on missing
+    tables), so nothing that runs first may read from them: the migration job's image once came
+    from the test's own API deployment, which didn't exist yet ("cp-cap-api" not found)."""
+    deploy = (ROOT / "deploy/aws/deploy.sh").read_text()
+    start = deploy[deploy.index("capacity_start() {"):deploy.index("capacity_report() {")]
+    job = deploy[deploy.index("capacity_job() {"):deploy.index("capacity_wait() {")]
+    assert start.index("capacity_wait cap-migrate") < start.index("k8s/capacity.yaml")
+    assert "cp-cap-api" not in job and "cp-control-plane-api" in job
