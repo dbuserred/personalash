@@ -552,3 +552,27 @@ def test_wakes_over_a_tenants_resume_limit_wait_their_turn_instead_of_failing(cl
             break
         clock.advance(1)
     assert order == eps  # every wake finished, in the order it arrived
+
+
+def test_a_load_report_cancelled_by_a_deadlock_starts_again(client, dev, run, platform, monkeypatch, admin):
+    """Found by the capacity test at 800 running databases: a load report (/v1/dataplane/activity)
+    meters and resizes its compute, locking its row and its tenant's allowance, while the
+    controller's metering pass takes the same rows for the tenant's other computes in its own order.
+    Postgres cancelled one with a deadlock, and the report failed with a 500. It now starts again."""
+    import psycopg
+    from sqlalchemy.exc import OperationalError
+
+    pid, _ = dev.create_project(run=run)
+    ep = dev.one(pid, "endpoint")
+    real, calls = platform.meter, []
+
+    def meter(db, res, until=None):
+        calls.append(res.id)
+        if len(calls) == 1:  # the first attempt loses the deadlock
+            raise OperationalError("UPDATE resources", {}, psycopg.errors.DeadlockDetected("deadlock detected"))
+        return real(db, res, until)
+
+    monkeypatch.setattr(platform, "meter", meter)
+    r = client.post("/v1/dataplane/activity", json={"endpoint_id": ep["id"], "load_cu": 0.5}, headers=admin)
+    assert r.status_code == 200, r.text
+    assert calls == [ep["id"], ep["id"]]  # tried again once
