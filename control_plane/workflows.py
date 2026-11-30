@@ -38,7 +38,8 @@ def admit_compute(w: W, res: Resource, what: str, *, recovery: bool = False, avo
         from .models import Tenant
 
         w.p.admission.check(w.db, tenant=w.db.get(Tenant, res.tenant_id), project=w.db.get(Project, res.project_id),
-                            region=res.region, need_cu_s=need, what=what, environment_id=res.environment_id)
+                            region=res.region, need_cu_s=need, what=what, environment_id=res.environment_id,
+                            resource=res)
     adapter = w.adapter(res)
     try:
         w.p.capacity.allocate(w.db, res, cu, software_version=adapter.manifest.version, recovery=recovery,
@@ -174,7 +175,11 @@ def resume_one(w: W, res: Resource):
         return None
     if res.state == "suspended":
         w.transition(res, "resuming")
-    admit_compute(w, res, "resume")
+    try:
+        admit_compute(w, res, "resume")
+    except errors.ResumesBusy:
+        return Wait(1, "waiting for a resume slot")  # in arrival order: see Admission.check
+
     w.apply(res, "resume")
     obs = w.observe(res)
     if not obs.ready:

@@ -60,6 +60,11 @@ class QuotaExceeded(ControlPlaneError):
     status_code, code = 429, "quota_exceeded"
 
 
+class ResumesBusy(QuotaExceeded):
+    """A tenant is already waking as many computes as its plan allows at once. A wake already
+    accepted waits for a slot in arrival order rather than failing (workflows.resume_one)."""
+
+
 class Throttled(ControlPlaneError):
     status_code, code = 429, "throttled"
 

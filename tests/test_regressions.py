@@ -512,3 +512,43 @@ def test_sli_counters_from_several_processes_add_up_without_colliding(platform):
     with platform.sessions() as db:
         rows = {row.function_class: (row.total, row.good) for row in db.scalars(select(SliCounter))}
     assert rows == {"critical": (2, 2), "standard": (2, 0)}
+
+
+def test_wakes_over_a_tenants_resume_limit_wait_their_turn_instead_of_failing(client, paid_tenant, run, app,
+                                                                              platform, admin, monkeypatch):
+    """Found by the capacity test on staging (9 of 922 wakes timed out at 400 running databases): a
+    wake counted itself against its tenant's concurrent-resume limit, so the last one in refused
+    itself, and a refused wake went back to suspended and to the end of the line, where it could
+    lose for minutes. A wake already accepted now counts only the wakes ahead of it and, over the
+    limit, waits for a slot in arrival order."""
+    import dataclasses
+
+    from control_plane import clock, plans
+    from control_plane.models import Resource
+
+    corp = paid_tenant()
+    pids = [corp.create_project(f"w{i}", run=run)[0] for i in range(3)]
+    eps = [corp.one(p, "endpoint")["id"] for p in pids]
+    creds = [client.post(f"/v1/projects/{p}/resources/{e}/credentials:reveal", headers=corp.h).json()
+             for p, e in zip(pids, eps)]
+    for p in pids:
+        client.post(f"/v1/projects/{p}:suspend", headers=corp.h)
+    run()
+    ctl = app.state.controller
+    body = [{"endpoint_id": e, "user": c["user"], "password": c["password"]} for e, c in zip(eps, creds)]
+    for b in body:  # three wakes accepted while the limit allows them
+        clock.advance(1)
+        assert client.post("/v1/dataplane/connect", json=b, headers=admin).status_code == 202
+    monkeypatch.setitem(plans.PLANS, "payg", dataclasses.replace(plans.PLANS["payg"], max_concurrent_resumes=1))
+    order = []
+    for _ in range(30):  # the express lane alone
+        ctl.express_once()
+        with platform.sessions() as db:
+            for e in eps:
+                if e not in order and db.get(Resource, e).state == "ready":
+                    order.append(e)
+            assert all(db.get(Resource, e).state in ("resuming", "ready") for e in eps)  # none refused
+        if len(order) == 3:
+            break
+        clock.advance(1)
+    assert order == eps  # every wake finished, in the order it arrived
