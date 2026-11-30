@@ -49,12 +49,35 @@ class Platform:
         kind = self.registry.get(res.service).manifest.kinds.get(res.kind)
         return bool(kind and kind.compute)
 
+    @staticmethod
+    def _claim_metering(db: Session, res: Resource, until: datetime) -> bool:
+        """Moves metered_until forward only if no other process has since it was read: the API (a
+        load report, a connect) and the controller (its pass, its express lane) meter the same
+        running computes. Both read the same metered_until and both billed the overlap (or, the
+        same instant, collided on the usage event's id and failed the controller's pass)."""
+        from sqlalchemy import inspect as _inspect, update
+
+        state = _inspect(res)
+        if not state.persistent:
+            return True  # not in the store yet: nobody else can meter it
+        db.flush()
+        seen = res.metered_until  # after the flush: the value this transaction read or wrote
+        cond = Resource.metered_until.is_(None) if seen is None else Resource.metered_until == seen
+        done = db.execute(update(Resource).where(Resource.id == res.id, cond).values(metered_until=until)
+                          .execution_options(synchronize_session=False)).rowcount
+        if not done:
+            db.expire(res, ["metered_until"])  # re-read what the other process wrote
+            return False
+        return True
+
     def meter(self, db: Session, res: Resource, until: datetime | None = None) -> float:
         """Meter compute from `metered_until` to `until`. Suspended resources accrue nothing."""
         until = until or clock.now()
         since = res.metered_until or res.state_changed_at
         qty = 0.0
         if res.current_cu > 0 and res.state in ACTIVE_COMPUTE and since and until > since:
+            if not self._claim_metering(db, res, until):
+                return 0.0  # another process metered it meanwhile: that interval is billed there
             qty = res.current_cu * (until - since).total_seconds()
             self.ledger.record(
                 db, event_id=f"{res.id}:{since.timestamp():.3f}-{until.timestamp():.3f}",

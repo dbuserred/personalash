@@ -455,3 +455,60 @@ def test_placing_a_wake_reads_the_running_computes_once(client, dev, run, app, p
         names = {i["name"] for i in inspect(bind).get_indexes("resources")}
         assert "ix_resources_running" in names
         db.rollback()
+
+
+def test_two_processes_metering_one_compute_bill_each_second_once(client, dev, run, platform):
+    """Found by the capacity test on staging: the API (a connect, a load report) and the controller
+    (its pass, its express lane) meter the same running compute. Both read the same metered_until,
+    so both billed the overlap, or, at the same instant, collided on the usage event's id
+    (usage_events_event_id_key) and failed the controller's pass. Now the interval is claimed with
+    a compare-and-set: the one that loses bills nothing."""
+    from sqlalchemy import func, select
+
+    from control_plane import clock
+    from control_plane.models import Resource, UsageEvent
+
+    pid, _ = dev.create_project(run=run)
+    ep_id = dev.one(pid, "endpoint")["id"]
+    with platform.sessions() as db:
+        platform.meter(db, db.get(Resource, ep_id))
+        db.commit()
+    clock.advance(60)
+
+    def billed(db):
+        return db.scalar(select(func.coalesce(func.sum(UsageEvent.quantity), 0.0))
+                         .where(UsageEvent.resource_id == ep_id))
+
+    with platform.sessions() as a, platform.sessions() as b:
+        before = billed(a)
+        ra, rb = a.get(Resource, ep_id), b.get(Resource, ep_id)  # both read the same metered_until
+        assert ra.metered_until == rb.metered_until
+        first = platform.meter(b, rb)
+        b.commit()
+        second = platform.meter(a, ra)  # the other process, a moment later, same reading
+        a.commit()
+    with platform.sessions() as db:
+        assert first > 0 and second == 0
+        assert round(billed(db) - before, 6) == round(first, 6)  # the minute billed once
+
+
+def test_sli_counters_from_several_processes_add_up_without_colliding(platform):
+    """Found by the capacity test on staging: two API processes flushing the same minute both
+    inserted the row (uq_sli_minute) or, updating rows in different orders, deadlocked. Each row
+    is now one atomic insert-or-add, in a fixed order."""
+    from sqlalchemy import select
+
+    from control_plane.models import SliCounter
+    from control_plane.sli import SliRecorder
+
+    recorders = [SliRecorder("us-east-1") for _ in range(2)]
+    for r in recorders:
+        r.observe("/v1/projects", "GET", 200, 10)
+        r.observe("/v1/usage", "GET", 500, 10)
+    for r in recorders:
+        with platform.sessions() as db:
+            r.flush(db)
+            db.commit()
+    with platform.sessions() as db:
+        rows = {row.function_class: (row.total, row.good) for row in db.scalars(select(SliCounter))}
+    assert rows == {"critical": (2, 2), "standard": (2, 0)}
