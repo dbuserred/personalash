@@ -348,3 +348,82 @@ def test_the_gateway_sync_reads_only_changed_endpoints_and_still_sees_every_chan
     clock.advance(platform.settings.gateway_full_sync_every_s + 1)
     run()
     assert _MARKS[id(platform)]["full_at"] > full_at  # and a full one still comes round
+
+
+def test_an_idle_suspended_database_is_not_backed_up_again_until_it_is_used(client, paid_tenant, run, app, platform):
+    """Found by the capacity test on staging: every automatic backup interval (hourly on paid plans)
+    the controller submitted a backup for each of 250,000 databases, though almost all of them had
+    been suspended since their last backup and could not have changed. A database whose computes have
+    all been suspended since its last good backup is skipped; once it is used again it is backed up."""
+    from sqlalchemy import select
+
+    from control_plane import clock
+    from control_plane.models import Operation
+
+    corp = paid_tenant()
+    pid, _ = corp.create_project(run=run)
+    br = corp.one(pid, "branch", "main")
+    ctl = app.state.controller
+    client.post(f"/v1/projects/{pid}:suspend", headers=corp.h)
+    run()
+    assert corp.one(pid, "endpoint")["state"] == "suspended"
+    clock.advance(10)
+    r = client.post(f"/v1/projects/{pid}/backups", json={"resource_id": br["id"]},
+                    headers=corp.headers(key="manual-after-suspend"))  # taken after the suspend
+    assert r.status_code == 202, r.text
+    run()
+
+    def autos(db):
+        return len(db.scalars(select(Operation).where(Operation.type == "backup.create",
+                                                      Operation.resource_id == br["id"],
+                                                      Operation.idempotency_key.like("autobackup:%"))).all())
+
+    for _ in range(3):  # three intervals idle: no new backups
+        clock.advance(3600 + 10)
+        with platform.sessions() as db:
+            before = autos(db)
+            assert ctl._backups(db) == 0
+            db.commit()
+            assert autos(db) == before
+    from control_plane.metrics import _backups_overdue
+
+    with platform.sessions() as db:  # nor is it reported overdue (cp_backups_overdue, BackupsOverdue)
+        assert _backups_overdue(platform, db, clock.now())[0] == 0
+    client.post(f"/v1/projects/{pid}:resume", headers=corp.h)
+    run()
+    clock.advance(3600 + 10)
+    with platform.sessions() as db:
+        assert ctl._backups(db) == 1  # used again: back on its schedule
+        db.commit()
+
+
+def test_automatic_backups_start_at_most_a_set_number_a_sweep_longest_waiting_first(client, paid_tenant, run, app,
+                                                                                    platform):
+    """A fleet that comes due all at once (a migration, an outage, the hourly interval) is caught up
+    over several sweeps, so the store isn't flooded (CP_BACKUP_MAX_PER_SWEEP)."""
+    from sqlalchemy import select
+
+    from control_plane import clock
+    from control_plane.models import Operation
+
+    corp = paid_tenant()
+    pids = [corp.create_project(f"app{i}", run=run)[0] for i in range(3)]
+    ctl = app.state.controller
+
+    def autos(db):
+        return {o.id: o.project_id for o in db.scalars(select(Operation).where(
+            Operation.type == "backup.create", Operation.idempotency_key.like("autobackup:%")))}
+
+    with platform.sessions() as db:
+        earlier = autos(db)
+    clock.advance(3600 + 10)
+    ctl.p.settings = dataclasses.replace(ctl.p.settings, backup_max_per_sweep=1)
+    for _ in range(3):
+        with platform.sessions() as db:
+            assert ctl._backups(db) == 1
+            db.commit()
+    with platform.sessions() as db:
+        seen = [p for i, p in autos(db).items() if i not in earlier]
+    assert sorted(seen) == sorted(pids)  # each database once, over three sweeps
+    with platform.sessions() as db:
+        assert ctl._backups(db) == 0
