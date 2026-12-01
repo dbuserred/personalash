@@ -99,7 +99,12 @@ module "eks" {
     }
     eks-pod-identity-agent = {}
     aws-ebs-csi-driver     = { service_account_role_arn = module.ebs_csi_irsa.iam_role_arn }
-    aws-efs-csi-driver     = { service_account_role_arn = module.efs_csi_irsa.iam_role_arn }
+    # Pinned (efs_csi_addon_version): left unset, the add-on follows AWS's default version for the
+    # cluster, and a plan for an unrelated change picked up a new major (v3.6.0 -> v4.0.0).
+    aws-efs-csi-driver = {
+      service_account_role_arn = module.efs_csi_irsa.iam_role_arn
+      addon_version            = var.efs_csi_addon_version
+    }
   }
 
   # One managed node group across every AZ: losing an AZ leaves nodes in the others (HA-02).

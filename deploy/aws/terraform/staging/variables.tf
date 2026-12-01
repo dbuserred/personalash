@@ -237,3 +237,9 @@ variable "dmarc_report_email" {
   type        = string
   default     = ""
 }
+
+variable "efs_csi_addon_version" {
+  description = "The EFS CSI driver add-on version in both regions. Pinned so a plan never moves it by surprise; v4 is a major upgrade to review on its own (release notes, a staging check of the shared file mounts)."
+  type        = string
+  default     = "v3.6.0-eksbuild.1"
+}

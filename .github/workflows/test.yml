@@ -303,12 +303,22 @@ jobs:
           /tmp/audit/bin/pip-audit --skip-editable --desc on
       - name: Build the image
         run: docker build -t control-plane:ci .
+      - name: Trivy's vulnerability database (once, with retries)
+        # Each scan below used to download the database itself, a dozen downloads a run, and the
+        # mirror answered "429 Too Many Requests". Now it is downloaded once and every scan reuses it.
+        run: |
+          mkdir -p "$RUNNER_TEMP/trivy"
+          for i in 1 2 3 4 5; do
+            docker run --rm -v "$RUNNER_TEMP/trivy:/cache" "$TRIVY" image --cache-dir /cache --quiet \
+              --download-db-only && exit 0
+            echo "::warning::Trivy database download failed (try $i of 5)"; sleep $((i * 20))
+          done
+          exit 1
       - name: Our image (Trivy; fails on a fixable critical)
         run: |
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$TRIVY" image --quiet \
-            --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed control-plane:ci
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$TRIVY" image --quiet \
-            --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1 control-plane:ci
+          scan="docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v $RUNNER_TEMP/trivy:/cache $TRIVY image --cache-dir /cache --skip-db-update --quiet"
+          $scan --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed control-plane:ci
+          $scan --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1 control-plane:ci
       - name: Images we deploy (Trivy; report only, but each must exist)
         run: |
           missing=0
@@ -322,7 +332,8 @@ jobs:
             | awk '{print $2}' | grep -v '__' | sort -u)"
           for img in $engine $monitoring; do
             echo "::group::$img"
-            if ! docker run --rm "$TRIVY" image --quiet --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed "$img"; then
+            if ! docker run --rm -v "$RUNNER_TEMP/trivy:/cache" "$TRIVY" image --cache-dir /cache --skip-db-update --quiet \
+                --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed "$img"; then
               echo "::error::could not pull or scan $img (does the tag exist?)"; missing=1
             fi
             echo "::endgroup::"
