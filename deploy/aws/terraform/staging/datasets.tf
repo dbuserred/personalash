@@ -127,7 +127,7 @@ resource "aws_iam_policy" "datasets_read" {
 
 module "datasets_read_irsa" {
   source    = "terraform-aws-modules/iam/aws//modules/iam-role-for-service-accounts-eks"
-  version   = "~> 5.55"
+  version   = "~> 6.0"
   providers = { aws = aws.primary }
 
   role_name        = "${local.name}-datasets-read"
@@ -181,7 +181,7 @@ resource "aws_iam_policy" "datasets_write" {
 # while `deploy.sh datasets` runs the Job.
 module "datasets_write_irsa" {
   source    = "terraform-aws-modules/iam/aws//modules/iam-role-for-service-accounts-eks"
-  version   = "~> 5.55"
+  version   = "~> 6.0"
   providers = { aws = aws.primary }
 
   role_name        = "${local.name}-datasets-write"

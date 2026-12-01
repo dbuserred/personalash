@@ -31,7 +31,7 @@ resource "aws_iam_policy" "api_aws" {
 
 module "api_aws_irsa" {
   source    = "terraform-aws-modules/iam/aws//modules/iam-role-for-service-accounts-eks"
-  version   = "~> 5.55"
+  version   = "~> 6.0"
   providers = { aws = aws.primary }
 
   role_name            = "${local.name}-api-aws-integration"

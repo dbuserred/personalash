@@ -29,7 +29,7 @@ resource "aws_iam_policy" "restore_drill" {
 
 module "restore_drill_irsa" {
   source  = "terraform-aws-modules/iam/aws//modules/iam-role-for-service-accounts-eks"
-  version = "~> 5.55"
+  version = "~> 6.0"
   count   = var.enable_restore_drills ? 1 : 0
 
   role_name        = "${var.name}-engine-restore-drill"

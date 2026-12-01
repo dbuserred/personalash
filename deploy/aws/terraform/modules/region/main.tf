@@ -120,7 +120,7 @@ module "eks" {
 
 module "ebs_csi_irsa" {
   source  = "terraform-aws-modules/iam/aws//modules/iam-role-for-service-accounts-eks"
-  version = "~> 5.55"
+  version = "~> 6.0"
 
   role_name             = "${var.name}-ebs-csi"
   attach_ebs_csi_policy = true
@@ -136,7 +136,7 @@ module "ebs_csi_irsa" {
 
 module "efs_csi_irsa" {
   source  = "terraform-aws-modules/iam/aws//modules/iam-role-for-service-accounts-eks"
-  version = "~> 5.55"
+  version = "~> 6.0"
 
   role_name             = "${var.name}-efs-csi"
   attach_efs_csi_policy = true
@@ -299,7 +299,7 @@ resource "aws_iam_policy" "engine_backups" {
 
 module "engine_irsa" {
   source  = "terraform-aws-modules/iam/aws//modules/iam-role-for-service-accounts-eks"
-  version = "~> 5.55"
+  version = "~> 6.0"
 
   role_name        = "${var.name}-engine"
   role_policy_arns = { backups = aws_iam_policy.engine_backups.arn }
@@ -316,7 +316,7 @@ module "engine_irsa" {
 # Balancer in the public subnets (tagged kubernetes.io/role/elb above). deploy.sh installs it.
 module "lb_controller_irsa" {
   source  = "terraform-aws-modules/iam/aws//modules/iam-role-for-service-accounts-eks"
-  version = "~> 5.55"
+  version = "~> 6.0"
 
   role_name                              = "${var.name}-lb-controller"
   attach_load_balancer_controller_policy = true
