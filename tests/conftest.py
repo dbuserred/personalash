@@ -180,3 +180,59 @@ def paid_tenant(client, admin, run):
         run()
         return Dev(client, r.json())
     return _make
+
+
+# ---- shards: CI splits the suite across parallel jobs (CP_TEST_SHARD="k/n") ------------------------------------------
+
+_DURATIONS = os.path.join(os.path.dirname(__file__), "durations.json")
+
+
+def pytest_collection_modifyitems(config, items):
+    """With CP_TEST_SHARD="k/n" (k from 1), run only the k-th of n shards. Whole test files go to a
+    shard (a file's fixtures and databases stay together), balanced by each file's recorded run time
+    (tests/durations.json; a file not in it counts as the average). Every file lands in exactly one
+    shard, so the n jobs together run the whole suite."""
+    spec = os.environ.get("CP_TEST_SHARD")
+    if not spec:
+        return
+    import json
+
+    k, n = (int(x) for x in spec.split("/"))
+    if not 1 <= k <= n:
+        raise pytest.UsageError(f"CP_TEST_SHARD={spec!r}: want k/n with 1 <= k <= n")
+    files = sorted({item.nodeid.split("::")[0] for item in items})
+    try:
+        with open(_DURATIONS) as f:
+            known = json.load(f)
+    except (OSError, ValueError):
+        known = {}
+    avg = (sum(known.values()) / len(known)) if known else 1.0
+    load, owner = [0.0] * n, {}
+    for path in sorted(files, key=lambda p: (-known.get(p, avg), p)):  # longest first, onto the lightest
+        i = min(range(n), key=lambda j: (load[j], j))
+        owner[path] = i
+        load[i] += known.get(path, avg)
+    keep = [item for item in items if owner[item.nodeid.split("::")[0]] == k - 1]
+    drop = [item for item in items if owner[item.nodeid.split("::")[0]] != k - 1]
+    if drop:
+        config.hook.pytest_deselected(items=drop)
+    items[:] = keep
+
+
+_run_times: dict[str, float] = {}
+
+
+def pytest_runtest_logreport(report):
+    if os.environ.get("CP_TEST_RECORD_DURATIONS"):
+        path = report.nodeid.split("::")[0]
+        _run_times[path] = _run_times.get(path, 0.0) + report.duration
+
+
+def pytest_sessionfinish(session):
+    """CP_TEST_RECORD_DURATIONS=1 rewrites tests/durations.json from this run (each file's seconds)."""
+    if os.environ.get("CP_TEST_RECORD_DURATIONS") and _run_times:
+        import json
+
+        with open(_DURATIONS, "w") as f:
+            json.dump({p: round(s, 1) for p, s in sorted(_run_times.items())}, f, indent=0, sort_keys=True)
+            f.write("\n")
