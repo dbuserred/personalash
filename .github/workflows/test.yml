@@ -31,11 +31,20 @@ jobs:
             printf '%s\n' "$files" \
               | grep -qvE '(\.md$|^docs/|^deploy/monitoring/(rules|tests)/|^deploy/aws/terraform/)' || full=false
           fi
+          # Each configuration runs as SHARDS parallel jobs (tests/conftest.py, CP_TEST_SHARD): whole
+          # test files per shard, balanced by tests/durations.json. Together they run every test.
+          shards=4
           if [ "$full" = true ]; then
-            m='{"include":[{"python-version":"3.11","metadata-store":"sqlite"},{"python-version":"3.12","metadata-store":"sqlite"},{"python-version":"3.13","metadata-store":"sqlite"},{"python-version":"3.13","metadata-store":"postgres"}]}'
+            configs='3.11:sqlite 3.12:sqlite 3.13:sqlite 3.13:postgres'
           else
-            m='{"include":[{"python-version":"3.13","metadata-store":"postgres"}]}'
+            configs='3.13:postgres'
           fi
+          m=$(python3 -c '
+          import json, sys
+          shards, configs = int(sys.argv[1]), sys.argv[2].split()
+          print(json.dumps({"include": [{"python-version": c.split(":")[0], "metadata-store": c.split(":")[1],
+                                         "shard": f"{k}/{shards}"} for c in configs for k in range(1, shards + 1)]}))
+          ' "$shards" "$configs")
           echo "full=$full" >> "$GITHUB_OUTPUT"
           echo "matrix=$m" >> "$GITHUB_OUTPUT"
           echo "full run: $full"
@@ -45,8 +54,8 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      # Every supported Python on SQLite, and one job with the control plane's own metadata in
-      # Postgres; a light change runs only the Postgres job.
+      # Every supported Python on SQLite, and one configuration with the control plane's own
+      # metadata in Postgres, each split into shards; a light change runs only the Postgres shards.
       matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
     services:
       postgres:
@@ -97,7 +106,7 @@ jobs:
             # Region pairs (primary, recovery store, directory) on Postgres too.
             export CP_TEST_REGION_PG=postgresql+psycopg://postgres:postgres@localhost:5432
           fi
-          pytest -q
+          CP_TEST_SHARD="${{ matrix.shard }}" pytest -q
 
   clients:
     # API-01: the Terraform provider and the web console, end to end against a live control plane.
