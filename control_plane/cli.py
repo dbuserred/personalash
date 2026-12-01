@@ -179,7 +179,18 @@ def run(argv: list[str], client: httpx.Client | None = None, out=sys.stdout) -> 
         return show(client.get(f"/v1/tenants/{cfg.get('tenant_id')}/limits", headers=headers))
     if a.cmd == "projects":
         if a.action == "list":
-            return show(client.get("/v1/projects", headers=headers))
+            items, params = [], {"limit": 500}
+            while True:  # the API returns a page at a time
+                r = client.get("/v1/projects", headers=headers, params=params)
+                if r.status_code != 200:
+                    return show(r)
+                page = r.json()
+                items += page["items"]
+                if not page.get("next_cursor"):
+                    break
+                params["cursor"] = page["next_cursor"]
+            print(json.dumps({"items": items}, indent=2), file=out)
+            return 0
         if a.action == "create":
             body = {"workspace_id": a.workspace or cfg.get("workspace_id"), "name": a.name}
             if a.region:

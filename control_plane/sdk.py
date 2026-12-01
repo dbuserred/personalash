@@ -135,7 +135,14 @@ class OperationFailed(Exception):
 
 class _Projects(_Area):
     def list(self, workspace_id: str | None = None) -> list[dict]:
-        return self.c.get("/v1/projects", workspace_id=workspace_id)["items"]
+        """Every project you can see (the API returns them a page at a time; this follows the pages)."""
+        out, cursor = [], None
+        while True:
+            page = self.c.get("/v1/projects", workspace_id=workspace_id, limit=500, cursor=cursor)
+            out += page["items"]
+            cursor = page.get("next_cursor")
+            if not cursor:
+                return out
 
     def get(self, project_id: str) -> dict:
         return self.c.get(f"/v1/projects/{project_id}")
