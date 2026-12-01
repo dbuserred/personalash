@@ -175,3 +175,9 @@ variable "external_secrets_kms_key_arns" {
   type        = list(string)
   default     = []
 }
+
+variable "efs_csi_addon_version" {
+  description = "The EFS CSI driver add-on version, e.g. v3.6.0-eksbuild.1. Null follows AWS's default for the cluster, which moves on its own."
+  type        = string
+  default     = null
+}
