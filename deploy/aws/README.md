@@ -837,6 +837,22 @@ usually the EKS clusters, the RDS stores, and perhaps a route. The next apply th
    the two stores, increase `serial` by one, then `terraform state push`.
 4. Plan again. It should show nothing to destroy or replace. Then apply.
 
+### Change a node group's instance type
+
+Terraform replaces the group: it creates the new nodes first, then drains and deletes the old ones.
+That needs room for both groups at once within the account's on-demand vCPU limit (16 per region by
+default; the operator EC2 instance counts against it too). Three `m7i.large` nodes use 6 vCPUs,
+three `m7i.xlarge` 12, so a swap between them doesn't fit under 16. Without a quota increase:
+
+1. Shrink the old group first: `aws eks update-nodegroup-config --scaling-config
+   minSize=1,maxSize=6,desiredSize=1` on it. Some pods wait as `Pending` until step 2.
+2. If the drain stalls (nodes stay `SchedulingDisabled`), the engine's disruption budget is the
+   cause: it never lets the primary go. Set `kubectl -n cp patch cluster engine --type merge -p
+   '{"spec":{"enablePDB":false}}'` in that region; the instances keep their disks.
+3. `terraform plan`, then apply. Then turn the budget back on (`"enablePDB":true`).
+
+Do this in the recovery region first; in the writer region the drain moves the live database.
+
 ### Move the recovery region
 
 The recovery region is `recovery_region` (and `recovery_short`, `recovery_azs`) in

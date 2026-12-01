@@ -3,8 +3,10 @@
 region: us-east-1
 api:
   replicas: 2
+  pdb: {minAvailable: 1}   # leave room for a drain: the default (2) would block every one
 controller:
   replicas: 1
+  pdb: {minAvailable: 0}
 config:
   CP_STANDBY: "1"
   CP_WRITER_REGION: us-east-1

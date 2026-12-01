@@ -1,11 +1,16 @@
 # The standby control plane in the recovery region: serves nothing until promoted
 # (POST /v1/platform/failover:promote). Its store is the recovery store the primary writes Tier 0 to.
+# Its disruption budgets leave room for one pod at a time to move: with the default minAvailable
+# (api 2, controller 1) every node drain in the recovery region blocks, AWS node upgrades and
+# node-group changes included.
 api:
   replicas: 2
+  pdb: {minAvailable: 1}
   resources:
     requests: {cpu: 250m, memory: 512Mi}  # see the CPU budget in values-staging.yaml
 controller:
   replicas: 1
+  pdb: {minAvailable: 0}
   resources:
     requests: {cpu: 250m, memory: 512Mi}
 config:
