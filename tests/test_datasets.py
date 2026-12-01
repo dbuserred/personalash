@@ -311,3 +311,43 @@ def test_another_organization_cant_use_or_write_a_projects_datasets(sc, project,
                                                       "where table_schema = 'public'"))
     assert sc.get("/strata/v1/projects/prj_00000000000000000000/datasets", headers=p["h"]).status_code in (403, 404)
     assert os.environ.get("CP_STRATA_DATASETS_DIR") is None  # the tests never touch a real mirror
+
+
+# ---- the command line exits once its work is done ------------------------------------------------
+# pyarrow's S3 client can keep the interpreter from exiting: on staging the build printed its result
+# and its pod then ran on for over an hour, so deploy.sh never reached the mirror step.
+
+class _Exited(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
+def _run_cli(monkeypatch, argv):
+    import control_plane.datasets_build as b
+
+    def fake_exit(code):
+        raise _Exited(code)
+
+    monkeypatch.setattr(b.os, "_exit", fake_exit)
+    with pytest.raises(_Exited) as e:
+        b.run_cli(argv, None)
+    return e.value.code
+
+
+def test_datasets_cli_exits_at_once_after_success(built, monkeypatch, capsys):
+    assert _run_cli(monkeypatch, ["show", "--warehouse", built["warehouse"]]) == 0
+    assert "nyc_taxi" in capsys.readouterr().out
+
+
+def test_datasets_cli_exits_with_a_failure_status(monkeypatch, capsys):
+    assert _run_cli(monkeypatch, ["show"]) == 2  # argparse: --warehouse is required
+    assert _run_cli(monkeypatch, ["build", "--warehouse", "file:///tmp/x", "--only", "nope"]) == 1
+    assert "unknown dataset" in capsys.readouterr().err
+
+
+def test_python_m_control_plane_datasets_uses_the_exiting_entry_point():
+    import inspect
+
+    import control_plane.__main__ as m
+
+    assert "datasets_build import run_cli" in inspect.getsource(m)

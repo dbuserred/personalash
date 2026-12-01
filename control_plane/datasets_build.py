@@ -31,6 +31,7 @@ import argparse
 import json
 import os
 import shutil
+import sys
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -539,6 +540,32 @@ def show(warehouse: str) -> dict:
                  "tables": {t: {"rows": v["rows"], "bytes": v["bytes"], "snapshot_id": v["snapshot_id"]}
                             for t, v in d["tables"].items()}}
             for ds, d in man.get("datasets", {}).items()}
+
+
+def run_cli(argv: list[str], settings) -> None:
+    """`python -m control_plane datasets ...`, then exit at once with main's status.
+
+    pyarrow's S3 client keeps native threads that can stop the interpreter from exiting. On
+    staging the build printed its result and then its pod ran on for over an hour, so deploy.sh
+    never reached the mirror step. Everything is written and closed by the time main returns, so
+    leave without waiting for them."""
+    import traceback
+
+    code = 0
+    try:
+        main(argv, settings)
+    except SystemExit as e:  # argparse errors, and SystemExit("message") from the build
+        if isinstance(e.code, int):
+            code = e.code
+        elif e.code is not None:
+            print(e.code, file=sys.stderr)
+            code = 1
+    except BaseException:
+        traceback.print_exc()
+        code = 1
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
 
 
 def main(argv: list[str], settings) -> None:
