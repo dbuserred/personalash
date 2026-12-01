@@ -175,7 +175,7 @@ def _card(client, dev, token="tok_visa", country="US", tax_id=None):
                        json={"token": token, "address": {"country": country}, "tax_id": tax_id})
 
 
-def test_free_to_card_to_contract_keeps_usage_history_whole(client, dev, run, platform, admin):
+def test_free_to_card_to_contract_keeps_usage_history_whole(away_from_month_end, client, dev, run, platform, admin):
     """FIN-04 acceptance: upgrade from free to card and from card to contract; usage history has
     no gap or duplication across both changes."""
     pid, _ = dev.create_project(run=run)

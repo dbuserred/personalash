@@ -21,24 +21,24 @@ def auth(token, client="api", **extra):
     return {"Authorization": f"Bearer {token}", "X-Client": client, **extra}
 
 
-def _away_from_month_end() -> None:
-    """Tests move the clock forward by minutes to weeks, and many read "this month's" usage or
-    invoice. Started in the last days of a month, they crossed into the next one and failed
-    (30 November). So a test that starts late in a month starts on the 2nd of the next, 01:00 UTC
-    instead. CP_TEST_MONTH_START=1 always does, to check the suite doesn't mind the jump."""
-    now = clock.now()
-    if now.day < 25 and os.environ.get("CP_TEST_MONTH_START") != "1":
-        return
-    first_next = (now.replace(day=1) + timedelta(days=32)).replace(day=2, hour=1, minute=0, second=0, microsecond=0)
-    clock.advance((first_next - now).total_seconds())
-
-
 @pytest.fixture(autouse=True)
 def _clock():
     clock.reset()
-    _away_from_month_end()
     yield
     clock.reset()
+
+
+@pytest.fixture
+def away_from_month_end():
+    """For a test that moves the clock and then reads "this month's" usage or invoice: started in
+    the last days of a month it crossed into the next and failed (30 November). Such a test starts
+    on the 2nd of the next month instead. Only where asked: tests that check tokens or the
+    database's own clock against real time break when the clock is moved before they start."""
+    now = clock.now()
+    if now.day >= 25:
+        first_next = (now.replace(day=1) + timedelta(days=32)).replace(day=2, hour=1, minute=0, second=0,
+                                                                        microsecond=0)
+        clock.advance((first_next - now).total_seconds())
 
 
 @pytest.fixture(autouse=True)
