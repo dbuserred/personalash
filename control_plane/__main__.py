@@ -186,9 +186,9 @@ def main(argv: list[str]) -> None:
         print(f"shipped {ship(a.path, a.url, a.token, a.follow)} entries")
     elif cmd == "datasets":
         # Strata's shared sample datasets: build the Iceberg catalog, mirror it, show it.
-        from .datasets_build import main as datasets_main
+        from .datasets_build import run_cli as datasets_cli
 
-        datasets_main(argv[1:], settings)
+        datasets_cli(argv[1:], settings)  # exits the process (pyarrow's S3 threads can hold it open)
     elif cmd == "wipe-projects":
         from .wipe import main as wipe_main
 
