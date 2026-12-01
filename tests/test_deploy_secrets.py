@@ -214,7 +214,7 @@ def _make_fake(tmp_path):
         def run(self, *args, config=ESO_CONFIG, check=True, input=None):
             env = {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "FAKE_STATE": str(state),
                    "FAKE_LOG": str(logf), "FAKE_CONFIG": json.dumps(config), "FAKE_SECRET": json.dumps(SECRET),
-                   "FAKE_TAG": "v1", "FAKE_DOWN": "", "CP_YES": "1"}
+                   "FAKE_TAG": "v1", "FAKE_DOWN": "", "CP_YES": "1", "CHART_CACHE": str(state / "charts")}
             env.pop("GITHUB_ACTIONS", None)
             r = subprocess.run(["bash", str(SCRIPT), *args], env=env, capture_output=True, text=True,
                                **({"input": input} if input is not None else {"stdin": subprocess.DEVNULL}),
@@ -242,8 +242,8 @@ def test_a_staging_deploy_installs_the_operator_and_lets_it_own_cp_secrets(fake)
     fake.cluster("primary", owner="cp-secrets")  # already the operator's
     fake.run("primary", "--image", "v1")
     calls = fake.calls()
-    (eso,) = _helm(calls, "external-secrets/external-secrets")
-    assert eso[eso.index("--version") + 1] == "2.15.0"
+    (eso,) = _helm(calls, "external-secrets")
+    assert any(x.endswith("/external-secrets-2.15.0.tgz") for x in eso)  # the pinned chart, downloaded
     assert "serviceAccount.annotations.eks\\.amazonaws\\.com/role-arn=arn:aws:iam::1:role/cp-staging-primary-external-secrets" in eso
     assert any(x.startswith("image.tag=v2.15.0@sha256:") for x in eso)
     assert "scopedNamespace=cp" in eso and "installCRDs=true" in eso
@@ -297,7 +297,7 @@ def test_with_enable_external_secrets_false_deploy_sh_writes_cp_secrets_as_befor
     fake.cluster("primary", eso=True)  # it was on: the operator lets go first
     fake.run("primary", "--image", "v1", config=off)
     calls = fake.calls()
-    assert not _helm(calls, "external-secrets/external-secrets")
+    assert not _helm(calls, "external-secrets")
     orphan = next(i for i, c in enumerate(calls) if c.get("argv", [])[:3] == ["delete", "externalsecret", "cp-secrets"])
     assert "--cascade=orphan" in calls[orphan]["argv"]
     created = next(i for i, c in enumerate(calls) if c.get("argv", [])[:3] == ["create", "secret", "generic"]
@@ -311,7 +311,7 @@ def test_with_enable_external_secrets_false_deploy_sh_writes_cp_secrets_as_befor
 def test_the_rehearsal_keeps_writing_cp_secrets(fake):
     fake.run("rehearsal")
     calls = fake.calls()
-    assert not _helm(calls, "external-secrets/external-secrets")
+    assert not _helm(calls, "external-secrets")
     assert not any("externalsecret" in c.get("argv", []) for c in calls)
     assert any(c.get("argv", [])[:3] == ["create", "secret", "generic"] and "cp-secrets" in c["argv"] for c in calls)
 

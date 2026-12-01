@@ -49,6 +49,11 @@ with open(os.environ["FAKE_LOG"], "a") as f:
     f.write(json.dumps({"ctx": open(os.environ["FAKE_STATE"] + "/current").read().strip()
                         if os.path.exists(os.environ["FAKE_STATE"] + "/current") else "",
                         "helm": sys.argv[1:]}) + "\n")
+if sys.argv[1:2] == ["pull"]:  # deploy.sh fetch_chart: write the chart where it was asked for
+    a = sys.argv
+    name, version, dest = a[2].split("/")[-1], a[a.index("--version") + 1], a[a.index("-d") + 1]
+    os.makedirs(dest, exist_ok=True)
+    open(f"{dest}/{name}-{version}.tgz", "w").write("chart")
 if "upgrade" in sys.argv and any(x.startswith("region=") for x in sys.argv):  # the control plane's release
     ctx = open(os.environ["FAKE_STATE"] + "/current").read().strip()
     path = f"{os.environ['FAKE_STATE']}/{ctx}.json"
@@ -175,7 +180,7 @@ def fake(tmp_path):
         def run(self, *args, down="", tag="v1", check=True, input=None):
             env = {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "FAKE_STATE": str(state),
                    "FAKE_LOG": str(logf), "FAKE_CONFIG": json.dumps(CONFIG), "FAKE_SECRET": json.dumps(SECRET),
-                   "FAKE_TAG": tag, "FAKE_DOWN": down, "CP_YES": "1"}
+                   "FAKE_TAG": tag, "FAKE_DOWN": down, "CP_YES": "1", "CHART_CACHE": str(state / "charts")}
             env.pop("GITHUB_ACTIONS", None)
             r = subprocess.run(["bash", str(SCRIPT), *args], env=env, capture_output=True, text=True,
                                **({"input": input} if input is not None else {"stdin": subprocess.DEVNULL}),

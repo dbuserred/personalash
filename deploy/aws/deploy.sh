@@ -211,11 +211,42 @@ secret_json() {  # the credentials Terraform generated (Secrets Manager, replica
 
 # ---- cluster pieces --------------------------------------------------------------------------------
 
+# Third-party charts are downloaded from their publishers (GitHub release assets, mostly), which
+# now and then fail a fetch ("failed to fetch ... : 618" failed two staging runs in a row). The
+# download is retried with backoff; the install itself runs once, from the downloaded file.
+CHART_CACHE="${CHART_CACHE:-${TMPDIR:-/tmp}/cp-charts}"
+
+retry_net() {  # retry_net <what> <command...>: up to 5 tries, 5/10/20/40 s apart
+  local what=$1 i delay=5
+  shift
+  for i in 1 2 3 4 5; do
+    "$@" && return 0
+    [ "$i" = 5 ] && break
+    printf 'warning: %s failed (try %s of 5); retrying in %ss\n' "$what" "$i" "$delay" >&2
+    sleep "$delay"
+    delay=$((delay * 2))
+  done
+  return 1
+}
+
+fetch_chart() {  # fetch_chart <repo>/<chart> <version>: prints the downloaded chart's path
+  local name=${1#*/} f
+  f="$CHART_CACHE/$name-$2.tgz"
+  mkdir -p "$CHART_CACHE"
+  if [ ! -s "$f" ]; then
+    retry_net "repo index for ${1%%/*}" helm repo update "${1%%/*}" >/dev/null || return 1
+    retry_net "download of chart $1 $2" helm pull "$1" --version "$2" -d "$CHART_CACHE" >/dev/null || return 1
+  fi
+  [ -s "$f" ] && printf '%s\n' "$f"
+}
+
 operator() {
   log "CloudNativePG operator $CNPG_CHART_VERSION"
   helm repo add cnpg https://cloudnative-pg.github.io/charts >/dev/null 2>&1 || true
-  helm repo update cnpg >/dev/null
-  helm upgrade --install cnpg cnpg/cloudnative-pg --version "$CNPG_CHART_VERSION" \
+  local chart
+  chart="$(fetch_chart cnpg/cloudnative-pg "$CNPG_CHART_VERSION")" \
+    || die "couldn't download the CloudNativePG chart $CNPG_CHART_VERSION (see the warnings above)"
+  helm upgrade --install cnpg "$chart" \
     --namespace cnpg-system --create-namespace --wait --timeout 10m
 }
 
@@ -574,14 +605,15 @@ eso_on() {  # eso_on <mode>: succeeds if the operator syncs cp-secrets here
 }
 
 external_secrets_operator() {  # external_secrets_operator <primary|recovery>
-  local role
+  local role chart
   role="$(eso_role "$1")"
   log "External Secrets Operator (chart $ESO_CHART_VERSION)"
   helm repo add external-secrets https://charts.external-secrets.io >/dev/null 2>&1 || true
-  helm repo update external-secrets >/dev/null
+  chart="$(fetch_chart external-secrets/external-secrets "$ESO_CHART_VERSION")" \
+    || die "couldn't download the External Secrets chart $ESO_CHART_VERSION (see the warnings above); if it doesn't exist, set ESO_CHART_VERSION (or terraform apply -var enable_external_secrets=false)"
   # Pinned by tag and digest (the same image for the controller, its webhook and cert controller).
   # It reconciles only the control plane's namespace, with RBAC scoped to it.
-  helm upgrade --install external-secrets external-secrets/external-secrets --version "$ESO_CHART_VERSION" \
+  helm upgrade --install external-secrets "$chart" \
     --namespace external-secrets --create-namespace \
     --set installCRDs=true --set-string scopedNamespace="$NS" --set scopedRBAC=true \
     --set-string image.repository="${ESO_IMAGE%%:*}" --set-string image.tag="${ESO_IMAGE#*:}" \
@@ -712,9 +744,10 @@ lb_controller() {  # lb_controller <primary|recovery>
   fi
   log "load balancer controller (chart $LBC_CHART_VERSION)"
   helm repo add eks https://aws.github.io/eks-charts >/dev/null 2>&1 || true
-  helm repo update eks >/dev/null
-  helm upgrade --install aws-load-balancer-controller eks/aws-load-balancer-controller \
-    --version "$LBC_CHART_VERSION" --namespace kube-system \
+  local chart
+  chart="$(fetch_chart eks/aws-load-balancer-controller "$LBC_CHART_VERSION")" \
+    || die "couldn't download the load balancer controller chart $LBC_CHART_VERSION (see the warnings above)"
+  helm upgrade --install aws-load-balancer-controller "$chart" --namespace kube-system \
     --set-string clusterName="$(cfg "c['regions']['$mode']['cluster']")" \
     --set-string region="$(region_of "$mode")" \
     --set-string vpcId="$(cfg "c['regions']['$mode']['vpc_id']")" \
