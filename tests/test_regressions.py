@@ -576,3 +576,97 @@ def test_a_load_report_cancelled_by_a_deadlock_starts_again(client, dev, run, pl
     r = client.post("/v1/dataplane/activity", json={"endpoint_id": ep["id"], "load_cu": 0.5}, headers=admin)
     assert r.status_code == 200, r.text
     assert calls == [ep["id"], ep["id"]]  # tried again once
+
+
+def _many_projects(platform, pid: str, n: int) -> list[str]:
+    """n more projects in the store beside `pid`, made by copying its row (creating them through the
+    API would provision n databases)."""
+    from datetime import timedelta
+
+    from control_plane import clock
+    from control_plane.models import Project
+
+    ids = []
+    with platform.sessions() as db:
+        src = db.get(Project, pid)
+        cols = {c.name: getattr(src, c.name) for c in Project.__table__.columns}
+        for i in range(n):
+            new = dict(cols, id=f"prj_page{i:05d}{pid[-8:]}", name=f"p{i:05d}", uniq_key=f"p{i:05d}",
+                       publishable_key=f"{cols['publishable_key']}_{i}",
+                       created_at=clock.now() + timedelta(seconds=i // 3))  # some share a timestamp
+            db.add(Project(**new))
+            ids.append(new["id"])
+        db.commit()
+    return ids
+
+
+def test_the_project_list_comes_a_page_at_a_time_and_the_pages_hold_every_project_once(client, dev, run, platform):
+    """Found by the capacity test: listing a tenant's 19,900 projects in one response took 8 s. The
+    list is now a page at a time (100 by default, at most 500), oldest first, with a cursor to the
+    next page; following the cursors gives every project exactly once."""
+    pid, _ = dev.create_project(run=run)
+    _many_projects(platform, pid, 250)
+    first = client.get("/v1/projects", headers=dev.h).json()
+    assert len(first["items"]) == 100 and first["next_cursor"]
+    seen, cursor, pages = [], None, 0
+    while True:
+        r = client.get("/v1/projects", params={"limit": 70, **({"cursor": cursor} if cursor else {})}, headers=dev.h)
+        assert r.status_code == 200, r.text
+        page = r.json()
+        seen += [p["id"] for p in page["items"]]
+        pages += 1
+        cursor = page["next_cursor"]
+        if not cursor:
+            break
+    assert pages == 4 and len(seen) == len(set(seen)) == 251  # 70 + 70 + 70 + 41, none twice
+    assert client.get("/v1/projects", params={"limit": 501}, headers=dev.h).status_code == 422
+    assert client.get("/v1/projects", params={"limit": 0}, headers=dev.h).status_code == 422
+    assert client.get("/v1/projects", params={"cursor": "not-ours"}, headers=dev.h).status_code == 422
+
+
+def test_a_member_pages_through_only_the_projects_granted_to_them(client, dev, run, platform):
+    """Without a tenant-wide grant some projects are hidden; a page is still full and the cursor
+    still reaches the end."""
+    from tests.conftest import auth
+
+    pid, _ = dev.create_project(run=run)
+    ids = _many_projects(platform, pid, 30)
+    member = client.post(f"/v1/tenants/{dev.tenant_id}/members", json={"email": "m@x.example", "name": "M"},
+                         headers=dev.h).json()
+    granted = ids[::3]  # every third
+    for p in granted:
+        assert client.post(f"/v1/projects/{p}/grants", json={"principal_id": member["principal"]["id"], "role": "viewer"},
+                           headers=dev.h).status_code in (200, 201)
+    seen, cursor = [], None
+    while True:
+        page = client.get("/v1/projects", params={"limit": 4, **({"cursor": cursor} if cursor else {})},
+                          headers=auth(member["token"])).json()
+        assert len(page["items"]) <= 4
+        seen += [p["id"] for p in page["items"]]
+        cursor = page["next_cursor"]
+        if not cursor:
+            break
+    assert sorted(seen) == sorted(granted)
+
+
+def test_the_sdk_and_cli_still_list_every_project(client, dev, run, platform, tmp_path, monkeypatch):
+    """The SDK's projects.list() and `cpctl projects list` follow the pages, so they still return
+    every project (here 521: more than the largest page, 500)."""
+    import io
+    import json
+
+    from control_plane import cli
+    from control_plane.sdk import Client
+
+    pid, _ = dev.create_project(run=run)
+    _many_projects(platform, pid, 520)
+    sdk = Client("http://testserver", dev.token)
+    sdk.http.close()
+    sdk.http = client  # the SDK against the test app; its own headers, sent per request below
+    monkeypatch.setattr(client, "headers", client.headers.copy())
+    client.headers.update({"Authorization": f"Bearer {dev.token}", "X-Client": "sdk"})
+    assert len({p["id"] for p in sdk.projects.list()}) == 521
+    monkeypatch.setattr(cli, "CONFIG", tmp_path / "cfg.json")
+    out = io.StringIO()
+    assert cli.run(["--token", dev.token, "projects", "list"], client=client, out=out) == 0
+    assert len({p["id"] for p in json.loads(out.getvalue())["items"]}) == 521

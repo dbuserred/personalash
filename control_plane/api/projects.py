@@ -7,7 +7,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from .. import clock, errors
@@ -132,18 +132,64 @@ def create_project(body: ProjectIn, request: Request, db: DB, ctx: CTX, key: Ide
                   extra=lambda op: {"admission": preview})
 
 
+PROJECT_PAGE = 100     # projects a list returns by default ...
+PROJECT_PAGE_MAX = 500  # ... and at most
+
+
+def _project_cursor(p: Project) -> str:
+    import base64
+
+    return base64.urlsafe_b64encode(f"{p.created_at.isoformat()}|{p.id}".encode()).decode().rstrip("=")
+
+
+def _after_cursor(cursor: str):
+    """The position a cursor names: projects after it in (created_at, id) order."""
+    import base64
+    from datetime import datetime
+
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode()
+        at, pid = raw.split("|", 1)
+        at = datetime.fromisoformat(at)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise errors.InvalidRequest("cursor is not one this API returned") from exc
+    return or_(Project.created_at > at, and_(Project.created_at == at, Project.id > pid))
+
+
 @router.get("/projects", tags=["projects"])
-def list_projects(db: DB, ctx: CTX, workspace_id: str | None = None):
+def list_projects(db: DB, ctx: CTX, workspace_id: str | None = None,
+                  limit: Annotated[int, Query(ge=1, le=PROJECT_PAGE_MAX)] = PROJECT_PAGE, cursor: str | None = None):
+    """The projects you can see, oldest first, a page at a time: `next_cursor` fetches the next page
+    (null on the last). Listing a tenant's 19,900 projects in one response took 8 s in the capacity
+    test; a page of 100 is one indexed read."""
     if not ctx.tenant_id:
-        return {"items": []}
+        return {"items": [], "next_cursor": None}
     stmt = select(Project).where(Project.tenant_id == ctx.tenant_id, Project.deleted_at.is_(None))
     if workspace_id:
         stmt = stmt.where(Project.workspace_id == workspace_id)
+    if cursor:
+        stmt = stmt.where(_after_cursor(cursor))
+    stmt = stmt.order_by(Project.created_at, Project.id)
     # A tenant-wide grant covers every project, so it is checked once, not per project.
     whole_tenant = effective_level(db, ctx, ctx.tenant_id)[0] >= VIEWER
-    items = [project_view(db, pr) for pr in db.scalars(stmt.order_by(Project.created_at))
-             if whole_tenant or effective_level(db, ctx, pr.tenant_id, pr.workspace_id, pr.id)[0] >= VIEWER]
-    return {"items": items}
+    items, last, more = [], None, False
+    # Without a tenant-wide grant some projects are hidden, so read in batches until a page is full.
+    batch = limit + 1 if whole_tenant else max(limit * 4, 200)
+    while True:
+        page = stmt.where(_after_cursor(_project_cursor(last))) if last is not None else stmt
+        rows = list(db.scalars(page.limit(batch)))
+        for pr in rows:
+            if not (whole_tenant or effective_level(db, ctx, pr.tenant_id, pr.workspace_id, pr.id)[0] >= VIEWER):
+                last = pr
+                continue
+            if len(items) == limit:
+                more = True
+                break
+            items.append(project_view(db, pr))
+            last = pr
+        if more or len(rows) < batch:
+            break
+    return {"items": items, "next_cursor": _project_cursor(last) if more and last is not None else None}
 
 
 def _project_for(db, ctx, project_id: str, level: int, action: str) -> Project:

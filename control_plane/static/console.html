@@ -284,16 +284,28 @@ function drillDetail(name, runs) {
 }
 
 // ---- projects
+// The API returns projects a page at a time (100); "Show more" fetches the next page.
+function projectRow(p) {
+  const tr = el("tr"); tr.dataset.id = p.id;
+  cell(tr, p.name); cell(tr, p.region); cell(tr, p.plan); cell(tr, p.template ? p.template.name : "", "muted");
+  cell(tr, badge(p.state));
+  cell(tr, el("button", {className: "ghost", onclick: guard(() => detail(p.id))}, "Open"));
+  return tr;
+}
+function moreRow(cursor) {
+  const tr = el("tr"); tr.id = "projectsmore";
+  const td = el("td"); td.colSpan = 6;
+  td.append(el("button", {className: "ghost", onclick: guard(async () => {
+    const ps = await api("GET", "/v1/projects?cursor=" + encodeURIComponent(cursor));
+    tr.replaceWith(...ps.items.map(projectRow), ...(ps.next_cursor ? [moreRow(ps.next_cursor)] : []));
+  })}, "Show more"));
+  tr.append(td);
+  return tr;
+}
 async function projects() {
   const ps = await api("GET", "/v1/projects");
   $("noprojects").hidden = ps.items.length > 0;
-  $("projects").replaceChildren(...ps.items.map(p => {
-    const tr = el("tr"); tr.dataset.id = p.id;
-    cell(tr, p.name); cell(tr, p.region); cell(tr, p.plan); cell(tr, p.template ? p.template.name : "", "muted");
-    cell(tr, badge(p.state));
-    cell(tr, el("button", {className: "ghost", onclick: guard(() => detail(p.id))}, "Open"));
-    return tr;
-  }));
+  $("projects").replaceChildren(...ps.items.map(projectRow), ...(ps.next_cursor ? [moreRow(ps.next_cursor)] : []));
 }
 async function detail(pid, quiet) {
   if (current !== pid) { $("conn").hidden = true; }

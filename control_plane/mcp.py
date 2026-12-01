@@ -53,7 +53,10 @@ def _obj(props: dict, required: list[str]) -> dict:
 
 S = {"type": "string"}
 TOOLS = [
-    Tool("list_projects", "List projects you can see.", "GET", "/v1/projects", VIEWER, _obj({}, []), read_only=True),
+    Tool("list_projects", "List projects you can see, oldest first, up to `limit` (default 100, at most 500) at a time. "
+         "Pass the returned next_cursor as `cursor` for the next page; it is null on the last.", "GET", "/v1/projects",
+         VIEWER, _obj({"limit": {"type": "integer", "minimum": 1, "maximum": 500}, "cursor": S}, []), read_only=True,
+         query_from=("limit", "cursor")),
     Tool("get_project", "Describe a project, including suspension state.", "GET", "/v1/projects/{project_id}",
          VIEWER, _obj({"project_id": S}, ["project_id"]), read_only=True),
     Tool("create_project", "Create a project with a query-ready Postgres database. dry_run=true shows the "
@@ -202,7 +205,11 @@ def _management_token(request: Request, claims: dict) -> str:
 
 async def _call_api(request: Request, claims: dict, tool: Tool, args: dict) -> dict:
     key = args.pop("idempotency_key", None)
-    params = {"dry_run": "true"} if args.pop("dry_run", False) else None
+    params = {"dry_run": "true"} if args.pop("dry_run", False) else {}
+    for k in tool.query_from:
+        if args.get(k) is not None:
+            params[k] = args.pop(k)
+    params = params or None
     path = tool.path.format(**args)
     body = None
     if tool.method == "POST":
