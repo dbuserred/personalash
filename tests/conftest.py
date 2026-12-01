@@ -1,5 +1,6 @@
 import os
 import uuid
+from datetime import timedelta
 
 import pytest
 from cryptography.fernet import Fernet
@@ -25,6 +26,19 @@ def _clock():
     clock.reset()
     yield
     clock.reset()
+
+
+@pytest.fixture
+def away_from_month_end():
+    """For a test that moves the clock and then reads "this month's" usage or invoice: started in
+    the last days of a month it crossed into the next and failed (30 November). Such a test starts
+    on the 2nd of the next month instead. Only where asked: tests that check tokens or the
+    database's own clock against real time break when the clock is moved before they start."""
+    now = clock.now()
+    if now.day >= 25:
+        first_next = (now.replace(day=1) + timedelta(days=32)).replace(day=2, hour=1, minute=0, second=0,
+                                                                        microsecond=0)
+        clock.advance((first_next - now).total_seconds())
 
 
 @pytest.fixture(autouse=True)

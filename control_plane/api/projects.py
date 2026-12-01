@@ -8,7 +8,7 @@ from fastapi import APIRouter, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from .. import clock, errors
 from ..adapters.base import ActionRequest, Snapshot
@@ -1272,6 +1272,29 @@ def activity(body: ActivityIn, request: Request, db: DB):
     p = _p(request)
     if not dataplane_caller(request):
         raise errors.Unauthorized("data-plane credential required")
+    # Metering and resizing lock the compute's row and its tenant's allowance; the controller's
+    # metering pass takes the same rows for the tenant's other computes, in its own order. When
+    # the two cross, Postgres cancels one (found at 800 running databases in the capacity test).
+    # A report is safe to repeat, so the one cancelled starts again.
+    for attempt in range(LOCK_CONFLICT_RETRIES + 1):
+        try:
+            return _activity(p, body, db)
+        except OperationalError as exc:
+            if attempt == LOCK_CONFLICT_RETRIES or not lock_conflict(exc):
+                raise
+            db.rollback()
+
+
+LOCK_CONFLICT_RETRIES = 2
+
+
+def lock_conflict(exc: OperationalError) -> bool:
+    """A deadlock (40P01) or serialization failure (40001): the transaction did nothing, and the
+    same work tried again normally succeeds."""
+    return getattr(getattr(exc, "orig", None), "sqlstate", None) in ("40P01", "40001")
+
+
+def _activity(p, body: ActivityIn, db):
     res = db.get(Resource, body.endpoint_id)
     if res is None or res.deleted_at is not None:
         raise errors.NotFound("not found")

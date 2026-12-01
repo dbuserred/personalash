@@ -31,7 +31,12 @@ def test_availability_counts_server_errors_and_slow_requests_not_customer_errors
     assert rep["classes"]["standard"]["requests"] >= 1
     # This test region has no recovery pair, so it states its lower target.
     assert crit["target"] == 0.995 and "no qualified recovery pair" in rep["note"]
-    assert crit["error_budget_minutes"] == round(0.005 * 30 * 24 * 60, 2)
+    # The month's own length: assuming 30 days failed in every 31-day month (1 December).
+    import calendar
+
+    year, month = (int(x) for x in rep["month"].split("-"))
+    days = calendar.monthrange(year, month)[1]
+    assert crit["error_budget_minutes"] == round(0.005 * days * 24 * 60, 2)
 
 
 def test_customer_sees_commitment_and_measured_availability(client, dev, run):

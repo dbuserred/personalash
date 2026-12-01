@@ -24,9 +24,15 @@ def test_scale_to_zero_accrues_nothing_and_next_connection_resumes(client, dev, 
     assert proj["state"] == "suspended" and "idle" in proj["suspension"]["reason"]
     assert proj["suspension"]["resumes_on_next_connection"] is True
 
+    first = period_of(clock.now())
+
     def compute_units():
-        u = client.get(f"/v1/projects/{pid}/usage", headers=dev.h).json()
-        return sum(line["quantity"] for line in u["lines"] if line["unit"] == "compute.cu_s")
+        # Every billing period the test spans: run near the end of a month, the 3 hours below
+        # cross into the next one, whose usage page starts empty (it failed on 30 November).
+        periods = {first, period_of(clock.now())}
+        return sum(line["quantity"] for p in periods
+                   for line in client.get(f"/v1/projects/{pid}/usage", params={"period": p}, headers=dev.h).json()["lines"]
+                   if line["unit"] == "compute.cu_s")
 
     before = compute_units()
     clock.advance(3 * 3600)
