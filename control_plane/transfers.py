@@ -211,5 +211,18 @@ def _failed(w: W, exc: Exception):
         x.result = {**x.result, "error": str(exc)[:500]}
 
 
+def withdraw_unstarted(db, op) -> None:
+    """A transfer operation cancelled before the project moved ends its offer as `cancelled`, so the
+    project is not held by an `accepted` offer forever and a new offer can be made."""
+    x = db.get(ProjectTransfer, op.request.get("transfer_id"))
+    if x is None or x.state != "accepted":
+        return
+    proj = db.get(Project, x.project_id)
+    if proj is not None and proj.tenant_id != x.from_tenant_id:
+        return  # it moved: the cancel cannot undo that
+    x.state, x.transferred_at = "cancelled", None
+    x.result = {**x.result, "cancelled": "the transfer operation was cancelled before the project moved"}
+
+
 workflow("project.transfer_tenant", Step("cut_and_move", _cut_and_move), Step("revoke", _revoke),
-         Step("finish", _finish), on_fail=_failed)
+         Step("finish", _finish), on_fail=_failed, on_cancel=lambda w: withdraw_unstarted(w.db, w.op))
