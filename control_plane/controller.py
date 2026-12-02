@@ -46,13 +46,20 @@ def branch_computes(db) -> dict:
     A database whose computes have all been suspended since its last good backup cannot have
     changed (nothing writes to it without a running compute), so it needs no new backup and isn't
     overdue: an idle fleet costs nothing (scale to zero). Used by the backup sweep and the
-    cp_backups_overdue metric alike."""
-    return {pid: (running, changed) for pid, running, changed in db.execute(
+    cp_backups_overdue metric alike.
+
+    Deleted computes count too, as changing state when they were deleted: one that wrote and was then
+    deleted leaves only suspended ones behind, yet the branch changed after its last backup (#92).
+    A branch with no live compute at all is left out, as before (we can't tell). One aggregate query
+    for the whole fleet, like before: deleted rows were already read and filtered out."""
+    live = Resource.deleted_at.is_(None)
+    return {pid: (running, changed) for pid, running, changed, n_live in db.execute(
         select(Resource.parent_id,
-               func.sum(case((Resource.state == "suspended", 0), else_=1)),
-               func.max(Resource.state_changed_at))
-        .where(Resource.deleted_at.is_(None), Resource.kind.in_(("endpoint", "session")))
-        .group_by(Resource.parent_id)).all()}
+               func.sum(case((~live, 0), (Resource.state == "suspended", 0), else_=1)),
+               func.max(case((live, Resource.state_changed_at), else_=Resource.deleted_at)),
+               func.sum(case((live, 1), else_=0)))
+        .where(Resource.kind.in_(("endpoint", "session")))
+        .group_by(Resource.parent_id)).all() if n_live}
 
 
 def unchanged_since_backup(branch_changed, compute, last_ready) -> bool:

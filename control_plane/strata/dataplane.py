@@ -348,7 +348,16 @@ def _main_endpoint(db, proj: Project, branch: str | None = None) -> Resource:
     q = select(Resource).where(Resource.project_id == proj.id, Resource.service == "mercury",
                                Resource.kind == "endpoint", Resource.deleted_at.is_(None))
     if branch in (None, "", "main"):
-        ep = db.scalars(q.where(Resource.name == "main-rw")).first()
+        # Endpoint names are unique per branch only: a customer's own `main-rw` on another branch
+        # must never stand in for the main branch's (of the main database).
+        from sqlalchemy.orm import aliased
+
+        br, dbr = aliased(Resource), aliased(Resource)
+        main = (select(br.id).join(dbr, dbr.id == br.parent_id)
+                .where(br.project_id == proj.id, br.service == "mercury", br.kind == "branch", br.name == "main",
+                       br.deleted_at.is_(None), dbr.kind == "database", dbr.name == "main",
+                       dbr.deleted_at.is_(None)))
+        ep = db.scalars(q.where(Resource.name == "main-rw", Resource.parent_id.in_(main))).first()
     else:
         br = db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.service == "mercury",
                                                Resource.kind == "branch", Resource.name == branch,

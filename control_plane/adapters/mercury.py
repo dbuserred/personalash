@@ -595,6 +595,7 @@ class RealPostgres:
         if "_cp_pitr" in stale:
             self._run(lock + PITR_SQL, dbname=name)
             self._ensure_pitr_trigger(name)
+            self._run("SELECT _cp_pitr.attach_all()", dbname=name)  # e.g. partitions (v3)
         if "_cp_vector" in stale:
             self._run(lock + VECTOR_SQL, dbname=name)
             if stale["_cp_vector"]:
@@ -825,12 +826,19 @@ END $$""", dbname=database)
 
     def replay(self, source: str, target: str, owner: str, point: dict, until: datetime) -> int:
         """Apply, in order, the journal entries of every transaction the base dump did not see and
-        whose last change is at or before `until`."""
+        whose last change is at or before `until`.
+
+        A schema change is journaled as the client statement that made it (current_query(): the
+        whole simple-query string, DO block or CALL), and replay executes that statement again. Its
+        re-execution makes the row changes that statement made, so the row entries recorded by the
+        same client statement (same backend and statement_timestamp(), see journal.stmt_at) are not
+        applied again; the statement runs at the place of its first entry. Row entries of other
+        statements, in the same transaction or not, are applied as usual."""
         import psycopg
         from psycopg import sql
 
         rows = self._run(
-            """SELECT j.seq, j.tbl, j.op, j.old_row::text, j.new_row::text, j.stmt
+            """SELECT j.seq, j.tbl, j.op, j.old_row::text, j.new_row::text, j.stmt, j.pid, j.stmt_at
                  FROM _cp_pitr.journal j
                  JOIN (SELECT xid FROM _cp_pitr.journal
                         WHERE NOT pg_visible_in_snapshot(xid, %s::pg_snapshot)
@@ -838,6 +846,17 @@ END $$""", dbname=database)
                 ORDER BY j.seq""", (point["snapshot"], until), dbname=source, fetch=True)
         if not rows:
             return 0
+        # Where each sequence stands in the source now: at least where it stood at `until`.
+        sequences = self._run(
+            "SELECT pg_catalog.format('%I.%I', s.schemaname, s.sequencename), s.last_value "
+            "FROM pg_catalog.pg_sequences s WHERE s.last_value IS NOT NULL AND NOT s.cycle "
+            "AND s.schemaname NOT IN ('pg_catalog', 'information_schema', '_cp_pitr', '_cp_vector')",
+            dbname=source, fetch=True)
+        # The client statements that changed the schema: statement key -> the statement.
+        ddl: dict = {}
+        for _seq, _tbl, op, _old, _new, stmt, pid, stmt_at in rows:
+            if op == "X" and pid is not None and stmt_at is not None:
+                ddl.setdefault((pid, stmt_at), stmt)
         # Customer statements are replayed in a session that can never be more than the branch's
         # owner (see _owner_login).
         major = int(self._run("SHOW server_version_num", fetch=True)[0][0]) // 10000
@@ -848,23 +867,57 @@ END $$""", dbname=database)
                 if replica:
                     # The target's own triggers stay quiet: their effects are in the journal already.
                     conn.execute("SET session_replication_role = replica")
-                conn.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(owner)))
-                seen_ddl = set()
-                for _seq, tbl, op, old, new, stmt in rows:
-                    if op == "X":
-                        if stmt not in seen_ddl:
-                            conn.execute(stmt)
-                            seen_ddl.add(stmt)
+                set_role = sql.SQL("SET ROLE {}").format(sql.Identifier(owner))
+                conn.execute(set_role)
+                done: set = set()
+                columns: dict = {}
+                for _seq, tbl, op, old, new, stmt, pid, stmt_at in rows:
+                    key = (pid, stmt_at)
+                    if key in ddl:
+                        # A statement that changed the schema: run once, where it first shows; the
+                        # row changes it made come from running it, with the triggers and foreign-key
+                        # actions it fired then (so not in replica mode), and are not applied again.
+                        if key not in done:
+                            if replica:
+                                conn.execute("RESET ROLE; SET session_replication_role = origin")
+                                conn.execute(set_role)
+                            conn.execute(ddl[key])
+                            if replica:
+                                conn.execute("RESET ROLE; SET session_replication_role = replica")
+                                conn.execute(set_role)
+                            done.add(key)
+                            columns.clear()
+                        continue
+                    if op == "X":  # journaled before entries named their statement
+                        conn.execute(stmt)
+                        columns.clear()
                         continue
                     rel = sql.SQL(tbl)  # quoted by format('%I.%I') in the platform-owned trigger
                     if op in ("U", "D"):
+                        # x.*, the whole row: a bare x would be a column of that name, if the table has one.
                         conn.execute(sql.SQL("DELETE FROM {t} WHERE ctid = (SELECT ctid FROM {t} x "
-                                             "WHERE to_jsonb(x) = %s::jsonb LIMIT 1)").format(t=rel), (old,))
+                                             "WHERE to_jsonb(x.*) = %s::jsonb LIMIT 1)").format(t=rel), (old,))
                     if op in ("I", "U"):
-                        conn.execute(sql.SQL("INSERT INTO {t} OVERRIDING SYSTEM VALUE SELECT * FROM "
-                                             "jsonb_populate_record(NULL::{t}, %s::jsonb)").format(t=rel), (new,))
+                        if tbl not in columns:
+                            # Generated columns are computed again, never inserted.
+                            columns[tbl] = [sql.Identifier(a) for (a,) in conn.execute(
+                                "SELECT a.attname FROM pg_catalog.pg_attribute a "
+                                "WHERE a.attrelid = pg_catalog.to_regclass(%s) AND a.attnum > 0 "
+                                "AND NOT a.attisdropped AND a.attgenerated = '' ORDER BY a.attnum",
+                                (tbl,)).fetchall()]
+                        if columns[tbl]:
+                            conn.execute(sql.SQL("INSERT INTO {t} ({c}) OVERRIDING SYSTEM VALUE SELECT {c} FROM "
+                                                 "jsonb_populate_record(NULL::{t}, %s::jsonb)").format(
+                                                     t=rel, c=sql.SQL(", ").join(columns[tbl])), (new,))
+                        else:  # a table without columns
+                            conn.execute(sql.SQL("INSERT INTO {t} DEFAULT VALUES").format(t=rel))
                     if op == "T":
                         conn.execute(sql.SQL("DELETE FROM {t}").format(t=rel))
+                # Sequences never go back: each continues after the furthest of where it stands in
+                # the restored base, where it stands in the source now (at least where it stood at
+                # `until`), and the highest value its column holds.
+                for name, value in sequences:
+                    conn.execute(ADVANCE_SEQUENCE_SQL, {"name": name, "value": value})
                 conn.execute(SYNC_SEQUENCES_SQL)
                 conn.commit()
         self._run("SELECT _cp_pitr.attach_all()", dbname=target)
@@ -889,7 +942,7 @@ END $$""", dbname=database)
 # PLATFORM_HARDENING is recorded on the schema; harden() re-applies these definitions to databases
 # that carry an older one.
 PITR_ROLE = "cp_pitr_journal"
-PLATFORM_HARDENING = "cp-platform-functions v2"
+PLATFORM_HARDENING = "cp-platform-functions v3"
 
 
 # The database's owner (the tenant) may create schemas, so a `_cp_*` schema that exists but isn't
@@ -930,6 +983,15 @@ CREATE TABLE IF NOT EXISTS _cp_pitr.journal (
     old_row jsonb,
     new_row jsonb,
     stmt text);
+-- Which client statement (one message from the client: a simple-query string, possibly holding many
+-- statements, a DO block, a CALL, or one Execute) recorded the entry: its backend and
+-- statement_timestamp(). Replay uses it to tell the row changes a re-executed schema-change
+-- statement makes itself from those of other statements. Added without a default first, so entries
+-- recorded before it existed stay NULL (unknown) rather than all getting one value.
+ALTER TABLE _cp_pitr.journal ADD COLUMN IF NOT EXISTS pid int;
+ALTER TABLE _cp_pitr.journal ADD COLUMN IF NOT EXISTS stmt_at timestamptz;
+ALTER TABLE _cp_pitr.journal ALTER COLUMN pid SET DEFAULT pg_catalog.pg_backend_pid();
+ALTER TABLE _cp_pitr.journal ALTER COLUMN stmt_at SET DEFAULT pg_catalog.statement_timestamp();
 CREATE INDEX IF NOT EXISTS journal_xid ON _cp_pitr.journal (xid);
 REVOKE ALL ON ALL TABLES IN SCHEMA _cp_pitr FROM PUBLIC;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA _cp_pitr FROM PUBLIC;
@@ -963,6 +1025,12 @@ END $$;
 CREATE OR REPLACE FUNCTION _cp_pitr.attach(rel regclass) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
+    -- Ordinary tables only. A partitioned table holds no rows itself, and a row trigger on it would be
+    -- cloned onto every partition the customer creates, which fails: the customer may not execute
+    -- capture(). Each partition is a table of its own and gets its own triggers (on_ddl, attach_all).
+    IF (SELECT c.relkind FROM pg_catalog.pg_class c WHERE c.oid = rel) IS DISTINCT FROM 'r' THEN
+        RETURN;
+    END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid = rel AND t.tgname = '_cp_pitr_row') THEN
         EXECUTE pg_catalog.format('CREATE TRIGGER _cp_pitr_row AFTER INSERT OR UPDATE OR DELETE ON %s '
                                   'FOR EACH ROW EXECUTE FUNCTION _cp_pitr.capture()', rel);
@@ -987,7 +1055,8 @@ BEGIN
     PERFORM pg_catalog.set_config('cp_pitr.busy', 'off', true);
 END $$;
 
--- Schema changes: recorded once per statement, and new tables get the row triggers. The
+-- Schema changes: recorded once per client statement (see journal.stmt_at), and new tables get the
+-- row triggers. The
 -- platform's own maintenance (superuser sessions) is not customer history and is not recorded.
 CREATE OR REPLACE FUNCTION _cp_pitr.on_ddl() RETURNS event_trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
@@ -1000,7 +1069,7 @@ BEGIN
     PERFORM pg_catalog.set_config('cp_pitr.busy', 'on', true);
     IF coalesce((SELECT s.enabled FROM _cp_pitr.settings s LIMIT 1), false) AND NOT EXISTS (
             SELECT 1 FROM _cp_pitr.journal j WHERE j.xid = pg_catalog.pg_current_xact_id() AND j.op = 'X'
-               AND j.stmt = pg_catalog.current_query()) THEN
+               AND j.pid = pg_catalog.pg_backend_pid() AND j.stmt_at = pg_catalog.statement_timestamp()) THEN
         INSERT INTO _cp_pitr.journal (tbl, op, stmt) VALUES ('', 'X', pg_catalog.current_query());
     END IF;
     FOR r IN SELECT d.objid FROM pg_catalog.pg_event_trigger_ddl_commands() d
@@ -1011,20 +1080,49 @@ BEGIN
 END $$;
 
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA _cp_pitr FROM PUBLIC;
+
+-- Journal triggers an earlier attach() put on partitioned tables are removed (with the copies
+-- PostgreSQL made of them on partitions); attach_all() then gives each partition its own.
+DO $parts$ DECLARE t record;
+BEGIN
+    FOR t IN SELECT tg.tgname, tg.tgrelid::pg_catalog.regclass AS rel
+               FROM pg_catalog.pg_trigger tg JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid
+              WHERE c.relkind = 'p' AND tg.tgname IN ('_cp_pitr_row', '_cp_pitr_truncate')
+                AND tg.tgparentid = 0 LOOP
+        EXECUTE pg_catalog.format('DROP TRIGGER %I ON %s', t.tgname, t.rel);
+    END LOOP;
+END $parts$;
 """ + f"COMMENT ON SCHEMA _cp_pitr IS '{PLATFORM_HARDENING}';\n"
 
-# After a replay, every identity or serial sequence continues after the highest value restored.
+# After a replay, a sequence of the restored database is moved forward to `value` (where the
+# source's sequence of that name stands), never back: only when `value` is within its range and
+# ahead of where it stands (beyond, for a descending one). Cycling sequences are left alone.
+ADVANCE_SEQUENCE_SQL = """
+SELECT pg_catalog.setval(q.rel, %(value)s, true)
+  FROM (SELECT pg_catalog.to_regclass(%(name)s) AS rel) q
+  JOIN pg_catalog.pg_sequence s ON s.seqrelid = q.rel
+  CROSS JOIN LATERAL (SELECT pg_catalog.pg_sequence_last_value(q.rel) AS cur) c
+ WHERE NOT s.seqcycle AND %(value)s BETWEEN s.seqmin AND s.seqmax
+   AND (c.cur IS NULL OR (s.seqincrement > 0 AND %(value)s > c.cur) OR (s.seqincrement < 0 AND %(value)s < c.cur))
+"""
+
+# After a replay, every identity or serial sequence continues after the highest value restored (the
+# lowest, for a descending one) unless it is already past it: a sequence never goes back, so the
+# ids of rows deleted before the restore point are not handed out again.
 SYNC_SEQUENCES_SQL = r"""
 DO $$
-DECLARE r record; seq text; mx bigint;
+DECLARE r record; seq text; mx bigint; cur bigint; inc bigint;
 BEGIN
     FOR r IN SELECT table_schema, table_name, column_name FROM information_schema.columns
               WHERE table_schema NOT IN ('pg_catalog', 'information_schema', '_cp_pitr')
                 AND (column_default LIKE 'nextval(%' OR is_identity = 'YES') LOOP
         seq := pg_get_serial_sequence(format('%I.%I', r.table_schema, r.table_name), r.column_name);
         IF seq IS NOT NULL THEN
-            EXECUTE format('SELECT max(%I) FROM %I.%I', r.column_name, r.table_schema, r.table_name) INTO mx;
-            IF mx IS NOT NULL THEN
+            SELECT s.seqincrement INTO inc FROM pg_catalog.pg_sequence s WHERE s.seqrelid = seq::regclass;
+            EXECUTE format(CASE WHEN inc > 0 THEN 'SELECT max(%I) FROM %I.%I' ELSE 'SELECT min(%I) FROM %I.%I' END,
+                           r.column_name, r.table_schema, r.table_name) INTO mx;
+            cur := pg_catalog.pg_sequence_last_value(seq::regclass);
+            IF mx IS NOT NULL AND (cur IS NULL OR (inc > 0 AND mx > cur) OR (inc < 0 AND mx < cur)) THEN
                 PERFORM setval(seq, mx, true);
             END IF;
         END IF;

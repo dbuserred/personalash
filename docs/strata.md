@@ -151,6 +151,21 @@ step, the timeline (`/v1/operations/{id}/events`), and Retry from a failed step.
 - **Point-in-time restore (Pro):** pick a moment in the plan's recovery window. A new branch is
   made as the source was then, from the newest backup before that time plus the change journal
   (DAT-02).
+  - **Where the window starts:** an in-place restore (overwrite), an unseal or a plan change starts
+    the branch's history again (`journaling_since` in the recovery window). Moments before that
+    are refused with an error that names it, and only backups taken since then serve as a base.
+  - **Schema changes:** a statement that changes the schema is replayed as the client sent it
+    (the whole string, DO block or CALL), once; the row changes that same statement made come
+    from running it again and aren't applied twice. Row changes of other statements are applied
+    from the journal. A string that also ends its transaction part-way (`...; COMMIT; ...`) is
+    replayed whole, even the part after the restore point.
+  - **Sequences:** never go back. Each continues after the furthest of where it stands in the
+    base backup, where the source's sequence of the same name stands when the restore runs, and
+    the highest value its column holds. A sequence is therefore at least where it was at the
+    chosen moment and may be further along (a gap, never a reused number). A sequence set back by
+    hand (`setval`, `ALTER SEQUENCE ... RESTART`) is not set back in the restored branch, and a
+    cycling sequence only moves past the highest value in its column.
+  - **Partitioned tables:** each partition is journaled as a table of its own.
 - **Analytics (DuckDB):**
   - **Sessions:** enable the analytics engine and start a session, a control-plane resource that
     is metered, parked when idle and expired.

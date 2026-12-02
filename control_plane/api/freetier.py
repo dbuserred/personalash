@@ -555,17 +555,27 @@ def list_invoices(tenant_id: str, db: DB, ctx: CTX):
 
 # ---- point-in-time restore (DAT-02) ----------------------------------------------------------------------------
 
+def _point_at(backup: Backup) -> datetime:
+    """When a base backup's snapshot was taken, in UTC (compared as times, never as strings)."""
+    return clock.as_utc(datetime.fromisoformat(backup.artifact["pitr_point"]["at"]))
+
+
 def _pitr_window(db, p, proj: Project, branch: Resource) -> dict:
     from ..metering import project_plan
 
     plan = project_plan(db, proj)
     now = clock.now()
+    # The branch's history starts when its journaling last started (pitr_since): an in-place restore,
+    # an unseal or a plan change starts a new one, and the journal from before is gone. Only bases
+    # taken since then can be replayed onto; none while journaling is off.
+    since = branch.observed.get("pitr_since")
+    since = clock.as_utc(datetime.fromisoformat(since)) if since else None
     bases = [b for b in db.scalars(select(Backup).where(Backup.resource_id == branch.id, Backup.state == "ready",
                                                         Backup.deleted_at.is_(None)))
-             if b.artifact.get("pitr_point")]
-    earliest_base = min((datetime.fromisoformat(b.artifact["pitr_point"]["at"]) for b in bases), default=None)
+             if b.artifact.get("pitr_point") and since is not None and _point_at(b) >= since]
+    earliest_base = min((_point_at(b) for b in bases), default=None)
     floor = now - timedelta(seconds=plan.pitr_window_s)
-    earliest = max(earliest_base, floor) if earliest_base else None
+    earliest = max(earliest_base, floor, since) if earliest_base else None
     return {"branch_id": branch.id, "plan": plan.name, "window_s": plan.pitr_window_s, "recovery_point_s": 0,
             "journaling_since": branch.observed.get("pitr_since"),
             "earliest": earliest.isoformat() if earliest and plan.pitr_window_s else None,
@@ -612,6 +622,14 @@ def restore_to_point(project_id: str, resource_id: str, body: PointIn, request: 
     if not win["window_s"]:
         raise errors.Forbidden(f"the {win['plan']} plan has no point-in-time restore", scope=proj.id,
                                next_step="Restore from a backup, or upgrade to a paid plan.")
+    since = src.observed.get("pitr_since")
+    if since and win["window_s"] and at < clock.as_utc(datetime.fromisoformat(since)) \
+            and at >= clock.now() - timedelta(seconds=win["window_s"]):
+        raise errors.InvalidRequest(
+            f"{at.isoformat()} is before this branch's history starts ({since}): it was restored in place, "
+            "unsealed or changed plan then, and its changes from before are not kept", scope=src.id,
+            next_step="Choose a later time, or restore from a backup taken before then.",
+            earliest=win["earliest"], journaling_since=since)
     if win["earliest"] is None:
         raise errors.PreconditionFailed("no restore point is available yet", scope=src.id,
                                         next_step="Journaling has just started; retry after the first backup.",
@@ -620,8 +638,7 @@ def restore_to_point(project_id: str, resource_id: str, body: PointIn, request: 
         raise errors.InvalidRequest(f"{at.isoformat()} is outside the recovery window", scope=src.id,
                                     next_step=f"Choose a time between {win['earliest']} and now.",
                                     earliest=win["earliest"], latest=clock.now().isoformat())
-    base = max((b for b in win["_bases"] if datetime.fromisoformat(b.artifact["pitr_point"]["at"]) <= at),
-               key=lambda b: b.artifact["pitr_point"]["at"])
+    base = max((b for b in win["_bases"] if _point_at(b) <= at), key=_point_at)
     name = body.name or f"pitr-{at.strftime('%Y%m%d%H%M%S')}"
     check_name(name)
     from ..metering import project_plan
