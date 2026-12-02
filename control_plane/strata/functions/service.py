@@ -142,7 +142,7 @@ def _url_base(request, proj) -> str:
 
 def submit(request, db, ctx, proj, fn: StrataFunction, type_: str) -> Operation:
     """Queue a deploy or delete and run it here (the API has Strata's AWS identity). Idempotent by
-    function name and code hash: the same request twice is one operation."""
+    function id, code hash and generation: the same request twice is one operation."""
     from ...api.common import _check_concurrency
     from ...operations import commit_or_replay, submit as submit_op
     from ..aws.routes import account_of
@@ -156,7 +156,9 @@ def submit(request, db, ctx, proj, fn: StrataFunction, type_: str) -> Operation:
         fn.generation = (fn.generation or 0) + 1
     platform = request.app.state.platform
     req = {"function_id": fn.id, "name": fn.aws_name, "code_sha256": fn.code_sha256, "generation": fn.generation}
-    key = f"functions:{type_.rsplit('.', 1)[-1]}:{fn.aws_name}:{fn.code_sha256[:16]}:{fn.generation}"
+    # The function's own id, not its name: a function re-created under a deleted one's name starts
+    # again at generation 1 and must not replay (or clash with) the old function's operations.
+    key = f"functions:{type_.rsplit('.', 1)[-1]}:{fn.id}:{fn.code_sha256[:16]}:{fn.generation}"
     params = {"_account": account_of(db, ctx), "_principal": ctx.principal_id,
               "strata_url": _url_base(request, proj)}
     op = submit_op(db, ctx, type=type_, tenant_id=proj.tenant_id, scope_id=proj.id, request=req,

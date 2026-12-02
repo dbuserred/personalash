@@ -111,6 +111,11 @@ class Ledger:
 
         tenant = db.get(Tenant, raw.tenant_id)
         plan = plan_at(db, tenant, raw.occurred_at)  # FIN-04: the plan in effect when it occurred
+        proj = db.get(Project, raw.project_id) if raw.project_id else None
+        if proj is not None and proj.plan and proj.plan != plan.name:
+            # A project on its own plan (free, inside a paid tenant) is rated as its limits are, by
+            # project_plan; a paid project plan is still held to free while the tenant was.
+            plan = get_plan("free") if not plan.paid else get_plan(proj.plan)
         pv = price_version(raw.occurred_at)
         unit_price = pv.prices.get(raw.unit, 0.0)
         usage_period = period_of(raw.occurred_at)
@@ -370,10 +375,12 @@ class Admission:
                           or_(Resource.state_changed_at < resource.state_changed_at,
                               and_(Resource.state_changed_at == resource.state_changed_at, Resource.id < resource.id))]
             resuming = db.scalar(select(func.count()).select_from(Resource).where(*ahead))
-            if resuming >= plan.max_concurrent_resumes:
+            from .limits import override
+
+            limit = override(tenant, "max_concurrent_resumes", plan.max_concurrent_resumes)
+            if resuming >= limit:
                 raise errors.ResumesBusy("too many concurrent resumes", scope=tenant.id,
-                                         next_step="Retry shortly.", retry_after=5,
-                                         limit=plan.max_concurrent_resumes, used=resuming)
+                                         next_step="Retry shortly.", retry_after=5, limit=limit, used=resuming)
         period = period_of(clock.now())
         issue_allowances(db, tenant, self.settings, period)
         al = allowance_row(db, tenant.id, region, period)

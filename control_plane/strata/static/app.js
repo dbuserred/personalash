@@ -3867,7 +3867,7 @@ function errorBox(e, title) {
       async function loadFiles() {
         mount(files, loading('Loading files…'));
         let items;
-        try { items = (await dp(ctx, '/storage/v1/object/list/' + enc(b.name), { method: 'POST', body: { prefix: '', limit: 1000 } })) || []; }
+        try { items = (await dp(ctx, '/storage/v1/object/list/' + enc(b.name), { method: 'POST', body: { prefix: '', limit: 1000, recursive: true } })) || []; }
         catch (e) { if (e instanceof Halt) throw e; mount(files, errorBox(e)); return; }
         if (!files.isConnected) return;
         b.objects = items.length;
@@ -5068,10 +5068,12 @@ function errorBox(e, title) {
           const r = await an(ctx, sid, '/import', { method: 'POST', body: body });
           m.close();
           const n = Number(r.rows) || 0;
-          toast('Imported ' + n + ' row' + (n === 1 ? '' : 's') + ' into ' + r.table);
+          const cut = r.truncated ? ' (cut at the ' + (Number(r.row_cap) || n).toLocaleString() + '-row import cap)' : '';
+          toast('Imported ' + n + ' row' + (n === 1 ? '' : 's') + ' into ' + r.table + cut);
           if (el.isConnected && current && current.id === sid) {
-            mount(importHost, h('div', { class: 'notice ok small' }, h('strong', { text: 'Imported ' + n + ' row' + (n === 1 ? '' : 's') + ' into ' + r.table }),
-              h('span', { text: 'From ' + t + (body.branch ? ' on branch ' + body.branch : ' on main') + '.' })));
+            mount(importHost, h('div', { class: 'notice ' + (r.truncated ? 'warn' : 'ok') + ' small' }, h('strong', { text: 'Imported ' + n + ' row' + (n === 1 ? '' : 's') + ' into ' + r.table + cut }),
+              h('span', { text: 'From ' + t + (body.branch ? ' on branch ' + body.branch : ' on main') + '.'
+                + (r.truncated ? ' The table has more rows than an import copies; the rest were left out.' : '') })));
             await loadTables();
             setQuery('summarize ' + qi(r.table) + ';');
           }

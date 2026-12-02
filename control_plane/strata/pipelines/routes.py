@@ -369,6 +369,7 @@ def patch_pipeline(project_id: str, pipeline_id: str, body: PipelinePatch, reque
         asked = [t.plain() for t in body.tables] if body.tables is not None else \
             [{"schema": t["schema"], "name": t["name"], "cursor": t.get("cursor")} for t in p.tables]
         mode = changes.get("mode", p.mode)
+        before = {P.table_key(t): (t.get("cursor"), list(t.get("key") or [])) for t in p.tables or []}
         if p.destination_kind == "fivetran":
             p.tables = F.update_source_tables(db, platform, proj, request, p, asked)
             p = _pipeline(db, proj, pipeline_id)
@@ -379,7 +380,10 @@ def patch_pipeline(project_id: str, pipeline_id: str, body: PipelinePatch, reque
         if "mode" in changes:
             p.cursors = {}  # a new mode starts from the beginning
         else:
-            keep = {P.table_key(t) for t in p.tables}
+            # A table's saved position holds only while its cursor column and key are the same: a
+            # value of the old column means nothing for the new one, so that table starts again.
+            keep = {P.table_key(t) for t in p.tables
+                    if before.get(P.table_key(t)) == (t.get("cursor"), list(t.get("key") or []))}
             p.cursors = {k: v for k, v in (p.cursors or {}).items() if k in keep}
     if body.schedule is not None and body.schedule != p.schedule:
         P.check_schedule(db, proj, body.schedule, p.destination_kind)

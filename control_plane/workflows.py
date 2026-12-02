@@ -518,7 +518,7 @@ def _project_ready(w: W):
 
     proj = w.project()
     ensure_default(w.db, proj)
-    if proj.state == "creating":
+    if proj.state in ("creating", "failed"):  # failed: a retried create that now succeeded
         w.transition(proj, "ready")
     w.log("project is ready: Postgres is query-ready")
     return {"project_id": proj.id}
@@ -544,7 +544,15 @@ workflow("project.create",
          Step("apply_template", _apply_template),
          Step("ready", _project_ready),
          on_fail=_project_failed,
-         on_cancel=lambda w: _discard_project(w.project()))
+         on_cancel=lambda w: _discard_project(w.project()),
+         on_retry=lambda w: _retry_project(w))
+
+
+def _retry_project(w: W) -> None:
+    """A retried create is creating again, not failed, while it runs."""
+    proj = w.project()
+    if proj is not None and proj.state == "failed":
+        w.transition(proj, "creating", "retrying creation")
 
 
 def _discard_project(proj: Project) -> None:

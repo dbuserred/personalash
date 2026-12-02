@@ -87,7 +87,7 @@ def create_project(body: ProjectIn, request: Request, db: DB, ctx: CTX, key: Ide
     if region not in allowed or region not in p.settings.regions:
         raise errors.InvalidRequest(f"region {region} is not allowed for this tenant", scope=t.id,
                                     next_step=f"Use one of {allowed}, or ask an administrator to allow it.")
-    plan = tenant_plan(t) if not body.plan else project_plan(db, Project(tenant_id=t.id, plan=body.plan))
+    plan = _requested_plan(t, body.plan)
     iso_allowed = set(plan.isolation) & set(t.policy.get("isolation") or plan.isolation)
     if body.isolation not in iso_allowed:
         raise errors.InvalidRequest(f"isolation '{body.isolation}' is not available", scope=t.id,
@@ -130,6 +130,24 @@ def create_project(body: ProjectIn, request: Request, db: DB, ctx: CTX, key: Ide
                   workspace_id=w.id, project_id=proj.id, estimate=est,
                   params={"template": tpl_params} if tpl_params else None,
                   extra=lambda op: {"admission": preview})
+
+
+def _requested_plan(t, name: str | None):
+    """A project may run on the tenant's effective plan or on the free plan, nothing else: a paid
+    plan the tenant has not signed up for (committed without its contract, payg without opt-in)
+    would grant limits nobody pays for, and usage is rated with the project's plan (Ledger._rate)."""
+    from ..plans import PLANS, get_plan
+
+    effective = tenant_plan(t)
+    if not name:
+        return effective
+    if name not in PLANS:
+        raise errors.InvalidRequest(f"unknown plan {name}", scope=t.id, next_step=f"One of {sorted(PLANS)}.")
+    if name not in (effective.name, "free"):
+        raise errors.InvalidRequest(f"a project can use the tenant's {effective.name} plan or free, not {name}",
+                                    scope=t.id, next_step="Omit plan, or change the tenant's plan first "
+                                                          "(POST /v1/tenants/{id}:upgrade).")
+    return get_plan(name)
 
 
 PROJECT_PAGE = 100     # projects a list returns by default ...
@@ -242,6 +260,7 @@ def start_project_delete(db, ctx, platform, proj: Project, key: str | None = Non
     if r:
         return r
     approval = needs_approval(ctx, proj, "project.delete")
+    revert_to = {proj.id: proj.state}  # undone if the delete is cancelled or rejected before it starts
     if not approval and proj.state not in ("deleting",):
         from ..states import can_transition, transition
 
@@ -251,7 +270,8 @@ def start_project_delete(db, ctx, platform, proj: Project, key: str | None = Non
             raise errors.Conflict(f"project is {proj.state}", scope=proj.id,
                                   next_step="Wait for the current operation to finish.")
     return accept(db, ctx, platform, type="project.delete", tenant_id=proj.tenant_id, scope_id=proj.id,
-                  request={}, key=key, workspace_id=proj.workspace_id, project_id=proj.id, requires_approval=approval)
+                  request={}, key=key, workspace_id=proj.workspace_id, project_id=proj.id, requires_approval=approval,
+                  params={"revert_to": revert_to})
 
 
 def _project_compute(db, proj: Project, p) -> list[Resource]:
@@ -288,6 +308,9 @@ def resume_project(project_id: str, request: Request, db: DB, ctx: CTX, key: Ide
     if dry_run:
         return {"estimate": est, "admission": preview}
     _require_admitted(preview)
+    revert_to = {c.id: c.state for c in compute}  # undone if cancelled or rejected before it starts
+    if proj.state == "suspended":
+        revert_to[proj.id] = proj.state
     for c in compute:
         from ..states import transition
 
@@ -297,7 +320,8 @@ def resume_project(project_id: str, request: Request, db: DB, ctx: CTX, key: Ide
 
         transition(proj, "resuming")
     return accept(db, ctx, p, type="project.resume", tenant_id=proj.tenant_id, scope_id=proj.id, request={},
-                  key=key, workspace_id=proj.workspace_id, project_id=proj.id, estimate=est,
+                  params={"revert_to": revert_to}, key=key, workspace_id=proj.workspace_id, project_id=proj.id,
+                  estimate=est,
                   requires_approval=needs_approval(ctx, proj, "project.resume"), extra=lambda op: {"admission": preview})
 
 
@@ -452,11 +476,13 @@ def disable_service(project_id: str, service: str, request: Request, db: DB, ctx
                              "next_step": "Repeat with ?confirm=true to proceed."}, status_code=409)
     from ..states import transition
 
+    revert_to = {res.id: res.state}  # undone if cancelled or rejected before it starts
     if res.state not in ("deleting",):
         transition(res, "deleting")
     return accept(db, ctx, p, type="service.disable", tenant_id=proj.tenant_id, scope_id=proj.id,
-                  request={"service": service}, key=key, workspace_id=proj.workspace_id, project_id=proj.id,
-                  resource_id=res.id, extra=lambda op: {"impact": impact})
+                  request={"service": service}, params={"revert_to": revert_to}, key=key,
+                  workspace_id=proj.workspace_id, project_id=proj.id, resource_id=res.id,
+                  extra=lambda op: {"impact": impact})
 
 
 # ---- entities, branches, endpoints (PRJ-03, PRJ-04, SUB-09) -------------------------------------------------
@@ -656,12 +682,20 @@ def update_resource(project_id: str, resource_id: str, body: ResourcePatch, requ
     from ..states import transition
 
     return_to = "suspended" if res.state == "suspended" else "ready"
-    only_capacity = set(body.spec) <= {"min_cu", "max_cu"} and res.state == "ready" and kind.compute
-    transition(res, "scaling" if only_capacity else "updating")
-    res.spec = new_spec
-    res.generation += 1
+    # What a cancel or reject before the update starts puts back (_revert_pending).
+    before = {"revert_to": {res.id: res.state}, "previous_spec": dict(res.spec),
+              "previous_generation": res.generation}
+    if new_spec == res.spec and res.state == "ready":
+        # Nothing changes: the update re-applies the spec without holding the resource in
+        # updating or scaling, so suspend and delete stay available meanwhile.
+        before = {}
+    else:
+        only_capacity = set(body.spec) <= {"min_cu", "max_cu"} and res.state == "ready" and kind.compute
+        transition(res, "scaling" if only_capacity else "updating")
+        res.spec = new_spec
+        res.generation += 1
     return accept(db, ctx, p, type="resource.update", tenant_id=proj.tenant_id, scope_id=proj.id, request=request_,
-                  params={"return_to": return_to},
+                  params={"return_to": return_to, **before},
                   key=key, workspace_id=proj.workspace_id, project_id=proj.id, resource_id=res.id,
                   requires_approval=needs_approval(ctx, proj, "resource.update"))
 
@@ -678,6 +712,7 @@ def delete_resource(project_id: str, resource_id: str, request: Request, db: DB,
     if res.kind == "service":
         raise errors.InvalidRequest("disable a service with DELETE /projects/{id}/services/{service}")
     approval = needs_approval(ctx, proj, "resource.delete")
+    revert_to = {res.id: res.state}  # undone if cancelled or rejected before it starts
     if not approval:
         from ..states import can_transition, transition
 
@@ -686,7 +721,7 @@ def delete_resource(project_id: str, resource_id: str, request: Request, db: DB,
         transition(res, "deleting")
     return accept(db, ctx, p, type="resource.delete", tenant_id=proj.tenant_id, scope_id=proj.id,
                   request={"resource_id": resource_id}, key=key, workspace_id=proj.workspace_id, project_id=proj.id,
-                  resource_id=res.id, requires_approval=approval)
+                  resource_id=res.id, requires_approval=approval, params={"revert_to": revert_to})
 
 
 def _compute_action(project_id, resource_id, request, db, ctx, key, action: str, dry_run: bool = False):
@@ -704,7 +739,7 @@ def _compute_action(project_id, resource_id, request, db, ctx, key, action: str,
                                  next_step="See /v1/meta for each kind's actions.")
     from ..states import transition
 
-    est, preview = None, None
+    est, preview, params = None, None, None
     if action == "resume":
         if res.state == "ready":
             raise errors.Conflict("already running", scope=res.id)
@@ -715,13 +750,14 @@ def _compute_action(project_id, resource_id, request, db, ctx, key, action: str,
         if dry_run:
             return {"estimate": est, "admission": preview}
         _require_admitted(preview)
+        params = {"revert_to": {res.id: res.state}}  # undone if cancelled or rejected before it starts
         transition(res, "resuming")
     elif action == "suspend":
         if res.state not in ("ready", "degraded"):
             raise errors.Conflict(f"{res.kind} is {res.state}", scope=res.id)
+        params = {"reason": "suspended on request; the next connection resumes it"}
     return accept(db, ctx, p, type=type_, tenant_id=proj.tenant_id, scope_id=proj.id, request=request_,
-                  params={"reason": "suspended on request; the next connection resumes it"}
-                  if action == "suspend" else None,
+                  params=params,
                   key=key, workspace_id=proj.workspace_id, project_id=proj.id, resource_id=res.id, estimate=est,
                   requires_approval=needs_approval(ctx, proj, type_),
                   extra=(lambda op: {"admission": preview}) if preview else None)
@@ -1158,18 +1194,52 @@ def operation_events(op_id: str, db: DB, ctx: CTX):
     return {"operation_id": op.id, "state": op.state, "events": events}
 
 
+# States a handler moves an object into before accepting its operation (update, scale, resume,
+# delete, disable). An operation cancelled or rejected before its first step undoes them.
+PRE_TRANSITION_STATES = ("updating", "scaling", "resuming", "deleting")
+NOT_STARTED = "operation cancelled before it started"
+
+
 def _revert_pending(db, op: Operation) -> None:
-    """A cancelled-before-start create leaves no half-made resource behind."""
+    """An operation cancelled or rejected before any step ran leaves nothing mid-transition: a
+    create leaves no half-made resource behind, and an object a handler moved into updating,
+    scaling, resuming or deleting goes back to the state recorded when the operation was accepted.
+
+    Nothing ran, so nothing was allocated or released: the state is set back directly. Some of
+    these reverts are not forward transitions (scaling -> ready, deleting -> ready), which
+    states.transition refuses by design."""
     from ..states import TERMINAL
 
+    now = clock.now()
     if op.type in ("resource.create", "service.enable") and op.resource_id:
         r = db.get(Resource, op.resource_id)
         if r is not None and r.state == "creating":
-            r.state, r.deleted_at, r.uniq_key = TERMINAL, clock.now(), None
+            r.state, r.deleted_at, r.uniq_key = TERMINAL, now, None
+    if op.type == "service.enable" and op.project_id:
+        # Dependencies this enable created with it (e.g. ec for vector) go too; ones that already
+        # existed were never touched by it.
+        for r in db.scalars(select(Resource).where(
+                Resource.project_id == op.project_id, Resource.kind == "service",
+                Resource.service.in_(op.request.get("chain") or []), Resource.deleted_at.is_(None),
+                Resource.state == "creating", Resource.last_operation_id == op.id)):
+            r.state, r.deleted_at, r.uniq_key = TERMINAL, now, None
     if op.type == "project.create" and op.project_id:
         pr = db.get(Project, op.project_id)
         if pr is not None and pr.state == "creating":
-            pr.state, pr.deleted_at, pr.uniq_key = TERMINAL, clock.now(), None
+            pr.state, pr.deleted_at, pr.uniq_key = TERMINAL, now, None
+    if op.type == "project.transfer_tenant":
+        from ..transfers import withdraw_unstarted
+
+        withdraw_unstarted(db, op)
+    for oid, previous in (op.request.get("revert_to") or {}).items():
+        obj = db.get(Resource, oid) or db.get(Project, oid)
+        if obj is None or obj.deleted_at is not None or obj.state == previous \
+                or obj.state not in PRE_TRANSITION_STATES or previous in PRE_TRANSITION_STATES:
+            continue
+        obj.state, obj.state_reason, obj.state_changed_at = previous, NOT_STARTED, now
+        if isinstance(obj, Resource) and op.type == "resource.update" and "previous_spec" in op.request:
+            obj.spec = op.request["previous_spec"]
+            obj.generation = op.request.get("previous_generation", obj.generation)
 
 
 @router.post("/operations/{op_id}:approve", tags=["operations"])

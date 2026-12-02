@@ -45,7 +45,6 @@ META_COLUMNS = ("_strata_synced_at", "_strata_run_id")
 PREFIX = re.compile(r"^[A-Za-z0-9!_.*'()/-]{1,200}$")
 BUCKET = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 FORMATS = ("parquet", "iceberg")
-MANIFEST_RUNS = 500   # an incremental table's manifest keeps this many runs
 
 
 # ---- Postgres rows -> Arrow ------------------------------------------------------------------------------
@@ -238,7 +237,9 @@ def publish_parquet(store: Store, schema: str, name: str, run_id: str, files: li
         man = {}
     runs = [r for r in man.get("runs", []) if r.get("run_id") != run_id]
     entry = {"run_id": run_id, "files": files, "rows": rows, "at": at}
-    runs = [entry] if mode == "full" else (runs + [entry])[-MANIFEST_RUNS:]
+    # Full refresh: the latest run replaces the table. Incremental: every run's files are part of
+    # the table (a row sent once is never sent again), so none may drop out of the manifest.
+    runs = [entry] if mode == "full" else runs + [entry]
     man = {"table": f"{schema}.{name}", "format": "parquet", "mode": mode, "runs": runs,
            "columns_added_by_strata": list(META_COLUMNS)}
     store.put(key, json.dumps(man, indent=1).encode(), "application/json")
@@ -375,7 +376,8 @@ class IcebergCatalog:
 def publish_iceberg(cat: IcebergCatalog, store: Store, schema: str, name: str, run_id: str, files: list[str],
                     mode: str, arrow_schema) -> dict:
     """Add the run's files to <schema>.<name> in one snapshot (replacing every row first for a full
-    refresh). Idempotent: a snapshot that already records `run_id` means it was done."""
+    refresh), after adding any new source columns to the table. Idempotent: a snapshot that already
+    records `run_id` means it was done."""
     import warnings
 
     from pyiceberg.expressions import AlwaysTrue
@@ -392,6 +394,12 @@ def publish_iceberg(cat: IcebergCatalog, store: Store, schema: str, name: str, r
     for snap in tbl.snapshots():
         if (snap.summary.additional_properties if snap.summary else {}).get("strata.run-id") == run_id:
             return {"metadata_location": tbl.metadata_location, "already": True}
+    # A column added at the source since the table was made: add it to the table first, or the new
+    # files don't match its schema. Adding only (union by name) is a no-op when nothing is new, so a
+    # re-run after this committed but the snapshot didn't does the same thing again safely.
+    with tbl.update_schema() as u:
+        u.union_by_name(arrow_schema)
+    tbl = c.load_table(ident)
     props = {"strata.run-id": run_id}
     paths = [store.uri(f) for f in files]
     with tbl.transaction() as tx:

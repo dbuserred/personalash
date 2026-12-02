@@ -665,7 +665,7 @@ class Session:
                 return
             bucket, _, prefix = target.partition("/")
             objs = await self.data("POST", f"/storage/v1/object/list/{bucket}",
-                                   body={"prefix": prefix, "limit": 1000})
+                                   body={"prefix": prefix, "limit": 1000, "recursive": True})
             await out(T.table(["name", "size", "type", "updated"],
                               [[o["name"], o["size"], o.get("content_type") or "", (o.get("updated_at") or "")[:19]]
                                for o in objs], numeric=[False, True, False, False]) if objs else "No files.")
@@ -683,7 +683,7 @@ class Session:
         if sub == "get":
             if not path:
                 raise CommandError("usage: storage get <bucket>/<path>")
-            objs = await self.data("POST", f"/storage/v1/object/list/{bucket}", body={"prefix": path, "limit": 2})
+            objs = await self.data("POST", f"/storage/v1/object/list/{bucket}", body={"prefix": path, "limit": 2, "recursive": True})
             meta = next((o for o in objs or [] if o["name"] == path), None)
             if meta is None:
                 raise CommandError(f"no file {bucket}/{path}")

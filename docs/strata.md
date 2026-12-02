@@ -76,12 +76,22 @@ create policy "own notes" on notes for all using (owner = auth.uid()) with check
 
 **REST** (`/rest/v1/<table>`):
 - **Reads:** `GET` with `select=a,b`, filters (`col=eq.1`, `neq`, `gt`, `gte`, `lt`, `lte`, `like`,
-  `ilike`, `is.null`, `in.(1,2)`, `not.`), `order=col.desc`, `limit`, `offset`, and
-  `Prefer: count=exact` for a `Content-Range` total.
+  `ilike`, `is.null`, `in.(1,2)` (quote a value with a comma in it: `in.("a,b",c)`), `not.`),
+  `order=col.desc`, `limit`, `offset`, and `Prefer: count=exact` for a `Content-Range` total.
+  `HEAD` answers the same headers without the rows (supabase-js's `{count: 'exact', head: true}`).
 - **Inserts:** `POST`, with an object or an array. Add `Prefer: resolution=merge-duplicates` to
-  upsert, or `return=representation` to get the rows back.
+  upsert, or `return=representation` to get the rows back. With `Prefer: missing=default`, a key
+  a row leaves out gets the column's default rather than null.
 - **Updates and deletes:** `PATCH` and `DELETE` need a filter.
-- **Functions:** `POST /rest/v1/rpc/<fn>` calls a function in `public` with named arguments.
+- With `return=representation`, `select=a,b` picks the columns written rows come back with.
+- **One object:** `Accept: application/vnd.pgrst.object+json` (supabase-js's `.single()`) answers
+  the row itself, for reads and writes; with no row or several, `406` with code `PGRST116` (a
+  write is then undone).
+- **Functions:** `POST /rest/v1/rpc/<fn>` calls a function in `public` with named arguments
+  (a JSON array for an array parameter; any JSON value for a `json` or `jsonb` one).
+- **Errors** under `/p/<project>` carry `message`, `code` (Postgres's SQLSTATE for a database
+  error), `details` and `hint` at the top level, as supabase-js reads them, besides the usual
+  `error` object.
 - **Schema:** `GET /rest/v1/` lists the tables and functions.
 
 **Auth** (`/auth/v1`):
@@ -90,6 +100,11 @@ create policy "own notes" on notes for all using (owner = auth.uid()) with check
 - `GET|POST /verify` (the emailed link) and `POST /resend`.
 - `POST /token?grant_type=password` and `grant_type=refresh_token`. A refresh token works once.
 - `GET /user` and `POST /logout`.
+- `PUT /user` (supabase-js's `auth.updateUser()`) with `data` (merged into `user_metadata`),
+  `password` (every other session of the user ends; a user with a second factor needs an aal2
+  session, and a single sign-on user can't have one) or `phone` (see
+  [phone sign-in](#end-users-passkeys-phone-sign-in-and-enterprise-sso)). The email address can't
+  be changed. The answer is the user, or with `phone` the code's.
 - `GET|POST /factors`, `POST /factors/<id>/challenge`, `POST /factors/<id>/verify` and
   `DELETE /factors/<id>`: TOTP second factors.
 - With the service key: `GET`, `POST` and `DELETE` on `/admin/users`.
@@ -99,7 +114,11 @@ hour.
 
 **Storage** (`/storage/v1`):
 - **Buckets:** `/bucket`.
-- **Files:** `/object/<bucket>/<path>` (upload, download, delete) and `/object/list/<bucket>`.
+- **Files:** `/object/<bucket>/<path>` (upload, download, delete), `DELETE /object/<bucket>` with
+  `{"prefixes": [names]}` (several at once) and `/object/list/<bucket>`. An upload is the file's
+  bytes, or a `multipart/form-data` form with the file (what storage-js sends from a browser);
+  `PUT`, or `x-upsert: true`, replaces a file. A list's `prefix` is a folder: names come back
+  relative to it, and each subfolder is one entry with `id` null.
 - **Public buckets:** `/object/public/<bucket>/<path>` serves files without a key.
 
 File metadata lives in `storage.objects`, under row-level security (with no policies, only the
@@ -132,11 +151,31 @@ step, the timeline (`/v1/operations/{id}/events`), and Retry from a failed step.
 - **Point-in-time restore (Pro):** pick a moment in the plan's recovery window. A new branch is
   made as the source was then, from the newest backup before that time plus the change journal
   (DAT-02).
+  - **Where the window starts:** an in-place restore (overwrite), an unseal or a plan change starts
+    the branch's history again (`journaling_since` in the recovery window). Moments before that
+    are refused with an error that names it, and only backups taken since then serve as a base.
+  - **Schema changes:** a statement that changes the schema is replayed as the client sent it
+    (the whole string, DO block or CALL), once; the row changes that same statement made come
+    from running it again and aren't applied twice. Row changes of other statements are applied
+    from the journal. A string that also ends its transaction part-way (`...; COMMIT; ...`) is
+    replayed whole, even the part after the restore point.
+  - **Sequences:** never go back. Each continues after the furthest of where it stands in the
+    base backup, where the source's sequence of the same name stands when the restore runs, and
+    the highest value its column holds. A sequence is therefore at least where it was at the
+    chosen moment and may be further along (a gap, never a reused number). A sequence set back by
+    hand (`setval`, `ALTER SEQUENCE ... RESTART`) is not set back in the restored branch, and a
+    cycling sequence only moves past the highest value in its column.
+  - **Partitioned tables:** each partition is journaled as a table of its own.
 - **Analytics (DuckDB):**
   - **Sessions:** enable the analytics engine and start a session, a control-plane resource that
     is metered, parked when idle and expired.
   - **Data:** import tables from Postgres (main or a branch), then run DuckDB SQL
-    (`/strata/v1/projects/{id}/analytics/{session}/import`, `/query`, `/tables`).
+    (`/strata/v1/projects/{id}/analytics/{session}/import`, `/query`, `/tables`). An import copies
+    at most **1,000,000 rows**; a table with more is cut there, and the answer says so
+    (`"truncated": true, "row_cap": 1000000`). Columns keep their Postgres types (numbers, booleans,
+    dates and times, UUIDs; everything else, JSON and arrays included, comes in as text), and an
+    empty string stays distinct from NULL. NaN and Infinity in a result come back as the text
+    `"NaN"`, `"Infinity"` and `"-Infinity"` (JSON has no such numbers).
   - **Isolation:** each query runs in its own process with external access off and locked (no
     files, ATTACH, COPY TO, extensions or URLs). The only files it can read are the read-only
     sample datasets (next section). Limits: 512 MB of memory, 2 threads, 60 s of CPU and 30 s of
@@ -1837,7 +1876,14 @@ version.
 sleeping database: the pipeline shows *Paused* and catches up once the database is awake. A
 pipeline runs one run at a time. Click a pipeline to see its runs: rows, size, tables done, and why a
 run failed (S3's error code, never a key or a value). A failed run can be retried from the
-Operations page; it continues from the step that failed.
+Operations page; it continues from the step that failed. Once a newer run of the pipeline has
+succeeded, an older failed run can't be retried (409): the newer run already delivered its data, and
+the retry would publish older rows over it. Start a new run instead.
+
+Changing a table's cursor column (or its primary key) restarts that table: the next incremental run
+reads it from the beginning, since a position in the old column means nothing for the new one. The
+other tables keep their place. A column added at the source appears in the destination from the
+next run (Iceberg tables gain the column; older rows have it empty).
 
 ### Why not change data capture (logical replication)
 
@@ -3031,7 +3077,8 @@ const session = await fetch(`${STRATA_URL}/auth/v1/verify`, { method: 'POST',
 Pass `"create_user": false` to `/otp` to send codes only to numbers that already have a user (the
 reply is the same either way). To change a signed-in user's number, `PUT /auth/v1/user` with
 `{"phone": ...}`, then `POST /auth/v1/verify` with `{"type": "phone_change", "phone", "token"}` and
-the user's access token.
+the user's access token. The same `PUT` also takes `data` (merged into `user_metadata`) and
+`password`, applied right away; it doesn't change the email address.
 
 Limits, and why:
 - **SMS pumping** is fraud where bots request codes to premium numbers whose owners get paid per

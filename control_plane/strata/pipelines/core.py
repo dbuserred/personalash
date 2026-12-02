@@ -409,9 +409,9 @@ def _run_of(w: W) -> tuple[StrataPipelineRun, StrataPipeline, Project]:
 
 
 def _main_ep(db, proj) -> Resource | None:
-    return db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.service == "mercury",
-                                             Resource.kind == "endpoint", Resource.name == "main-rw",
-                                             Resource.deleted_at.is_(None))).first()
+    from ...mainbranch import main_endpoint
+
+    return main_endpoint(db, proj.id)
 
 
 def _finish(w: W, run, p, status: str, note: str | None, error: str | None = None) -> None:
@@ -652,8 +652,16 @@ def _commit(w: W):
         for t in p.tables:
             k = table_key(t)
             st = prog["tables"][k]
-            if st.get("after") is not None:
-                cursors[k] = {"position": st["after"], "run_id": run.id}
+            if st.get("after") is None:
+                continue
+            # Never move a cursor backwards: a position saved by a run that started after this one
+            # is already past everything this run read.
+            prev = cursors.get(k) or {}
+            prev_run = w.db.get(StrataPipelineRun, prev["run_id"]) \
+                if prev.get("run_id") and prev.get("run_id") != run.id else None
+            if prev_run is not None and prev_run.created_at > run.created_at:
+                continue
+            cursors[k] = {"position": st["after"], "run_id": run.id}
         p.cursors = cursors
     run.progress = {**prog, "published": {k: v.get("metadata_location") for k, v in published.items()}}
     _finish(w, run, p, "succeeded", None)
@@ -678,11 +686,25 @@ def _on_fail(w: W, exc: Exception) -> None:
     _log(w.db, p, f"Pipeline “{p.name[:80]}”: run failed: {run.error}", "error", run_id=run.id)
 
 
+def _newer_success(db, p: StrataPipeline, run: StrataPipelineRun) -> StrataPipelineRun | None:
+    """A run of `p` started after `run` that succeeded, if any."""
+    last = db.get(StrataPipelineRun, p.last_run_id) if p.last_run_id and p.last_run_id != run.id else None
+    if last is not None and last.status == "succeeded":
+        return last
+    return db.scalars(select(StrataPipelineRun).where(
+        StrataPipelineRun.pipeline_id == p.id, StrataPipelineRun.id != run.id,
+        StrataPipelineRun.status == "succeeded", StrataPipelineRun.created_at > run.created_at).limit(1)).first()
+
+
 def _on_retry(w: W) -> None:
     run = w.db.get(StrataPipelineRun, w.op.request.get("run_id"))
     p = w.db.get(StrataPipeline, w.op.request.get("pipeline_id"))
     if run is None or p is None:
         return
+    if _newer_success(w.db, p, run) is not None:
+        raise errors.Conflict("a newer run of this pipeline has already delivered the data; retrying this one "
+                              "would publish older rows over it", scope=run.id,
+                              next_step="Nothing to retry: start a new run (Run now) if you want fresh data.")
     if not claim(w.db, p.id, run.id):
         raise errors.Conflict("another run of this pipeline is in progress", next_step="Wait for it to finish.")
     run.status, run.error, run.finished_at = "running", None, None

@@ -82,7 +82,9 @@ def bound(out: dict, max_rows: int = MAX_ROWS, max_bytes: int = MAX_BYTES) -> di
     """A query's answer as a widget keeps it: at most MAX_ROWS rows and MAX_BYTES of JSON (a
     notebook's saved output passes its own, smaller caps). The header counts too: at most
     MAX_COLUMNS columns, names and types clipped to NAME_CHARS, and no rows when it alone fills the cap."""
-    rows = list(out.get("rows") or [])
+    from .dataplane import json_safe
+
+    rows = json_safe(list(out.get("rows") or []))
     columns, types = list(out.get("columns") or []), list(out.get("types") or [])
     res = {"columns": [str(c)[:NAME_CHARS] for c in columns[:MAX_COLUMNS]],
            "types": [str(t)[:NAME_CHARS] for t in types[:MAX_COLUMNS]],
@@ -158,9 +160,9 @@ def _sleeping(db, proj: Project) -> bool:
 
     if proj.state in ("suspended", "suspending", "resuming"):
         return True
-    ep = db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.service == "mercury",
-                                           Resource.kind == "endpoint", Resource.name == "main-rw",
-                                           Resource.deleted_at.is_(None))).first()
+    from ..mainbranch import main_endpoint
+
+    ep = main_endpoint(db, proj.id)
     return ep is None or ep.state not in ACTIVE_COMPUTE
 
 
@@ -481,12 +483,15 @@ def propose(profile: dict) -> list[dict]:
     for c in [c for c in cols if c["kind"] == "number"][:3]:
         q, lab = _q(c["name"]), _label(c["name"]).lower()
         out.append({"title": f"Total {lab}", "query": f"SELECT sum({q}) AS total FROM {t}", "chart": "number", "y": "total"})
-        out.append({"title": f"Average {lab}", "query": f"SELECT round(avg({q})::numeric, 2) AS average FROM {t}",
+        out.append({"title": f"Average {lab}", "query": f"SELECT round(avg({q}::numeric), 2) AS average FROM {t}",
                     "chart": "number", "y": "average"})
         if (c.get("distinct") or 0) > 1:
             out.append({"title": f"Distribution of {lab}",
-                        "query": (f"WITH b AS (SELECT min({q})::float8 AS lo, max({q})::float8 AS hi FROM {t}) "
-                                  f"SELECT round((b.lo + (least(width_bucket({q}::float8, b.lo, b.hi, 20), 20) - 1) "
+                        # Through numeric: money (category N) has no cast to float8.
+                        "query": (f"WITH b AS (SELECT min({q}::numeric)::float8 AS lo, "
+                                  f"max({q}::numeric)::float8 AS hi FROM {t}) "
+                                  f"SELECT round((b.lo + (least(width_bucket({q}::numeric::float8, b.lo, b.hi, 20), "
+                                  f"20) - 1) "
                                   f"* (b.hi - b.lo) / 20)::numeric, 2) AS bucket, count(*) AS rows "
                                   f"FROM {t}, b WHERE {q} IS NOT NULL AND b.hi > b.lo GROUP BY 1 ORDER BY 1"),
                         "chart": "bar", "x": "bucket", "y": "rows", "options": {"histogram": True}})
@@ -701,7 +706,9 @@ def widget_view(w: StrataWidget, results: bool = True) -> dict:
            "group_by": w.group_by, "position": w.position, "options": w.options or {},
            "refreshed_at": _iso(w.refreshed_at), "duration_ms": w.duration_ms, "error": w.error}
     if results:
-        out["result"] = w.result
+        from .dataplane import json_safe
+
+        out["result"] = json_safe(w.result)  # a result saved before NaN was kept as text can still hold one
     return out
 
 

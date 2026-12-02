@@ -219,9 +219,9 @@ def sample_activity(platform, backend, mine=None) -> int:
                                            "WHERE usename = ANY(%s) GROUP BY 1", (list(by_role),), fetch=True) if c}
         woke = 0
         for pid in {by_role[u] for u in busy}:
-            ep = db.scalars(select(Resource).where(Resource.project_id == pid, Resource.service == "mercury",
-                                                   Resource.kind == "endpoint", Resource.name == "main-rw",
-                                                   Resource.deleted_at.is_(None))).first()
+            from ...mainbranch import main_endpoint
+
+            ep = main_endpoint(db, pid)
             proj = db.get(Project, pid)
             if ep is None or proj is None or proj.deleted_at is not None:
                 continue
