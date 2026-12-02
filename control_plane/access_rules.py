@@ -348,7 +348,7 @@ _add(project("viewer"), "POST /v1/operations/{op_id}:approve")
 _add(project("viewer", env=True, plus=("platform",)), "GET /v1/alerts/{alert_id}")
 _add(project("editor", env=True), f"POST {PR}/resources", f"GET {PR}/backups/{{backup_id}}/download",
      f"POST {PR}/backups/{{backup_id}}:restore", f"PUT {PR}/environments/{{env}}/secrets/{{name}}")
-# Secrets an operator would keep after the grant ends (TM-MGMT-5's reasoning): see XFAIL below.
+# Operators never read a tenant's credentials or secrets: a copy outlives the grant (TM-ACCESS-3).
 _add(project("editor", env=True, minus=("operator_granted",)), f"GET {PR}/environments/{{env}}/secrets/{{name}}",
      f"POST {PR}/resources/{{resource_id}}/credentials:reveal")
 _add(project("editor"), f"DELETE {PR}/resources/{{resource_id}}", f"PATCH {PR}/resources/{{resource_id}}",
@@ -524,16 +524,6 @@ _add(dataplane("service_role"), f"GET {P}/auth/v1/admin/users", f"POST {P}/auth/
      f"DELETE {P}/auth/v1/admin/users/{{user_id}}", f"GET {P}/pg/v1/tables", f"POST {P}/pg/v1/query")
 
 
-# ==== cases left for a decision ==========================================================================
-
-_OPERATOR_SECRETS = (
-    "Undecided: an operator with an editor grant reads credentials that outlive the grant (the project's "
-    "service_role key, which doesn't expire; an endpoint's password; an environment's secrets). TM-MGMT-5 "
-    "refuses operators creating identities or credentials for exactly that reason, but reading existing ones "
-    "may be how operators repair a project. Strict rule: refused. Decide, then fix the code or the rule.")
-XFAIL.update({
-    ("GET", f"{SP}/api", "operator_granted"): _OPERATOR_SECRETS,
-    ("POST", f"{SP}/api:rotate", "operator_granted"): _OPERATOR_SECRETS,
-    ("POST", f"{PR}/resources/{{resource_id}}/credentials:reveal", "operator_granted"): _OPERATOR_SECRETS,
-    ("GET", f"{PR}/environments/{{env}}/secrets/{{name}}", "operator_granted"): _OPERATOR_SECRETS,
-})
+# ==== operators and secrets =================================================================================
+# Decided: operators never read a tenant's credentials or secrets (authz.refuse_operator_secrets): the
+# rules above already exclude operator_granted for these routes, and the code refuses them (TM-ACCESS-3).

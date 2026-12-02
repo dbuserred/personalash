@@ -625,6 +625,7 @@ file; the matrix rows named failed against the unfixed code.
 |---|---|---|---|
 | TM-ACCESS-1 | Low | **A publishable key read the tenant's plan and commitment.** `GET /v1/tenants/{id}/availability` answered any credential carrying the tenant's ID, the publishable key too (it ships inside client apps), unlike alerts and the tenant's other reads. | Refused to a publishable key (403), as `alert_reader` does. `test_tm_access_1_a_publishable_key_cannot_read_the_tenants_availability`; matrix row `GET /v1/tenants/{tenant_id}/availability \| a_publishable`. |
 | TM-ACCESS-2 | Medium | **An environment's identity saw production's database.** `GET /strata/v1/projects/{id}/database` listed every branch with its size and open connections, production's `main` included, to an identity bound to another environment: the same disclosure TM-MGMT-8 closed for `/metrics` and `/health`. | Filtered to the caller's environment (its branches and their endpoints). `test_tm_access_2_an_environment_identity_sees_only_its_own_branches`; matrix row `GET /strata/v1/projects/{project_id}/database \| a_env`. |
+| TM-ACCESS-3 | Medium | **Operators read credentials that outlive their grant.** An operator with an editor grant read a project's API keys (`GET /strata/v1/projects/{id}/api`, and new ones from `:rotate`; the `service_role` key doesn't expire), an endpoint's password (`credentials:reveal`) and an environment's secret values. A copy kept working after the grant ended, the same reasoning as TM-MGMT-5. | Decided: operators never read a tenant's credentials or secrets. `authz.refuse_operator_secrets` answers 403 (audited, policy `operator-cannot-read-secrets`) on those four routes; operators still read and repair through the grant, and the tenant's own editors reveal and rotate as before. Tests: the access matrix's `operator_granted` rows and `test_operator_reads_no_credentials_or_secrets_but_an_editor_still_does`. |
 
 ## Detective controls
 
@@ -658,12 +659,6 @@ that flow in tests.
 
 ## Open, accepted or documented
 
-- **Operators reading credentials that outlive their grant** (access matrix, undecided). An operator
-  with an editor grant reads the project's API keys (`GET /strata/v1/projects/{id}/api`, and new ones
-  from `:rotate`; the `service_role` key doesn't expire), an endpoint's password (`credentials:reveal`)
-  and an environment's secrets. TM-MGMT-5 refuses operators *creating* identities or credentials
-  because they outlive the grant; reading existing ones may be how an operator repairs a project.
-  The rules are strict (refused) and the four matrix rows are strict xfails until this is decided.
 - **A request without a valid key can wake a sleeping database** (scale to zero). The project API
   wakes the database before it checks the caller's key, so anyone who knows a project's address
   can keep it from sleeping. Accepted: an end user's OAuth sign-in page, magic links, one-time codes

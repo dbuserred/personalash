@@ -313,6 +313,9 @@ def read_env_secret(project_id: str, env: str, name: str, request: Request, db: 
     from ..crypto import read_secret
 
     proj = _project_for(db, ctx, project_id, EDITOR, "environment.secret.read")
+    from ..authz import refuse_operator_secrets
+
+    refuse_operator_secrets(db, ctx, proj.tenant_id, "environment.secret.read")
     e = _env_for(db, ctx, proj, env)
     sec = db.scalars(select(Secret).where(Secret.project_id == proj.id, Secret.name == f"env:{e.id}/{name}",
                                           Secret.environment_id == e.id, Secret.deleted_at.is_(None))).first()

@@ -857,8 +857,10 @@ def reveal_credentials(project_id: str, resource_id: str, request: Request, db: 
     """Server-side secrets are held as references; revealing one is an audited editor action."""
     p = _p(request)
     proj = _project_for(db, ctx, project_id, EDITOR, "credentials.reveal")
+    from ..authz import refuse_operator_secrets
     from ..keys import require_key
 
+    refuse_operator_secrets(db, ctx, proj.tenant_id, "credentials.reveal")
     require_key(db, proj.tenant_id)
     res = get_resource(db, proj, resource_id, ctx=ctx)
     refs = res.outputs.get("secret_refs", {})

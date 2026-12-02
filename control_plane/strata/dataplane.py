@@ -2308,7 +2308,10 @@ def project_api(project_id: str, request: Request, db: DB, ctx: CTX):
 
     proj = _project_for(db, ctx, project_id, EDITOR, "credentials.reveal")
     require_production_scope(db, ctx, proj, "credentials.reveal")
+    from ..authz import refuse_operator_secrets
     from ..keys import require_key
+
+    refuse_operator_secrets(db, ctx, proj.tenant_id, "credentials.reveal")
 
     require_key(db, proj.tenant_id)
     row, secret = project_secret(db, request.app.state.platform, proj)
@@ -2328,6 +2331,9 @@ def rotate_api_keys(project_id: str, request: Request, db: DB, ctx: CTX):
 
     proj = _project_for(db, ctx, project_id, EDITOR, "resource.rotate_credentials")
     require_production_scope(db, ctx, proj, "resource.rotate_credentials")
+    from ..authz import refuse_operator_secrets
+
+    refuse_operator_secrets(db, ctx, proj.tenant_id, "resource.rotate_credentials")  # the reply carries the new keys
     row, _ = project_secret(db, request.app.state.platform, proj)
     from ..models import Secret
 

@@ -338,6 +338,18 @@ def require_tenant_admin(db: Session, ctx: Ctx, tenant_id: str, action: str) -> 
                            next_step="Ask a tenant administrator.")
 
 
+def refuse_operator_secrets(db: Session, ctx: Ctx, tenant_id: str, action: str) -> None:
+    """Operators repair a tenant through a time-limited grant, but never read its credentials or
+    secrets (a project's API keys, an endpoint's password, an environment's secret values): a copy
+    would keep working after the grant ends. A tenant editor reveals them when a repair needs it."""
+    if ctx.kind != "operator":
+        return
+    deny(db, ctx, action, "operator-cannot-read-secrets", tenant_id, None, None)
+    raise errors.Forbidden(f"operators can't perform '{action}': it reveals credentials or secrets that would "
+                           f"outlive an operator grant", scope=tenant_id,
+                           next_step="Ask an editor of the tenant to reveal or rotate it.", policy="operator-scope")
+
+
 def refuse_operator(db: Session, ctx: Ctx, tenant_id: str, action: str) -> None:
     """Operator access is time-limited and scoped to one tenant (TEN-02): an operator reads and
     repairs through a grant, but never creates the tenant's own principals or credentials (members,
