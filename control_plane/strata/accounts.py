@@ -158,7 +158,8 @@ def _account_view(db, acc: StrataAccount) -> dict:
                       .where(StrataMembership.account_id == acc.id, Tenant.state.notin_(("offboarding", "deleted")))
                       .order_by(StrataMembership.created_at)).all()
     on = mfa_enabled(db, acc.id)
-    return {"id": acc.id, "email": acc.email, "mfa": {"enabled": on},
+    return {"id": acc.id, "email": acc.email, "mfa": {"enabled": on}, "has_password": has_password(acc),
+            "signin_provider": signin_provider(acc),
             "organizations": [_org_view(m, t, db=db, mfa_on=on) for m, t in rows]}
 
 
@@ -304,15 +305,51 @@ def _paused() -> errors.Forbidden:
                             next_step="Wait, then try again.")
 
 
+# Accounts made by signing in with Google or GitHub have no password (an unusable hash that
+# check_password always refuses). The provider each marker stands for, as the console names it.
+_NO_PASSWORD = {"google$": "Google", "github$": "GitHub"}
+FRESH_SESSION = timedelta(minutes=5)
+
+
+def has_password(acc: StrataAccount) -> bool:
+    return (acc.password_hash or "").startswith("scrypt$")
+
+
+def signin_provider(acc: StrataAccount) -> str | None:
+    """For an account without a password: the provider it signs in with ("Google", "GitHub"), or
+    None when it has a password (or the marker is unknown)."""
+    return None if has_password(acc) else _NO_PASSWORD.get(acc.password_hash or "")
+
+
+def _fresh_session(db, authorization: str | None, acc: StrataAccount) -> bool:
+    """The request's session belongs to `acc` and began within FRESH_SESSION: a sign-in just now
+    (through the provider, and its second step when one is on) stands in for the password."""
+    token = _bearer(authorization)
+    s = db.get(StrataSession, sha256(token)) if token else None
+    return bool(s is not None and s.account_id == acc.id and s.created_at is not None
+                and s.created_at > clock.now() - FRESH_SESSION)
+
+
 def _reauth(db, request: Request, acc: StrataAccount, password: str | None, code: str | None, *,
-            recovery: bool = True) -> dict:
+            recovery: bool = True, authorization: str | None = None) -> dict:
     """Re-authentication for a sensitive change: the password, and a current second-factor code
     when two-factor sign-in is on. Failures count in the sign-in lockout. Refusals are 403, never
     401: the session is fine, and a 401 would sign the dashboard out. Returns what the reply may
-    carry (a notice shown in show-links mode when a recovery code was used)."""
+    carry (a notice shown in show-links mode when a recovery code was used).
+
+    An account without a password (made by signing in with Google or GitHub) proves it with a
+    fresh session instead: one that began in the last five minutes (`authorization`, the request's
+    session). An older one is refused with a request to sign in again; that never counts in the
+    lockout, since no secret was guessed."""
     if _locked(acc):
         raise _paused()
-    if not check_password(password or "", acc.password_hash):
+    if not has_password(acc):
+        if not _fresh_session(db, authorization, acc):
+            who = signin_provider(acc) or "the service you signed up with"
+            raise errors.Forbidden(f"sign in again with {who} to confirm it is you",
+                                   next_step=f"Sign in again with {who} if this was a while ago, then try "
+                                             "again.", reauth_required=True, signin_provider=who)
+    elif not check_password(password or "", acc.password_hash):
         _record_failure(db, acc.id)
         raise errors.Forbidden("wrong password", next_step="Enter your current password.")
     if not mfa_enabled(db, acc.id):
@@ -410,6 +447,46 @@ def _live_link(db, acc: StrataAccount) -> bool:
     return db.scalar(select(func.count()).select_from(StrataEmailToken).where(
         StrataEmailToken.account_id == acc.id, StrataEmailToken.purpose == "signup",
         StrataEmailToken.used_at.is_(None), StrataEmailToken.expires_at > clock.now())) > 0
+
+
+def void_links(db, account_id: str) -> None:
+    """Mark every unused link of the account used: a pending sign-up claimed or set aside (by an
+    invitation's sign-up, by an email change to its address) can't be confirmed afterwards."""
+    db.execute(update(StrataEmailToken).where(StrataEmailToken.account_id == account_id,
+                                              StrataEmailToken.used_at.is_(None))
+               .values(used_at=clock.now()).execution_options(synchronize_session=False))
+
+
+def _abandoned_signup(db, acc: StrataAccount | None) -> bool:
+    """An unconfirmed sign-up whose every link has expired or been used: nobody can confirm it any
+    more, so it doesn't hold its address against an email change (and signing up again with that
+    address would start over anyway)."""
+    return acc is not None and acc.verified_at is None and not _live_link(db, acc)
+
+
+def _address_free(db, email: str) -> bool:
+    """No account holds the address, or only an abandoned sign-up does."""
+    holder = db.scalars(select(StrataAccount).where(StrataAccount.email == email)).first()
+    return holder is None or _abandoned_signup(db, holder)
+
+
+def _set_aside_abandoned_signup(db, email: str) -> bool:
+    """Before an account takes the address: delete an abandoned sign-up that holds it (its links
+    voided first, as an invitation's sign-up does when it claims one). False when an account that
+    isn't an abandoned sign-up holds the address."""
+    holder = db.scalars(select(StrataAccount).where(StrataAccount.email == email)).first()
+    if holder is None:
+        return True
+    if not _abandoned_signup(db, holder):
+        return False
+    void_links(db, holder.id)
+    db.execute(delete(StrataSession).where(StrataSession.account_id == holder.id)
+               .execution_options(synchronize_session=False))
+    res = db.execute(delete(StrataAccount).where(StrataAccount.id == holder.id, StrataAccount.verified_at.is_(None))
+                     .execution_options(synchronize_session=False))
+    db.expunge(holder)
+    db.flush()
+    return res.rowcount == 1
 
 
 _CHECK_EMAIL = {"status": "check_your_email",
@@ -531,8 +608,7 @@ def verify(body: VerifyIn, request: Request, db: DB):
     extra: dict = {}
     if row.purpose == "email_change":
         new = (row.new_email or "").lower()
-        taken = db.scalars(select(StrataAccount.id).where(StrataAccount.email == new)).first()
-        if not new or taken:
+        if not new or not _set_aside_abandoned_signup(db, new):
             db.rollback()
             raise errors.InvalidRequest("this address can't be used for your account",
                                         next_step="Choose another address in Settings, Security.")
@@ -751,7 +827,7 @@ def mfa_enroll(body: EnrollIn, request: Request, db: DB, authorization: Auth = N
     if totp_enabled(db, acc.id):
         raise errors.Conflict("two-factor authentication is already on",
                               next_step="Turn it off first to move to a new authenticator app.")
-    _reauth(db, request, acc, body.password, body.code, recovery=False)
+    _reauth(db, request, acc, body.password, body.code, recovery=False, authorization=authorization)
     secret = mfa.new_secret()
     f = db.get(StrataMfaFactor, acc.id)
     enc = _p(request).vault.encrypt_str(secret)
@@ -814,7 +890,7 @@ def mfa_disable(body: ReauthIn, request: Request, db: DB, authorization: Auth = 
     acc = current_account(db, authorization)
     if not totp_enabled(db, acc.id):
         raise errors.Conflict("two-factor authentication is already off")
-    out = _reauth(db, request, acc, body.password, body.code, recovery=True)
+    out = _reauth(db, request, acc, body.password, body.code, recovery=True, authorization=authorization)
     db.execute(delete(StrataMfaFactor).where(StrataMfaFactor.account_id == acc.id)
                .execution_options(synchronize_session=False))
     db.execute(delete(StrataRecoveryCode).where(StrataRecoveryCode.account_id == acc.id)
@@ -858,7 +934,7 @@ class PasswordChangeIn(BaseModel):
 @router.post("/account/password")
 def change_password(body: PasswordChangeIn, request: Request, db: DB, authorization: Auth = None):
     acc = current_account(db, authorization)
-    out = _reauth(db, request, acc, body.current_password, body.code)
+    out = _reauth(db, request, acc, body.current_password, body.code, authorization=authorization)
     acc.password_hash = hash_password(body.new_password)
     _end_other_sessions(db, acc.id, keep=_bearer(authorization))
     _audit(db, request, acc.id, "account.password_change")
@@ -876,12 +952,14 @@ class EmailChangeIn(BaseModel):
 def change_email(body: EmailChangeIn, request: Request, db: DB, authorization: Auth = None):
     """Ask to move the account to another address: a link goes to the NEW address (confirmed with
     the password, like a sign-up), and the current address gets a notice. The reply is the same
-    whether or not the new address already has an account (nothing is sent to it then)."""
+    whether or not the new address already has an account (nothing is sent to it then). An
+    abandoned sign-up (unconfirmed, every link expired or used) doesn't hold the address: the link
+    is sent, and following it deletes that sign-up (verify)."""
     acc = current_account(db, authorization)
-    out = _reauth(db, request, acc, body.password, body.code)
+    out = _reauth(db, request, acc, body.password, body.code, authorization=authorization)
     new = body.email.lower()
     delivery: dict = {}
-    if new != acc.email and db.scalars(select(StrataAccount.id).where(StrataAccount.email == new)).first() is None:
+    if new != acc.email and _address_free(db, new):
         delivery = _send_link(db, request, acc, new_email=new)
         if delivery.get("issued"):
             _audit(db, request, acc.id, "account.email_change_requested")

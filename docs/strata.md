@@ -99,7 +99,8 @@ create policy "own notes" on notes for all using (owner = auth.uid()) with check
   emails a link; see [End users: confirmation emails and MFA](#end-users-confirmation-emails-and-mfa).
 - `GET|POST /verify` (the emailed link) and `POST /resend`.
 - `POST /token?grant_type=password` and `grant_type=refresh_token`. A refresh token works once.
-- `GET /user` and `POST /logout`.
+- `GET /user` and `POST /logout` (signs the user out everywhere: every refresh token, and every
+  access token issued before it, even in the same second).
 - `PUT /user` (supabase-js's `auth.updateUser()`) with `data` (merged into `user_metadata`),
   `password` (every other session of the user ends; a user with a second factor needs an aal2
   session, and a single sign-on user can't have one) or `phone` (see
@@ -2488,7 +2489,10 @@ app on your phone. Someone who learns your password still can't sign in.
 2. In the dashboard, open the account menu (your initial, top right) and choose
    **Settings: Security**.
 3. Under **Two-factor authentication**, press **Set up authenticator app** and enter your
-   password.
+   password. An account made with **Continue with Google** or GitHub has no password: it is
+   enough to have signed in within the last 5 minutes (if it was longer ago, you're asked to sign
+   in again with Google or GitHub; that never counts towards the lockout). The same goes for
+   adding a passkey and the other changes that ask for your password.
 4. In the app, add an account (usually a **+** button) and scan the QR code. If you can't scan it,
    choose "Enter a setup key" and type the key shown under the code (it is time-based).
 5. Type the 6-digit code the app now shows, and press **Turn on**.
@@ -2583,7 +2587,12 @@ instead, with a **Copy** button: send each one to the person it is for.
 
 Limits, to stop invitations being used for spam: 50 addresses per invitation, 200 pending
 invitations per organization, 200 invitation emails per organization per day, and a resend at most
-once a minute, five times per invitation.
+once a minute, five times per invitation. An address has at most one invitation: inviting it again
+(even after its invitation expired) sends that invitation again, with a new link.
+
+When an owner is made an administrator, the owner invitations they sent are revoked (an
+administrator can't invite owners); a member made developer or read-only loses all the
+invitations they sent.
 
 ### Accept an invitation
 
@@ -2666,6 +2675,8 @@ curl -X POST "$STRATA_URL/auth/v1/signup?redirect_to=https://app.example.com/wel
 
 # Signing in before confirming:
 #   403 {"error": {"code": "email_not_confirmed", ...}}
+# (Only while "Confirm email" is on. If you turn it off, a user still waiting for confirmation
+# is confirmed when they sign in with their password, and signed in.)
 
 # Another email (the same reply for every address, at most 5 an hour per user):
 curl -X POST "$STRATA_URL/auth/v1/resend" -H "apikey: $STRATA_ANON_KEY" \
@@ -2859,7 +2870,10 @@ unverified email (or, with none, a placeholder `<provider>.<id>@identity.invalid
 receive mail at); with it on, such sign-ins are refused.
 
 The **Users** table shows how each user signs in, and `GET /auth/v1/user` lists `identities` and
-`app_metadata.providers`.
+`app_metadata`: `providers` lists the ways the user really signs in (`"email"` for a password or
+an emailed link or code, `"phone"` for a user made by phone sign-in, `"sso:<provider id>"` for each
+SAML identity provider, and each social provider such as `"google"`), and `provider` is the one
+the user was made with (otherwise the first of `providers`).
 
 ### Your app's side (JavaScript)
 
@@ -3397,7 +3411,9 @@ The full threat model, with every finding and its fix, is in
     in 15 minutes lock it for 15 minutes.
   - Refresh tokens work once and expire after 30 days. Reusing one signs the user out everywhere.
     Key rotation invalidates them.
-  - Logout and deleting a user end access at once, access tokens included.
+  - Logout and deleting a user end access at once, access tokens included: every access token
+    issued before the logout, even in the same second (tokens carry their issue time to the
+    microsecond in `iat_us`; `iat` stays in whole seconds).
 - **OAuth server (apps signing your users in):** code + PKCE (S256) only, exact redirect URIs,
   `state` and RFC 9207 `iss`; consent bound to the browser that started it, with form tokens and
   `frame-ancestors 'none'`; codes single-use for 60 s; rotating refresh tokens with reuse

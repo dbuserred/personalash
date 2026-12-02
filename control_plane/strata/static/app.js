@@ -1176,13 +1176,16 @@ function errorBox(e, title) {
     }
     function enrolStep1(pk) {
       const pw = pwField('mfa-pw', 'current-password');
+      // An account made with Google or GitHub has no password: a recent sign-in stands in for it.
+      const via = (S.me || me).has_password === false ? ((S.me || me).signin_provider || 'Google or GitHub') : null;
       // A passkey already protects the account: adding an app needs it too (a passkey confirmation).
       const f = codeField('mfa-code', pk, false, pk);
       const err = h('div', { class: 'form-error' });
       const btn = h('button', { class: 'btn btn-primary', type: 'submit', text: 'Continue', 'data-busy': 'Checking…' });
       const cancel = h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: refresh });
       const form = h('form', { novalidate: true },
-        h('div', { class: 'field' }, h('label', { for: 'mfa-pw', text: 'Your password' }), pw.el, h('div', { class: 'hint', text: 'To make sure it is you before adding a second factor.' })),
+        via ? h('p', { class: 'small muted', text: 'You sign in with ' + via + '. Sign in again with ' + via + ' if this was a while ago.' })
+          : h('div', { class: 'field' }, h('label', { for: 'mfa-pw', text: 'Your password' }), pw.el, h('div', { class: 'hint', text: 'To make sure it is you before adding a second factor.' })),
         f.el, err, h('div', { class: 'row' }, btn, cancel));
       form.addEventListener('submit', function (e) {
         e.preventDefault();
@@ -1192,7 +1195,7 @@ function errorBox(e, title) {
         }, err);
       });
       mount(mfaCard, h('h2', { text: 'Set up two-factor authentication' }), h('p', { class: 'small muted', text: 'Step 1 of 3' }), form);
-      setTimeout(function () { pw.input.focus(); }, 0);
+      if (!via) setTimeout(function () { pw.input.focus(); }, 0);
     }
     function enrolStep2(r) {
       const code = otpInput('mfa-confirm');

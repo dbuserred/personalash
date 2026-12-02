@@ -69,6 +69,24 @@ WAKE_EVERY_S = 30  # how often a busy project's activity is reported to the cont
 
 # ---- the project's database --------------------------------------------------------------------------
 
+# When the user last signed out everywhere, in microseconds since the epoch (exact: numeric, not float).
+SIGNED_OUT_US = "SELECT (extract(epoch FROM signed_out_at) * 1000000)::bigint FROM auth.users WHERE id = %s"
+
+
+def signed_out_since(claims: dict, signed_out_us) -> bool:
+    """Whether a user's access token was issued at or before their latest sign-out everywhere
+    (`signed_out_us`, from SIGNED_OUT_US). Tokens carry their issue time to the microsecond in
+    `iat_us`, read from the database's clock (the clock signed_out_at is set by), so a token issued
+    in the same second as the sign-out ends too. `iat` stays whole seconds, as JWTs have it; a token
+    without `iat_us` (issued before it existed) is compared by the second, as before."""
+    if signed_out_us is None:
+        return False
+    us = claims.get("iat_us")
+    if isinstance(us, int) and not isinstance(us, bool):
+        return us <= int(signed_out_us)
+    return int(claims.get("iat") or 0) < int(signed_out_us) // 1_000_000
+
+
 class ProjectDB:
     """How to reach one project's database, and as whom."""
 
@@ -91,9 +109,9 @@ class ProjectDB:
                 # The user must still exist and not have signed out since the token was issued:
                 # an access token doesn't outlive a deletion or a logout (TM-DATAPLANE-7).
                 conn.execute(f'SET LOCAL ROLE "{self.owner}"')
-                row = conn.execute("SELECT floor(extract(epoch FROM signed_out_at)) FROM auth.users WHERE id = %s",
+                row = conn.execute(SIGNED_OUT_US,
                                    (str(claims.get("sub") or "00000000-0000-0000-0000-000000000000"),)).fetchone()
-                if row is None or (row[0] is not None and int(claims.get("iat") or 0) < int(row[0])):
+                if row is None or signed_out_since(claims, row[0]):
                     raise errors.Unauthorized("this session has ended", next_step="Sign in again.")
                 if claims.get("client_id"):  # an app's OAuth token: its grant must still be live
                     from .oauth_server.verify import check_session
@@ -1172,13 +1190,18 @@ def _session(pdb: ProjectDB, conn, user: dict, *, aal: str = "aal1", amr: list |
     doesn't raise them (strata/endusers.py)."""
     now = int(time.time())
     amr = amr if amr is not None else [{"method": "password", "timestamp": now}]
+    refresh = secrets.token_urlsafe(32)
+    # The issue time to the microsecond, on the database's clock (signed_out_since): clock_timestamp(),
+    # not now(), so a session issued in the same transaction that set signed_out_at comes after it.
+    iat_us = conn.execute("INSERT INTO auth.refresh_tokens (token_hash, user_id, generation, aal, amr) "
+                          "VALUES (%s, %s, %s, %s, %s) "
+                          "RETURNING (extract(epoch FROM clock_timestamp()) * 1000000)::bigint",
+                          (hashlib.sha256(refresh.encode()).hexdigest(), user["id"], pdb.generation, aal,
+                           json.dumps(amr))).fetchone()[0]
     access = tokens.sign({"iss": "strata", "ref": pdb.project.id, "gen": pdb.generation, "role": "authenticated",
                           "sub": str(user["id"]), "email": user["email"], "phone": user.get("phone") or "",
                           "aal": aal, "amr": amr,
-                          "iat": now, "exp": now + ACCESS_TTL_S}, pdb.secret)
-    refresh = secrets.token_urlsafe(32)
-    conn.execute("INSERT INTO auth.refresh_tokens (token_hash, user_id, generation, aal, amr) VALUES (%s, %s, %s, %s, %s)",
-                 (hashlib.sha256(refresh.encode()).hexdigest(), user["id"], pdb.generation, aal, json.dumps(amr)))
+                          "iat": now, "iat_us": int(iat_us), "exp": now + ACCESS_TTL_S}, pdb.secret)
     return {"access_token": access, "token_type": "bearer", "expires_in": ACCESS_TTL_S, "expires_at": now + ACCESS_TTL_S,
             "refresh_token": refresh, "user": _user_view(user)}
 
@@ -1279,11 +1302,16 @@ def _credentials(body) -> tuple[str, str]:
     return email, password
 
 
-def password_user(conn, email: str, password: str):
+def password_user(conn, email: str, password: str, *, confirm_email: bool = True):
     """The user with this email and password, or the error to answer (committed first: a failure is
     counted). Failed passwords are counted per email, known or not (so the lockout says nothing about
     who has an account), in the project's own auth.sign_in_attempts: every API process shares the
-    count, and a restart doesn't reset it (TM-DATAPLANE-4). Also the OAuth server's hosted sign-in."""
+    count, and a restart doesn't reset it (TM-DATAPLANE-4). Also the OAuth server's hosted sign-in.
+
+    A user still waiting for confirmation is refused (EmailNotConfirmed) only while the project's
+    "Confirm email" (`confirm_email`) is on. With it off, nothing would ever confirm them (no
+    links are sent, and signing up again finds the address taken): the right password confirms
+    them now, as signing up with confirmation off does."""
     from .endusers import EmailNotConfirmed
 
     email = email.strip().lower()[:320]
@@ -1308,10 +1336,17 @@ def password_user(conn, email: str, password: str):
         return errors.Unauthorized("invalid email or password")
     conn.execute("DELETE FROM auth.sign_in_attempts WHERE email = %s", (email,))
     if user.get("email_confirmed_at") is None:
-        # Said only after the right password, so it tells nothing to someone who lacks it.
-        return EmailNotConfirmed("confirm your email first",
-                                 next_step="Open the link we emailed you, or ask for another with "
-                                           "POST /auth/v1/resend.")
+        if confirm_email:
+            # Said only after the right password, so it tells nothing to someone who lacks it.
+            return EmailNotConfirmed("confirm your email first",
+                                     next_step="Open the link we emailed you, or ask for another with "
+                                               "POST /auth/v1/resend.")
+        conn.execute("UPDATE auth.users SET email_confirmed_at = now() WHERE id = %s AND email_confirmed_at IS NULL",
+                     (user["id"],))
+        # Links still out for other pending sign-ups of the address mustn't set another password now.
+        conn.execute("UPDATE auth.email_tokens SET used_at = now() WHERE user_id = %s AND used_at IS NULL",
+                     (user["id"],))
+        user = _fetch_user(conn, "id = %s", user["id"])
     conn.execute("UPDATE auth.users SET last_sign_in_at = now() WHERE id = %s", (user["id"],))
     return user
 
@@ -1324,8 +1359,13 @@ async def auth_token(ref: str, request: Request, db: DB, grant_type: str = "pass
     caller(pdb, apikey, authorization)
     body = await _body_json(request)
 
+    from .endusers import settings_for
+
+    confirm = bool(settings_for(db, pdb.project).confirm_email)
+
     def password_grant(conn):
-        user = password_user(conn, str(body.get("email") or ""), str(body.get("password") or ""))
+        user = password_user(conn, str(body.get("email") or ""), str(body.get("password") or ""),
+                             confirm_email=confirm)
         if isinstance(user, errors.ControlPlaneError):
             return user  # committed (the failure is counted), then raised
         return _session(pdb, conn, user)
@@ -1396,23 +1436,72 @@ def auth_user(ref: str, request: Request, db: DB, apikey: Key = None, authorizat
     who = _signed_in(pdb, apikey, authorization)
     def go(conn):
         user = _fetch_user(conn, "id = %s", who.user_id)
-        ended = conn.execute("SELECT floor(extract(epoch FROM signed_out_at)) FROM auth.users WHERE id = %s",
-                             (who.user_id,)).fetchone()
+        ended = conn.execute(SIGNED_OUT_US, (who.user_id,)).fetchone()
         return user, ended[0] if ended else None
 
     from .oauth.flow import identities_of
 
-    user, ended, factors, idents = _run(pdb, _owner(pdb), lambda conn: go(conn) + (
-        factors_of(conn, who.user_id), identities_of(conn, who.user_id)))
+    def more(conn):
+        idents = identities_of(conn, who.user_id)
+        return factors_of(conn, who.user_id), idents, _sign_in_kinds(conn, who.user_id, idents)
+
+    user, ended, factors, idents, kinds = _run(pdb, _owner(pdb), lambda conn: go(conn) + more(conn))
     if user is None:
         raise errors.Unauthorized("this user no longer exists")
-    if ended is not None and int(who.claims.get("iat") or 0) < int(ended):
+    if signed_out_since(who.claims, ended):
         raise errors.Unauthorized("this session has ended", next_step="Sign in again.")
-    providers = (["email"] if not user["encrypted_password"].endswith("$") else []) + \
-        sorted({i["provider"] for i in idents})
     return {**_user_view(user), "aal": who.claims.get("aal") or "aal1", "amr": who.claims.get("amr") or [],
             "factors": [_factor_view(f) for f in factors], "identities": idents,
-            "app_metadata": {"provider": providers[0] if providers else "email", "providers": providers or ["email"]}}
+            "app_metadata": app_metadata(user, idents, **kinds)}
+
+
+def _sign_in_kinds(conn, user_id, idents: list[dict]) -> dict:
+    """What app_metadata needs beyond the user row and its identities: the SAML identity providers
+    the user signs in through (oldest link first), and whether the user has signed in with an
+    emailed link or code (strata/oauth/otp.py)."""
+    sso: list[str] = []
+    if conn.execute("SELECT to_regclass('auth.saml_identities')").fetchone()[0] is not None:
+        sso = [r[0] for r in conn.execute("SELECT provider_id FROM auth.saml_identities WHERE user_id = %s "
+                                          "ORDER BY created_at, provider_id", (user_id,)).fetchall()]
+    emailed = False
+    if idents and conn.execute("SELECT to_regclass('auth.otp_tokens')").fetchone()[0] is not None:
+        emailed = conn.execute("SELECT 1 FROM auth.otp_tokens t JOIN auth.users u ON u.email = t.email "
+                               "WHERE u.id = %s AND t.used_at IS NOT NULL LIMIT 1", (user_id,)).fetchone() is not None
+    return {"sso": sso, "emailed": emailed}
+
+
+def app_metadata(user: dict, idents: list[dict], *, sso: list[str], emailed: bool) -> dict:
+    """`provider` and `providers`, from how the user can actually sign in:
+
+    * "email": a real password, or a confirmed email signed in with by an emailed link or code (a
+      passwordless user with no other way in is one, as are those `emailed` says used one);
+    * "phone": a user made by phone sign-in (a phone number, and the phone$ password marker);
+    * "sso:<provider id>": each SAML identity provider (auth.saml_identities);
+    * the social providers of the user's identities (auth.identities), in name order.
+
+    `provider` is the one the user was made with, where the password marker or the oldest identity
+    tells it (phone$, sso$, oauth$), else the first of `providers`."""
+    from .oauth.flow import UNUSABLE_PASSWORD
+    from .phone import NO_PASSWORD as PHONE_ONLY
+    from .saml.routes import NO_PASSWORD as SSO_ONLY
+
+    pw = user.get("encrypted_password") or ""
+    real_password = pw.startswith("scrypt$")
+    social = sorted({i["provider"] for i in idents})
+    sso_ids = [f"sso:{x}" for x in dict.fromkeys(sso)]
+    phone = bool(user.get("phone")) and pw == PHONE_ONLY
+    email = real_password or (bool(user.get("email")) and user.get("email_confirmed_at") is not None
+                              and pw not in (PHONE_ONLY, SSO_ONLY) and (emailed or not social))
+    providers = (["email"] if email else []) + (["phone"] if phone else []) + sso_ids + social
+    first = None
+    if pw == PHONE_ONLY and phone:
+        first = "phone"
+    elif pw == SSO_ONLY and sso_ids:
+        first = sso_ids[0]
+    elif pw == UNUSABLE_PASSWORD and idents:
+        first = idents[0]["provider"]  # identities_of: oldest first, the one the user was made with
+    first = first or (providers[0] if providers else "email")
+    return {"provider": first, "providers": providers or [first]}
 
 
 @router.post("/auth/v1/logout", status_code=204)

@@ -137,7 +137,7 @@ def register_options(body: ReauthIn, request: Request, db: DB, authorization: Au
     """Start adding a passkey: needs the password, and a current second factor when one is on (a
     stolen session alone can't add the thief's passkey)."""
     acc = current_account(db, authorization)
-    out = _reauth(db, request, acc, body.password, body.code)
+    out = _reauth(db, request, acc, body.password, body.code, authorization=authorization)
     mine = db.scalars(select(StrataAccountPasskey).where(StrataAccountPasskey.account_id == acc.id)).all()
     if len(mine) >= MAX_PASSKEYS:
         raise errors.Conflict(f"an account can have at most {MAX_PASSKEYS} passkeys",
@@ -203,7 +203,7 @@ def remove(passkey_id: str, body: ReauthIn, request: Request, db: DB, authorizat
     p = db.get(StrataAccountPasskey, passkey_id)
     if p is None or p.account_id != acc.id:
         raise errors.NotFound("passkey not found")
-    out = _reauth(db, request, acc, body.password, body.code)
+    out = _reauth(db, request, acc, body.password, body.code, authorization=authorization)
     db.delete(p)
     _revoke_org_tokens(db, acc.id)
     _audit(db, request, acc.id, "account.passkey_remove", passkey_id=passkey_id)

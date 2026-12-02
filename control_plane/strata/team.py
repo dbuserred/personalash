@@ -26,7 +26,10 @@ reply is the same whether or not an address has a Strata account. Limits: 200 pe
 per organization, 200 invitation emails per organization per day, a resend at most once a minute
 and five sends per invitation. Accepting needs a session whose (verified) email is the invited
 address, case aside, or a new account made with the link (the link proves the mailbox; a password
-is chosen as at sign-up). The inviter must still be allowed to grant that role when it is used.
+is chosen as at sign-up). The inviter must still be allowed to grant that role when it is used;
+a role change revokes the pending invitations its member may no longer grant, so none is left
+listed as pending with a link that fails. An address has one invitation at a time: inviting it
+again refreshes its latest one (expired or not), never adds a second.
 
 Removing a member (or a member leaving) ends their access to the organization at once: the
 membership goes, their principal in the tenant is disabled (so every credential it holds, org
@@ -51,7 +54,7 @@ from .. import clock, errors
 from ..api.deps import DB
 from ..crypto import sha256
 from ..models import (AuditEvent, Credential, Delegation, Principal, RoleBinding, StrataAccount, StrataAgentToken,
-                      StrataEmailToken, StrataInvitation, StrataMembership, Tenant, Workspace)
+                      StrataInvitation, StrataMembership, Tenant, Workspace)
 from . import accounts as A
 from .tokens import hash_password
 
@@ -228,9 +231,14 @@ def change_role(tenant_id: str, account_id: str, body: RoleIn, request: Request,
         raise _last_owner()
     old, target.role = target.role, body.role
     apply_role(db, tenant_id, target.principal_id, body.role, mine.principal_id)
-    if body.role not in MANAGERS:  # invitations they sent can't grant more than they now may
+    # Invitations they sent can't grant more than they now may: those end now, rather than staying
+    # listed as pending with a link that fails when used (an owner made an administrator keeps
+    # their pending developer invitations, not their owner ones).
+    beyond = [r for r in ROLES if not _may_grant(body.role, r)]
+    if beyond:
         db.execute(update(StrataInvitation).where(StrataInvitation.tenant_id == tenant_id,
                                                   StrataInvitation.invited_by == account_id,
+                                                  StrataInvitation.role.in_(beyond),
                                                   StrataInvitation.accepted_at.is_(None),
                                                   StrataInvitation.revoked_at.is_(None))
                    .values(revoked_at=clock.now()).execution_options(synchronize_session=False))
@@ -395,7 +403,9 @@ def invite(tenant_id: str, body: InviteIn, request: Request, db: DB, authorizati
     (an organization's own members are on its Team page anyway); it is the same whether or not
     an address has a Strata account, and no account is looked up (TM-TEAM-6). An address with a
     pending invitation gets a new link (the old one stops working) and the new role, unless it
-    was sent in the last minute or five times already (`already_invited`: resend it later)."""
+    was sent in the last minute or five times already (`already_invited`: resend it later). An
+    address whose invitation expired gets that invitation again, refreshed as if new (a fresh link,
+    7 days, five sends), not a second one."""
     if isinstance(body.emails, str) and len(body.emails) > MAX_PER_REQUEST * 210:
         raise errors.InvalidRequest(f"at most {MAX_PER_REQUEST} addresses at a time")
     if isinstance(body.emails, list) and len(body.emails) > MAX_PER_REQUEST:
@@ -416,9 +426,16 @@ def invite(tenant_id: str, body: InviteIn, request: Request, db: DB, authorizati
                                     next_step="Send the rest in another invitation.")
     members = {e for (e,) in db.execute(select(StrataAccount.email).join(
         StrataMembership, StrataMembership.account_id == StrataAccount.id).where(StrataMembership.tenant_id == tenant_id))}
-    pending = {i.email: i for i in db.scalars(_pending(select(StrataInvitation).where(
-        StrataInvitation.tenant_id == tenant_id, StrataInvitation.email.in_(good))))}
     now = clock.now()
+    # Each address keeps one invitation: its latest one not accepted or revoked, expired or not
+    # (an expired one is refreshed, not joined by a second); older ones left from before end here.
+    latest: dict[str, StrataInvitation] = {}
+    for i in _open(db, tenant_id, good):
+        if i.email in latest:
+            i.revoked_at = now
+        else:
+            latest[i.email] = i
+    pending = {e: i for e, i in latest.items() if i.expires_at > now}
     # A pending invitation is sent again only within the resend rules; otherwise it stays as it is.
     again = {e for e, i in pending.items() if i.last_sent_at <= now - RESEND_AFTER and i.sends < MAX_SENDS}
     fresh = [e for e in good if e not in members and e not in pending]
@@ -440,7 +457,11 @@ def invite(tenant_id: str, body: InviteIn, request: Request, db: DB, authorizati
         if inv is not None and e not in again:
             results.append({"email": e, "status": "already_invited", "id": inv.id})
             continue
-        if inv is None:
+        if inv is None and e in latest:  # expired: the same invitation again, as if new
+            inv = latest[e]
+            inv.role, inv.invited_by, inv.expires_at, inv.last_sent_at, inv.sends = \
+                body.role, acc.id, now + INVITE_TTL, now, 1
+        elif inv is None:
             inv = StrataInvitation(tenant_id=tenant_id, email=e, role=body.role, invited_by=acc.id,
                                    expires_at=now + INVITE_TTL, last_sent_at=now, sends=1)
             db.add(inv)
@@ -458,6 +479,15 @@ def invite(tenant_id: str, body: InviteIn, request: Request, db: DB, authorizati
         results.append(r)
     db.commit()
     return {"results": results, "role": body.role}
+
+
+def _open(db, tenant_id: str, emails: list[str]) -> list[StrataInvitation]:
+    """The organization's invitations to these addresses not accepted or revoked (expired ones
+    too), newest first."""
+    return list(db.scalars(select(StrataInvitation).where(
+        StrataInvitation.tenant_id == tenant_id, StrataInvitation.email.in_(emails),
+        StrataInvitation.accepted_at.is_(None), StrataInvitation.revoked_at.is_(None))
+        .order_by(StrataInvitation.created_at.desc(), StrataInvitation.id.desc())))
 
 
 def _org_invitation(db, tenant_id: str, invitation_id: str) -> StrataInvitation:
@@ -486,6 +516,9 @@ def resend(tenant_id: str, invitation_id: str, request: Request, db: DB, authori
         raise _daily_limit()
     token = _new_token(inv)
     inv.sends, inv.last_sent_at, inv.expires_at, inv.invited_by = inv.sends + 1, now, now + INVITE_TTL, acc.id
+    for other in _open(db, tenant_id, [inv.email]):  # one invitation per address
+        if other.id != inv.id:
+            other.revoked_at = now
     t = db.get(Tenant, tenant_id)
     d = _deliver(request, inv.email, token, org=t.name, inviter=acc.email, role=inv.role)
     _audit(db, request, acc, "team.invite_resend", tenant_id, invitation=inv.id, email=inv.email)
@@ -624,9 +657,7 @@ def signup(body: InviteSignUpIn, request: Request, db: DB):
     else:
         acc.password_hash, acc.verified_at, acc.failed_signins, acc.locked_until = \
             hash_password(body.password), now, 0, None
-        db.execute(update(StrataEmailToken).where(StrataEmailToken.account_id == acc.id,
-                                                  StrataEmailToken.used_at.is_(None))
-                   .values(used_at=now).execution_options(synchronize_session=False))
+        A.void_links(db, acc.id)
     m = _accepted(db, request, acc, inv, t, body.token)
     A._audit(db, request, acc.id, "account.signup", via="invitation")
     session = A._new_session(db, acc)
