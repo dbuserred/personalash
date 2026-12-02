@@ -206,7 +206,18 @@ def call_tool(request: Request, db, pdb, proj: Project, name: str, args: dict, *
     if name == "get_advisors":
         return T.get_advisors(pdb)
     if name == "get_logs":
-        return T.get_logs(db, proj.id, int(args.get("limit") or 50), args.get("level"), environment_id=environment_id)
+        limit = args.get("limit") or 50
+        try:
+            if isinstance(limit, bool):
+                raise TypeError
+            limit = int(limit)
+        except (TypeError, ValueError):
+            raise errors.InvalidRequest("limit must be an integer", next_step="Pass a number of entries, e.g. 50.") \
+                from None
+        level = args.get("level")
+        if level is not None and not isinstance(level, str):
+            raise errors.InvalidRequest("level must be a string", next_step="e.g. error, warning or info.")
+        return T.get_logs(db, proj.id, limit, level, environment_id=environment_id)
     if name == "get_project_info":
         from .dataplane import _url, api_keys, project_secret
 
@@ -305,7 +316,11 @@ async def mcp(ref: str, request: Request, authorization: Annotated[str | None, H
             return oauth_mcp.unauthorized(request, ref, error="invalid_token" if raw else None, desc=exc.message)
         obs.note(role="agent")
         if isinstance(msg, list):
-            return JSONResponse([await _handle(request, db, t, proj, m) for m in msg])
+            # A notification (no id) gets no response, in a batch too.
+            replies = [await _handle(request, db, t, proj, m) if isinstance(m, dict)
+                       else _rpc(None, error={"code": -32600, "message": "invalid request"})
+                       for m in msg if not (isinstance(m, dict) and "id" not in m)]
+            return JSONResponse(replies) if replies else Response(status_code=202)
         if not isinstance(msg, dict) or "id" not in msg:
             return Response(status_code=202)  # a notification
         return JSONResponse(await _handle(request, db, t, proj, msg))

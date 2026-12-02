@@ -480,7 +480,8 @@ def _bearer_error(error: str, desc: str, status: int, scope: str | None = None) 
                         headers={**NO_STORE, "WWW-Authenticate": www})
 
 
-@router.api_route("/userinfo", methods=["GET", "POST"])
+@router.post("/userinfo")  # registered separately so each method has its own OpenAPI operationId
+@router.get("/userinfo")
 def userinfo(ref: str, request: Request, db: DB):
     from ..dataplane import _fetch_user
     from .verify import check, check_session

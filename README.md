@@ -190,6 +190,10 @@ resource "cp_environment" "dev" {
 }
 ```
 
+Existing objects import by project and ID: `terraform import cp_project.app <project-id>`,
+`terraform import cp_service.auth <project-id>/<service resource id>` and
+`terraform import cp_environment.dev <project-id>/<environment id or name>`.
+
 ## What else is in it
 
 - **Identity:**
@@ -244,9 +248,10 @@ The CLI calls the same API:
 ```bash
 cpctl --url http://localhost:8080 signup --email me@example.com --name Me
 cpctl projects create --name weekend-app      # Postgres first
-cpctl ops wait <operation-id>
+cpctl ops wait <operation-id>                 # exit 0 succeeded, 1 failed or cancelled, 3 timed out
 cpctl services enable <project-id> auth
 cpctl --dry-run projects resume <project-id>  # estimate and admission outcome, nothing started
+cpctl --dry-run projects delete <project-id>  # what it would remove; --dry-run never changes anything
 ```
 
 Agents use the MCP server like this:

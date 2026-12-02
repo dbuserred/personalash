@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -200,10 +201,12 @@ func (r *serviceResource) Configure(_ context.Context, req resource.ConfigureReq
 }
 
 type resourceView struct {
-	ID    string `json:"id"`
-	State string `json:"state"`
-	Name  string `json:"name"`
-	Kind  string `json:"kind"`
+	ID        string  `json:"id"`
+	State     string  `json:"state"`
+	Name      string  `json:"name"`
+	Kind      string  `json:"kind"`
+	Service   string  `json:"service"`
+	DeletedAt *string `json:"deleted_at"`
 }
 
 func (r *serviceResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -235,7 +238,9 @@ func (r *serviceResource) Read(ctx context.Context, req resource.ReadRequest, re
 	var v resourceView
 	err := r.c.Do(ctx, http.MethodGet, fmt.Sprintf("/v1/projects/%s/resources/%s", st.ProjectID.ValueString(),
 		st.ID.ValueString()), nil, &v)
-	if IsNotFound(err) {
+	// The API keeps a deleted resource's lineage readable (200, state "deleted"): a service
+	// disabled outside Terraform is gone all the same, so Terraform plans to enable it again.
+	if IsNotFound(err) || (err == nil && (v.State == "deleted" || v.DeletedAt != nil)) {
 		resp.State.RemoveResource(ctx)
 		return
 	}
@@ -243,8 +248,31 @@ func (r *serviceResource) Read(ctx context.Context, req resource.ReadRequest, re
 		resp.Diagnostics.AddError("Reading service", err.Error())
 		return
 	}
+	if v.Kind != "" && v.Kind != "service" {
+		resp.Diagnostics.AddError("Reading service", fmt.Sprintf("%s is a %s, not a service", v.ID, v.Kind))
+		return
+	}
+	if v.Service != "" {
+		st.Service = types.StringValue(v.Service) // filled in on import
+	}
 	st.State = types.StringValue(v.State)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &st)...)
+}
+
+// ImportState takes "<project_id>/<service resource id>", e.g. terraform import cp_service.auth prj_123/res_456.
+func (r *serviceResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	importProjectChild(ctx, req, resp, "<project_id>/<service resource id>")
+}
+
+// importProjectChild sets project_id and id from an import ID of the form "<project_id>/<id>".
+func importProjectChild(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse, form string) {
+	projectID, id, ok := strings.Cut(req.ID, "/")
+	if !ok || projectID == "" || id == "" || strings.Contains(id, "/") {
+		resp.Diagnostics.AddError("Unexpected import ID", fmt.Sprintf("Expected %s, got %q.", form, req.ID))
+		return
+	}
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("project_id"), projectID)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), id)...)
 }
 
 func (r *serviceResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {

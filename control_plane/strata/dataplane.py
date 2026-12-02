@@ -936,7 +936,8 @@ def rest_schema(ref: str, request: Request, db: DB, apikey: Key = None, authoriz
     return _run(pdb, who, lambda conn: {"tables": _tables(conn), "functions": _functions(conn)})
 
 
-@router.api_route("/rest/v1/{table}", methods=["GET", "HEAD"])
+@router.head("/rest/v1/{table}")  # registered separately so each method has its own OpenAPI operationId
+@router.get("/rest/v1/{table}")
 def rest_read(ref: str, table: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
     pdb = project_db(request, db, ref)
     who = caller(pdb, apikey, authorization)

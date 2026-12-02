@@ -71,7 +71,8 @@ func (r *environmentResource) read(ctx context.Context, m *environmentModel) err
 		m.ID.ValueString()), nil, &v); err != nil {
 		return err
 	}
-	m.Name, m.Tier = types.StringValue(v.Name), types.StringValue(v.Tier)
+	// An import may name the environment rather than give its ID: keep the ID the API answers with.
+	m.ID, m.Name, m.Tier = types.StringValue(v.ID), types.StringValue(v.Name), types.StringValue(v.Tier)
 	m.BranchID, m.EndpointID, m.Endpoint = types.StringValue(v.BranchID), types.StringValue(v.EndpointID),
 		types.StringValue(v.Endpoint)
 	return nil
@@ -124,6 +125,12 @@ func (r *environmentResource) Read(ctx context.Context, req resource.ReadRequest
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &st)...)
+}
+
+// ImportState takes "<project_id>/<environment id or name>", e.g. terraform import cp_environment.dev prj_123/dev.
+// from_environment is not read back: it only seeds the branch when the environment is created.
+func (r *environmentResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	importProjectChild(ctx, req, resp, "<project_id>/<environment id or name>")
 }
 
 func (r *environmentResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {

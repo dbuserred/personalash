@@ -223,7 +223,9 @@ async def handle(request, db, ref: str, token: str, msg) -> Response:
             return _rpc(id_, {"content": [{"type": "text", "text": f"Error: {exc.message}"}], "isError": True})
 
     if isinstance(msg, list):
-        return JSONResponse([await one(m) for m in msg if isinstance(m, dict)])
+        # A notification (no id) gets no response, in a batch too.
+        replies = [await one(m) for m in msg if isinstance(m, dict) and "id" in m]
+        return JSONResponse(replies) if replies else Response(status_code=202)
     if not isinstance(msg, dict) or "id" not in msg:
         return Response(status_code=202)
     return JSONResponse(await one(msg))

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import dataclass, field
+from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, Request
@@ -160,12 +161,37 @@ async def mcp(request: Request):
         claims, ctx = await run_in_threadpool(_caller, request)
     except errors.ControlPlaneError as exc:
         return _unauthorized(exc.message)
-    msg = await request.json()
+    try:
+        msg = json.loads(await request.body())
+    except ValueError:  # malformed JSON or not UTF-8
+        return JSONResponse(_rpc(None, error={"code": -32700, "message": "parse error"}), status_code=400)
     if isinstance(msg, list):
-        return JSONResponse([await _handle(request, claims, ctx, m) for m in msg])
+        if not msg:
+            return JSONResponse(_rpc(None, error={"code": -32600, "message": "empty batch"}), status_code=400)
+        # A notification (no id) gets no response, in a batch too.
+        replies = [await _handle(request, claims, ctx, m) if isinstance(m, dict)
+                   else _rpc(None, error={"code": -32600, "message": "invalid request"})
+                   for m in msg if not (isinstance(m, dict) and "id" not in m)]
+        return JSONResponse(replies) if replies else Response(status_code=202)
+    if not isinstance(msg, dict):
+        return JSONResponse(_rpc(None, error={"code": -32600, "message": "invalid request"}), status_code=400)
     if "id" not in msg:
         return Response(status_code=202)  # notification
     return JSONResponse(await _handle(request, claims, ctx, msg))
+
+
+def _invalid_arguments(tool: Tool, args: dict) -> str | None:
+    """Why `args` doesn't satisfy the tool's input schema (required arguments and their types), or None."""
+    missing = [k for k in tool.input.get("required", []) if args.get(k) is None]
+    if missing:
+        return f"missing required argument(s): {', '.join(missing)}"
+    types = {"string": str, "integer": int, "boolean": bool}
+    for k, v in args.items():
+        want = types.get(tool.input["properties"].get(k, {}).get("type"))
+        if want is not None and v is not None and \
+                (not isinstance(v, want) or (want is int and isinstance(v, bool))):
+            return f"argument {k} must be a {tool.input['properties'][k]['type']}"
+    return None
 
 
 async def _handle(request: Request, claims: dict, ctx, msg: dict) -> dict:
@@ -180,10 +206,18 @@ async def _handle(request: Request, claims: dict, ctx, msg: dict) -> dict:
         tools = await run_in_threadpool(_visible_tools, request, ctx)
         return _rpc(id_, {"tools": [_tool_json(t) for t in tools]})
     if method == "tools/call":
-        name, args = params.get("name"), dict(params.get("arguments") or {})
-        tool = TOOL_BY_NAME.get(name)
+        if not isinstance(params, dict):
+            return _rpc(id_, error={"code": -32602, "message": "params must be an object"})
+        name, args = params.get("name"), params.get("arguments") or {}
+        tool = TOOL_BY_NAME.get(name) if isinstance(name, str) else None
         if tool is None:
-            return _rpc(id_, error={"code": -32602, "message": f"unknown tool {name}"})
+            return _rpc(id_, error={"code": -32602, "message": f"unknown tool {str(name)[:80]}"})
+        if not isinstance(args, dict):
+            return _rpc(id_, error={"code": -32602, "message": "arguments must be an object"})
+        args = dict(args)
+        problem = _invalid_arguments(tool, args)
+        if problem:
+            return _rpc(id_, error={"code": -32602, "message": problem})
         if tool.method == "SQL":
             return _rpc(id_, await run_in_threadpool(_query, request, claims, ctx, args))
         return _rpc(id_, await _call_api(request, claims, tool, args))
@@ -210,7 +244,7 @@ async def _call_api(request: Request, claims: dict, tool: Tool, args: dict) -> d
         if args.get(k) is not None:
             params[k] = args.pop(k)
     params = params or None
-    path = tool.path.format(**args)
+    path = tool.path.format(**{k: quote(str(v), safe="") for k, v in args.items()})  # one path segment each
     body = None
     if tool.method == "POST":
         if tool.name == "create_branch":

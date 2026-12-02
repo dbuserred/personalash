@@ -208,11 +208,10 @@ def create_environment(project_id: str, body: EnvironmentIn, request: Request, d
         db.rollback()
         raise errors.Conflict(f"an environment named {body.name} exists", scope=proj.id,
                               next_step="Choose another name.") from None
+    # The response's "environment" comes from objects_for, so an idempotent replay carries it too.
     return accept(db, ctx, p, type="environment.create", tenant_id=proj.tenant_id, scope_id=proj.id,
                   request=request_, key=key, workspace_id=proj.workspace_id, project_id=proj.id,
-                  params={"environment_id": env.id, "from_branch_id": src.branch_id if src else None},
-                  extra=lambda op: {"environment": {"id": env.id, "name": env.name, "tier": env.tier,
-                                                    "limits": env.limits, "state": env.state}})
+                  params={"environment_id": env.id, "from_branch_id": src.branch_id if src else None})
 
 
 @router.get("/projects/{project_id}/environments/{env}", tags=["environments"])
