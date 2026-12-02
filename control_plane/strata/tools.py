@@ -313,9 +313,13 @@ def get_logs(db, project_id: str, limit: int = 50, level: str | None = None,
     """The project's recent logs from the control plane (API requests, connections, operations).
     `environment_id`: only that environment's resources' logs, as /v1 logs does for an
     environment-bound identity (SR-22)."""
-    from ..models import LogEntry, Resource
+    from ..models import LogEntry, Project, Resource
 
-    q = select(LogEntry).where(LogEntry.project_id == project_id).order_by(LogEntry.id.desc()).limit(
+    proj = db.get(Project, project_id)
+    # The owner's logs only: a transferred project's earlier logs are its old owner's.
+    q = select(LogEntry).where(LogEntry.project_id == project_id,
+                               LogEntry.tenant_id == (proj.tenant_id if proj is not None else None)
+                               ).order_by(LogEntry.id.desc()).limit(
         max(1, min(limit, 200)))
     if environment_id:
         q = q.where(LogEntry.resource_id.in_(select(Resource.id).where(Resource.environment_id == environment_id)))

@@ -324,7 +324,9 @@ def metric_value(db: Session, rule: AlertRule) -> float:
     m = rule.metric
     if m in ("compute_cu_s", "spend"):
         col = LedgerEntry.quantity if m == "compute_cu_s" else LedgerEntry.amount
+        # The rule's tenant's usage only: a transferred project's earlier usage is its old owner's.
         stmt = select(func.coalesce(func.sum(col), 0.0)).where(LedgerEntry.project_id == rule.project_id,
+                                                                LedgerEntry.tenant_id == rule.tenant_id,
                                                                 LedgerEntry.period == period_of(now))
         if m == "compute_cu_s":
             stmt = stmt.where(LedgerEntry.unit.like("%cu_s"))
@@ -333,7 +335,8 @@ def metric_value(db: Session, rule: AlertRule) -> float:
         return float(db.scalar(stmt))
     if m in ("errors_5m", "requests_5m"):
         stmt = select(func.count()).select_from(LogEntry).where(
-            LogEntry.project_id == rule.project_id, LogEntry.created_at >= now - timedelta(minutes=5))
+            LogEntry.project_id == rule.project_id, LogEntry.tenant_id == rule.tenant_id,
+            LogEntry.created_at >= now - timedelta(minutes=5))
         stmt = stmt.where(LogEntry.level == "error") if m == "errors_5m" else \
             stmt.where(LogEntry.service == "management-api")
         return float(db.scalar(stmt) or 0)

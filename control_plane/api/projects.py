@@ -1045,7 +1045,7 @@ def health(project_id: str, request: Request, db: DB, ctx: CTX):
                  for i in db.scalars(select(Incident).where(Incident.region == proj.region,
                                                             Incident.resolved_at.is_(None)))
                  if not i.services or set(i.services) & {s["service"] for s in services}]
-    ops_q = select(Operation).where(Operation.project_id == proj.id)
+    ops_q = select(Operation).where(Operation.project_id == proj.id, Operation.tenant_id == proj.tenant_id)
     if ctx.environment_id:  # its environment's operations, as GET /operations/{id} allows it
         ops_q = ops_q.where(Operation.resource_id.in_(
             select(Resource.id).where(Resource.environment_id == ctx.environment_id)))
@@ -1132,7 +1132,22 @@ def _op_for(db, ctx, op_id: str, level: int, action: str) -> Operation:
         return op
     if op.project_id:
         proj = db.get(Project, op.project_id)
-        authorize(db, ctx, action, level, tenant_id=op.tenant_id, workspace_id=proj.workspace_id, project_id=proj.id)
+        if op.type == "project.transfer_tenant" and (proj is None or proj.tenant_id != op.tenant_id):
+            # The accepting tenant's own operation, before the project became its own (or after a
+            # failed attempt): the destination's administrators, as for accepting it.
+            from ..authz import require_tenant_admin
+
+            require_tenant_admin(db, ctx, op.tenant_id, action)
+            return op
+        if proj is None or proj.tenant_id != op.tenant_id:
+            # The project moved to another tenant (PRJ-07): its earlier operations stay the
+            # history of the tenant that ran them, and no one can act on them any more, nor read
+            # them through the project: not the old owner (it lost the project), nor the new one.
+            if ctx.is_platform and level <= VIEWER:
+                return op
+            raise errors.NotFound("operation not found")
+        authorize(db, ctx, action, level, tenant_id=proj.tenant_id, workspace_id=proj.workspace_id,
+                  project_id=proj.id)
         if ctx.environment_id and not _in_environment(db, op.resource_id, ctx.environment_id):
             raise errors.NotFound("operation not found")  # an environment-bound identity sees its own only
     elif op.workspace_id:
@@ -1169,7 +1184,8 @@ def list_operations(project_id: str, db: DB, ctx: CTX, limit: int = 50, state: s
     (the controller pausing an idle database, a request waking it), counted in
     `automatic_hidden`; each item says whether it is `automatic`."""
     proj = _project_for(db, ctx, project_id, VIEWER, "operation.list")
-    stmt = select(Operation).where(Operation.project_id == proj.id)
+    # The current owner's operations only: a transferred project's earlier ones are its old owner's.
+    stmt = select(Operation).where(Operation.project_id == proj.id, Operation.tenant_id == proj.tenant_id)
     if state:
         stmt = stmt.where(Operation.state.in_(state.split(",")[:20]))
     if type:
@@ -1328,7 +1344,9 @@ def approve_operation(op_id: str, db: DB, ctx: CTX):
     if ctx.is_delegated or ctx.kind == "agent":
         raise errors.Forbidden("an agent cannot approve actions", scope=op.id)
     proj = db.get(Project, op.project_id)
-    level = effective_level(db, ctx, op.tenant_id, proj.workspace_id, proj.id)[0]
+    if proj is None or proj.tenant_id != op.tenant_id:  # _op_for lets only the transfer's own through
+        raise errors.Conflict("this operation does not wait on a project of its tenant", scope=op.id)
+    level = effective_level(db, ctx, proj.tenant_id, proj.workspace_id, proj.id)[0]
     is_owner = level >= OWNER
     if ctx.principal_id != op.on_behalf_of and not is_owner:
         raise errors.Forbidden("only the delegating person or a project owner can approve", scope=op.id)

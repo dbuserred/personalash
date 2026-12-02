@@ -202,9 +202,10 @@ def check_destination(db, platform, proj, kind: str, dest: dict, pipeline_id: st
             raise errors.InvalidRequest("path is a folder name: letters, digits, dashes, underscores")
         out = {"path": sub, "format": fmt}
     elif kind == "s3":
-        from ...models import StrataAwsConnection, StrataAwsResource
+        from ...models import StrataAwsResource
+        from ..aws.core import owned as aws_owned
 
-        conn = db.get(StrataAwsConnection, proj.id)
+        conn = aws_owned(db, proj.id, proj.tenant_id)
         if conn is None or conn.status != "verified" or conn.verified_role_arn != conn.role_arn:
             raise errors.Conflict("connect the project's AWS account first",
                                   next_step="An owner connects it in Settings, Integrations, AWS.")
@@ -221,7 +222,10 @@ def check_destination(db, platform, proj, kind: str, dest: dict, pipeline_id: st
         prefix = str((dest or {}).get("prefix") or f"strata/{proj.id}/{pipeline_id or 'pipeline'}").strip("/")
         if not D.PREFIX.match(prefix) or ".." in prefix.split("/") or "//" in prefix:
             raise errors.InvalidRequest("the prefix is a path of letters, digits and !_.*'()/- (no '..')")
+        # The organization's own pipelines only: whether another tenant writes somewhere is not
+        # this one's to learn (and their buckets are in their AWS accounts, not this one's).
         others = db.scalars(select(StrataPipeline).where(StrataPipeline.destination_kind == "s3",
+                                                         StrataPipeline.tenant_id == proj.tenant_id,
                                                          StrataPipeline.id != (pipeline_id or ""))).all()
         for p in others:
             d = p.destination or {}
@@ -470,10 +474,9 @@ def _destination_store(w: W, p: StrataPipeline):
         root.mkdir(parents=True, exist_ok=True)
         return D.LocalStore(root)
     if p.destination_kind == "s3":
-        from ...models import StrataAwsConnection
         from ..aws import core as aws
 
-        conn = w.db.get(StrataAwsConnection, p.project_id)
+        conn = aws.owned(w.db, p.project_id)
         if conn is None or conn.status != "verified" or conn.verified_role_arn != conn.role_arn:
             raise errors.PermanentStepError("the project's AWS connection isn't verified", "destination",
                                             next_step="An owner verifies it in Settings, Integrations, AWS.")

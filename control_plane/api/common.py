@@ -23,18 +23,25 @@ def check_name(name: str, what: str = "name") -> None:
 
 
 def objects_for(db: Session, op: Operation) -> dict:
+    """The objects an operation's answer carries, the first time and on an idempotent replay. Only
+    while they belong to the operation's tenant: a replay after the project moved to another tenant
+    (PRJ-07) must not show the old owner the project as it now is (its new publishable key, the
+    destination's workspace), nor show a destination the project before it is its own."""
+    def own(obj) -> bool:
+        return obj is not None and (op.tenant_id is None or obj.tenant_id == op.tenant_id)
+
     out = {}
     if op.project_id:
         p = db.get(Project, op.project_id)
-        if p is not None:
+        if own(p):
             out["project"] = project_view(db, p)
     if op.resource_id:
         r = db.get(Resource, op.resource_id)
-        if r is not None:
+        if own(r):
             out["resource"] = resource_view(r)
     if op.type == "environment.create" and op.request.get("environment_id"):
         env = db.get(Environment, op.request["environment_id"])
-        if env is not None:
+        if own(env):
             out["environment"] = environment_summary(env)
     return out
 

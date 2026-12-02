@@ -2,7 +2,7 @@
 
 How Strata runs dbt for a project, why it is built this way, and what was checked against dbt's
 own sources. The user guide is "Transformations (dbt)" in docs/strata.md; the threat-model rows
-are TM-DBT-1 to TM-DBT-8 in docs/threat-model.md. The code is in `control_plane/strata/dbt/`.
+are TM-DBT-1 to TM-DBT-9 in docs/threat-model.md. The code is in `control_plane/strata/dbt/`.
 
 ## Versions
 
@@ -52,7 +52,9 @@ control plane never imports dbt: only the sandboxed process does.
    900 s per command). With unprivileged user namespaces (`CP_DBT_SANDBOX=auto|namespace`):
    `unshare --user --map-root-user --net --mount --pid --fork --mount-proc --kill-child`; inside,
    every mount is remounted read-only except the run directory, the data directory, home
-   directories and `/dev/shm` are covered by empty tmpfs, and the network namespace has no
+   directories and `/dev/shm` are covered by empty tmpfs, so is the work directory
+   (`CP_DBT_WORK_DIR`, where other runs keep theirs) with only this run's directory bound back
+   in (TM-DBT-9), and the network namespace has no
    interface but a downed loopback. The database is reached through a Unix socket in the run
    directory that Strata forwards to the database host and port only (doing TLS itself when the
    engine requires it).

@@ -125,9 +125,9 @@ def _provider_ctx(request: Request, db, proj, row) -> tuple[sms.Provider, dict]:
                                       tenant_id=proj.tenant_id)) if row.phone_secret_ref else {}
     ctx = {"config": dict(row.phone_config or {}), "secrets": secrets_, "settings": s, "aws": None}
     if p.kind == "aws_sns":
-        from ..models import StrataAwsConnection
+        from .aws.core import owned as aws_owned
 
-        conn = db.get(StrataAwsConnection, proj.id)
+        conn = aws_owned(db, proj.id, proj.tenant_id)
         if conn is not None and conn.status == "verified" and conn.role_arn:
             ctx["aws"] = conn
         elif not s.strata_sms_sns_region:

@@ -904,8 +904,10 @@ def test_every_tm_dbt_row_names_tests_that_exist():
     root = Path(__file__).resolve().parents[1]
     doc = (root / "docs" / "threat-model.md").read_text()
     rows = [line for line in doc.splitlines() if line.startswith("| TM-DBT-")]
-    assert [r.split(" | ")[0][2:] for r in rows] == [f"TM-DBT-{i}" for i in range(1, 9)]
-    here = set(re.findall(r"^def (test_\w+)", Path(__file__).read_text(), re.M))
+    assert [r.split(" | ")[0][2:] for r in rows] == [f"TM-DBT-{i}" for i in range(1, 10)]
+    # TM-DBT-9's test (a run reading a sibling run's directory) is with the other isolation regressions.
+    here = {n for p in (Path(__file__), Path(__file__).parent / "test_shared_isolation_regressions.py")
+            for n in re.findall(r"^def (test_\w+)", p.read_text(), re.M)}
     for r in rows:
         named = [n.rstrip("_") for n in re.findall(r"`(test_\w+)", r)]
         assert named, r[:40]

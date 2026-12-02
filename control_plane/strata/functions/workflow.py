@@ -27,7 +27,7 @@ import time
 from sqlalchemy import select
 
 from ... import errors
-from ...models import Operation, Project, StrataAwsConnection, StrataFunction
+from ...models import Operation, Project, StrataFunction
 from ...operations import API_RUN, TERMINAL_OPS, Engine, Step, W, workflow
 from . import core as F
 from .templates import RUNTIMES
@@ -57,7 +57,7 @@ def _aws(w: W, fn: StrataFunction):
     """(connection, credentials) for the person who asked, through the project's verified role."""
     from ..aws import core as aws_core
 
-    conn = w.db.get(StrataAwsConnection, w.op.project_id)
+    conn = aws_core.owned(w.db, w.op.project_id)
     if conn is None or conn.status != "verified" or not conn.role_arn or conn.verified_role_arn != conn.role_arn:
         raise errors.PermanentStepError("the project's AWS role isn't connected and verified", "aws_connection",
                                         next_step="An owner connects AWS in Settings, Integrations, AWS, then retry.")

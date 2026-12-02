@@ -498,11 +498,15 @@ def reach(platform, backend, db, proj: Project, ep: Resource, branch: str | None
     ckey = (proj.id, branch or "main")
     hit = cache.get(ckey)
     # The same endpoint: a branch deleted and made again under its name (a GitHub preview branch
-    # reset for a new push) is another database.
+    # reset for a new push) is another database. And the same password and tenant: the endpoint's
+    # credentials rotated (credentials:rotate, a transfer to another tenant) change its secret
+    # reference, so the cached login with the old password is never used again.
     # And the same keys: the generation is read from the control plane's store on every request (one
     # primary-key lookup), so keys rotated through another API process stop working here at once
     # too, not when this cache entry expires (TM-DATAPLANE-12).
     if hit and hit[0] > time.monotonic() and getattr(hit[1], "endpoint_id", None) == ep.id \
+            and getattr(hit[1], "password_ref", None) == ep.outputs.get("secret_refs", {}).get("password") \
+            and getattr(hit[1], "tenant_id", None) == proj.tenant_id \
             and hit[1].generation == db.scalar(select(StrataProjectKey.generation)
                                                .where(StrataProjectKey.project_id == proj.id)):
         return hit[1]
@@ -525,6 +529,8 @@ def reach(platform, backend, db, proj: Project, ep: Resource, branch: str | None
     pdb.generation = row.generation
     pdb.platform = platform  # the OAuth server's keys and clients (strata/oauth_server/verify.py)
     pdb.endpoint_id = ep.id  # plain: the cached object outlives the session that loaded `ep`
+    pdb.password_ref = ep.outputs.get("secret_refs", {}).get("password")
+    pdb.tenant_id = proj.tenant_id
     key = (ep.outputs["database"], ep.outputs["user"], owner)
     if key not in ready:
         bootstrap(backend, ep.outputs["database"], owner, ep.outputs["user"])
@@ -1259,15 +1265,31 @@ def _fetch_user(conn, where: str, arg) -> dict | None:
     return dict(zip([c.name for c in cur.description], row)) if row else None
 
 
-def _anon_limiter(request: Request):
+# The per-address bucket across every project is this many times looser than one project's: it
+# stops one address flooding the region, while a shared egress address (a serverless platform, a
+# NAT) used by one tenant's end users can't use up another project's allowance (TM-DATAPLANE-4).
+ANON_GLOBAL_FACTOR = 10
+
+
+def _anon_limiters(request: Request):
     from ..limits import AnonymousLimiter
 
     st = request.app.state
-    lim = getattr(st, "strata_anon", None)
-    if lim is None:
-        s = st.platform.settings
-        lim = st.strata_anon = AnonymousLimiter(s.anon_burst, s.anon_refill, name="strata.anon")
-    return lim
+    s = st.platform.settings
+    if getattr(st, "strata_anon", None) is None:
+        st.strata_anon = AnonymousLimiter(s.anon_burst, s.anon_refill, name="strata.anon")
+    if getattr(st, "strata_anon_address", None) is None:
+        st.strata_anon_address = AnonymousLimiter(s.anon_burst * ANON_GLOBAL_FACTOR, s.anon_refill * ANON_GLOBAL_FACTOR,
+                                                  name="strata.anon.address")
+    return st.strata_anon, st.strata_anon_address
+
+
+def _anon_keys(request: Request) -> tuple[str, str]:
+    """(project and address, address): the project's end users from one address have their own
+    bucket, whatever other projects' traffic from that address did."""
+    addr = getattr(request.state, "client_ip", None) or "-"
+    ref = str(request.path_params.get("ref") or "-")[:64]
+    return f"{ref}|{addr}", addr
 
 
 def _anon_throttled() -> errors.Throttled:
@@ -1275,17 +1297,22 @@ def _anon_throttled() -> errors.Throttled:
 
 
 def _anon_limit(request: Request) -> None:
-    """Sign-up and token requests carry no credential to charge, so they draw on a per-address
-    bucket (the same limits as the control plane's own sign-in, SR-13; TM-DATAPLANE-4).
-    Blocking (a Valkey round trip): for sync endpoints, which run in a worker thread. Async code
-    uses `_anon_limit_async` (TM-VALKEY-6)."""
-    if not _anon_limiter(request).allow(getattr(request.state, "client_ip", None) or "-"):
+    """Sign-up and token requests carry no credential to charge, so they draw on a bucket per
+    project and address, and on a looser one per address across every project (the same limits
+    as the control plane's own sign-in, SR-13; TM-DATAPLANE-4). Blocking (a Valkey round trip):
+    for sync endpoints, which run in a worker thread. Async code uses `_anon_limit_async`
+    (TM-VALKEY-6)."""
+    per_project, per_address = _anon_limiters(request)
+    key, addr = _anon_keys(request)
+    if not per_project.allow(key) or not per_address.allow(addr):
         raise _anon_throttled()
 
 
 async def _anon_limit_async(request: Request) -> None:
     """`_anon_limit` for async endpoints: the Valkey round trip stays off the event loop."""
-    if not await _anon_limiter(request).allow_async(getattr(request.state, "client_ip", None) or "-"):
+    per_project, per_address = _anon_limiters(request)
+    key, addr = _anon_keys(request)
+    if not await per_project.allow_async(key) or not await per_address.allow_async(addr):
         raise _anon_throttled()
 
 

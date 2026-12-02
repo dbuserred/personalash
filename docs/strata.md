@@ -55,6 +55,17 @@ Rotating the keys (`POST /strata/v1/projects/{id}/api:rotate`) replaces the secr
 keys stop working at once, on every API server (each request checks the keys' generation). Every
 signed-in user's access token stops working too.
 
+**Moving a project to another organization** (a transfer between tenants, PRJ-07) rotates the
+keys the same way, along with the database passwords, so nothing the old organization held still
+works: deploy the new keys, and the project's **end users sign in again**. The project's data,
+tables, dashboards, notebooks, functions' code, pipelines (paused), dbt set-up, terminal scripts
+and end-user sign-in settings move with it. What was the old organization's does not: its links
+to AWS, GitHub, Vercel, Teradata, Enterprise MCP, Fivetran and dbt Cloud, its OpenTelemetry
+export, the Postgres endpoint's logins and allow-list, its people's assistant conversations and
+memories and terminal history, its agent tokens, and its operations, logs, usage and alerts
+(which stay in the old organization's history). Reconnect what you need under your own accounts.
+The full list is `TRANSFER_RULES` in `control_plane/transfers.py`.
+
 **Who a request runs as.** Requests reach the project's Postgres as its read-write endpoint login,
 then switch role:
 
@@ -843,7 +854,9 @@ the caller, the status and the arguments' SHA-256 (never the arguments). Agent c
 ### What the assistant remembers, and how to see or delete it
 
 If you're new to this: the assistant doesn't learn from your data in the background, and nothing
-it remembers is shared outside your project. It remembers four kinds of things.
+it remembers is shared outside your project. It remembers four kinds of things. None of them is
+handed to another organization: when a project is transferred to another organization, its
+conversations, notes and summaries are deleted, and the new owner's assistant starts empty.
 
 1. **Your conversations.** Each conversation you have in the **Ask AI** drawer is saved to your
    account, for this project only. Open the drawer and press the **clock** icon to see them; click

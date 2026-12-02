@@ -401,6 +401,15 @@ class Engine:
                     self._succeed(db, op)
                     return
                 step = wf.step(op)
+                if op.project_id and op.tenant_id and op.type != "project.transfer_tenant":
+                    proj = db.get(Project, op.project_id)
+                    if proj is not None and proj.tenant_id != op.tenant_id:
+                        # An operation never runs on a project its tenant no longer owns (PRJ-07).
+                        db.rollback()
+                        self._handle_error(op_id, step, errors.PermanentStepError(
+                            "the project was transferred to another tenant", "conflict",
+                            next_step="Nothing to do: the project's new owner manages it now."))
+                        return
                 cur = op.steps[op.current_step]
                 if cur["state"] in ("pending", "running", "retrying", "error"):
                     steps = [dict(x) for x in op.steps]

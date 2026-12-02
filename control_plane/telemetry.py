@@ -171,9 +171,11 @@ def console_metrics(db: Session, proj: Project, registry, environment_id: str | 
     in_env = (L.resource_id.in_(select(Resource.id).where(Resource.environment_id == environment_id)),) \
         if environment_id else ()
     req_count = db.scalar(select(func.count()).select_from(L).where(
-        L.project_id == proj.id, L.service == "management-api", L.created_at >= since, *in_env)) or 0
+        L.project_id == proj.id, L.tenant_id == proj.tenant_id, L.service == "management-api",
+        L.created_at >= since, *in_env)) or 0
     errs = db.scalar(select(func.count()).select_from(L).where(
-        L.project_id == proj.id, L.level == "error", L.created_at >= since, *in_env)) or 0
+        L.project_id == proj.id, L.tenant_id == proj.tenant_id, L.level == "error", L.created_at >= since,
+        *in_env)) or 0
     from .models import MetricPoint
     from .series import summary as perf
 
@@ -212,8 +214,8 @@ class Exporter:
 
     def export(self, db: Session, exp: TelemetryExport, *, force_metrics: bool = False) -> dict:
         proj = db.get(Project, exp.project_id)
-        if proj is None or proj.deleted_at is not None or not exp.enabled:
-            return {}
+        if proj is None or proj.deleted_at is not None or not exp.enabled or exp.tenant_id != proj.tenant_id:
+            return {}  # (an export is its tenant's configuration: never another owner's telemetry)
         wm, sent = dict(exp.watermarks or {}), dict(exp.exported or {})
         out = {}
         try:
@@ -227,7 +229,9 @@ class Exporter:
                 self._settle_logs(wm)
             if "traces" in exp.signals:
                 after = wm.get("traces", "")
-                stmt = select(Operation).where(Operation.project_id == proj.id, Operation.finished_at.is_not(None))
+                # The owner's operations only: a transferred project's earlier ones are its old owner's.
+                stmt = select(Operation).where(Operation.project_id == proj.id, Operation.tenant_id == proj.tenant_id,
+                                               Operation.finished_at.is_not(None))
                 if after:
                     from datetime import datetime
 

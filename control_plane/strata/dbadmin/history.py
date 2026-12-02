@@ -57,7 +57,8 @@ def history(db, pdb, project_id: str) -> dict:
 
     rows = _run_read(pdb, read)
     events = list(db.scalars(select(AuditEvent).where(
-        AuditEvent.project_id == project_id, AuditEvent.decision == "allow",
+        AuditEvent.project_id == project_id, AuditEvent.tenant_id == pdb.project.tenant_id,
+        AuditEvent.decision == "allow",
         or_(AuditEvent.action.in_(AUDITED), AuditEvent.action.like("strata.dbadmin.%")))
         .order_by(AuditEvent.id.desc()).limit(MAX_ENTRIES)))
     # "submitted" precedes the result of a CREATE INDEX CONCURRENTLY: the result is the entry. A GitHub

@@ -211,6 +211,27 @@ class AnalyticsAdapter(Adapter):
             return {"warm_pool": "ok", "slot": params.get("slot")}
         return {}
 
+    def move_session(self, session_id: str, from_tenant: str, to_tenant: str) -> Path:
+        """A session's files from one tenant's folder to another's, for a project transfer
+        (transfers.py): the database, its write-ahead log, its parked (encrypted) form and DuckDB's
+        spill directory. Idempotent: what is already in the new folder stays. Returns the new path."""
+        for t in (session_id, from_tenant, to_tenant):
+            if not _SAFE.match(t):
+                raise ValueError(f"unsafe identifier {t!r}")
+        src_dir, dst_dir = self.root / from_tenant, self.root / to_tenant
+        dst_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        name = f"{session_id}.duckdb"
+        with self._lock:
+            for suffix in ("", ".wal", ".cmk", ".tmp"):
+                src, dst = src_dir / (name + suffix), dst_dir / (name + suffix)
+                if src.exists() and not dst.exists():
+                    src.rename(dst)
+            try:
+                src_dir.rmdir()
+            except OSError:
+                pass
+        return dst_dir / name
+
     def destroy_tenant(self, tenant_id: str) -> None:  # pragma: no cover - ops helper
         if _SAFE.match(tenant_id):
             shutil.rmtree(self.root / tenant_id, ignore_errors=True)
