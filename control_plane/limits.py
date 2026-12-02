@@ -44,7 +44,8 @@ class RateLimiter:
 
 
 ANONYMOUS_PATHS = ("/v1/signup", "/v1/oauth/token", "/v1/auth/", "/strata/v1/signup", "/strata/v1/signin",
-                   "/strata/v1/verify")
+                   "/strata/v1/verify", "/strata/v1/password/reset")
+# (POST /strata/v1/password/forgot has its own, quieter limit: over it, the same 202 and nothing sent.)
 # A Strata project's end-user sign-up and token endpoints (TM-DATAPLANE-4): the project ID is in
 # the path, so they can't be a prefix above. The data plane limits them itself (dataplane.
 # _anon_limit, with the same burst and refill); the request middleware can use this too.

@@ -553,6 +553,8 @@ function errorBox(e, title) {
     [/^\/dashboard\/sign-in\/?$/, rSignIn],
     [/^\/dashboard\/sign-up\/?$/, rSignUp],
     [/^\/dashboard\/verify\/?$/, rVerify],
+    [/^\/dashboard\/forgot-password\/?$/, rForgotPassword],
+    [/^\/dashboard\/reset-password\/?$/, rResetPassword],
     [/^\/dashboard\/github\/(callback|setup)\/?$/, rGitHub],
     [/^\/dashboard\/google\/callback\/?$/, rGoogle],
     [/^\/dashboard\/vercel\/callback\/?$/, function (my) { return VX().callback(my); }],
@@ -731,18 +733,19 @@ function errorBox(e, title) {
     session.del('strata.flash');
     return h('div', { class: 'notice info mb' }, h('span', { text: f }));
   }
-  function demoBox(delivery) {
+  function demoBox(delivery, what) {
     if (!delivery) return null;
+    what = what || 'confirmation link';
     if (delivery.link) {
       let url = null;
       try { url = new URL(delivery.link, location.origin); } catch (e) { url = null; }
       if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:')) return null;
       return h('div', { class: 'notice demo' },
         h('strong', { text: "Demo mode: email isn't configured on this server" }),
-        h('p', { class: 'small', text: 'This server can\'t send email, so the confirmation link that would normally arrive in your inbox is shown here instead.' }),
+        h('p', { class: 'small', text: 'This server can\'t send email, so the ' + what + ' that would normally arrive in your inbox is shown here instead.' }),
         h('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: function () {
           if (url.origin === location.origin) go(url.pathname + url.search); else location.assign(url.href);
-        } }, h('span', { text: 'Open confirmation link' })));
+        } }, h('span', { text: 'Open ' + what })));
     }
     if (delivery.reason) return h('div', { class: 'notice warn' }, h('strong', { text: "We couldn't send the email" }), h('p', { class: 'small', text: cap(delivery.reason) }));
     return null;
@@ -806,9 +809,13 @@ function errorBox(e, title) {
     const pw = pwField('si-pw', 'current-password');
     const err = h('div', { class: 'form-error' });
     const btn = h('button', { class: 'btn btn-primary btn-block', type: 'submit', text: 'Sign in', 'data-busy': 'Signing in…' });
+    // Carries the address typed so far to the next page (this tab's storage, never the URL).
+    const forgot = h('a', { class: 'label-link', href: '/dashboard/forgot-password', id: 'si-forgot', text: 'Forgot password?', onclick: function () {
+      if (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email.value.trim())) session.set(FORGOT_EMAIL_KEY, email.value.trim()); else session.del(FORGOT_EMAIL_KEY);
+    } });
     const form = h('form', { novalidate: true },
       h('div', { class: 'field' }, h('label', { for: 'si-email', text: 'Email' }), email),
-      h('div', { class: 'field' }, h('label', { for: 'si-pw', text: 'Password' }), pw.el),
+      h('div', { class: 'field' }, h('div', { class: 'label-row' }, h('label', { for: 'si-pw', text: 'Password' }), forgot), pw.el),
       err, btn);
     form.addEventListener('submit', function (e) {
       e.preventDefault();
@@ -899,6 +906,128 @@ function errorBox(e, title) {
       pkOnly ? null : h('div', { class: 'row mt-s center-row' }, swap),
       h('p', { class: 'auth-alt' }, h('button', { class: 'btn btn-ghost btn-sm', type: 'button', text: 'Back to sign in', onclick: function () { render(); } })));
     if (!pkOnly) setTimeout(function () { code.focus(); }, 0);
+  }
+
+  // A forgotten password. The reply to "send me a link" is the same for every address, so the page
+  // says only what might have happened. The emailed link (/dashboard/reset-password?token=...)
+  // moves its token out of the address bar into this tab's storage at once, as invitations do.
+  const FORGOT_EMAIL_KEY = 'strata.forgotEmail';
+  const RESET_KEY = 'strataReset'; // not "strata.": signing in or out (clearAll) keeps it
+  const FORGOT_SENT = "If an account exists for that address, we've emailed a link. It expires in 30 minutes.";
+  async function rForgotPassword() {
+    setTitle('Reset your password');
+    const email = h('input', { type: 'email', id: 'fp-email', name: 'email', required: true, autocomplete: 'email', placeholder: 'you@example.com', autofocus: true });
+    email.value = session.get(FORGOT_EMAIL_KEY) || '';
+    session.del(FORGOT_EMAIL_KEY);
+    const err = h('div', { class: 'form-error' });
+    const btn = h('button', { class: 'btn btn-primary btn-block', type: 'submit', id: 'fp-send', text: 'Send reset link', 'data-busy': 'Sending…' });
+    const card = h('div', { class: 'auth-card' });
+    const form = h('form', { novalidate: true },
+      h('div', { class: 'field' }, h('label', { for: 'fp-email', text: 'Email' }), email), err, btn);
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      err.replaceChildren();
+      const em = email.value.trim();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em)) { mount(err, errorBox({ message: 'Enter a valid email address' })); email.focus(); return; }
+      busy(btn, async function () {
+        const r = await request('/strata/v1/password/forgot', { method: 'POST', body: { email: em } });
+        setTitle('Check your email');
+        const notice = r.notice ? h('div', { class: 'notice demo' }, h('strong', { text: "Demo mode: email isn't configured on this server" }),
+          h('p', { class: 'small', text: 'The email that would be sent: ' + r.notice.text })) : null;
+        mount(card,
+          h('div', { class: 'big-icon' }, icon('mail')),
+          h('h1', { text: 'Check your email' }),
+          h('p', { id: 'fp-sent', text: FORGOT_SENT }),
+          h('p', { class: 'muted small', text: "Signed up with Google or GitHub? There's no password to reset: the email says how to sign in. Nothing there? Check your spam folder, or try again in a few minutes." }),
+          demoBox(r.delivery, 'password reset link'), notice,
+          h('p', { class: 'auth-alt' }, h('a', { href: '/dashboard/sign-in', text: 'Back to sign in' }), ' · ',
+            h('button', { class: 'btn btn-ghost btn-sm', type: 'button', text: 'Use another address', onclick: function () { render(); } })));
+      }, err);
+    });
+    mount(card,
+      h('div', { class: 'big-icon' }, icon('lock')),
+      h('h1', { text: 'Forgot your password?' }),
+      h('p', { class: 'muted', text: "Enter the email you sign in with. We'll send you a link to choose a new password." }),
+      form,
+      h('p', { class: 'auth-alt' }, 'Remembered it? ', h('a', { href: '/dashboard/sign-in', text: 'Back to sign in' })));
+    authLayout(card);
+  }
+
+  async function rResetPassword() {
+    setTitle('Choose a new password');
+    const p = new URLSearchParams(location.search);
+    if (p.get('token')) { session.set(RESET_KEY, p.get('token')); history.replaceState(null, '', '/dashboard/reset-password'); }
+    const token = session.get(RESET_KEY);
+    const card = h('div', { class: 'auth-card' });
+    authLayout(card);
+    function newLink(title, e) {
+      mount(card, h('div', { class: 'big-icon' }, icon('lock')), h('h1', { text: title }),
+        e ? errorBox(e) : h('p', { class: 'muted', text: 'The reset link is missing its token. Open the full link from your email, or ask for a new one.' }),
+        h('div', { class: 'row mt' }, h('a', { class: 'btn btn-primary', href: '/dashboard/forgot-password', text: 'Request a new link' }), h('a', { class: 'btn', href: '/dashboard/sign-in', text: 'Back to sign in' })));
+    }
+    if (!token) { newLink('This link is incomplete'); return; }
+    const pw = pwField('rp-pw', 'new-password');
+    const pw2 = pwField('rp-pw2', 'new-password');
+    pw2.input.name = 'password-confirm';
+    const code = h('input', { type: 'text', id: 'rp-code', class: 'mono', autocomplete: 'one-time-code', spellcheck: 'false', autocapitalize: 'off', placeholder: '123456 or a recovery code' });
+    const codeExtra = h('div');
+    const codeField = h('div', { class: 'field', hidden: true },
+      h('label', { for: 'rp-code', text: 'Authentication code' }), code,
+      h('div', { class: 'hint', text: 'Two-factor authentication is on for this account: the 6-digit code from your authenticator app, or one of your recovery codes.' }),
+      codeExtra);
+    const err = h('div', { class: 'form-error' });
+    const btn = h('button', { class: 'btn btn-primary btn-block', type: 'submit', id: 'rp-save', text: 'Set new password', 'data-busy': 'Saving…' });
+    const form = h('form', { novalidate: true },
+      h('div', { class: 'field' }, h('label', { for: 'rp-pw', text: 'New password' }), pw.el, h('div', { class: 'hint', text: 'At least 8 characters.' })),
+      h('div', { class: 'field' }, h('label', { for: 'rp-pw2', text: 'Confirm new password' }), pw2.el),
+      codeField, err, btn);
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      err.replaceChildren();
+      if (pw.input.value.length < 8) { mount(err, errorBox({ message: 'Your password needs at least 8 characters' })); pw.input.focus(); return; }
+      if (pw.input.value !== pw2.input.value) { mount(err, errorBox({ message: "The passwords don't match" })); pw2.input.focus(); return; }
+      if (!codeField.hidden && !code.value.trim()) { mount(err, errorBox({ message: 'Enter a code from your authenticator app, or a recovery code' })); code.focus(); return; }
+      busy(btn, async function () {
+        let r;
+        try {
+          r = await request('/strata/v1/password/reset', { method: 'POST', body: { token: token, password: pw.input.value, code: codeField.hidden ? '' : code.value.trim() } });
+        } catch (e) {
+          if (e.status === 403 && e.details && e.details.mfa_required) {
+            const methods = e.details.methods || ['totp', 'recovery_code'];
+            const wasHidden = codeField.hidden;
+            codeField.hidden = false;
+            // A passkey can stand in for the code once you're signed in with it (a passkey alone
+            // signs in: no password needed).
+            if (methods.indexOf('webauthn') >= 0 && AX()) {
+              mount(codeExtra, S.token ? AX().codeButton(code)
+                : h('p', { class: 'small muted mt-s' }, 'Using a passkey? ', h('a', { href: '/dashboard/sign-in?next=' + enc('/dashboard/reset-password'), text: 'Sign in with it' }), ' first (it needs no password), then come back to this page.'));
+            }
+            if (wasHidden) mount(err, h('div', { class: 'notice info', role: 'alert' }, h('strong', { text: 'Enter your second factor' }), h('p', { class: 'small', text: 'Your email link alone isn\'t enough to reset the password of an account with two-factor authentication.' })));
+            else { mount(err, errorBox(e)); code.select(); }
+            code.focus();
+            return;
+          }
+          if (e.details && e.details.link_invalid) { session.del(RESET_KEY); newLink("This link can't be used", e); return; }
+          throw e;
+        }
+        session.del(RESET_KEY);
+        clearAll(); // every session ended on the server: this tab's too
+        setTitle('Password changed');
+        mount(card,
+          h('div', { class: 'big-icon' }, icon('check')),
+          h('h1', { text: 'Your password was changed' }),
+          h('p', { class: 'muted', id: 'rp-done', text: "You've been signed out on every device. Sign in with your new password." }),
+          r.notice ? h('div', { class: 'notice demo' }, h('strong', { text: "Demo mode: email isn't configured on this server" }), h('p', { class: 'small', text: 'We would also email you: ' + r.notice.subject + '.' })) : null,
+          h('a', { class: 'btn btn-primary btn-block mt', href: '/dashboard/sign-in', id: 'rp-signin', text: 'Sign in' }));
+      }, err);
+    });
+    mount(card,
+      h('div', { class: 'big-icon' }, icon('lock')),
+      h('h1', { text: 'Choose a new password' }),
+      h('p', { class: 'muted', text: 'Resetting your password signs you out on every device.' }),
+      form,
+      h('p', { class: 'auth-alt' }, h('a', { href: '/dashboard/sign-in', text: 'Back to sign in' })));
+    setTimeout(function () { pw.input.focus(); }, 0);
   }
 
   // Sign in with GitHub: shown only when this server has it set up (GET /strata/v1/github/config).

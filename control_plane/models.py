@@ -933,8 +933,12 @@ class StrataSession(Base):
 
 
 class StrataEmailToken(Base):
-    """A link sent by email: confirming a new account's address (purpose `signup`), or a new
-    address for an existing account (`email_change`, with the address in `new_email`)."""
+    """A link sent by email: confirming a new account's address (purpose `signup`), a new
+    address for an existing account (`email_change`, with the address in `new_email`), or
+    resetting a forgotten password (`password_reset`). A reset link is bound to the account as it
+    was when the link was sent: `bound_to` is a fingerprint of its ID, email and password hash, so
+    a change of either makes the link useless. `reset_notice` rows record (already used) the
+    notices sent instead of a reset link to accounts without a password, for the hourly quota."""
     __tablename__ = "strata_email_tokens"
     token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     account_id: Mapped[str] = mapped_column(String(32), index=True)
@@ -943,6 +947,7 @@ class StrataEmailToken(Base):
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
     used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     new_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    bound_to: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class StrataMfaFactor(TimestampMixin, Base):
