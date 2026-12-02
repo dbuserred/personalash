@@ -33,9 +33,10 @@ def test_read_only_endpoint_reads_only_its_own_database(client, signup, run, pla
     try:
         _, ro, rw = _endpoints(client, signup(), run)
         base = ro.rsplit("/", 1)[0].split("?")[0]
-        with psycopg.connect(f"{base}/postgres") as c:  # PUBLIC may still connect to `postgres` ...
-            with pytest.raises(psycopg.errors.InsufficientPrivilege):
-                c.execute(f"SELECT v FROM {secret}")  # ... but there is nothing it may read
+        # PUBLIC may no longer even connect to `postgres` (the engine's cluster hardening,
+        # TM-DATAPLANE-10), so there is nothing there it could read.
+        with pytest.raises(psycopg.OperationalError, match="permission denied for database"):
+            psycopg.connect(f"{base}/postgres").close()
         # Its own database: what exists now and what the owner creates later.
         with psycopg.connect(rw) as c:
             c.execute("CREATE TABLE later (v text)")
