@@ -12,7 +12,7 @@ projects, the Mercury engine and the secret store), so it doubles as an end-to-e
 | Account API | `/strata/v1` |
 | Each project's API | `/p/<project id>/rest/v1`, `/auth/v1`, `/storage/v1` |
 | Code | [`control_plane/strata/`](../control_plane/strata) |
-| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_mfa.py`](../tests/test_strata_mfa.py) and [`test_strata_email_verify.py`](../tests/test_strata_email_verify.py) (two-factor sign-in and email confirmation), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver), [`test_strata_teradata_emcp.py`](../tests/test_strata_teradata_emcp.py) (Teradata Enterprise MCP, with a fake server), [`test_strata_github.py`](../tests/test_strata_github.py) (GitHub integration, with a fake GitHub), [`test_strata_terminal.py`](../tests/test_strata_terminal.py) (the terminal), [`test_strata_aws.py`](../tests/test_strata_aws.py) (AWS integration, with botocore's Stubber), [`test_strata_functions.py`](../tests/test_strata_functions.py) (Functions on AWS Lambda, with botocore's Stubber), [`test_strata_iam.py`](../tests/test_strata_iam.py) and [`test_iam_policy_engine.py`](../tests/test_iam_policy_engine.py) (AWS IAM: sign-in and policies) |
+| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_mfa.py`](../tests/test_strata_mfa.py) and [`test_strata_email_verify.py`](../tests/test_strata_email_verify.py) (two-factor sign-in and email confirmation), [`test_strata_password_reset.py`](../tests/test_strata_password_reset.py) (resetting a forgotten password), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver), [`test_strata_teradata_emcp.py`](../tests/test_strata_teradata_emcp.py) (Teradata Enterprise MCP, with a fake server), [`test_strata_github.py`](../tests/test_strata_github.py) (GitHub integration, with a fake GitHub), [`test_strata_terminal.py`](../tests/test_strata_terminal.py) (the terminal), [`test_strata_aws.py`](../tests/test_strata_aws.py) (AWS integration, with botocore's Stubber), [`test_strata_functions.py`](../tests/test_strata_functions.py) (Functions on AWS Lambda, with botocore's Stubber), [`test_strata_iam.py`](../tests/test_strata_iam.py) and [`test_iam_policy_engine.py`](../tests/test_iam_policy_engine.py) (AWS IAM: sign-in and policies) |
 
 ## The journey
 
@@ -2537,7 +2537,7 @@ How it works, for the curious:
 | Recovery codes | 10 random characters each (50 bits), kept only as an HMAC under a key derived from the master key. |
 | The QR code | Drawn as SVG on the server by a small encoder (`strata/qr.py`, after Project Nayuki's MIT-licensed generator; licence in the file), so no script comes from a CDN. |
 | Sign-in | `POST /strata/v1/signin` answers `{"mfa_required": true, "challenge": "smc_..."}` instead of a session; `POST /strata/v1/signin/mfa` with `{"challenge", "code"}` returns the session. The challenge is single-use and lasts 5 minutes. |
-| Audit | `account.mfa_enroll`, `account.mfa_disable`, `account.mfa_failed`, `account.mfa_recovery_code_used`, `account.mfa_recovery_codes_regenerate`, `account.email_change_requested`, `account.email_change`, `org.require_mfa`. |
+| Audit | `account.mfa_enroll`, `account.mfa_disable`, `account.mfa_failed`, `account.mfa_recovery_code_used`, `account.mfa_recovery_codes_regenerate`, `account.email_change_requested`, `account.email_change`, `account.password_reset_requested`, `account.password_reset`, `org.require_mfa`. |
 
 Endpoints (all under `/strata/v1`, with the session): `GET /mfa`, `POST /mfa/totp` (password,
 and a passkey `pkr_` code when a passkey is on),
@@ -2555,6 +2555,76 @@ and a passkey `pkr_` code when a passkey is on),
   up to 5 an hour. It answers the same for every address.
 - **Changing your email** (Settings: Security): we send a link to the **new** address, and a
   notice to the current one. Nothing changes until the link is opened (with your password).
+
+### Resetting a forgotten password
+
+1. On the sign-in page, choose **Forgot password?** (`/dashboard/forgot-password`) and enter your
+   email. The page always says the same thing: "If an account exists for that address, we've
+   emailed a link. It expires in 30 minutes."
+2. Open the link in the email (`/dashboard/reset-password?token=...`). The page takes the token
+   out of the address bar straight away. Enter a new password twice (at least 8 characters, as for
+   sign-up).
+3. **With two-factor authentication on**, the page then asks for a current code from your
+   authenticator app or one of your recovery codes. The emailed link alone is never enough, so
+   someone who gets into your mailbox still can't take over the account. If your second factor
+   is a passkey, sign in with the passkey first (it needs no password), come back to the page and
+   choose **Use a passkey instead**.
+4. Then choose **Sign in** and use the new password. The reset doesn't sign you in.
+
+What a reset does, all in one transaction:
+
+- sets the new password, and **signs you out everywhere**: every dashboard session ends, and so
+  do the dashboard's one-hour organization tokens and any sign-in that is waiting for its second
+  step;
+- uses up the link and voids any other links still out for the account (older reset links,
+  pending email-change links);
+- clears the failed sign-in count and any pause;
+- records `account.password_reset` in the audit log (`account.password_reset_requested` when a
+  link is sent) and emails you "Your Strata password was changed".
+
+It does **not** revoke the organization's API keys, project keys or AI agent tokens. Those are
+separate credentials, not tied to your password. If you're resetting because you think someone
+else got in, revoke and rotate them yourself as well (organization settings, project API keys,
+agent tokens).
+
+**The link** works once and expires after 30 minutes. It stops working sooner if you ask for
+another one (only the newest works), or if the account's password or email changes after it was
+sent. Each link is 32 random bytes. Only its SHA-256 is stored, together with a fingerprint of the
+account's email and password hash at the time, which is how a later change makes the link
+useless. Emailed links are built from `CP_PUBLIC_URL`, never from the request's `Host` header.
+
+**Accounts made with Continue with Google or GitHub** have no password to reset. Asking for a
+reset emails them a short note saying which service they sign in with, with no link.
+
+**Nothing to find out.** The form answers `202` with the same body for every address: unknown,
+a sign-up nobody confirmed, an account without a password, a paused account, or a real one. The
+email goes out after the reply, so the reply's timing doesn't give it away either. Unknown and
+unconfirmed addresses get no email. Emails are limited to 5 an hour per account (the same quota as
+confirmation links) and requests to 20 an hour per client address. Over either limit the reply is
+still the same `202`, and nothing is sent. (Show-links mode, for demos and captured mail, puts the
+link or note in the reply, so there it does tell addresses apart, as it does for sign-up.)
+
+**While paused, and wrong codes.** A paused account (10 wrong passwords or codes in a row) can't
+reset until the pause ends, but the link stays usable for the rest of its 30 minutes. A missing
+code also leaves the link unused. Wrong codes count towards the same pause as wrong passwords.
+
+API (no session needed):
+
+```bash
+curl -X POST "$STRATA/strata/v1/password/forgot" -H 'Content-Type: application/json' \
+  -d '{"email": "you@example.com"}'
+# 202 {"status": "check_your_email", "message": "If an account exists for that address, ..."}
+
+curl -X POST "$STRATA/strata/v1/password/reset" -H 'Content-Type: application/json' \
+  -d '{"token": "<from the link>", "password": "a new passphrase", "code": "123456"}'
+# 200 {"reset": true}
+# 403 {"error": {"code": "forbidden", "details": {"mfa_required": true, "methods": ["totp", "recovery_code"]}, ...}}
+#     two-factor is on and no code (or a wrong one) was sent: the link is still usable
+# 403 "too many wrong attempts: this account is paused for 15 minutes": the link is still usable
+# 422 {"error": {"code": "invalid_request", "details": {"link_invalid": true},
+#      "next_step": "Request a new link: Forgot password? on the sign-in page.", ...}}
+#     the link is unknown, used, expired, replaced by a newer one, or the password or email changed
+```
 
 ## Team members and invitations
 

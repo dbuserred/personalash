@@ -28,7 +28,7 @@ from datetime import timedelta
 from email.message import EmailMessage
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Header, Request
+from fastapi import APIRouter, BackgroundTasks, Header, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import case, delete, func, literal, or_, select, update
 
@@ -554,14 +554,17 @@ def resend(body: ResendIn, request: Request, db: DB):
     return out
 
 
+CONFIRM_PURPOSES = ("signup", "email_change")  # what /verify takes; a reset link goes to /password/reset
+
+
 def _claim_link(db, token: str) -> str | None:
-    """Mark an unused, unexpired link used, in one statement: two requests with the same link can't
-    both get past it. The link's account ID, or None."""
+    """Mark an unused, unexpired confirmation link used, in one statement: two requests with the
+    same link can't both get past it. The link's account ID, or None."""
     now = clock.now()
     h = sha256(token)
     res = db.execute(update(StrataEmailToken)
                      .where(StrataEmailToken.token_hash == h, StrataEmailToken.used_at.is_(None),
-                            StrataEmailToken.expires_at > now)
+                            StrataEmailToken.purpose.in_(CONFIRM_PURPOSES), StrataEmailToken.expires_at > now)
                      .values(used_at=now).execution_options(synchronize_session=False))
     if res.rowcount != 1:
         return None
@@ -587,7 +590,7 @@ def verify(body: VerifyIn, request: Request, db: DB):
     the change). A wrong password leaves the link unused and counts in the sign-in lockout. An
     account with two-factor sign-in on is confirmed but not signed in: that takes the code."""
     row = db.get(StrataEmailToken, sha256(body.token))
-    if row is None or row.used_at is not None or row.expires_at <= clock.now():
+    if row is None or row.purpose not in CONFIRM_PURPOSES or row.used_at is not None or row.expires_at <= clock.now():
         raise _bad_link()
     acc = db.get(StrataAccount, row.account_id)
     if acc is None:
@@ -976,6 +979,237 @@ def change_email(body: EmailChangeIn, request: Request, db: DB, authorization: A
     if _shown(delivery):
         reply["delivery"] = _shown(delivery)
     return reply
+
+
+# ---- a forgotten password -----------------------------------------------------------------------------
+#
+# POST /password/forgot mails a reset link to a confirmed account with a password (an account made
+# with Google or GitHub gets a notice saying so instead; anything else gets nothing), always with
+# the same 202. POST /password/reset sets a new password with the link, and with the second factor
+# when two-factor sign-in is on: a mailbox alone never gets past it.
+
+RESET_TTL = timedelta(minutes=30)
+FORGOT_PER_IP_HOUR = 20         # requests per client address and hour; beyond it the same 202, nothing sent
+RESET = "password_reset"
+RESET_NOTICE = "reset_notice"   # a record (already used) of a notice sent instead of a link, for the quota
+
+_FORGOT = {"status": "check_your_email",
+           "message": "If an account exists for that address, we've emailed a link. It expires in 30 minutes."}
+
+
+def _reset_binding(acc: StrataAccount) -> str:
+    """What a reset link is bound to: the account, its email and its password hash. A new password
+    (a new salt, even for the same password) or a new email changes it, and the link stops working."""
+    return sha256(f"{acc.id}\0{acc.email}\0{acc.password_hash}")
+
+
+def _forgot_ip_ok(request: Request) -> bool:
+    """A bucket per client address (the region's with CP_VALKEY_URL, else this process's). Blocking
+    with Valkey: the endpoint is sync, so it runs in a worker thread."""
+    from ..limits import AnonymousLimiter
+
+    st = request.app.state
+    lim = getattr(st, "strata_forgot_ip", None)
+    if lim is None:
+        lim = st.strata_forgot_ip = AnonymousLimiter(FORGOT_PER_IP_HOUR, FORGOT_PER_IP_HOUR / 3600,
+                                                     name="strata.forgot.ip")
+    return lim.allow((getattr(request.state, "client_ip", None) or "-")[:64])
+
+
+def _recent_links(db, account_id: str) -> int:
+    """Emails with links (or notices instead of links) sent to the account in the last hour: one
+    quota, LINKS_PER_HOUR, for confirmation and reset emails alike (_send_link counts the same rows)."""
+    return db.scalar(select(func.count()).select_from(StrataEmailToken).where(
+        StrataEmailToken.account_id == account_id,
+        StrataEmailToken.created_at >= clock.now() - timedelta(hours=1))) or 0
+
+
+def _mail_later(request: Request, background: BackgroundTasks, to: str, subject: str, text: str) -> None:
+    """Queue an email to go after the reply, so the relay's latency never shows in the reply's
+    timing (which would say the address has an account). Nothing without a relay."""
+    p = _p(request)
+    if not p.settings.smtp_host:
+        return
+    msg = EmailMessage()
+    msg["From"], msg["To"], msg["Subject"] = p.settings.smtp_from, to, subject
+    msg.set_content(text)
+
+    def deliver():
+        from ..mail import send
+
+        try:
+            send(p.settings, msg)
+        except Exception:  # after the reply: nobody to tell but the log
+            log.exception("password reset email failed")
+
+    background.add_task(deliver)
+
+
+def _shown_mail(request: Request) -> bool:
+    """Show-links mode (no relay, or mail only captured): the reply may carry what was sent."""
+    from ..mail import also_show_links
+
+    s = _p(request).settings
+    return bool(s.strata_show_links and (not s.smtp_host or also_show_links(s)))
+
+
+def _send_reset(db, request: Request, background: BackgroundTasks, acc: StrataAccount, token: str) -> dict | None:
+    """Mail a reset link, built from CP_PUBLIC_URL only, as confirmation links are (TM-ACCOUNTS-1).
+    The new link voids the account's older unused reset links. Returns what the reply may carry
+    (show-links mode only)."""
+    s = _p(request).settings
+    if not s.smtp_host and not s.strata_show_links:
+        log.warning("password reset link not sent: email delivery isn't configured on this server (CP_SMTP_HOST)")
+        return None
+    base = _link_base(request, mailed=bool(s.smtp_host))
+    if base is None:
+        log.error("password reset email not sent: CP_SMTP_HOST is set but CP_PUBLIC_URL is not, and an emailed "
+                  "link is never built from the request's Host header.")
+        return None
+    now = clock.now()
+    db.execute(update(StrataEmailToken)
+               .where(StrataEmailToken.account_id == acc.id, StrataEmailToken.purpose == RESET,
+                      StrataEmailToken.used_at.is_(None))
+               .values(used_at=now).execution_options(synchronize_session=False))
+    db.add(StrataEmailToken(token_hash=sha256(token), account_id=acc.id, purpose=RESET,
+                            bound_to=_reset_binding(acc), created_at=now, expires_at=now + RESET_TTL))
+    link = f"{base}/dashboard/reset-password?token={token}"
+    _audit(db, request, acc.id, "account.password_reset_requested")
+    _mail_later(request, background, acc.email, "Reset your Strata password",
+                f"Someone (hopefully you) asked to reset the password of your Strata account ({acc.email}).\n\n"
+                f"Choose a new password here:\n\n{link}\n\nThe link works once and expires in 30 minutes. If "
+                "two-factor authentication is on, you'll also need a code from your authenticator app or a "
+                "recovery code. Resetting signs you out everywhere.\n\nIf you didn't ask for this, ignore this "
+                "email: your password stays as it is.")
+    if not _shown_mail(request):
+        return None
+    return {"delivery": {"link": link, "expires_in_s": int(RESET_TTL.total_seconds()),
+                         "reason": "email isn't delivered from this server, so the link is shown here (testing)"}}
+
+
+def _send_provider_notice(db, request: Request, background: BackgroundTasks, acc: StrataAccount) -> dict | None:
+    """An account made with Google or GitHub has no password to reset: tell its owner how they sign
+    in, with no link. Kept as a used row so that it counts in the hourly quota."""
+    who = signin_provider(acc) or "the service you signed up with"
+    now = clock.now()
+    db.add(StrataEmailToken(token_hash=sha256(secrets.token_urlsafe(32)), account_id=acc.id, purpose=RESET_NOTICE,
+                            created_at=now, expires_at=now, used_at=now))
+    subject = "Signing in to Strata"
+    text = (f"Someone (hopefully you) asked to reset the password of your Strata account ({acc.email}).\n\n"
+            f"This account has no password: you sign in with {who}. On the sign-in page, choose "
+            f"\"Continue with {who}\".\n\nIf you didn't ask for this, you can ignore this email.")
+    _mail_later(request, background, acc.email, subject, text)
+    return {"notice": {"to": acc.email, "subject": subject, "text": text}} if _shown_mail(request) else None
+
+
+class ForgotIn(BaseModel):
+    email: EmailStr
+
+
+@router.post("/password/forgot", status_code=202)
+def forgot_password(body: ForgotIn, request: Request, background: BackgroundTasks, db: DB):
+    """Ask for a password reset link. The reply is the same 202 for every address (unknown, an
+    unconfirmed sign-up, an account without a password, a locked account, a real one) and over the
+    quotas (LINKS_PER_HOUR emails per account, shared with confirmation links; FORGOT_PER_IP_HOUR
+    requests per client address): nothing in it, or in how long it takes (the email goes after the
+    reply), says whether the address has an account. Show-links mode (demos) is the exception, as
+    for sign-up."""
+    token = secrets.token_urlsafe(32)  # made in every case: the same work whatever the address
+    shown: dict | None = None
+    if _forgot_ip_ok(request):
+        acc = db.scalars(select(StrataAccount).where(StrataAccount.email == body.email.lower())).first()
+        recent = _recent_links(db, acc.id if acc is not None else "-")
+        if acc is None or acc.verified_at is None:
+            pass  # unknown, or a sign-up nobody confirmed: nothing to reset, nothing sent
+        elif recent >= LINKS_PER_HOUR:
+            log.info("password reset not sent: %d emails already sent to this account in the last hour", recent)
+        elif has_password(acc):
+            shown = _send_reset(db, request, background, acc, token)
+        else:
+            shown = _send_provider_notice(db, request, background, acc)
+        db.commit()
+    else:
+        log.info("password reset not sent: too many requests from this client address")
+    return {**_FORGOT, **(shown or {})}
+
+
+class ResetIn(BaseModel):
+    token: str = Field(min_length=10, max_length=200)
+    password: str = Field(min_length=8, max_length=200)  # the sign-up policy (SignUpIn)
+    code: str = Field(default="", max_length=40)
+
+
+def _bad_reset() -> errors.InvalidRequest:
+    return errors.InvalidRequest("this password reset link is invalid, used or expired",
+                                 next_step="Request a new link: Forgot password? on the sign-in page.",
+                                 link_invalid=True)
+
+
+@router.post("/password/reset")
+def reset_password(body: ResetIn, request: Request, db: DB):
+    """Set a new password with a reset link. With two-factor sign-in on it also takes `code`, a
+    current code from the authenticator app or a recovery code: without one the reply is 403
+    `mfa_required` and the link stays usable; a wrong one counts in the sign-in lockout. A locked
+    account is refused, and the link stays usable. On success, in one transaction: the new
+    password, the link used and every other link voided, every session ended (with the dashboard's
+    one-hour org tokens), the failure count and lock cleared, an audit event and a notice email.
+    Nobody is signed in: the dashboard sends the person to sign in."""
+    row = db.get(StrataEmailToken, sha256(body.token))
+    if row is None or row.purpose != RESET or row.used_at is not None or row.expires_at <= clock.now():
+        raise _bad_reset()
+    acc = db.get(StrataAccount, row.account_id)
+    if acc is None or acc.verified_at is None or not has_password(acc) \
+            or not secrets.compare_digest(row.bound_to or "", _reset_binding(acc)):
+        raise _bad_reset()  # the email or the password changed since the link was sent
+    if _locked(acc):
+        raise _paused()
+    how = None
+    if mfa_enabled(db, acc.id):
+        from .account_passkeys import has_passkey
+
+        methods = (["totp", "recovery_code"] if totp_enabled(db, acc.id) else []) \
+            + (["webauthn"] if has_passkey(db, acc.id) else [])
+        code = body.code.strip()
+        how = _use_code(db, request, acc, code, recovery=True) if code else None
+        if how is None:
+            db.rollback()
+            if code:  # asking without a code first isn't a guess
+                _audit(db, request, acc.id, "account.mfa_failed", result="denied", during="password_reset")
+                _record_failure(db, acc.id)
+            raise errors.Forbidden("wrong or already used code" if code else
+                                   "two-factor authentication is on: a code is needed to reset the password",
+                                   next_step="Enter the current 6-digit code from your authenticator app, or a "
+                                             "recovery code. After ten wrong attempts the account pauses for 15 "
+                                             "minutes.", mfa_required=True, methods=methods)
+    now = clock.now()
+    res = db.execute(update(StrataEmailToken)
+                     .where(StrataEmailToken.token_hash == row.token_hash, StrataEmailToken.purpose == RESET,
+                            StrataEmailToken.used_at.is_(None), StrataEmailToken.expires_at > now,
+                            StrataEmailToken.bound_to == _reset_binding(acc))
+                     .values(used_at=now).execution_options(synchronize_session=False))
+    if res.rowcount != 1:  # used by a parallel request
+        db.rollback()
+        raise _bad_reset()
+    acc.password_hash = hash_password(body.password)
+    void_links(db, acc.id)  # the other reset links, and any confirmation link still out
+    _end_other_sessions(db, acc.id, keep=None)  # signed out everywhere, the dashboard's org tokens too
+    db.execute(delete(StrataMfaChallenge).where(StrataMfaChallenge.account_id == acc.id)
+               .execution_options(synchronize_session=False))
+    acc.failed_signins, acc.locked_until = 0, None
+    _audit(db, request, acc.id, "account.password_reset", **({"second_factor": how} if how else {}))
+    out: dict = {"reset": True}
+    if how == "recovery":
+        n = _recovery_used(db, request, acc)
+        if n:
+            out["recovery_notice"] = n
+    n = _notice(request, acc.email, "Your Strata password was changed",
+                f"The password of your Strata account ({acc.email}) was just reset with a link sent to this "
+                "address, and every device was signed out.\n\nIf this wasn't you, reset it again right away "
+                "(Forgot password? on the sign-in page) and contact support.")
+    if n:
+        out["notice"] = n
+    db.commit()
+    return out
 
 
 # ---- organizations ----------------------------------------------------------------------------------
