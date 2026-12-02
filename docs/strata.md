@@ -1837,7 +1837,14 @@ version.
 sleeping database: the pipeline shows *Paused* and catches up once the database is awake. A
 pipeline runs one run at a time. Click a pipeline to see its runs: rows, size, tables done, and why a
 run failed (S3's error code, never a key or a value). A failed run can be retried from the
-Operations page; it continues from the step that failed.
+Operations page; it continues from the step that failed. Once a newer run of the pipeline has
+succeeded, an older failed run can't be retried (409): the newer run already delivered its data, and
+the retry would publish older rows over it. Start a new run instead.
+
+Changing a table's cursor column (or its primary key) restarts that table: the next incremental run
+reads it from the beginning, since a position in the old column means nothing for the new one. The
+other tables keep their place. A column added at the source appears in the destination from the
+next run (Iceberg tables gain the column; older rows have it empty).
 
 ### Why not change data capture (logical replication)
 
