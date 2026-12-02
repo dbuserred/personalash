@@ -1565,11 +1565,23 @@ async def list_objects(ref: str, bucket: str, request: Request, db: DB, apikey: 
     body = await _body_json(request, default={})
     if not isinstance(body, dict):
         raise errors.InvalidRequest("send a JSON object", next_step='{"prefix": "folder"}')
+    limit, offset = max(1, min(int(body.get("limit") or 100), 1000)), max(0, int(body.get("offset") or 0))
+    if body.get("recursive") is True:
+        # Strata's own extension, for its dashboard and terminal: every file whose full name starts
+        # with the prefix (a plain string), named in full, no folder entries.
+        start = str(body.get("prefix") or "")
+        like = start.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        return _run(pdb, who, lambda conn: conn.execute(
+            """SELECT coalesce(json_agg(j ORDER BY name), '[]'::json) FROM (
+                 SELECT name, jsonb_build_object('id', id, 'name', name, 'size', size, 'content_type', content_type,
+                   'created_at', created_at, 'updated_at', updated_at,
+                   'metadata', jsonb_build_object('size', size, 'mimetype', content_type)) AS j
+                 FROM storage.objects WHERE bucket_id = %s AND name LIKE %s ORDER BY name LIMIT %s OFFSET %s) x""",
+            (bucket, like, limit, offset)).fetchone()[0])
     # The prefix is a folder, as in storage-api: names come back relative to it, and what is in
     # a subfolder is one entry for the folder (its id null).
     folder = str(body.get("prefix") or "").strip("/")
     folder = folder + "/" if folder else ""
-    limit, offset = max(1, min(int(body.get("limit") or 100), 1000)), max(0, int(body.get("offset") or 0))
     like = folder.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     return _run(pdb, who, lambda conn: conn.execute(
         """WITH o AS (SELECT *, substr(name, %s) AS rel FROM storage.objects WHERE bucket_id = %s AND name LIKE %s),

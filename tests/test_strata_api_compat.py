@@ -331,6 +331,27 @@ def test_storage_list_prefix_is_a_folder(sc, project):
     assert [(o["name"], o["id"] is None) for o in listed] == [("1.txt", False), ("sub", True)], listed
 
 
+
+@needs_pg
+def test_storage_recursive_list_gives_full_names_for_the_dashboard_and_terminal(sc, project):
+    """Folder listings (storage-api's) broke the dashboard's Storage page and the terminal's
+    `storage ls`/`get`, which name files in full: they ask for `recursive` (Strata's extension)."""
+    import pathlib as _pl
+
+    p = project
+    b, svc = p["base"], p["service"]
+    sc.post(f"{b}/storage/v1/bucket", json={"name": "files"}, headers=svc)
+    for name in ("u/1.txt", "ux/2.txt", "u/sub/3.txt"):
+        sc.post(f"{b}/storage/v1/object/files/{name}", content=b"x", headers=svc)
+    all_ = sc.post(f"{b}/storage/v1/object/list/files", json={"prefix": "", "recursive": True}, headers=svc).json()
+    assert [o["name"] for o in all_] == ["u/1.txt", "u/sub/3.txt", "ux/2.txt"] and all(o["id"] for o in all_)
+    one = sc.post(f"{b}/storage/v1/object/list/files", json={"prefix": "u/sub/3.txt", "recursive": True},
+                  headers=svc).json()
+    assert [o["name"] for o in one] == ["u/sub/3.txt"]
+    root = _pl.Path(__file__).resolve().parents[1]
+    assert "recursive: true" in (root / "control_plane/strata/static/app.js").read_text()
+    assert (root / "control_plane/strata/terminal/session.py").read_text().count('"recursive": True') == 2
+
 @needs_pg
 def test_storage_too_large_is_413(sc, project, monkeypatch):
     from control_plane.strata import dataplane

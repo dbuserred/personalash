@@ -3867,7 +3867,7 @@ function errorBox(e, title) {
       async function loadFiles() {
         mount(files, loading('Loading files…'));
         let items;
-        try { items = (await dp(ctx, '/storage/v1/object/list/' + enc(b.name), { method: 'POST', body: { prefix: '', limit: 1000 } })) || []; }
+        try { items = (await dp(ctx, '/storage/v1/object/list/' + enc(b.name), { method: 'POST', body: { prefix: '', limit: 1000, recursive: true } })) || []; }
         catch (e) { if (e instanceof Halt) throw e; mount(files, errorBox(e)); return; }
         if (!files.isConnected) return;
         b.objects = items.length;
