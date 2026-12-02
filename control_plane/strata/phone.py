@@ -43,7 +43,7 @@ from sqlalchemy import update
 from .. import clock, errors
 from ..api.deps import CTX, DB
 from ..models import StrataSmsUsage
-from . import sms
+from . import sms, tokens
 
 router = APIRouter(prefix="/p/{ref}", tags=["strata data plane"])
 manage = APIRouter(prefix="/strata/v1", tags=["strata"])
@@ -258,19 +258,80 @@ class PhoneChangeIn(BaseModel):
     phone: str | None = Field(default=None, max_length=40)
 
 
+USER_UPDATE_FIELDS = {"phone", "data", "password"}
+# Sent by supabase-js's updateUser() for an email change's PKCE flow; there is no email change here.
+USER_UPDATE_IGNORED = {"code_challenge", "code_challenge_method"}
+
+
 @router.put("/auth/v1/user")
 async def update_user(ref: str, request: Request, db: DB):
-    """Change the signed-in user's phone number: a code goes to the new number, and
-    `POST /verify {"type": "phone_change"}` finishes. Only `phone` is handled here."""
-    from .dataplane import _anon_limit_async, _body_json, _fetch_user, _owner, _run, _signed_in, project_db
+    """Change the signed-in user (supabase-js's auth.updateUser()):
+      * `data`: merged into the user's metadata (`user_metadata`; a key set to null stays, as null).
+      * `password`: the new password. Every other session of the user ends (their refresh tokens
+        are revoked); a user with a second factor needs an aal2 session for it.
+      * `phone`: a code goes to the new number, and `POST /verify {"type": "phone_change"}` finishes.
+    The email address can't be changed here. With `phone`, the answer is the code's; otherwise the
+    user, as GET /auth/v1/user's."""
+    from .dataplane import (_anon_limit_async, _body_json, _fetch_user, _owner, _run, _signed_in, _user_view,
+                            project_db)
+    from .endusers import AalRequired, _aal, has_verified_factor
+    from .oauth.flow import signs_in_with_sso
 
     await _anon_limit_async(request)
     pdb = project_db(request, db, ref)
     who = _signed_in(pdb, request.headers.get("apikey"), request.headers.get("authorization"))
     body = await _body_json(request)
-    if not isinstance(body, dict) or not body.get("phone") or set(body) - {"phone", "data"}:
-        raise errors.InvalidRequest("only the phone number can be changed here", next_step='{"phone": "+14155550123"}')
-    phone = normalize(body["phone"])
+    if not isinstance(body, dict):
+        raise errors.InvalidRequest("send a JSON object", next_step='{"data": {...}}, {"password": ...} or {"phone": ...}')
+    if "email" in body:
+        raise errors.InvalidRequest("the email address can't be changed here",
+                                    next_step="Change data, password or phone; to use another address, sign up with it.")
+    unknown = set(body) - USER_UPDATE_FIELDS - USER_UPDATE_IGNORED
+    fields = {k: v for k, v in body.items() if k in USER_UPDATE_FIELDS and v is not None}
+    if unknown or not fields:
+        raise errors.InvalidRequest("send what to change: data, password or phone",
+                                    next_step='{"data": {...}}, {"password": ...} or {"phone": "+14155550123"}')
+    if "data" in fields and not isinstance(fields["data"], dict):
+        raise errors.InvalidRequest("data must be a JSON object")
+    new_hash = None
+    if "password" in fields:
+        password = fields["password"]
+        if not isinstance(password, str) or not 6 <= len(password) <= 200:  # the sign-up rule (_credentials)
+            raise errors.InvalidRequest("the password must be 6 to 200 characters")
+        new_hash = tokens.hash_password(password)
+    phone = normalize(fields["phone"]) if "phone" in fields else None  # checked before anything is changed
+
+    if "data" in fields or new_hash is not None:
+        def go(conn):
+            conn.execute("SELECT id FROM auth.users WHERE id = %s FOR UPDATE", (who.user_id,))
+            if new_hash is not None:
+                if signs_in_with_sso(conn, who.user_id):
+                    # TM-IDENTITY-3: a user of the company's identity provider keeps signing in there; a
+                    # password would outlive the IdP's MFA and offboarding.
+                    return errors.Forbidden("this account signs in with single sign-on, so it has no password",
+                                            next_step="Sign in through your organization's identity provider.")
+                if has_verified_factor(conn, who.user_id) and _aal(who) != "aal2":
+                    return AalRequired("changing the password needs a session verified with a second factor (aal2)",
+                                       next_step="Challenge and verify a factor first.")
+                # The caller's own session stays: its refresh token was issued with its access token
+                # (iat), at sign-in or its latest refresh. Every other session's is revoked.
+                conn.execute("UPDATE auth.users SET encrypted_password = %s WHERE id = %s", (new_hash, who.user_id))
+                conn.execute("UPDATE auth.refresh_tokens SET revoked = true WHERE user_id = %s AND NOT revoked "
+                             "AND created_at NOT BETWEEN to_timestamp(%s) - interval '2 seconds' "
+                             "AND to_timestamp(%s) + interval '2 seconds'",
+                             (who.user_id, int(who.claims.get("iat") or 0), int(who.claims.get("iat") or 0)))
+            if "data" in fields:
+                conn.execute("UPDATE auth.users SET raw_user_meta_data = raw_user_meta_data || %s::jsonb WHERE id = %s",
+                             (json.dumps(fields["data"]), who.user_id))
+            return _fetch_user(conn, "id = %s", who.user_id)
+
+        user = _run(pdb, _owner(pdb), go)
+        if isinstance(user, errors.ControlPlaneError):
+            raise user
+        if user is None:
+            raise errors.Unauthorized("this user no longer exists")
+        if phone is None:
+            return _user_view(user)
     taken = _run(pdb, _owner(pdb), lambda conn: (_fetch_user(conn, "phone = %s", phone) or {}).get("id"))
     # A number another user has gets the same answer and no code (no enumeration).
     out = await send_code(request, db, pdb, phone, "phone_change", who.user_id, deliver=taken is None)

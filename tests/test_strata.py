@@ -288,7 +288,10 @@ def test_storage_buckets_files_and_public_links(sc, project):
     assert sc.get(f"{b}/storage/v1/object/public/private/secret.txt").status_code == 404
     assert sc.get(f"{b}/storage/v1/object/private/secret.txt", headers=svc).content == b"top secret"
     listed = sc.post(f"{b}/storage/v1/object/list/avatars", json={"prefix": "u/"}, headers=svc).json()
-    assert [o["name"] for o in listed] == ["u/1.png"] and listed[0]["size"] == 7
+    # As storage-api: the prefix is a folder, names are relative to it, a subfolder is one entry.
+    assert [o["name"] for o in listed] == ["1.png"] and listed[0]["size"] == 7
+    root = sc.post(f"{b}/storage/v1/object/list/avatars", json={"prefix": ""}, headers=svc).json()
+    assert [(o["name"], o["id"]) for o in root] == [("u", None)]
     assert sc.delete(f"{b}/storage/v1/bucket/avatars", headers=svc).status_code == 409   # not empty
     assert sc.delete(f"{b}/storage/v1/object/avatars/u/1.png", headers=svc).status_code == 200
     assert sc.delete(f"{b}/storage/v1/bucket/avatars", headers=svc).status_code == 200

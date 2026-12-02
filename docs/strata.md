@@ -76,12 +76,22 @@ create policy "own notes" on notes for all using (owner = auth.uid()) with check
 
 **REST** (`/rest/v1/<table>`):
 - **Reads:** `GET` with `select=a,b`, filters (`col=eq.1`, `neq`, `gt`, `gte`, `lt`, `lte`, `like`,
-  `ilike`, `is.null`, `in.(1,2)`, `not.`), `order=col.desc`, `limit`, `offset`, and
-  `Prefer: count=exact` for a `Content-Range` total.
+  `ilike`, `is.null`, `in.(1,2)` (quote a value with a comma in it: `in.("a,b",c)`), `not.`),
+  `order=col.desc`, `limit`, `offset`, and `Prefer: count=exact` for a `Content-Range` total.
+  `HEAD` answers the same headers without the rows (supabase-js's `{count: 'exact', head: true}`).
 - **Inserts:** `POST`, with an object or an array. Add `Prefer: resolution=merge-duplicates` to
-  upsert, or `return=representation` to get the rows back.
+  upsert, or `return=representation` to get the rows back. With `Prefer: missing=default`, a key
+  a row leaves out gets the column's default rather than null.
 - **Updates and deletes:** `PATCH` and `DELETE` need a filter.
-- **Functions:** `POST /rest/v1/rpc/<fn>` calls a function in `public` with named arguments.
+- With `return=representation`, `select=a,b` picks the columns written rows come back with.
+- **One object:** `Accept: application/vnd.pgrst.object+json` (supabase-js's `.single()`) answers
+  the row itself, for reads and writes; with no row or several, `406` with code `PGRST116` (a
+  write is then undone).
+- **Functions:** `POST /rest/v1/rpc/<fn>` calls a function in `public` with named arguments
+  (a JSON array for an array parameter; any JSON value for a `json` or `jsonb` one).
+- **Errors** under `/p/<project>` carry `message`, `code` (Postgres's SQLSTATE for a database
+  error), `details` and `hint` at the top level, as supabase-js reads them, besides the usual
+  `error` object.
 - **Schema:** `GET /rest/v1/` lists the tables and functions.
 
 **Auth** (`/auth/v1`):
@@ -90,6 +100,11 @@ create policy "own notes" on notes for all using (owner = auth.uid()) with check
 - `GET|POST /verify` (the emailed link) and `POST /resend`.
 - `POST /token?grant_type=password` and `grant_type=refresh_token`. A refresh token works once.
 - `GET /user` and `POST /logout`.
+- `PUT /user` (supabase-js's `auth.updateUser()`) with `data` (merged into `user_metadata`),
+  `password` (every other session of the user ends; a user with a second factor needs an aal2
+  session, and a single sign-on user can't have one) or `phone` (see
+  [phone sign-in](#end-users-passkeys-phone-sign-in-and-enterprise-sso)). The email address can't
+  be changed. The answer is the user, or with `phone` the code's.
 - `GET|POST /factors`, `POST /factors/<id>/challenge`, `POST /factors/<id>/verify` and
   `DELETE /factors/<id>`: TOTP second factors.
 - With the service key: `GET`, `POST` and `DELETE` on `/admin/users`.
@@ -99,7 +114,11 @@ hour.
 
 **Storage** (`/storage/v1`):
 - **Buckets:** `/bucket`.
-- **Files:** `/object/<bucket>/<path>` (upload, download, delete) and `/object/list/<bucket>`.
+- **Files:** `/object/<bucket>/<path>` (upload, download, delete), `DELETE /object/<bucket>` with
+  `{"prefixes": [names]}` (several at once) and `/object/list/<bucket>`. An upload is the file's
+  bytes, or a `multipart/form-data` form with the file (what storage-js sends from a browser);
+  `PUT`, or `x-upsert: true`, replaces a file. A list's `prefix` is a folder: names come back
+  relative to it, and each subfolder is one entry with `id` null.
 - **Public buckets:** `/object/public/<bucket>/<path>` serves files without a key.
 
 File metadata lives in `storage.objects`, under row-level security (with no policies, only the
@@ -3043,7 +3062,8 @@ const session = await fetch(`${STRATA_URL}/auth/v1/verify`, { method: 'POST',
 Pass `"create_user": false` to `/otp` to send codes only to numbers that already have a user (the
 reply is the same either way). To change a signed-in user's number, `PUT /auth/v1/user` with
 `{"phone": ...}`, then `POST /auth/v1/verify` with `{"type": "phone_change", "phone", "token"}` and
-the user's access token.
+the user's access token. The same `PUT` also takes `data` (merged into `user_metadata`) and
+`password`, applied right away; it doesn't change the email address.
 
 Limits, and why:
 - **SMS pumping** is fraud where bots request codes to premium numbers whose owners get paid per

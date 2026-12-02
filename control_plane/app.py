@@ -298,15 +298,24 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
         if exc.retry_after is not None:
             headers["Retry-After"] = str(max(1, int(exc.retry_after + 0.999)))
         request.state.error = exc.message
-        return JSONResponse(exc.body(getattr(request.state, "request_id", None)), status_code=exc.status_code,
-                            headers=headers)
+        return JSONResponse(_error_body(request, exc), status_code=exc.status_code, headers=headers)
+
+    def _error_body(request: Request, exc: errors.ControlPlaneError) -> dict:
+        body = exc.body(getattr(request.state, "request_id", None))
+        if request.url.path.startswith("/p/"):
+            # A Strata project's API (strata/dataplane.py): supabase-js reads the error's fields at the
+            # top level, as PostgREST, GoTrue and storage-api send them. "error" stays for our clients.
+            detail = exc.details.get("detail")
+            body = {"message": exc.message, "code": exc.details.get("pg_code") or exc.code,
+                    "details": detail if isinstance(detail, str) else None, "hint": exc.next_step, **body}
+        return body
 
     @app.exception_handler(RequestValidationError)
     async def _validation(request: Request, exc: RequestValidationError):
         err = errors.InvalidRequest("request validation failed", next_step="Correct the fields listed in details.",
                                     problems=[{"loc": list(e["loc"]), "msg": e["msg"]} for e in exc.errors()])
         request.state.error = err.message
-        return JSONResponse(err.body(getattr(request.state, "request_id", None)), status_code=422)
+        return JSONResponse(_error_body(request, err), status_code=422)
 
     from .rebuild import release_digest
 

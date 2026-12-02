@@ -713,6 +713,23 @@ Key = Annotated[str | None, Header(alias="apikey")]
 Auth = Annotated[str | None, Header()]
 
 
+class NotAcceptable(errors.ControlPlaneError):
+    """Accept: application/vnd.pgrst.object+json, but the result isn't exactly one row: PostgREST's
+    PGRST116, which supabase-js's .single() and .maybeSingle() look for."""
+    status_code, code = 406, "PGRST116"
+
+
+def _one_row(request: Request, rows):
+    """`rows`, or its only row when the client asked for a single object (Accept:
+    application/vnd.pgrst.object+json). Raised inside the transaction, a write is rolled back."""
+    if rows is None or not request.headers.get("accept", "").startswith("application/vnd.pgrst.object"):
+        return rows
+    if len(rows) != 1:
+        raise NotAcceptable("JSON object requested, multiple (or no) rows returned",
+                            detail=f"The result contains {len(rows)} rows")
+    return rows[0]
+
+
 class UndefinedTable(errors.ControlPlaneError):
     """SQLSTATE 42P01 (relation does not exist)."""
     status_code, code = 400, "undefined_table"
@@ -798,7 +815,7 @@ def _where(params, cols: dict[str, str]) -> tuple[str, list]:
                 raise errors.InvalidRequest("is. takes null, true or false")
             expr, a = f"{c} IS {lit}", []
         elif op == "in":
-            items = [x.strip().strip('"') for x in val.strip("()").split(",") if x.strip()]
+            items = _in_list(val)
             if not items:
                 expr, a = "FALSE", []
             else:
@@ -809,6 +826,37 @@ def _where(params, cols: dict[str, str]) -> tuple[str, list]:
         parts.append(f"NOT ({expr})" if neg else expr)
         args += a
     return (" WHERE " + " AND ".join(parts)) if parts else "", args
+
+
+def _in_list(val: str) -> list[str]:
+    """The values of an in.(...) filter, as PostgREST reads them: separated by commas; a value in
+    double quotes may hold commas, parentheses and spaces, and a backslash in it escapes the next
+    character (postgrest-js quotes any value with one of ,()" in it)."""
+    s = val.strip()
+    if s.startswith("(") and s.endswith(")"):
+        s = s[1:-1]
+    items, i, n = [], 0, len(s)
+    while i < n:
+        while i < n and s[i] == " ":
+            i += 1
+        if i < n and s[i] == '"':
+            i, buf = i + 1, []
+            while i < n and s[i] != '"':
+                if s[i] == "\\" and i + 1 < n:
+                    i += 1
+                buf.append(s[i])
+                i += 1
+            items.append("".join(buf))
+            j = s.find(",", i)
+            i = n if j < 0 else j
+        else:
+            j = s.find(",", i)
+            j = n if j < 0 else j
+            if s[i:j].strip():
+                items.append(s[i:j].strip())
+            i = j
+        i += 1
+    return items
 
 
 def _select_list(params, cols) -> str:
@@ -866,7 +914,7 @@ def rest_schema(ref: str, request: Request, db: DB, apikey: Key = None, authoriz
     return _run(pdb, who, lambda conn: {"tables": _tables(conn), "functions": _functions(conn)})
 
 
-@router.get("/rest/v1/{table}")
+@router.api_route("/rest/v1/{table}", methods=["GET", "HEAD"])
 def rest_read(ref: str, table: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
     pdb = project_db(request, db, ref)
     who = caller(pdb, apikey, authorization)
@@ -884,14 +932,13 @@ def rest_read(ref: str, table: str, request: Request, db: DB, apikey: Key = None
             total = conn.execute(f"SELECT count(*) FROM public.{_q(table)}{where}", args).fetchone()[0]
             end = offset + len(rows) - 1
             headers["Content-Range"] = f"{offset}-{end}/{total}" if rows else f"*/{total}"
-        return rows, headers
+        return _one_row(request, rows), headers
 
-    rows, headers = _run(pdb, who, go)
-    if request.headers.get("accept", "").startswith("application/vnd.pgrst.object"):
-        if len(rows) != 1:
-            raise errors.NotFound(f"expected one row, found {len(rows)}")
-        return _json(rows[0], headers=headers)
-    return _json(rows, headers=headers)
+    out, headers = _run(pdb, who, go)
+    if request.method == "HEAD":
+        # supabase-js's select(..., {head: true}): the same answer's headers (Content-Range), no rows.
+        return Response(status_code=200, media_type="application/json", headers=headers)
+    return _json(out, headers=headers)
 
 
 @router.post("/rest/v1/{table}")
@@ -905,20 +952,11 @@ async def rest_insert(ref: str, table: str, request: Request, db: DB, apikey: Ke
         raise errors.InvalidRequest("send a JSON object, or an array of objects, with column values")
     prefer, params = _prefer(request), request.query_params
 
-    def go(conn):
-        cols = _columns(conn, table)
-        names = sorted({k for r in rows for k in r})
-        for n in names:
-            if n not in cols:
-                raise errors.InvalidRequest(f"unknown column {n!r}", next_step=f"Columns: {', '.join(cols)}.")
+    def insert(conn, cols, batch, target):
+        names = sorted({k for r in batch for k in r})
         ql = ", ".join(_q(n) for n in names)
         conflict = ""
-        if prefer.get("resolution") in ("merge-duplicates", "ignore-duplicates"):
-            target = [c.strip() for c in params.get("on_conflict", "").split(",") if c.strip()] or \
-                _primary_key(conn, table)
-            for c in target:
-                if c not in cols:
-                    raise errors.InvalidRequest(f"unknown column {c!r} in on_conflict")
+        if target is not None:
             if prefer["resolution"] == "ignore-duplicates":
                 conflict = f" ON CONFLICT ({', '.join(_q(c) for c in target)}) DO NOTHING"
             else:
@@ -928,10 +966,39 @@ async def rest_insert(ref: str, table: str, request: Request, db: DB, apikey: Ke
         sql_ = (f"INSERT INTO public.{_q(table)} ({ql}) SELECT {ql} FROM "
                 f"json_populate_recordset(NULL::public.{_q(table)}, %s){conflict}")
         if prefer.get("return") == "representation":
-            return conn.execute(f"WITH ins AS ({sql_} RETURNING *) SELECT coalesce(json_agg(ins), '[]'::json) FROM ins",
-                                (json.dumps(rows),)).fetchone()[0]
-        conn.execute(sql_, (json.dumps(rows),))
+            return conn.execute(f"WITH ins AS ({sql_} RETURNING {_select_list(params, cols)}) "
+                                "SELECT coalesce(json_agg(ins), '[]'::json) FROM ins",
+                                (json.dumps(batch),)).fetchone()[0]
+        conn.execute(sql_, (json.dumps(batch),))
         return None
+
+    def go(conn):
+        cols = _columns(conn, table)
+        for n in sorted({k for r in rows for k in r}):
+            if n not in cols:
+                raise errors.InvalidRequest(f"unknown column {n!r}", next_step=f"Columns: {', '.join(cols)}.")
+        _select_list(params, cols)  # an unknown column in ?select= is refused before anything is written
+        target = None
+        if prefer.get("resolution") in ("merge-duplicates", "ignore-duplicates"):
+            target = [c.strip() for c in params.get("on_conflict", "").split(",") if c.strip()] or \
+                _primary_key(conn, table)
+            for c in target:
+                if c not in cols:
+                    raise errors.InvalidRequest(f"unknown column {c!r} in on_conflict")
+        batches = [rows]
+        if prefer.get("missing") == "default":
+            # A key a row leaves out gets the column's default, not NULL: each run of consecutive
+            # rows with the same keys is one statement naming only those columns (rows keep their order).
+            batches = []
+            for r in rows:
+                if batches and set(batches[-1][0]) == set(r):
+                    batches[-1].append(r)
+                else:
+                    batches.append([r])
+        out = [insert(conn, cols, b, target) for b in batches]
+        if out[0] is None:
+            return None
+        return _one_row(request, [row for part in out for row in part])
 
     out = _run(pdb, who, go)
     return _json(out, 201) if out is not None else Response(status_code=201)
@@ -961,8 +1028,9 @@ async def rest_update(ref: str, table: str, request: Request, db: DB, apikey: Ke
                 f"json_populate_record(NULL::public.{_q(table)}, %s)){where}")
         a = [json.dumps(body), *args]
         if prefer.get("return") == "representation":
-            return conn.execute(f"WITH u AS ({sql_} RETURNING *) SELECT coalesce(json_agg(u), '[]'::json) FROM u",
-                                a).fetchone()[0]
+            return _one_row(request, conn.execute(
+                f"WITH u AS ({sql_} RETURNING {_select_list(params, cols)}) "
+                "SELECT coalesce(json_agg(u), '[]'::json) FROM u", a).fetchone()[0])
         conn.execute(sql_, a)
         return None
 
@@ -983,8 +1051,9 @@ def rest_delete(ref: str, table: str, request: Request, db: DB, apikey: Key = No
             raise errors.InvalidRequest("a delete needs a filter", next_step="Add one, e.g. ?id=eq.1.")
         sql_ = f"DELETE FROM public.{_q(table)}{where}"
         if prefer.get("return") == "representation":
-            return conn.execute(f"WITH d AS ({sql_} RETURNING *) SELECT coalesce(json_agg(d), '[]'::json) FROM d",
-                                args).fetchone()[0]
+            return _one_row(request, conn.execute(
+                f"WITH d AS ({sql_} RETURNING {_select_list(params, cols)}) "
+                "SELECT coalesce(json_agg(d), '[]'::json) FROM d", args).fetchone()[0])
         conn.execute(sql_, args)
         return None
 
@@ -1013,8 +1082,7 @@ async def rest_rpc(ref: str, fn: str, request: Request, db: DB, apikey: Key = No
         names, types, setof, typtype = match[0]
         names = names or []  # a function without arguments has no argument names (NULL)
         args = ", ".join(f"{_q(n)} => %s::{t}" for n, t in zip(names, types) if n in body)
-        vals = [json.dumps(body[n]) if isinstance(body[n], (dict, list)) else body[n]
-                for n, t in zip(names, types) if n in body]
+        vals = [_rpc_arg(body[n], t) for n, t in zip(names, types) if n in body]
         if setof or typtype == "c":
             sql_ = f"SELECT coalesce(json_agg(x), '[]'::json) FROM public.{_q(fn)}({args}) x"
             out = conn.execute(sql_, vals).fetchone()[0]
@@ -1022,6 +1090,20 @@ async def rest_rpc(ref: str, fn: str, request: Request, db: DB, apikey: Key = No
         return conn.execute(f"SELECT to_json(public.{_q(fn)}({args}))", vals).fetchone()[0]
 
     return _json(_run(pdb, who, go))
+
+
+def _rpc_arg(value, pg_type: str):
+    """An RPC argument as its parameter's type takes it: JSON text for json/jsonb (a string or a
+    number too), a list for an array (psycopg sends it as an array), else the value itself."""
+    if value is None:
+        return None
+    if pg_type in ("json", "jsonb"):
+        return json.dumps(value)
+    if pg_type.endswith("[]") and isinstance(value, list):
+        if pg_type in ("json[]", "jsonb[]"):
+            return [None if v is None else json.dumps(v) for v in value]
+        return [json.dumps(v) if isinstance(v, dict) else v for v in value]
+    return json.dumps(value) if isinstance(value, (dict, list)) else value
 
 
 async def _body_json(request: Request, default=None):
@@ -1477,15 +1559,27 @@ async def list_objects(ref: str, bucket: str, request: Request, db: DB, apikey: 
     pdb = project_db(request, db, ref)
     who = caller(pdb, apikey, authorization)
     body = await _body_json(request, default={})
-    prefix = str(body.get("prefix") or "")
+    if not isinstance(body, dict):
+        raise errors.InvalidRequest("send a JSON object", next_step='{"prefix": "folder"}')
+    # The prefix is a folder, as in storage-api: names come back relative to it, and what is in
+    # a subfolder is one entry for the folder (its id null).
+    folder = str(body.get("prefix") or "").strip("/")
+    folder = folder + "/" if folder else ""
     limit, offset = max(1, min(int(body.get("limit") or 100), 1000)), max(0, int(body.get("offset") or 0))
+    like = folder.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     return _run(pdb, who, lambda conn: conn.execute(
-        """SELECT coalesce(json_agg(json_build_object('id', id, 'name', name, 'size', size,
-             'content_type', content_type, 'created_at', created_at, 'updated_at', updated_at) ORDER BY name), '[]'::json)
-           FROM (SELECT * FROM storage.objects WHERE bucket_id = %s AND name LIKE %s ORDER BY name
-                 LIMIT %s OFFSET %s) o""",
-        (bucket, prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%", limit, offset)
-    ).fetchone()[0])
+        """WITH o AS (SELECT *, substr(name, %s) AS rel FROM storage.objects WHERE bucket_id = %s AND name LIKE %s),
+           e AS (SELECT DISTINCT split_part(rel, '/', 1) AS name, jsonb_build_object('id', NULL,
+                   'name', split_part(rel, '/', 1), 'size', NULL, 'content_type', NULL, 'created_at', NULL,
+                   'updated_at', NULL, 'metadata', NULL) AS j FROM o WHERE strpos(rel, '/') > 0
+                 UNION ALL
+                 SELECT rel, jsonb_build_object('id', id, 'name', rel, 'size', size, 'content_type', content_type,
+                   'created_at', created_at, 'updated_at', updated_at,
+                   'metadata', jsonb_build_object('size', size, 'mimetype', content_type)) FROM o
+                 WHERE strpos(rel, '/') = 0)
+           SELECT coalesce(json_agg(j ORDER BY name), '[]'::json)
+           FROM (SELECT * FROM e ORDER BY name LIMIT %s OFFSET %s) x""",
+        (len(folder) + 1, bucket, like, limit, offset)).fetchone()[0])
 
 
 @router.get("/storage/v1/object/public/{bucket}/{path:path}")
@@ -1527,6 +1621,42 @@ def get_object(ref: str, bucket: str, path: str, request: Request, db: DB, apike
     return _file(pdb, bucket, path, row)
 
 
+def _too_large() -> errors.PayloadTooLarge:
+    return errors.PayloadTooLarge(f"files are limited to {MAX_OBJECT_BYTES // 1024 ** 2} MB")
+
+
+async def _upload(request: Request) -> tuple[bytes, str]:
+    """An upload's bytes and content type: the body as sent, or, from a browser (storage-js sends a
+    Blob or File as multipart/form-data, with cacheControl and the file), the file part's.
+    Parsed with the standard library's MIME parser: no multipart package is a dependency."""
+    ctype = (request.headers.get("content-type") or "application/octet-stream")[:200]
+    multipart = ctype.split(";")[0].strip().lower() == "multipart/form-data"
+    data = await request.body()
+    # The multipart envelope (boundaries, the other fields) is allowed a little room of its own.
+    if len(data) > MAX_OBJECT_BYTES + (64 * 1024 if multipart else 0):
+        raise _too_large()
+    if multipart:
+        import email.parser
+        import email.policy
+
+        from starlette.concurrency import run_in_threadpool
+
+        # Off the event loop: a 50 MB form takes a second or two to parse.
+        msg = await run_in_threadpool(email.parser.BytesParser(policy=email.policy.HTTP).parsebytes,
+                                      b"Content-Type: " + ctype.encode("latin-1", "replace") + b"\r\n\r\n" + data)
+        parts = list(msg.iter_parts()) if msg.is_multipart() else []
+        part = next((p for p in parts if p.get_filename() is not None), None) or next(
+            (p for p in parts if p.get_param("name", header="content-disposition") == ""), None)
+        if part is None:
+            raise errors.InvalidRequest("the form has no file in it",
+                                        next_step="Send the file as a form field, or send its bytes as the body.")
+        data = part.get_payload(decode=True) or b""
+        ctype = (part.get_content_type() if part.get("content-type") else "application/octet-stream")[:200]
+    if len(data) > MAX_OBJECT_BYTES:
+        raise _too_large()
+    return data, ctype
+
+
 @router.post("/storage/v1/object/{bucket}/{path:path}")
 @router.put("/storage/v1/object/{bucket}/{path:path}")
 async def put_object(ref: str, bucket: str, path: str, request: Request, db: DB, apikey: Key = None,
@@ -1535,10 +1665,7 @@ async def put_object(ref: str, bucket: str, path: str, request: Request, db: DB,
     pdb = project_db(request, db, ref)
     who = caller(pdb, apikey, authorization)
     name = _object_name(path)
-    data = await request.body()
-    if len(data) > MAX_OBJECT_BYTES:
-        raise errors.InvalidRequest(f"files are limited to {MAX_OBJECT_BYTES // 1024 ** 2} MB")
-    ctype = (request.headers.get("content-type") or "application/octet-stream")[:200]
+    data, ctype = await _upload(request)
     upsert = request.headers.get("x-upsert", "").lower() == "true" or request.method == "PUT"
     quota = STORAGE_QUOTA.get(pdb.plan, STORAGE_QUOTA["free"])
 
@@ -1549,6 +1676,10 @@ async def put_object(ref: str, bucket: str, path: str, request: Request, db: DB,
         conn.execute(f'SET LOCAL ROLE "{pdb.owner}"')
         conn.execute("SELECT pg_advisory_xact_lock(hashtext('strata.storage.quota'))")
         used = conn.execute("SELECT coalesce(sum(size), 0) FROM storage.objects").fetchone()[0]
+        if upsert:  # a replaced file's bytes stop counting
+            old = conn.execute("SELECT size FROM storage.objects WHERE bucket_id = %s AND name = %s",
+                               (bucket, name)).fetchone()
+            used -= old[0] if old else 0
         conn.execute(f'SET LOCAL ROLE "{pdb.db_role(who.role)}"')
         if used + len(data) > quota:
             raise errors.QuotaExceeded(f"this project's storage is full ({quota // 1024 ** 3} GB on its plan)",
@@ -1581,6 +1712,40 @@ def delete_object(ref: str, bucket: str, path: str, request: Request, db: DB, ap
         raise errors.NotFound("object not found")
     _blob(pdb, bucket, name).unlink(missing_ok=True)
     return {"message": "deleted"}
+
+
+@router.delete("/storage/v1/object/{bucket}")
+async def delete_objects(ref: str, bucket: str, request: Request, db: DB, apikey: Key = None,
+                         authorization: Auth = None):
+    """storage-js's remove([...]): `{"prefixes": [names]}`, each deleted as by the route above (the
+    caller's policies decide), in one transaction. The answer lists the objects deleted; a name
+    that isn't there, or that the caller can't delete, is left out, as storage-api does."""
+    bucket = _bucket_name(bucket)
+    pdb = project_db(request, db, ref)
+    who = caller(pdb, apikey, authorization)
+    body = await _body_json(request)
+    names = body.get("prefixes") if isinstance(body, dict) else None
+    if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
+        raise errors.InvalidRequest("send the names to delete", next_step='{"prefixes": ["folder/file.png"]}')
+    if len(names) > 1000:
+        raise errors.InvalidRequest("at most 1000 files at a time")
+    names = list(dict.fromkeys(_object_name(n) for n in names))
+    gone = _run(pdb, who, lambda conn: conn.execute(
+        """WITH d AS (DELETE FROM storage.objects WHERE bucket_id = %s AND name = ANY(%s)
+             RETURNING id, bucket_id, name, owner, size, content_type, created_at, updated_at)
+           SELECT coalesce(json_agg(json_build_object('id', id, 'bucket_id', bucket_id, 'name', name, 'owner', owner,
+             'created_at', created_at, 'updated_at', updated_at,
+             'metadata', json_build_object('size', size, 'mimetype', content_type)) ORDER BY name), '[]'::json)
+           FROM d""", (bucket, names)).fetchone()[0])
+    for o in gone:
+        _blob(pdb, bucket, o["name"]).unlink(missing_ok=True)
+    return gone
+
+
+@router.api_route("/storage/v1/object/{bucket}", methods=["GET", "HEAD", "POST", "PUT"], include_in_schema=False)
+def object_without_path(ref: str, bucket: str):
+    """A file's routes without its path answer as they did before the bucket's DELETE existed (not 405)."""
+    raise errors.NotFound("object not found", next_step="Add the file's path after the bucket's name.")
 
 
 # ---- for the dashboard: /pg/v1 (service key) ------------------------------------------------------------
