@@ -45,7 +45,7 @@ Level: the least built-in role that holds the action (viewer < editor < owner; a
 | `strata:GetProject` | viewer | project | Read a project, its health and settings (and open its terminal) | `project.read`, `project.health`, `tool.get_project_info` | API (/v1, /strata/v1); MCP; assistant; terminal |
 | `strata:UpdateProject` | editor | project | Change a project (and its integrations: AWS, GitHub, Teradata) | `project.update` | API (/v1, /strata/v1) |
 | `strata:SuspendProject` | editor | project | Pause a project | `project.suspend` | API (/v1, /strata/v1) |
-| `strata:ResumeProject` | editor | project | Resume a paused project | `project.resume` | API (/v1, /strata/v1) |
+| `strata:ResumeProject` | editor | project | Resume a paused project, or restore one paused for inactivity | `project.resume`, `project.restore` | API (/v1, /strata/v1) |
 | `strata:DeleteProject` | owner | project | Delete a project | `project.delete` | API (/v1, /strata/v1) |
 | `strata:ManageAuthSettings` | editor | project | Change the project's end-user auth settings and methods | `project.auth_settings`, `project.auth_methods` | API (/v1, /strata/v1) |
 | `strata:ManageDashboards` | editor | project | Create and change dashboards | `dashboard.write` | API (/v1, /strata/v1) |

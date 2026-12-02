@@ -12,7 +12,7 @@ projects, the Mercury engine and the secret store), so it doubles as an end-to-e
 | Account API | `/strata/v1` |
 | Each project's API | `/p/<project id>/rest/v1`, `/auth/v1`, `/storage/v1` |
 | Code | [`control_plane/strata/`](../control_plane/strata) |
-| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_mfa.py`](../tests/test_strata_mfa.py) and [`test_strata_email_verify.py`](../tests/test_strata_email_verify.py) (two-factor sign-in and email confirmation), [`test_strata_password_reset.py`](../tests/test_strata_password_reset.py) (resetting a forgotten password), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver), [`test_strata_teradata_emcp.py`](../tests/test_strata_teradata_emcp.py) (Teradata Enterprise MCP, with a fake server), [`test_strata_github.py`](../tests/test_strata_github.py) (GitHub integration, with a fake GitHub), [`test_strata_terminal.py`](../tests/test_strata_terminal.py) (the terminal), [`test_strata_aws.py`](../tests/test_strata_aws.py) (AWS integration, with botocore's Stubber), [`test_strata_functions.py`](../tests/test_strata_functions.py) (Functions on AWS Lambda, with botocore's Stubber), [`test_strata_iam.py`](../tests/test_strata_iam.py) and [`test_iam_policy_engine.py`](../tests/test_iam_policy_engine.py) (AWS IAM: sign-in and policies) |
+| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_mfa.py`](../tests/test_strata_mfa.py) and [`test_strata_email_verify.py`](../tests/test_strata_email_verify.py) (two-factor sign-in and email confirmation), [`test_strata_password_reset.py`](../tests/test_strata_password_reset.py) (resetting a forgotten password), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver), [`test_strata_teradata_emcp.py`](../tests/test_strata_teradata_emcp.py) (Teradata Enterprise MCP, with a fake server), [`test_strata_github.py`](../tests/test_strata_github.py) (GitHub integration, with a fake GitHub), [`test_strata_terminal.py`](../tests/test_strata_terminal.py) (the terminal), [`test_strata_aws.py`](../tests/test_strata_aws.py) (AWS integration, with botocore's Stubber), [`test_strata_functions.py`](../tests/test_strata_functions.py) (Functions on AWS Lambda, with botocore's Stubber), [`test_strata_iam.py`](../tests/test_strata_iam.py) and [`test_iam_policy_engine.py`](../tests/test_iam_policy_engine.py) (AWS IAM: sign-in and policies), [`test_strata_inactivity_pause.py`](../tests/test_strata_inactivity_pause.py) (inactive Free projects are paused) |
 
 ## The journey
 
@@ -41,7 +41,8 @@ projects, the Mercury engine and the secret store), so it doubles as an end-to-e
    - **Storage:** buckets and files.
    - **API docs:** generated from the project's own tables.
    - **Logs, reports, alerts and operations:** see Observability below.
-   - **Settings:** rotate keys, pause or delete the project.
+   - **Settings:** rotate keys, pause or delete the project, or restore one paused for inactivity
+     ([Inactive Free projects](#inactive-free-projects)).
 
 ## How a project's API works
 
@@ -165,7 +166,9 @@ service key can upload). Bytes are kept on the platform's data volume. Each file
 
 **What the control plane still does underneath:**
 - **Scale to zero:** an idle Free project's database suspends. The next API request resumes it,
-  answering `503` with `Retry-After` while it wakes, and the dashboard retries.
+  answering `503` with `Retry-After` while it wakes, and the dashboard retries. (A Free project
+  with no activity for 10 days is *paused* instead, and doesn't wake: see
+  [Inactive Free projects](#inactive-free-projects).)
 - **Customer-managed keys:** while a tenant's key is unavailable, no data is served (CMP-02).
 - **Recovery:** organizations, accounts, sessions and key references are ordinary control-plane
   rows, so they replicate to the recovery region and move with a failover.
@@ -230,7 +233,95 @@ step, the timeline (`/v1/operations/{id}/events`), and Retry from a failed step.
     REST, Storage and Auth are part of every project. (The API is unchanged:
     `GET /v1/projects/{id}/services` lists them as for any tenant.)
 - **Header:** a suspended project shows **Database sleeping** ("Wakes on the next request"), with
-  **· Analytics active** when an analytics session is running.
+  **· Analytics active** when an analytics session is running. A project paused for inactivity
+  shows **Paused (inactive)** instead (see the next section).
+
+## Inactive Free projects
+
+A project in an organization on the **Free** plan that nobody uses for **10 days** is paused, after
+a warning email at **7 days**. A paused project can be restored from the dashboard for **a year**;
+after that it can no longer be restored, but the data it had can still be downloaded. **Pro**
+(pay-as-you-go) organizations are never paused. Code: [`control_plane/strata/inactivity.py`](../control_plane/strata/inactivity.py);
+tests: [`tests/test_strata_inactivity_pause.py`](../tests/test_strata_inactivity_pause.py).
+
+This is not scale to zero. A sleeping database (scale to zero, or **Pause project** in Settings)
+wakes on the next request by itself. A project **paused for inactivity** doesn't: every request is
+refused until someone restores it.
+
+**What counts as activity** (something a person or their app did):
+- data-plane requests with a key or token the project accepted: REST and RPC, auth, storage, the
+  OAuth server, the MCP server, and the dashboard's SQL editor and table editor (`/pg/v1`), the
+  assistant and analytics, with any role (`anon` included) but `unauthenticated`;
+- direct Postgres connections: through the connection layer (`POST /v1/dataplane/connect`), the
+  data-plane gateway, and the Postgres endpoint (PgBouncer sessions seen in `pg_stat_activity`);
+- management calls on the project (`/v1/projects/{id}...` and `/strata/v1/projects/{id}...`) by a
+  person, a service identity or an agent that change or run something (not `GET`) and succeed:
+  a backup, a branch, a dashboard refresh, a notebook run, a Database page change, rotating keys;
+- terminal commands.
+
+**Not activity:** the platform's own work (scheduled dashboard refreshes, pipeline and dbt
+schedules, automatic backups, health checks, the restore drill, canaries, controller passes);
+looking (opening dashboard pages, `GET` requests, the banner); and requests refused before a
+valid credential was accepted, so a flood of anonymous requests can't keep a project alive.
+
+**How it is recorded.** Each project has an activity clock (`strata_project_activity`). A request
+never waits for it: the API writes it after the response, at most once every 5 minutes per
+project and API process (`CP_STRATA_ACTIVITY_WRITE_EVERY_S`), with a conditional `UPDATE` that
+only moves it forward, so several pods agree. A project made before this feature (or never used)
+starts from its creation time or the last connection its database saw.
+
+**The timeline** (`CP_STRATA_INACTIVE_WARN_DAYS`, `CP_STRATA_INACTIVE_PAUSE_DAYS`,
+`CP_STRATA_PAUSED_RESTORE_DAYS`, `CP_STRATA_PAUSED_REMINDER_DAYS`: 7, 10, 365 and 30 days):
+
+| When | What happens |
+|---|---|
+| 7 days without activity | One email to the organization's owners and administrators: the project's name and ID, the organization, the date it will be paused, what pausing means, that using it keeps it active, and that Pro projects are never paused. The dashboard shows the same in a banner on every page of the project. Any activity withdraws the warning; a later quiet period warns again. |
+| 10 days (and at least 3 days after the warning) | A `project.pause` operation, visible in Operations and audited (`project.pause`, `project.paused`): first a backup of every branch, kept with no expiry (kind `pause`); then the project's compute is suspended. Another email confirms the pause and names the restore deadline. |
+| Paused | The data plane (REST, auth, storage, SQL, MCP), direct connections and the gateway answer `409` `project_paused`, "project paused: restore it from the dashboard", and nothing wakes it. Resuming it, creating resources, enabling engines and restoring backups into it are refused the same way. Scheduled dashboards, pipelines and dbt jobs don't run (dashboards and pipelines say "paused for inactivity"). |
+| 30 days before the deadline | One reminder email. |
+| 1 year after the pause | Restore is refused (`409` `restore_window_ended`). A `project.drop_paused_data` operation drops the project's databases to free their storage; only the pre-pause backup is kept, and the owners and administrators are told by email. |
+
+**Restoring.** **Restore project** (the banner, the paused page or Settings), or
+`POST /strata/v1/projects/{id}:restore`, starts a `project.restore` operation: the compute comes
+back (admitted against the plan's allowance, like any resume) and the activity clock starts again.
+Who may restore: anyone who may resume a project, i.e. editors: **owners, administrators and
+developers**; read-only members can't (`403`). IAM: `strata:ResumeProject`. While it is paused,
+the project's pages that need the database show the paused page instead; Settings, Backups, Logs,
+Reports, Alerts and Operations still work.
+
+**Downloading.** The backups taken before the pause are listed in `auto_pause.backups` and on the
+paused page; **Download** uses the ordinary backup download
+(`GET /v1/projects/{id}/backups/{backup}/download`, editors, audited `backup.download`): a
+`pg_dump` file you can restore into any Postgres. It includes the database only, not Storage's
+files, which are kept with the project until it is deleted. The backups follow the plan's
+retention again after a restore, or once the project is deleted.
+
+**Pro.** Projects of a Pro organization are never warned or paused. Upgrading while warned
+withdraws the warning; upgrading while paused lets the project be restored with no deadline (as
+long as its databases haven't been dropped yet).
+
+**Other actions on a paused project.** Deleting it works as usual. Moving it (to another workspace,
+or another organization: an offer, or accepting one) is refused while it is paused for inactivity,
+with "restore it first". Settings' **Pause project** is unchanged: that is scale to zero, and the
+badge reads **Database sleeping**; a project paused for inactivity reads **Paused (inactive)**,
+**Restoring**, or **Paused · can't be restored**.
+
+**API.**
+- `GET /v1/projects/{id}` carries `auto_pause`: `eligible`, `state` (`active`, `warned`, `pausing`,
+  `paused`, `restoring`, `expired`), `last_activity_at`, `last_activity_source`, `warn_at`,
+  `warned_at`, `pause_at`, `paused_at`, `restore_until` (none on Pro), `restorable`, `backups`,
+  `operation_id`, and the thresholds. A suspended project's `suspension` says
+  `"paused_for_inactivity": true` and `"resumes_on_next_connection": false`.
+- `GET /strata/v1/projects/{id}/inactivity`: the same, with the notices sent (kind, time, number of
+  recipients, subject; and their text in show-links mode). Reading it isn't activity.
+- `POST /strata/v1/projects/{id}:restore`: `202` with the operation; `200` with the same operation
+  while one runs; `409` when the project isn't paused for inactivity, or its window has ended.
+
+**Emails** go through the configured relay (`CP_SMTP_HOST`; Mailpit captures them on staging),
+one message per recipient, plain text, with a link to the project built only from
+`CP_PUBLIC_URL`. They never carry keys, tokens or passwords. Strata has no per-person email
+preferences: these are service notices, like the security notices, and go to owners and
+administrators with a confirmed address.
 
 ## Database management
 

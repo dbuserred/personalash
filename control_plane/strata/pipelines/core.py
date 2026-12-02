@@ -354,8 +354,11 @@ def scheduled_pass(platform, mine=None) -> int:
                     db.commit()
                     continue
                 if _sleeping(db, proj):
+                    from ..inactivity import paused_note
+
                     was = p.last_status == "paused"
-                    p.last_status, p.last_note = "paused", "Paused while the database sleeps: runs resume when it wakes."
+                    p.last_status, p.last_note = "paused", (paused_note(db, proj) or
+                                                            "Paused while the database sleeps: runs resume when it wakes.")
                     p.next_run_at = clock.now() + timedelta(seconds=min(SCHEDULES[p.schedule], PAUSED_RECHECK_S))
                     if not was:
                         _log(db, p, "Pipeline “%s”: scheduled run paused while the database sleeps" % p.name[:80], "info")

@@ -486,6 +486,7 @@ def _wake(request: Request, db, ep: Resource) -> None:
 
     pw = read_secret(db, request.app.state.platform.vault, ep.outputs["secret_refs"]["password"],
                      tenant_id=ep.tenant_id)
+    request.state.strata_wake = True  # the caller isn't authenticated yet: not activity (strata/inactivity.py)
     out = connect(ConnectIn(endpoint_id=ep.id, user=ep.outputs["user"], password=pw), request, db)
     if isinstance(out, JSONResponse):  # resuming, or not available yet
         # Logged as a wake wait (not an error), under the caller's real role: the key or token is
@@ -541,6 +542,9 @@ def live_project(db, ref: str) -> Project:
     proj = db.get(Project, ref)
     if proj is None or proj.deleted_at is not None:
         raise errors.NotFound("project not found")
+    from .inactivity import refuse_data_plane
+
+    refuse_data_plane(db, proj.id)  # paused for inactivity: refused, never woken (only a restore)
     # A suspended project (scaled to zero) is resumed by the next connection, like a database client's.
     if proj.state not in ("ready", "updating", "degraded", "suspended", "suspending", "resuming"):
         raise errors.Unavailable(f"the project is {proj.state}", retry_after=5,
@@ -550,6 +554,9 @@ def live_project(db, ref: str) -> Project:
 
 
 def project_db(request: Request, db, ref: str, branch: str | None = None) -> ProjectDB:
+    from .inactivity import refuse_data_plane
+
+    refuse_data_plane(db, ref)  # before anything else: a paused project says so, on any engine
     backend = _engine(request)
     proj = live_project(db, ref)
     ep = _main_endpoint(db, proj, branch)

@@ -40,6 +40,11 @@ class Conflict(ControlPlaneError):
     status_code, code = 409, "conflict"
 
 
+class ProjectPaused(Conflict):
+    """A Strata project paused for inactivity (strata/inactivity.py): nothing wakes it but a restore."""
+    code = "project_paused"
+
+
 class IdempotencyMismatch(ControlPlaneError):
     status_code, code = 422, "idempotency_key_reused"
 

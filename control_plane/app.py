@@ -27,6 +27,8 @@ from .platform import Platform
 
 log = logging.getLogger(__name__)
 PROJECT_PATH = re.compile(r"^/v1/projects/(prj_[0-9a-f]{20})")
+# Management calls on a project, for its activity clock (strata/inactivity.py).
+MANAGED_PROJECT_PATH = re.compile(r"^/(?:v1|strata/v1)/projects/(prj_[0-9a-f]{20})(?:[/:]|$)")
 STANDBY_PATHS = ("/healthz", "/metrics", "/v1/platform/failover", "/v1/platform/regional-state",
                  "/v1/platform/degraded-modes")
 
@@ -57,6 +59,7 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     if settings.auto_migrate:
         migrate.upgrade(engine)
     sessions = make_sessionmaker(engine)
+    sessions.configure(info={"platform_settings": settings})  # for views that need a setting (auto_pause)
     replicator = directory = None
     if settings.replica_url and not settings.standby:
         from .replication import Replicator
@@ -271,6 +274,14 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
                         await earlier_dp()
                         await flush()
                     response.background = BackgroundTask(both_dp)
+        act = _activity_of(request, dp, info if dp is not None else None, response.status_code)
+        if act is not None and not platform.standby:
+            from .strata import inactivity
+
+            if inactivity.tracker(platform).due(act[0]):
+                from starlette.background import BackgroundTask
+
+                _then(response, BackgroundTask(_record_activity, platform, act[0], act[1]))
         m = PROJECT_PATH.match(request.url.path)
         if m:
             # Written after the response is sent: the caller doesn't wait for its own request log.
@@ -391,6 +402,11 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     from .strata import notebooks as strata_notebooks
 
     app.include_router(strata_notebooks.router)
+    # Inactive Free projects are paused (also registers project.pause, project.restore and
+    # project.drop_paused_data).
+    from .strata import inactivity as strata_inactivity
+
+    app.include_router(strata_inactivity.router)
 
     from .strata import datasets as strata_datasets
 
@@ -467,6 +483,60 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     app.include_router(strata_dataplane.router)
     app.include_router(strata_site.router)
     return app
+
+
+def _then(response, task) -> None:
+    """Run `task` after the response is sent, after whatever already runs then."""
+    from starlette.background import BackgroundTask
+
+    if response.background is None:
+        response.background = task
+        return
+    earlier = response.background
+
+    async def both():
+        await earlier()
+        await task()
+    response.background = BackgroundTask(both)
+
+
+# Who counts as a person or their app on a management call: not the platform's own identities.
+_ACTIVE_KINDS = ("user", "service", "agent")
+
+
+def _activity_of(request: Request, dp, info: dict | None, status: int) -> tuple[str, str] | None:
+    """(project, source) when this request is activity on a Strata project (strata/inactivity.py):
+    a data-plane request whose key or token was accepted, or a management call that changed or ran
+    something, made by a person, a service identity or an agent, and succeeded. Looking (GET) isn't."""
+    from .strata import obs as strata_obs
+
+    if dp is not None:
+        role = (info or {}).get("role")
+        if dp[1] in strata_obs.DASHBOARD and request.method in ("GET", "HEAD", "OPTIONS"):
+            return None  # the console's assistant and analytics pages: reading them is looking
+        if role and role != strata_obs.UNAUTHENTICATED:
+            return dp[0], dp[1]
+        return None
+    if request.method in ("GET", "HEAD", "OPTIONS") or status >= 400:
+        return None
+    m = MANAGED_PROJECT_PATH.match(request.url.path)
+    if m is None or getattr(request.state, "actor_kind", None) not in _ACTIVE_KINDS:
+        return None
+    if request.url.path.endswith(":restore"):
+        return None  # a restore resets the clock itself, when it has finished
+    return m.group(1), "console" if request.url.path.startswith("/strata/") else "management"
+
+
+def _record_activity(platform: Platform, project_id: str, source: str) -> None:
+    """After the response: move the project's activity clock (throttled already). Never raises."""
+    try:
+        from .strata import inactivity
+
+        with platform.sessions() as db:
+            inactivity.record(db, project_id, source)
+            db.commit()
+    except Exception:  # noqa: BLE001 - bookkeeping must never break a request
+        log.warning("recording activity failed", exc_info=True)
 
 
 def _flush_sli(app, platform: Platform) -> None:

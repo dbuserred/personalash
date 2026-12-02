@@ -94,6 +94,17 @@ class Settings:
     # show the email-confirmation link in the sign-up reply instead. For demos and local
     # development only: it means anyone can sign up with any address.
     strata_show_links: bool = False
+    # Inactive Free projects are paused (control_plane/strata/inactivity.py): a Strata project in a
+    # Free organization with no activity for warn_days gets a warning email, is paused at pause_days
+    # (a durable project.pause operation, after a backup kept for download), can be restored within
+    # restore_days of the pause, and is reminded reminder_days before that deadline. Activity is
+    # written at most every activity_write_every_s per project and process; the scan runs this often.
+    strata_inactive_warn_days: float = 7.0
+    strata_inactive_pause_days: float = 10.0
+    strata_paused_restore_days: float = 365.0
+    strata_paused_reminder_days: float = 30.0
+    strata_activity_write_every_s: float = 300.0
+    strata_inactivity_scan_every_s: float = 600.0
     # Strata's shared sample datasets (control_plane/strata/datasets.py): the region-local mirror of
     # the dataset catalog that `python -m control_plane datasets sync` writes. Default: <data_dir>/datasets.
     strata_datasets_dir: str = ""
@@ -256,6 +267,15 @@ class Settings:
             allow_private_webhooks=_bool(e("CP_ALLOW_PRIVATE_WEBHOOKS", "0")),
             telemetry_log_settle_s=int(e("CP_TELEMETRY_LOG_SETTLE_S", str(cls.telemetry_log_settle_s))),
             strata_show_links=_bool(e("CP_STRATA_SHOW_LINKS", "0")),
+            strata_inactive_warn_days=float(e("CP_STRATA_INACTIVE_WARN_DAYS", str(cls.strata_inactive_warn_days))),
+            strata_inactive_pause_days=float(e("CP_STRATA_INACTIVE_PAUSE_DAYS", str(cls.strata_inactive_pause_days))),
+            strata_paused_restore_days=float(e("CP_STRATA_PAUSED_RESTORE_DAYS", str(cls.strata_paused_restore_days))),
+            strata_paused_reminder_days=float(e("CP_STRATA_PAUSED_REMINDER_DAYS",
+                                                str(cls.strata_paused_reminder_days))),
+            strata_activity_write_every_s=float(e("CP_STRATA_ACTIVITY_WRITE_EVERY_S",
+                                                  str(cls.strata_activity_write_every_s))),
+            strata_inactivity_scan_every_s=float(e("CP_STRATA_INACTIVITY_SCAN_EVERY_S",
+                                                   str(cls.strata_inactivity_scan_every_s))),
             strata_datasets_dir=e("CP_STRATA_DATASETS_DIR", ""),
             anthropic_api_key=e("ANTHROPIC_API_KEY", "").strip(),  # a stray newline breaks the header
             strata_assistant_model=e("CP_STRATA_ASSISTANT_MODEL", cls.strata_assistant_model),

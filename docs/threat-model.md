@@ -21,6 +21,7 @@ plane itself.
   (TM-PASSKEY-*, TM-SMS-*, TM-SAML-*) in `tests/test_strata_passkeys.py`, `_phone.py` and `_saml.py`;
   the OAuth server's and CORS (TM-OAUTHSRV-*) in `tests/test_strata_oauth_server.py`;
   an organization's team and invitations (TM-TEAM-*) in `tests/test_strata_team.py`;
+  inactive Free projects being paused (TM-PAUSE-*) in `tests/test_strata_inactivity_pause.py`;
   the Vercel integration's (TM-VERCEL-*) in `tests/test_strata_vercel.py`;
   the Database pages' (TM-DBADMIN-*) in `tests/test_strata_dbadmin.py`;
   infrastructure, deployment and CI (TM-INFRA-*) in `tests/test_threat_model_infra.py`;
@@ -499,6 +500,19 @@ A threat-model pass over Strata's outbound email on AWS staging (`deploy.sh mail
 Privacy: Postfix logs each delivery with the recipient's address to its pod's output (kept with the
 pod); `deploy.sh mail status` shows only the domain. Strata never logs links, codes or passwords,
 and `MailError` never carries the relay's reply.
+
+### Inactive Free projects are paused (designed in)
+
+A threat-model pass over auto-pause (strata/inactivity.py, docs/strata.md "Inactive Free
+projects"), done with the feature. Tests are in `tests/test_strata_inactivity_pause.py`.
+
+| ID | Severity | Threat | Mitigation |
+|---|---|---|---|
+| TM-PAUSE-1 | Medium | **Keeping a project alive, or reviving a paused one, without a right to it.** Anonymous requests (any address can name a project) resetting the clock; any path that wakes compute (a request, a direct connection, the gateway offline, the pooler, a GitHub push, a resume, a backup restored into a new branch) bringing a paused project back, so the pause is meaningless or bypasses its restore permission. | Only requests whose key or token the project accepted, and management calls that succeeded by a person, service identity or agent, count (`_activity_of`); refused requests don't. A paused project is refused in the data plane before anything else, in admission (every compute start goes through `Admission.check`), in `/v1/dataplane/connect`, in the gateway (the endpoint is pushed with `paused`), in the pooler's wake, and in the resume, resource-create, service-enable, backup-restore and point-in-time APIs, with `409 project_paused`. `test_what_counts_as_activity_and_how_it_is_recorded`, `test_a_paused_project_refuses_the_data_plane_and_never_wakes`. |
+| TM-PAUSE-2 | Medium | **Who may restore or download.** A read-only member (or another organization) restoring a project, or downloading the pre-pause backup, which holds the whole database. | Restore is `project.restore`, an editor's action like resuming (`strata:ResumeProject`): owners, administrators and developers; read-only members get `403`, other organizations `404`. The download is the existing backup download: editors only, audited (`backup.download`), refused while the tenant's customer key is cut off. `test_who_may_restore`, `test_reminder_then_the_window_ends_restore_refused_download_kept`. |
+| TM-PAUSE-3 | Medium | **Notices as a leak or a spam vector.** Emails carrying API keys, tokens or links built from a request's Host header; sent to every member, to unconfirmed addresses, or twice by two controllers. | The text names only the project, its ID, the organization and dates; the link is built from `CP_PUBLIC_URL` only. One message per recipient (no shared `To`), to owners and administrators with a confirmed address and an active membership. Each notice is claimed by a conditional `UPDATE` before it is sent, so two controllers send it once; project names go through `header_text` in the subject. `test_email_contents_and_no_secrets`, `test_owners_and_admins_get_the_emails_developers_dont`, `test_scans_on_two_pods_warn_pause_and_mail_once`. |
+| TM-PAUSE-4 | Medium | **Losing data.** A pause that fails half-way, a race with new activity, a paused project moved to another organization (its deadline and backups then belong to someone else), or the data dropped while it could still be restored. | The pause is a durable operation: the backup of every branch comes first, kept with no expiry, then compute is suspended; activity recorded after the decision cancels it at the first step; a failure returns the project to "warned" and it is tried again a day later. A paused project can't be transferred (workspace or tenant, offer or accept). Data is dropped only by `project.drop_paused_data`, after the window, on Free, claimed once; the backup stays until the project is deleted. `test_pause_at_the_pause_date_through_an_audited_operation_with_a_backup`, `test_a_failed_pause_goes_back_to_warned_and_is_retried_later`, `test_a_paused_project_cant_be_transferred`, `test_an_offer_made_before_the_pause_cant_be_accepted_after_it`. |
+| TM-PAUSE-5 | Low | **Cost of the clock.** A write per request (a hot row under load), or pods moving the clock back. | Per process, a project's clock is written at most every 5 minutes, after the response; the `UPDATE` only moves it forward (`last_activity_at < now`). `test_what_counts_as_activity_and_how_it_is_recorded`, `test_scans_on_two_pods_warn_pause_and_mail_once`. |
 
 ### Shared limits: Valkey (designed in)
 

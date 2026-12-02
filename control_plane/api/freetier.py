@@ -347,6 +347,9 @@ def offer_transfer(project_id: str, body: OfferIn, db: DB, ctx: CTX):
 
     proj = get_project(db, project_id)
     require_tenant_admin(db, ctx, proj.tenant_id, "project.transfer.offer")
+    from .projects import _refuse_transfer_if_paused
+
+    _refuse_transfer_if_paused(db, proj)
     dest = db.get(Tenant, body.to_tenant) or db.scalars(select(Tenant).where(Tenant.slug == body.to_tenant)).first()
     if dest is None or dest.state == "deleted":
         raise errors.NotFound("destination tenant not found")
@@ -624,6 +627,9 @@ def restore_to_point(project_id: str, resource_id: str, body: PointIn, request: 
                request=request_)
     if r:
         return r
+    from ..strata.inactivity import refuse_if_paused
+
+    refuse_if_paused(db, proj)
     src = get_resource(db, proj, resource_id, ctx=ctx)
     if src.kind != "branch" or not p.registry.get(src.service).supports_pitr:
         raise errors.Unsupported("point-in-time restore applies to database branches")

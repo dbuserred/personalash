@@ -51,6 +51,8 @@ class EndpointView:
     snapshot: object = None  # adapter Snapshots, for engine-level resume
     parent: object = None
     capacity_cu: float = 1.0
+    # Its project is paused for inactivity (strata/inactivity.py): refused, never resumed offline.
+    paused: bool = False
 
 
 @dataclass
@@ -84,6 +86,9 @@ class Gateway:
     reachable: bool = True  # tests and drills cut the control plane -> gateway path
     cut_tenants: set = field(default_factory=set)  # CMP-02: tenants whose key is refused
     synced_at: datetime | None = None
+    # When each project last had a connection accepted: handed to the control plane at each sync, as
+    # the project's activity (strata/inactivity.py).
+    activity: dict[str, datetime] = field(default_factory=dict)
 
     def __post_init__(self):
         self._lock = threading.RLock()
@@ -170,12 +175,19 @@ class Gateway:
                 from .keys import unavailable
 
                 raise unavailable(ep.tenant_id)
+            if ep.paused:
+                from .strata.inactivity import PAUSED_MESSAGE
+
+                raise errors.ProjectPaused(PAUSED_MESSAGE, scope=ep.project_id, auto_paused=True,
+                                           next_step="Restore it from the Strata dashboard.")
             if ep.state == "suspended":
                 self._resume_offline(ep)
             elif ep.state != "ready":
                 raise errors.Unavailable(f"endpoint is {ep.state}", retry_after=1)
             s = Session(uuid.uuid4().hex, endpoint_id, h, clock.now())
             self.sessions[s.id] = s
+            if ep.project_id:
+                self.activity[ep.project_id] = s.opened_at
             return {"status": "ready", "session_id": s.id, "endpoint_id": endpoint_id}
 
     def _resume_offline(self, ep: EndpointView) -> None:
@@ -205,6 +217,12 @@ class Gateway:
         adapter.apply(req)  # engine-level: the gateway reaches the engine, not the control plane
         ep.state = "ready"
         self.offline_resumed[ep.endpoint_id] = clock.now()
+
+    def take_activity(self) -> dict[str, datetime]:
+        """The projects that had connections since the last call, and when the latest was."""
+        with self._lock:
+            out, self.activity = self.activity, {}
+        return out
 
     def admit_work(self, endpoint_id: str, cls: str, cu: float) -> dict:
         """LIM-03: admit work against its class's reservation on this resource. Background classes
@@ -376,6 +394,13 @@ def sync(platform) -> None:
         for i in range(0, len(changed), 1000):
             endpoints.extend(db.scalars(select(Resource).where(Resource.id.in_(changed[i:i + 1000]))))
         _prime(db, platform, cache, endpoints)
+        from .strata.inactivity import REFUSED, A as Activity
+
+        paused_projects = set()
+        pids = list({r.project_id for r in endpoints if r.project_id})
+        for i in range(0, len(pids), 1000):
+            paused_projects.update(db.scalars(select(Activity.project_id).where(
+                Activity.project_id.in_(pids[i:i + 1000]), Activity.state.in_(REFUSED))))
         parent_ids = list({r.parent_id for r in endpoints if r.parent_id})
         parents = {}
         for i in range(0, len(parent_ids), 1000):
@@ -398,7 +423,8 @@ def sync(platform) -> None:
             view = EndpointView(r.id, r.tenant_id, r.project_id, r.workspace_id, r.service, r.region, r.isolation,
                                 r.outputs.get("user", ""), hashed, r.state, start_cu(r.spec), w.snapshot(r),
                                 w.snapshot(parents.get(r.parent_id)) if r.parent_id else None,
-                                max(r.current_cu, float(r.spec.get("max_cu", 1))))
+                                max(r.current_cu, float(r.spec.get("max_cu", 1))),
+                                paused=r.project_id in paused_projects)
             views[r.id] = (r.updated_at, view)
             live[r.id] = view
             rebuilt.append(view)
@@ -440,6 +466,26 @@ def sync(platform) -> None:
             db.rollback()
             return
         db.commit()
+    _record_activity(platform, gw)
+
+
+def _record_activity(platform, gw) -> None:
+    """Connections the gateway accepted since the last sync are their projects' activity."""
+    take = getattr(gw, "take_activity", None)
+    seen = take() if take is not None else {}
+    if not seen:
+        return
+    from .strata.inactivity import record
+
+    try:
+        with platform.sessions() as db:
+            for pid, at in seen.items():
+                record(db, pid, "postgres", at)
+            db.commit()
+    except Exception:  # noqa: BLE001 - bookkeeping: the next connection records it again
+        import logging
+
+        logging.getLogger(__name__).warning("recording the gateway's connections as activity failed", exc_info=True)
 
 
 def reconcile(platform) -> dict:

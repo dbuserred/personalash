@@ -192,6 +192,7 @@ class Controller:
             n += t("assistant", self.assistant_pass)
             n += t("vercel", self.vercel_pass)
             n += t("dbt", self.dbt_pass)
+            n += t("inactivity", self.inactivity_pass)
             t("deliver", self._deliver)
             t("ship", self._ship)
             from .gateway import sync as sync_gateway
@@ -364,6 +365,22 @@ class Controller:
             return dbt_scheduled(self.p, (lambda db, tid: True) if self.cells is None else self._mine)
         except Exception:  # noqa: BLE001
             log.exception("dbt pass failed")
+            return 0
+
+    def inactivity_pass(self) -> int:
+        """Strata: inactive Free projects are warned, paused, reminded and expired
+        (strata/inactivity.py), at most every CP_STRATA_INACTIVITY_SCAN_EVERY_S. Idempotent across
+        replicas (every step is claimed). Never fails the pass."""
+        st = self.p.settings
+        if not self._due("inactivity", 0 if st.sweep_every_s <= 0 else max(st.strata_inactivity_scan_every_s,
+                                                                           st.sweep_every_s)):
+            return 0
+        try:
+            from .strata.inactivity import scan
+
+            return scan(self.p, None if self.cells is None else self._mine)
+        except Exception:  # noqa: BLE001
+            log.exception("inactivity pass failed")
             return 0
 
     def assistant_pass(self) -> int:

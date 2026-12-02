@@ -358,6 +358,9 @@ class Admission:
         from .keys import require_key
 
         require_key(db, tenant.id)  # CMP-02: no compute starts while the tenant's key is refused
+        from .strata.inactivity import refuse_if_paused
+
+        refuse_if_paused(db, project)  # paused for inactivity: only a restore starts its compute again
         if tenant.state != "ready":
             raise errors.AdmissionDenied(f"tenant is {tenant.state}", scope=tenant.id,
                                          next_step="Resolve the tenant suspension; exports remain available.")
