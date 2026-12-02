@@ -106,3 +106,11 @@ def test_the_default_chart_cache_is_per_user_and_every_chart_passes_its_pin():
     for chart, var in (("cnpg/cloudnative-pg", "CNPG"), ("external-secrets/external-secrets", "ESO"),
                        ("eks/aws-load-balancer-controller", "LBC")):
         assert f'fetch_chart {chart} "${var}_CHART_VERSION" "${var}_CHART_SHA256"' in DEPLOY, chart
+
+
+def test_every_chart_has_a_pinned_sha256():
+    """Pinned from two independent downloads (CI's rehearsal and staging) that agreed. A Renovate
+    bump of a version must update its pin too, or the deploy refuses the new chart."""
+    for var in ("CNPG", "LBC", "ESO"):
+        m = re.search(rf'^{var}_CHART_SHA256="\$\{{{var}_CHART_SHA256-([0-9a-f]*)\}}"', DEPLOY, re.M)
+        assert m and len(m.group(1)) == 64, var
