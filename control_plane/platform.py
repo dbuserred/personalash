@@ -85,5 +85,25 @@ class Platform:
                 service=res.service, resource_id=res.id, operation_id=res.last_operation_id,
                 unit=self.compute_unit(res), quantity=qty, region=res.region, isolation=res.isolation,
                 occurred_at=until)
-        res.metered_until = until
+            res.metered_until = until  # what _claim_metering wrote
+        else:
+            self._advance_mark(db, res, until)
         return qty
+
+    @staticmethod
+    def _advance_mark(db: Session, res: Resource, until: datetime) -> None:
+        """Moves metered_until to `until` only forward. Written back unconditionally, an earlier
+        `until` (a pass on a pod whose clock is behind, a cut at an earlier time) moved the mark back,
+        and the next meter billed the overlap a second time."""
+        from sqlalchemy import inspect as _inspect, or_, update
+
+        until = clock.as_utc(until)
+        if not _inspect(res).persistent:
+            if res.metered_until is None or clock.as_utc(res.metered_until) < until:
+                res.metered_until = until
+            return
+        db.flush()
+        db.execute(update(Resource).where(Resource.id == res.id,
+                                          or_(Resource.metered_until.is_(None), Resource.metered_until < until))
+                   .values(metered_until=until).execution_options(synchronize_session=False))
+        db.expire(res, ["metered_until"])

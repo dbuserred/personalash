@@ -91,6 +91,9 @@ plane itself.
 | TM-OAUTHAI-4 | A scope the owner removed from an OAuth app (for example `mcp`) came back on every refresh: the refresh grant reused the grant's scopes, so existing grants kept it for as long as the app kept refreshing. | A refresh keeps only the grant's scopes the app still has (and the project still defines); none left is `invalid_grant`. Test: `test_tm_oauthai_4_a_scope_removed_from_an_app_isnt_refreshed_back`. |
 | TM-OAUTHAI-5 | Hand edits of the assistant's shared memories (Settings: edit, delete, clear) checked only `strata:GetProject`, so a denial of `strata:UseAssistantMemory` didn't stop rewriting the notes the assistant shows every editor. | Changes to `/memories/project` check `assistant.memory.write` (`strata:UseAssistantMemory`); a person's own private memories stay theirs to change. Test: `test_tm_oauthai_5_iam_denial_of_assistant_memory_holds_for_hand_edits`. |
 | Hardening | DuckDB errors exposed host paths. Verify links switched accounts silently (login CSRF). | Paths are removed from errors. Opening a link while signed in asks before switching accounts. |
+| TM-LIST-1 | **The project list's cursor named hidden projects.** For a member without a tenant-wide grant, `next_cursor` was built from the last project scanned, which could be one they can't see: base64-decoded, it gave that project's ID and creation time. | The cursor names the last project shown; the next page reads past hidden ones again. `test_a_members_cursor_never_names_a_project_hidden_from_them`. |
+| TM-LIST-2 | **A tampered cursor was a 500.** An edge date with an offset (`0001-01-01T00:00:00+14:00`) overflowed converting to UTC inside the query, and the ID part was passed on unchecked. | The cursor's time is converted while it is parsed and its ID must look like one; anything else is a 422. `test_a_tampered_cursor_is_refused_not_a_server_error`. |
+| TM-METER-1 | **Metering's mark could move backwards and bill an interval twice.** After billing, `meter` wrote `metered_until = until` whatever it was; an earlier `until` (a pod whose clock is behind, a cut at an earlier time) moved the mark back and the next meter billed the overlap again (110 s of running billed as 210 cu_s in the test). | When nothing is billed the mark only moves forward, with a conditional update that never overwrites another process's later mark. `test_metering_never_moves_backwards_or_bills_a_second_twice`. |
 
 ### Two-factor sign-in and email confirmation (designed in)
 
@@ -529,9 +532,18 @@ checks. Rows marked *apply* need `terraform apply` (and the chart a deploy) to t
 | TM-INFRA-8 | Low | **Automatic dependency updates as a way in.** A bot that proposes every new release brings hijacked packages and moved tags in during the first days, when most are caught and yanked, and could turn digest pins back into tags. | Renovate (`renovate.json`): nothing younger than 14 days (`minimumReleaseAge`, security fixes included; `internalChecksFilter: strict`), images and actions stay pinned by digest and commit SHA (`pinDigests`, `helpers:pinGitHubActionDigests`), no automerge, grouped monthly PRs that run CI (pip-audit, Trivy) and wait for a person. `test_two_weeks_digests_and_security_updates`, `test_actions_stay_pinned_by_sha_with_their_version_comment`. |
 | TM-INFRA-9 | Low | **No alert when the whole region is down.** Prometheus and Alertmanager run in the cluster they watch: a lost region, cluster or edge pages nobody. | A Route 53 health check of the public `/healthz` through CloudFront with a CloudWatch alarm to SNS email (`terraform/staging/uptime.tf`), and a scheduled workflow that opens an issue (`.github/workflows/uptime.yml`, the job token may only write issues; `STAGING_URL` reaches the script through the environment). `/healthz` needs no credential and says only what it always said (region, role, release digest, limits mode). `test_route53_checks_healthz_over_https_through_cloudfront_with_a_string_match`, `test_the_workflow_checks_every_15_minutes_only_with_staging_url_and_no_secrets`. |
 | TM-INFRA-10 | Medium | **Backups never shown to restore.** A broken archive (permissions, a lifecycle rule, a WAL gap) would surface only in a disaster, when the recovery point and time promised couldn't be met. | A weekly restore drill (`deploy/aws/k8s/restore_drill.py`): a fresh canary row archived, the newest backup restored into a throwaway cluster whose IAM role is read-only on the archives (it never archives, so it can't write to what it tests), rows and checksum compared, the cluster deleted, the RTO recorded; `CPRestoreDrillStale` after 8 days. Its Role reads only the two superuser secrets it needs, and gets or deletes only `engine-restore-drill`. `test_a_good_backup_passes_and_the_throwaway_cluster_is_deleted`, `test_terraform_gives_the_drill_cluster_read_only_access_to_the_archives`, `test_the_cronjob_and_its_rbac_are_minimal`. |
+| TM-INFRA-11 | Medium | **The capacity test held the store's master login.** `deploy.sh capacity start` gave the test's pods (namespace `cp-capacity`, an API with open sign-up) the store's own URL with only the database name changed: the master user (`rds_superuser`), one connection string from every tenant's records in the `cp` database, for the hours or days a test runs. The namespace had no NetworkPolicy, so its pods could also reach the instance metadata service (the node's role) and be reached from any pod. | `capacity start` makes a `cp_capacity` login that owns only the `cp_capacity` database (its SQL sent on stdin, never in argv) and `capacity stop` drops it; the namespace gets a NetworkPolicy: ingress only from its own pods, egress anywhere but `169.254.169.254/32`. `test_the_test_logs_in_as_its_own_role_never_the_stores_master`, `test_the_test_namespace_is_closed_and_cant_reach_instance_metadata`. |
+| TM-INFRA-12 | Low | **Charts installed on their version number alone, from a shared cache.** `deploy.sh` installs CloudNativePG, the load balancer controller and the secrets operator with cluster-admin; a release asset replaced under the same version would have been installed, and the default cache (`/tmp/cp-charts`) could be filled first by another user of the operator's machine, whose file was used as long as it wasn't empty. | The cache is the operator's own (`~/.cache/cp-charts`, private; a shared or foreign one is refused), and every chart, cached or downloaded, is checked against its SHA-256 pinned next to its version (`*_CHART_SHA256`): a mismatch is deleted, downloaded again and refused if it still differs; an unpinned chart prints its digest so it can be pinned. `test_a_pinned_chart_is_installed_only_when_its_sha256_matches`, `test_a_tampered_cached_chart_is_downloaded_again`, `test_a_shared_or_foreign_chart_cache_is_refused`, `test_the_default_chart_cache_is_per_user_and_every_chart_passes_its_pin`. |
 
 ## Open, accepted or documented
 
+- **A request without a valid key can wake a sleeping database** (scale to zero). The project API
+  wakes the database before it checks the caller's key, so anyone who knows a project's address
+  can keep it from sleeping. Accepted: an end user's OAuth sign-in page, magic links, one-time codes
+  and passkeys must wake it without an API key, and the `anon` key, which would be the bar, is public
+  by design (it ships in customers' web apps). What bounds the cost: admission refuses a wake past
+  the plan's allowance, budget or cap (Free projects can't run up a bill), and anonymous requests are
+  limited per address. Revisit with per-project wake limits if abuse is seen.
 - **dbt without namespaces** (TM-DBT-1, TM-DBT-3): where the container runtime refuses
   unprivileged user namespaces, dbt runs as a plain process with a stripped environment and
   limits; an escape from dbt's Jinja sandbox would then run as the control plane's OS user, with
@@ -692,7 +704,10 @@ checks. Rows marked *apply* need `terraform apply` (and the chart a deploy) to t
   That includes `teradatasql` (pinned, 20.0.0.75) and its dependency `pycryptodome`. The driver's
   wheel carries every platform's library, about 127 MB, which the image now includes.
   That includes the `valkey` extra (pinned, `valkey` 6.2.0, released 2026-10-12, no dependencies),
-  imported only with CP_VALKEY_URL.
+  imported only with CP_VALKEY_URL, and the `datasets` extra (pyiceberg 0.12.0, pyarrow 26.0.1),
+  which CI's pip-audit skipped until 2026-12-02 although the image ships it
+  (`test_pip_audit_covers_every_extra_the_image_installs` keeps the two lists in step). Re-checked
+  2026-12-02: 112 packages, none with a known vulnerability.
 - **CI checks on every PR:**
   - pip-audit;
   - Trivy on our image, failing on a fixable critical;
@@ -714,13 +729,16 @@ checks. Rows marked *apply* need `terraform apply` (and the chart a deploy) to t
   kind's (`deploy/ci/valkey.yaml`) and CI's pytest service; scanned with the others. Staging itself
   runs ElastiCache's Valkey 8.1, patched by AWS (`auto_minor_version_upgrade`).
 - **Mail relay images** (`deploy.sh mail`), pinned by tag and digest and scanned with the others:
-  Mailpit `axllent/mailpit:v1.33.1` and Postfix `boky/postfix:v5.2.1-alpine` (a widely used,
+  Mailpit `axllent/mailpit:v1.34.0` (v1.33.1's Alpine base had OpenSSL CVE-2026-124709, High,
+  a QUIC memory leak) and Postfix `boky/postfix:v5.2.1-alpine` (a widely used,
   maintained Postfix image with OpenDKIM built in; building our own from Debian's postfix would
   add an image to patch for no gain). The Alpine build, not the Debian one: on 2026-11-27 Trivy
   found 136 High/Critical in `v5.2.1-debian` (Debian 13.7, including CVE-2026-44172 in the MariaDB
   client library it carries); the Alpine build (Alpine 3.24.3) has 96, of which 2 Critical
   (CVE-2026-42496 in perl's Archive::Tar, fixed in perl 5.42.3-r0, which Postfix's tooling
   doesn't use on untrusted archives). Move to the next boky/postfix release on Alpine 3.24.4+.
+  On 2026-12-02 there was none (v5.2.1 is the newest; Trivy now counts 97 High and 2 Critical, plus
+  5 High in its Python packages); neither mail image runs on staging while `CP_MAIL_MODE` is off.
 - **The engine image's** one High (CVE-2026-124851, libzstd) is fixed in Debian; the
   `17.12-system-trixie` tag is rebuilt upstream, so the next engine rollout picks it up.
 - **GitHub Actions:** every action the workflows use is pinned by commit SHA, with its tag in a
