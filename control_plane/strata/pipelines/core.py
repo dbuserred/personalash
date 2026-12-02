@@ -409,9 +409,9 @@ def _run_of(w: W) -> tuple[StrataPipelineRun, StrataPipeline, Project]:
 
 
 def _main_ep(db, proj) -> Resource | None:
-    return db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.service == "mercury",
-                                             Resource.kind == "endpoint", Resource.name == "main-rw",
-                                             Resource.deleted_at.is_(None))).first()
+    from ...mainbranch import main_endpoint
+
+    return main_endpoint(db, proj.id)
 
 
 def _finish(w: W, run, p, status: str, note: str | None, error: str | None = None) -> None:

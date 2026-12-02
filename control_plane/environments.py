@@ -35,13 +35,12 @@ def ensure_default(db: Session, proj: Project) -> Environment | None:
                                                Environment.uniq_key == DEFAULT)).first()
     if env is not None:
         return env
-    br = db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.kind == "branch",
-                                           Resource.name == "main", Resource.service == "mercury",
-                                           Resource.deleted_at.is_(None))).first()
+    from .mainbranch import main_branch, main_endpoint
+
+    br = main_branch(db, proj.id)
     if br is None:
         return None
-    ep = db.scalars(select(Resource).where(Resource.parent_id == br.id, Resource.kind == "endpoint",
-                                           Resource.name == "main-rw", Resource.deleted_at.is_(None))).first()
+    ep = main_endpoint(db, proj.id)
     env = Environment(tenant_id=proj.tenant_id, workspace_id=proj.workspace_id, project_id=proj.id, name=DEFAULT,
                       tier="production", branch_id=br.id, endpoint_id=ep.id if ep else None, state="ready",
                       uniq_key=DEFAULT)

@@ -160,9 +160,9 @@ def _sleeping(db, proj: Project) -> bool:
 
     if proj.state in ("suspended", "suspending", "resuming"):
         return True
-    ep = db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.service == "mercury",
-                                           Resource.kind == "endpoint", Resource.name == "main-rw",
-                                           Resource.deleted_at.is_(None))).first()
+    from ..mainbranch import main_endpoint
+
+    ep = main_endpoint(db, proj.id)
     return ep is None or ep.state not in ACTIVE_COMPUTE
 
 

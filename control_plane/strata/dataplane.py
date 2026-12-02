@@ -350,14 +350,9 @@ def _main_endpoint(db, proj: Project, branch: str | None = None) -> Resource:
     if branch in (None, "", "main"):
         # Endpoint names are unique per branch only: a customer's own `main-rw` on another branch
         # must never stand in for the main branch's (of the main database).
-        from sqlalchemy.orm import aliased
+        from ..mainbranch import main_endpoint
 
-        br, dbr = aliased(Resource), aliased(Resource)
-        main = (select(br.id).join(dbr, dbr.id == br.parent_id)
-                .where(br.project_id == proj.id, br.service == "mercury", br.kind == "branch", br.name == "main",
-                       br.deleted_at.is_(None), dbr.kind == "database", dbr.name == "main",
-                       dbr.deleted_at.is_(None)))
-        ep = db.scalars(q.where(Resource.name == "main-rw", Resource.parent_id.in_(main))).first()
+        ep = main_endpoint(db, proj.id)
     else:
         br = db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.service == "mercury",
                                                Resource.kind == "branch", Resource.name == branch,
@@ -1925,9 +1920,9 @@ def require_production_scope(db, ctx, proj: Project, action: str) -> None:
     env_id = getattr(ctx, "environment_id", None)
     if not env_id:
         return
-    ep = db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.service == "mercury",
-                                           Resource.kind == "endpoint", Resource.name == "main-rw",
-                                           Resource.deleted_at.is_(None))).first()
+    from ..mainbranch import main_endpoint
+
+    ep = main_endpoint(db, proj.id)
     if ep is not None and ep.environment_id == env_id:
         return
     from ..authz import deny
