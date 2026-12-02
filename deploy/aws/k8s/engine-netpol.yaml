@@ -7,8 +7,9 @@
 #     CloudNativePG's join and backup jobs;
 #   - the restore drill's job (k8s/restore-drill-cronjob.yaml), which writes its canary through
 #     engine-rw;
-#   - the guided tour's verification job (k8s/tour-job.yaml), which opens the test tenant's
-#     database with the connection string the API hands out;
+#   - the guided tour (k8s/tour-job.yaml, the verification job, and k8s/tour-live.yaml, the
+#     interactive demo pod): both carry a cp-tour label and open the test tenant's database with
+#     the connection string the API hands out;
 #   - CloudNativePG's operator (cnpg-system).
 # Everything else in the cluster (and a pod a tenant's code could ever reach from) can't even
 # attempt a login. The instance manager's status port (8000: the operator, and the kubelet's
@@ -38,7 +39,8 @@ spec:
         - podSelector:
             matchLabels: {app.kubernetes.io/part-of: cp-restore-drill}
         - podSelector:
-            matchLabels: {cp-tour: job}
+            matchExpressions:
+              - {key: cp-tour, operator: Exists}
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: cnpg-system}
       ports:
