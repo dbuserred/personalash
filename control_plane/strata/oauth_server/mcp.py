@@ -8,10 +8,11 @@ with `resource=<base>/p/<ref>/mcp` (RFC 8707) and the `mcp` scope, and sends the
 The token must be this project's, for the MCP resource (its `aud`), with the `mcp` scope, for a user
 (client_credentials tokens have no user and are refused). The user gets what they could do through
 the REST API, read-only: every tool runs as `authenticated` with the token's claims, so row-level
-security decides what they see, inside a READ ONLY transaction, one statement, bounded results
-(TM-OAUTHSRV-15). Never the read-only tools' role (which reads past RLS) and never service_role:
-the agent-token tools (migrations, logs, advisors, keys) are for the project's own people only.
-Agent tokens (`sat_…`) keep working as before (strata/agents.py).
+security decides what they see, inside a READ ONLY transaction, one query (SELECT, WITH, EXPLAIN,
+TABLE, VALUES, SHOW: never SET or DO), bounded results (TM-OAUTHSRV-15); the claims can't be
+rewritten from SQL (TM-DATAPLANE-11). Never the read-only tools' role (which reads past RLS) and
+never service_role: the agent-token tools (migrations, logs, advisors, keys) are for the project's
+own people only. Agent tokens (`sat_…`) keep working as before (strata/agents.py).
 
 The project's Teradata Enterprise MCP tools (strata/teradata/emcp.py) are offered here only when the
 owner turned on "app users" for them, and then only the read-only ones: they run with the project's
@@ -38,6 +39,36 @@ TOOLS = [
      {"query": {"type": "string", "description": "One SQL statement."}}, ["query"]),
 ]
 LOCK_TIMEOUT = "2s"
+# What execute_sql runs: a query. Not SET, RESET or DO (a DO block's SET could rewrite the claims or
+# the role, which set_config no longer can: TM-DATAPLANE-11), nor CALL; writes fail anyway.
+READ_STATEMENTS = ("select", "with", "explain", "table", "values", "show")
+
+
+def first_keyword(q: str) -> str:
+    """The statement's first word, lower case, past whitespace, comments (-- and nested /* */)
+    and opening parentheses."""
+    i, n = 0, len(q)
+    while i < n:
+        if q[i].isspace() or q[i] == "(":
+            i += 1
+        elif q.startswith("--", i):
+            j = q.find("\n", i)
+            i = n if j < 0 else j + 1
+        elif q.startswith("/*", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if q.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif q.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+        else:
+            break
+    j = i
+    while j < n and (q[j].isalnum() or q[j] == "_"):
+        j += 1
+    return q[i:j].lower()
 
 
 def emcp_tools(request, db, proj) -> list:
@@ -118,6 +149,9 @@ def call(pdb, claims: dict, name: str, args: dict) -> dict:
         q = args.get("query")
         if not isinstance(q, str) or not q.strip() or len(q) > 100_000:
             raise errors.InvalidRequest("query must be one SQL statement")
+        if first_keyword(q) not in READ_STATEMENTS:
+            raise errors.InvalidRequest("execute_sql runs one read-only query: SELECT, WITH, EXPLAIN, TABLE, VALUES "
+                                        "or SHOW")
         return _as_user(pdb, claims, lambda conn: stream_result(conn, q, single=True, max_rows=ROW_LIMIT,
                                                                 stop_early=True))
     raise errors.NotFound(f"unknown tool {name}")

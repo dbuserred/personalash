@@ -109,3 +109,42 @@ REVOKE ALL ON auth.sms_sends_id_seq FROM "{ro}";
 GRANT SELECT (phone, phone_confirmed_at) ON auth.users TO "{ro}";
 RESET ROLE;
 """
+
+# Claims only the platform sets (TM-DATAPLANE-11). auth.jwt(), auth.uid(), auth.role(), auth.aal() and
+# every policy read `request.jwt.claims`, a setting anyone may change with set_config(): an end user's
+# SQL (the OAuth server's MCP execute_sql, a function it reaches) could put another user's `sub`
+# there, or set_config('role', ...) back to the owner the endpoint login belongs to. So set_config is
+# not PUBLIC's in a project database: the owner has it (the SQL editor, service_role, the read-write
+# endpoint logins and restores, which are its members), and so does every login that may connect
+# here (read-only endpoints, Pipelines' and dbt's logins: pg_dump and drivers call it); anon,
+# authenticated (and the custom roles it inherits) and the read-only tools' role don't. The platform
+# sets the claims and the role settings before SET LOCAL ROLE, as the owner. Run as the superuser
+# (the function is the bootstrap superuser's) on every bootstrap, so existing projects get it;
+# nothing is changed when it is already so. A SET statement isn't a function call: the paths that
+# run an end user's own SQL take one statement that can't be SET or DO (oauth_server/mcp.py).
+CLAIMS_SQL = r"""
+DO $do$ DECLARE r name;
+BEGIN
+  IF pg_catalog.has_function_privilege('public', 'pg_catalog.set_config(text, text, boolean)', 'EXECUTE') THEN
+    REVOKE EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) FROM PUBLIC;
+  END IF;
+  FOR r IN SELECT a.rolname FROM pg_catalog.pg_roles a
+            WHERE (a.rolname = '{owner}' OR (a.rolcanlogin AND NOT a.rolsuper
+                   AND pg_catalog.has_database_privilege(a.oid, pg_catalog.current_database(), 'CONNECT')))
+              AND a.rolname NOT IN ('{anon}', '{authn}', '{ro}')
+              AND NOT pg_catalog.has_function_privilege(a.oid, 'pg_catalog.set_config(text, text, boolean)', 'EXECUTE')
+  LOOP
+    EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) TO %I', r);
+  END LOOP;
+  FOR r IN SELECT a.rolname FROM pg_catalog.pg_roles a WHERE a.rolname IN ('{anon}', '{authn}', '{ro}')
+              AND pg_catalog.has_function_privilege(a.oid, 'pg_catalog.set_config(text, text, boolean)', 'EXECUTE')
+  LOOP
+    EXECUTE pg_catalog.format('REVOKE EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) FROM %I', r);
+  END LOOP;
+END $do$;
+"""
+
+# For a login made after the project was set up (a read-only endpoint, a Pipelines or dbt login),
+# which reaches its database with the rights CLAIMS_SQL gives such logins. Harmless where PUBLIC
+# still has it (a database Strata never set up).
+GRANT_SET_CONFIG = 'GRANT EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) TO "{role}"'

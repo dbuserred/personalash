@@ -473,6 +473,9 @@ def prepare_role(backend, *, database: str, owner: str, readonly: str, target: s
         sql.Identifier(role), sql.Literal(f"{int(statement_timeout_s)}s")))
     backend._run(guard_sql(role, target), dbname=database)
     backend._run(f'GRANT CONNECT, TEMPORARY, CREATE ON DATABASE "{database}" TO "{role}"')
+    from ..auth_schema import GRANT_SET_CONFIG  # set_config isn't PUBLIC's there (TM-DATAPLANE-11)
+
+    backend._run(GRANT_SET_CONFIG.format(role=role), dbname=database)
     rows = backend._run(
         "SELECT n.nspname, pg_catalog.pg_get_userbyid(n.nspowner) FROM pg_catalog.pg_namespace n "
         "WHERE n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'", dbname=database, fetch=True)

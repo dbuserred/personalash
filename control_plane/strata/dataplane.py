@@ -122,8 +122,11 @@ class ProjectDB:
                 # Timeouts set on the Database page's Settings (strata/dbadmin), at most the caps.
                 for name, value in self.role_settings(conn).get(db_role, ()):
                     conn.execute("SELECT set_config(%s, %s, true)", (name, value))
-            conn.execute(f'SET LOCAL ROLE "{db_role}"')
+            # The claims are set before the role changes: anon, authenticated and readonly may not
+            # call set_config (auth_schema.CLAIMS_SQL), so the caller's SQL can't rewrite them or
+            # SET its way to another role (TM-DATAPLANE-11).
             conn.execute("SELECT set_config('request.jwt.claims', %s, true)", (json.dumps(claims),))
+            conn.execute(f'SET LOCAL ROLE "{db_role}"')
         except Exception:
             conn.close()
             raise
@@ -496,7 +499,12 @@ def reach(platform, backend, db, proj: Project, ep: Resource, branch: str | None
     hit = cache.get(ckey)
     # The same endpoint: a branch deleted and made again under its name (a GitHub preview branch
     # reset for a new push) is another database.
-    if hit and hit[0] > time.monotonic() and getattr(hit[1], "endpoint_id", None) == ep.id:
+    # And the same keys: the generation is read from the control plane's store on every request (one
+    # primary-key lookup), so keys rotated through another API process stop working here at once
+    # too, not when this cache entry expires (TM-DATAPLANE-12).
+    if hit and hit[0] > time.monotonic() and getattr(hit[1], "endpoint_id", None) == ep.id \
+            and hit[1].generation == db.scalar(select(StrataProjectKey.generation)
+                                               .where(StrataProjectKey.project_id == proj.id)):
         return hit[1]
     branch = db.get(Resource, ep.parent_id)
     from ..adapters.mercury import owner_role
@@ -546,9 +554,11 @@ def bootstrap(backend, database: str, owner: str, login: str) -> None:
 
     oauth_server_bootstrap(backend, database, owner)  # the OAuth server's grants and codes (strata/oauth_server)
 
-    from .auth_schema import SQL as AUTH_METHODS_SQL  # passkeys, phone sign-in, SAML (strata/auth_schema.py)
+    from .auth_schema import CLAIMS_SQL, SQL as AUTH_METHODS_SQL  # passkeys, phone, SAML (strata/auth_schema.py)
 
     backend._run(AUTH_METHODS_SQL.format(owner=owner, ro=ro), dbname=database)
+    # Claims only the platform sets: run on every bootstrap, so existing projects get it too.
+    backend._run(CLAIMS_SQL.format(owner=owner, anon=anon, authn=authn, ro=ro), dbname=database)
 
 
 BOOTSTRAP_SQL = r"""
@@ -1926,8 +1936,8 @@ def _run_outside_transaction(pdb: ProjectDB, who: Caller, query: str, refused: e
         raise errors.Unavailable("the project's database can't be reached", retry_after=2) from exc
     try:
         conn.execute(f"SET statement_timeout = '{STATEMENT_TIMEOUT}'")
-        conn.execute(f'SET ROLE "{pdb.db_role(who.role)}"')
         conn.execute("SELECT set_config('request.jwt.claims', %s, false)", (json.dumps(who.claims),))
+        conn.execute(f'SET ROLE "{pdb.db_role(who.role)}"')
         with deadline(conn):
             return stream_result(conn, query, single=True, max_rows=MAX_ROWS)
     except psycopg.Error as exc:

@@ -155,9 +155,15 @@ class Principal(TimestampMixin, Base):
     # A service identity may be bound to one environment of its project (PRJ-06).
     environment_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # The identity at an external provider: "<issuer>|<subject>" for SSO, "github|<id>" for Git
-    # sign-in (TEN-02). Unique, so one external identity is one principal.
+    # sign-in (TEN-02). Unique within a tenant, so one external identity is one principal there: a
+    # person at an identity provider several tenants use is a member of each. A Git identity is
+    # one principal in all (Git sign-in finds it without a tenant); SSO issuers are https URLs,
+    # so "github|" is only ever Git sign-in's.
     external_id: Mapped[str | None] = mapped_column(String(300), nullable=True)
-    __table_args__ = (UniqueConstraint("external_id", name="uq_principal_external_id"),)
+    __table_args__ = (UniqueConstraint("tenant_id", "external_id", name="uq_principal_tenant_external_id"),
+                      Index("uq_principal_git_external_id", "external_id", unique=True,
+                            postgresql_where=text("external_id LIKE 'github|%'"),
+                            sqlite_where=text("external_id LIKE 'github|%'")))
 
 
 class Credential(TimestampMixin, Base):

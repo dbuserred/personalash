@@ -191,7 +191,10 @@ def sso_finish(db: Session, platform, *, state: str, code: str) -> tuple[Princip
         raise errors.Forbidden(f"{domain} is not an allowed domain for this tenant's SSO",
                                next_step="Sign in with an account in an allowed domain.")
     ext = f"{idp.issuer.rstrip('/')}|{claims['sub']}"
-    user = db.scalars(select(Principal).where(Principal.external_id == ext)).first()
+    # This tenant's principal for the subject: one person at a provider several tenants use (one
+    # Okta, Entra or Google issuer, each tenant its own client) is a member of each, separately.
+    user = db.scalars(select(Principal).where(Principal.tenant_id == idp.tenant_id,
+                                              Principal.external_id == ext)).first()
     if user is None:
         user = db.scalars(select(Principal).where(Principal.tenant_id == idp.tenant_id, Principal.kind == "user",
                                                   Principal.email == email, Principal.external_id.is_(None))).first()

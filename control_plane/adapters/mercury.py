@@ -696,6 +696,9 @@ END $$""", dbname=database)
         for what, priv in (("TABLES", "SELECT"), ("SEQUENCES", "SELECT"), ("SCHEMAS", "USAGE")):
             self._run(f'ALTER DEFAULT PRIVILEGES FOR ROLE "{owner}" GRANT {priv} ON {what} TO "{role}"',
                       dbname=database)
+        # set_config isn't PUBLIC's in a Strata project's database (strata/auth_schema.py CLAIMS_SQL);
+        # a read-only login keeps it (pg_dump and drivers call it).
+        self._run(f'GRANT EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) TO "{role}"', dbname=database)
 
     def roles_with_prefix(self, prefix: str) -> list[str]:
         like = prefix.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%") + "%"
