@@ -53,7 +53,7 @@ REHEARSAL_POD_CIDR = "10.244.0.0/16"   # kind's pod network
 
 # Pinned by tag and digest (both at least two weeks old when pinned). deploy.sh passes these.
 MAILPIT_IMAGE = os.environ.get("MAILPIT_IMAGE") or \
-    "axllent/mailpit:v1.33.1@sha256:aef2aacc11f075ec0fb6874275ee4a421e688e11a96ebb296134d1735c7761ce"
+    "axllent/mailpit:v1.34.0@sha256:23a2ef85bc50853ab3093645d1d64679afd8887e89da5e48a88940c172591a4e"
 POSTFIX_IMAGE = os.environ.get("POSTFIX_IMAGE") or \
     "boky/postfix:v5.2.1-alpine@sha256:f88cc3667ca4f48e0f96edc63fb1689b8f47430724b383938908449d17aa060b"
 

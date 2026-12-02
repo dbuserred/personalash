@@ -77,7 +77,7 @@ ENGINE_IMAGE="${ENGINE_IMAGE:-ghcr.io/cloudnative-pg/postgresql:17.12-system-tri
 # renovate: datasource=helm registryUrl=https://aws.github.io/eks-charts depName=aws-load-balancer-controller
 LBC_CHART_VERSION="${LBC_CHART_VERSION:-1.13.0}"  # eks/aws-load-balancer-controller
 # Outbound email (deploy/aws/mail.py): pinned by tag and digest.
-MAILPIT_IMAGE="${MAILPIT_IMAGE:-axllent/mailpit:v1.33.1@sha256:aef2aacc11f075ec0fb6874275ee4a421e688e11a96ebb296134d1735c7761ce}"
+MAILPIT_IMAGE="${MAILPIT_IMAGE:-axllent/mailpit:v1.34.0@sha256:23a2ef85bc50853ab3093645d1d64679afd8887e89da5e48a88940c172591a4e}"
 POSTFIX_IMAGE="${POSTFIX_IMAGE:-boky/postfix:v5.2.1-alpine@sha256:f88cc3667ca4f48e0f96edc63fb1689b8f47430724b383938908449d17aa060b}"
 export MAILPIT_IMAGE POSTFIX_IMAGE
 # External Secrets Operator (staging; terraform/staging/external_secrets.tf): chart 2.15.0 and its
