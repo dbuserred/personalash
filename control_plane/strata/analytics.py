@@ -280,6 +280,7 @@ def public_error(msg: str, cap: int) -> str:
 
 
 def _spawn(path: Path, mode: str, stdin: str, fsize: int, timeout: float):
+    # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: this Python running the module's own RUNNER; the statement goes in on stdin
     return subprocess.run([sys.executable, "-I", "-c", RUNNER, path.name, mode, str(THREADS), MEMORY,
                            str(ROW_LIMIT), str(fsize)], input=stdin, capture_output=True, text=True,
                           timeout=timeout, env={"PATH": os.environ.get("PATH", ""), "HOME": "/nonexistent"},

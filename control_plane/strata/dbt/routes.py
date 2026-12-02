@@ -590,6 +590,7 @@ def allow_rls(project_id: str, body: RlsIn, request: Request, db: DB, ctx: CTX):
                                   "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = %s AND "
                                   "c.relname = %s AND p.polname = %s", (s, t, POLICY)).fetchone()
             if not exists:
+                # nosemgrep: sqlalchemy-execute-raw-query -- psycopg sql.SQL with sql.Identifier
                 conn.execute(sql.SQL("CREATE POLICY {} ON {}.{} AS PERMISSIVE FOR SELECT TO {} USING (true)").format(
                     sql.Identifier(POLICY), sql.Identifier(s), sql.Identifier(t), sql.Identifier(role)))
             done.append(f"{s}.{t}")
@@ -613,6 +614,7 @@ def revoke_rls(project_id: str, table: str, request: Request, db: DB, ctx: CTX):
     cfg = _cfg(db, proj)
     s, t = _qualified(table, list((cfg.source_schemas if cfg else None) or ["public"]))
     pdb = project_db_waiting(request, db, proj.id)
+    # nosemgrep: sqlalchemy-execute-raw-query -- psycopg sql.SQL with sql.Identifier
     _run_owner(pdb, lambda conn: conn.execute(sql.SQL("DROP POLICY IF EXISTS {} ON {}.{}").format(
         sql.Identifier(POLICY), sql.Identifier(s), sql.Identifier(t))))
     audit(db, ctx, "strata.dbt.rls.revoke", tenant_id=proj.tenant_id, project_id=proj.id, result="ok", table=f"{s}.{t}")

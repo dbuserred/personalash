@@ -1,0 +1,24 @@
+# Trivy's accepted findings (CI: .github/workflows/test.yml, jobs `security` and `iac`;
+# docs/security-scanning.md). Trivy reads this with --ignorefile .trivyignore.yaml.
+#
+# Every entry names one finding (its ID, and the paths it is accepted for), says why in `statement`,
+# and expires: on `expired_at` Trivy stops ignoring it, so the job fails again until someone fixes
+# it or reviews it and moves the date (at most six months out). tests/test_ci_security_scanners.py
+# checks every entry has all three.
+#
+# Image vulnerabilities (CVE ids) go under `vulnerabilities:`; only a fixable HIGH or CRITICAL fails
+# the job (--ignore-unfixed), so list one here only when its fix can't be adopted yet.
+
+vulnerabilities: []
+
+misconfigurations:
+  - id: AWS-0132
+    paths:
+      - "bootstrap/main.tf"
+    statement: >-
+      The Terraform state bucket is encrypted with SSE-KMS under the AWS managed key (aws/s3), not a
+      customer managed key. Access is already limited by IAM and the bucket policy (TLS only, public
+      access blocked, ACLs off: TM-INFRA-2). Moving it to a CMK means a coordinated bootstrap apply
+      (a key, its policy for the deploy role, then re-encrypting the state), done by hand, not in a
+      pull request. Accepted until then.
+    expired_at: 2027-06-01

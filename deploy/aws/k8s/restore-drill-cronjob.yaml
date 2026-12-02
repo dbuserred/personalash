@@ -34,6 +34,8 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: cp-restore-drill
+  annotations:
+    ignore-check.kube-linter.io/access-to-secrets: "get on two named secrets only (resourceNames): the engine's superuser, to write and read the canary, and the drill cluster's own"
   labels: {app.kubernetes.io/part-of: cp-restore-drill}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: cp-restore-drill}
 subjects:

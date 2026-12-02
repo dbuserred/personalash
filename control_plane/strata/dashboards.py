@@ -408,6 +408,7 @@ def profile_table(pdb, table: str) -> dict:
             WHERE n.nspname = 'public' AND c.relname = %s""", (table,)).fetchone()
         est = float(est[0]) if est and est[0] is not None else -1
         if est < EXACT_COUNT_BELOW:
+            # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- table name checked by _q (letters, digits, underscores) and quoted
             rows, estimated = int(conn.execute(f"SELECT count(*) FROM public.{_q(table)}").fetchone()[0]), False
         else:
             rows, estimated = int(est), True

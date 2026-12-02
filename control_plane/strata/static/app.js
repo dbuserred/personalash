@@ -94,6 +94,7 @@
     svg.setAttribute('stroke-linejoin', 'round');
     svg.setAttribute('aria-hidden', 'true');
     svg.setAttribute('class', 'ic' + (cls ? ' ' + cls : ''));
+    // nosemgrep: insecure-document-method, insecure-innerhtml -- constant SVG markup from the ICONS table above, looked up by a name the code passes
     svg.innerHTML = ICONS[name] || ''; // constant markup from ICONS only
     return svg;
   }
@@ -7874,6 +7875,7 @@ function errorBox(e, title) {
       try { tok = await orgToken(ctx.orgId); } catch (e) { if (e instanceof Halt) return; setStatus('bad', errText(e)); reconnectBtn.hidden = false; return; }
       let opened = false;
       let ws;
+      // nosemgrep: detect-insecure-websocket -- ws:// only when the page itself came over http (local development); https pages use wss://
       try { ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/strata/v1/projects/' + enc(ctx.pid) + '/terminal'); }
       catch (e) { fallback(); return; }
       T.ws = ws;

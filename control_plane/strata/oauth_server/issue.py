@@ -53,6 +53,7 @@ def revoke_grants(conn, *, user_id=None, client_id: str | None = None, reason: s
     w = " AND ".join(where)
     n = conn.execute(f"UPDATE auth.oauth_sessions SET revoked_at = now(), revoked_reason = %s WHERE {w} "
                      "AND revoked_at IS NULL", [reason, *args]).rowcount
+    # nosemgrep: sqlalchemy-execute-raw-query -- WHERE built from constant conditions only; the values are bound
     conn.execute(f"DELETE FROM auth.oauth_consents WHERE {w}", args)
     return n
 

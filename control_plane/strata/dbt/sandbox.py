@@ -69,6 +69,7 @@ def namespaces_available() -> bool:
             ok = False
             if exe:
                 try:
+                    # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: unshare with constant flags
                     ok = subprocess.run([exe, *UNSHARE, "true"], capture_output=True, timeout=10,
                                         env={"PATH": "/usr/bin:/bin"}).returncode == 0
                 except (OSError, subprocess.TimeoutExpired):
@@ -103,6 +104,7 @@ def dbt_available(settings) -> bool:
     with _probe_lock:
         if key not in _probe:
             try:
+                # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: the configured Python importing dbt
                 _probe[key] = subprocess.run(
                     [py, "-I", "-c", "import dbt.cli.main, dbt.adapters.postgres"], capture_output=True,
                     timeout=60, env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/nonexistent"}).returncode == 0
@@ -386,6 +388,7 @@ def run_command(*, settings, ws: Path, project: Path, argv: list[str], sink: Log
         cmd = [shutil.which("unshare") or "unshare", *UNSHARE, "--", *cmd]
     started = time.monotonic()
     try:
+        # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: the dbt sandbox's own boot code, in namespaces where available; running dbt is its purpose
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 env=environment(ws), cwd=str(project), start_new_session=True, text=True,
                                 errors="replace")

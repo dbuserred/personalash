@@ -307,6 +307,9 @@ curl -X POST localhost:8080/v1/oauth/token -H 'content-type: application/json' \
 - [`docs/security-review.md`](docs/security-review.md): an adversarial review of the whole
   codebase. It has 40 findings: 35 fixed, each with a regression test that failed before its fix,
   and 5 accepted or documented.
+- [`docs/security-scanning.md`](docs/security-scanning.md): the security scanners CI runs on every
+  pull request (Semgrep, gitleaks, Trivy, OSV-Scanner, pip-audit, kube-linter, plus an SBOM), how
+  to read their results, and how to suppress a finding with a reason.
 - [`loadtest/`](loadtest/README.md): `python -m loadtest` seeds 100,000 projects, times the
   controller, drives API traffic and checks budgets.
   - At that scale a steady controller pass is 2.5 s.

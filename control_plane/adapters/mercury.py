@@ -805,6 +805,7 @@ END $$""", dbname=database)
             has = conn.execute("SELECT to_regclass('_cp_pitr.journal') IS NOT NULL").fetchone()[0]
             journaling = bool(has and conn.execute(
                 "SELECT coalesce((SELECT enabled FROM _cp_pitr.settings LIMIT 1), false)").fetchone()[0])
+            # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: the platform's pg_dump on a database and snapshot the platform named
             out = subprocess.run([str(self.bin / "pg_dump"), "-Fc", "--no-owner", "--no-privileges",
                                   f"--snapshot={snap}", "--exclude-schema=_cp_pitr", "-d", name],
                                  env=env, capture_output=True, check=True)
@@ -856,6 +857,7 @@ END $$""", dbname=database)
         with tempfile.TemporaryDirectory() as tmp, self._owner_login(owner, name) as (user, pw):
             dump, listing = Path(tmp) / "data.dump", Path(tmp) / "list.txt"
             dump.write_bytes(data)
+            # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: pg_restore -l on a dump file in a private temporary directory
             toc = subprocess.run([str(self.bin / "pg_restore"), "-l", str(dump)], env=env, capture_output=True,
                                  text=True, check=True).stdout
             # Event triggers are the platform's, created by install_pitr; never from a dump. Nor are
@@ -867,6 +869,7 @@ END $$""", dbname=database)
             # The dump is the customer's: its CHECK constraints, defaults and the like run their
             # functions while rows load. pg_restore therefore logs in as a role that can never be
             # more than the owner; a superuser session with --role could be RESET by that code.
+            # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: pg_restore logs in as a role that can be no more than the owner
             out = subprocess.run([str(self.bin / "pg_restore"), "--no-owner", "--no-privileges",
                                   f"--role={owner}", "-L", str(listing), "-d", name, str(dump)],
                                  env={**env, "PGUSER": user, "PGPASSWORD": pw}, capture_output=True, text=True)
@@ -918,6 +921,7 @@ END $$""", dbname=database)
                     # The target's own triggers stay quiet: their effects are in the journal already.
                     conn.execute("SET session_replication_role = replica")
                 set_role = sql.SQL("SET ROLE {}").format(sql.Identifier(owner))
+                # nosemgrep: sqlalchemy-execute-raw-query -- psycopg sql.SQL with sql.Identifier: the owner's role, quoted by psycopg
                 conn.execute(set_role)
                 done: set = set()
                 columns: dict = {}
@@ -930,10 +934,12 @@ END $$""", dbname=database)
                         if key not in done:
                             if replica:
                                 conn.execute("RESET ROLE; SET session_replication_role = origin")
+                                # nosemgrep: sqlalchemy-execute-raw-query -- psycopg sql.SQL with sql.Identifier: the owner's role, quoted by psycopg
                                 conn.execute(set_role)
                             conn.execute(ddl[key])
                             if replica:
                                 conn.execute("RESET ROLE; SET session_replication_role = replica")
+                                # nosemgrep: sqlalchemy-execute-raw-query -- psycopg sql.SQL with sql.Identifier: the owner's role, quoted by psycopg
                                 conn.execute(set_role)
                             done.add(key)
                             columns.clear()
@@ -945,6 +951,7 @@ END $$""", dbname=database)
                     rel = sql.SQL(tbl)  # quoted by format('%I.%I') in the platform-owned trigger
                     if op in ("U", "D"):
                         # x.*, the whole row: a bare x would be a column of that name, if the table has one.
+                        # nosemgrep: sqlalchemy-execute-raw-query -- table name as the platform's journal trigger quoted it (format('%I.%I')), in a session that can be no more than the owner; the row is a bound parameter
                         conn.execute(sql.SQL("DELETE FROM {t} WHERE ctid = (SELECT ctid FROM {t} x "
                                              "WHERE to_jsonb(x.*) = %s::jsonb LIMIT 1)").format(t=rel), (old,))
                     if op in ("I", "U"):
@@ -956,12 +963,15 @@ END $$""", dbname=database)
                                 "AND NOT a.attisdropped AND a.attgenerated = '' ORDER BY a.attnum",
                                 (tbl,)).fetchall()]
                         if columns[tbl]:
+                            # nosemgrep: sqlalchemy-execute-raw-query -- table name as the platform's journal trigger quoted it, columns as sql.Identifier, the row a bound parameter; the session can be no more than the owner
                             conn.execute(sql.SQL("INSERT INTO {t} ({c}) OVERRIDING SYSTEM VALUE SELECT {c} FROM "
                                                  "jsonb_populate_record(NULL::{t}, %s::jsonb)").format(
                                                      t=rel, c=sql.SQL(", ").join(columns[tbl])), (new,))
                         else:  # a table without columns
+                            # nosemgrep: sqlalchemy-execute-raw-query -- table name as the platform's journal trigger quoted it (format('%I.%I')), in a session that can be no more than the owner
                             conn.execute(sql.SQL("INSERT INTO {t} DEFAULT VALUES").format(t=rel))
                     if op == "T":
+                        # nosemgrep: sqlalchemy-execute-raw-query -- table name as the platform's journal trigger quoted it (format('%I.%I')), in a session that can be no more than the owner
                         conn.execute(sql.SQL("DELETE FROM {t}").format(t=rel))
                 # Sequences never go back: each continues after the furthest of where it stands in
                 # the restored base, where it stands in the source now (at least where it stood at

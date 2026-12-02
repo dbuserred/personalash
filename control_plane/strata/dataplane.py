@@ -110,11 +110,13 @@ class ProjectDB:
             return self.connect_isolated(role, claims)
         conn = psycopg.connect(self.dsn, autocommit=False, connect_timeout=10)
         try:
+            # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- STATEMENT_TIMEOUT is a module constant
             conn.execute(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'")
             db_role = self.db_role(role)
             if role == "authenticated":
                 # The user must still exist and not have signed out since the token was issued:
                 # an access token doesn't outlive a deletion or a logout (TM-DATAPLANE-7).
+                # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- the project's owner role, a name the platform generated
                 conn.execute(f'SET LOCAL ROLE "{self.owner}"')
                 row = conn.execute(SIGNED_OUT_US,
                                    (str(claims.get("sub") or "00000000-0000-0000-0000-000000000000"),)).fetchone()
@@ -132,6 +134,7 @@ class ProjectDB:
             # call set_config (auth_schema.CLAIMS_SQL), so the caller's SQL can't rewrite them or
             # SET its way to another role (TM-DATAPLANE-11).
             conn.execute("SELECT set_config('request.jwt.claims', %s, true)", (json.dumps(claims),))
+            # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- db_role maps the caller's role onto one of the project's four platform-made role names
             conn.execute(f'SET LOCAL ROLE "{db_role}"')
         except Exception:
             conn.close()
@@ -160,11 +163,15 @@ class ProjectDB:
         conn = self._isolated_login(role)
         try:
             conn.execute("SET TRANSACTION READ ONLY")
+            # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- STATEMENT_TIMEOUT is a module constant
             conn.execute(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'")
             if role == "authenticated":
                 for name, value in (self.role_settings_cache or {}).get(db_role, ()):
+                    # nosemgrep: sqlalchemy-execute-raw-query -- psycopg sql.SQL with sql.Identifier and sql.Literal
                     conn.execute(sql.SQL("SET LOCAL {} = {}").format(sql.Identifier(name), sql.Literal(value)))
+            # nosemgrep: sqlalchemy-execute-raw-query -- psycopg sql.SQL with sql.Literal
             conn.execute(sql.SQL("SET LOCAL request.jwt.claims = {}").format(sql.Literal(json.dumps(claims))))
+            # nosemgrep: sqlalchemy-execute-raw-query -- psycopg sql.SQL with sql.Identifier
             conn.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(db_role)))
             if conn.execute("SELECT current_user").fetchone()[0] != db_role:  # a snapshot taken: READ ONLY holds
                 raise errors.Unavailable("the project's database refused the read-only role", retry_after=2)
@@ -1105,9 +1112,11 @@ def rest_read(ref: str, table: str, request: Request, db: DB, apikey: Key = None
         limit, offset = _int(params, "limit", MAX_ROWS, MAX_ROWS), _int(params, "offset", 0)
         sql_ = (f"SELECT {_select_list(params, cols)} FROM public.{_qi(table)}{where}{_order(params, cols)}"
                 f" LIMIT {limit} OFFSET {offset}")
+        # nosemgrep: sqlalchemy-execute-raw-query -- REST query builder: identifiers found in the catalog and quoted by _qi, values bound as parameters, limit and offset integers
         rows = conn.execute(f"SELECT coalesce(json_agg(r), '[]'::json) FROM ({sql_}) r", args).fetchone()[0]
         headers = {}
         if prefer.get("count") == "exact":
+            # nosemgrep: sqlalchemy-execute-raw-query -- REST query builder: identifiers found in the catalog and quoted by _qi, values bound as parameters
             total = conn.execute(f"SELECT count(*) FROM public.{_qi(table)}{where}", args).fetchone()[0]
             end = offset + len(rows) - 1
             headers["Content-Range"] = f"{offset}-{end}/{total}" if rows else f"*/{total}"
@@ -1233,6 +1242,7 @@ def rest_delete(ref: str, table: str, request: Request, db: DB, apikey: Key = No
             return _one_row(request, conn.execute(
                 f"WITH d AS ({sql_} RETURNING {_select_list(params, cols)}) "
                 "SELECT coalesce(json_agg(d), '[]'::json) FROM d", args).fetchone()[0])
+        # nosemgrep: sqlalchemy-execute-raw-query -- REST query builder: identifiers found in the catalog and quoted by _qi, values bound as parameters
         conn.execute(sql_, args)
         return None
 
@@ -1264,8 +1274,10 @@ async def rest_rpc(ref: str, fn: str, request: Request, db: DB, apikey: Key = No
         vals = [_rpc_arg(body[n], t) for n, t in zip(names, types) if n in body]
         if setof or typtype == "c":
             sql_ = f"SELECT coalesce(json_agg(x), '[]'::json) FROM public.{_qi(fn)}({args}) x"
+            # nosemgrep: sqlalchemy-execute-raw-query -- RPC: the function and argument names found in the catalog and quoted by _qi, types from the catalog, values bound
             out = conn.execute(sql_, vals).fetchone()[0]
             return out if setof else (out[0] if out else None)
+        # nosemgrep: sqlalchemy-execute-raw-query -- RPC: the function and argument names found in the catalog and quoted by _qi, types from the catalog, values bound
         return conn.execute(f"SELECT to_json(public.{_qi(fn)}({args}))", vals).fetchone()[0]
 
     return _json(_run(pdb, who, go))
@@ -1378,6 +1390,7 @@ USER_COLS = "id, email, encrypted_password, raw_user_meta_data, created_at, last
 
 
 def _fetch_user(conn, where: str, arg) -> dict | None:
+    # nosemgrep: sqlalchemy-execute-raw-query -- USER_COLS is a constant and every caller passes a constant condition; the value is bound
     cur = conn.execute(f"SELECT {USER_COLS} FROM auth.users WHERE {where}", (arg,))
     row = cur.fetchone()
     return dict(zip([c.name for c in cur.description], row)) if row else None
@@ -1501,6 +1514,7 @@ def password_user(conn, email: str, password: str, *, confirm_email: bool = True
         return locked
     user = _fetch_user(conn, "email = %s", email)
     if not tokens.check_password(password, user["encrypted_password"] if user else None):
+        # nosemgrep: sqlalchemy-execute-raw-query -- SIGN_IN_WINDOW is a module constant; the email is bound
         conn.execute(f"""INSERT INTO auth.sign_in_attempts AS a (email, failures) VALUES (%s, 1)
             ON CONFLICT (email) DO UPDATE SET
               failures = CASE WHEN a.first_failure_at < now() - interval '{SIGN_IN_WINDOW}' THEN 1 ELSE a.failures + 1 END,
@@ -1956,6 +1970,7 @@ async def put_object(ref: str, bucket: str, path: str, request: Request, db: DB,
         # The quota counts every file in the project, not only those the caller's policies show
         # it, and one upload at a time: as the owner, under a per-project lock held to commit
         # (TM-DATAPLANE-3). Then back to the caller's role for the insert, under its policies.
+        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- the project's owner role, a name the platform generated
         conn.execute(f'SET LOCAL ROLE "{pdb.owner}"')
         conn.execute("SELECT pg_advisory_xact_lock(hashtext('strata.storage.quota'))")
         used = conn.execute("SELECT coalesce(sum(size), 0) FROM storage.objects").fetchone()[0]
@@ -1963,12 +1978,14 @@ async def put_object(ref: str, bucket: str, path: str, request: Request, db: DB,
             old = conn.execute("SELECT size FROM storage.objects WHERE bucket_id = %s AND name = %s",
                                (bucket, name)).fetchone()
             used -= old[0] if old else 0
+        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- db_role maps the caller's role onto one of the project's four platform-made role names
         conn.execute(f'SET LOCAL ROLE "{pdb.db_role(who.role)}"')
         if used + len(data) > quota:
             raise errors.QuotaExceeded(f"this project's storage is full ({quota // 1024 ** 3} GB on its plan)",
                                        next_step="Delete files, or upgrade the organization's plan.")
         conflict = (" ON CONFLICT (bucket_id, name) DO UPDATE SET size = EXCLUDED.size, "
                     "content_type = EXCLUDED.content_type, updated_at = now()") if upsert else ""
+        # nosemgrep: sqlalchemy-execute-raw-query -- a constant statement (plus a constant ON CONFLICT clause); values bound
         conn.execute("INSERT INTO storage.objects (bucket_id, name, size, content_type) VALUES (%s, %s, %s, %s)"
                      + conflict, (bucket, name, len(data), ctype))
         # Bytes are written inside the transaction: if the write fails, the row isn't committed.
@@ -2080,8 +2097,10 @@ def _run_outside_transaction(pdb: ProjectDB, who: Caller, query: str, refused: e
     except psycopg.OperationalError as exc:
         raise errors.Unavailable("the project's database can't be reached", retry_after=2) from exc
     try:
+        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- STATEMENT_TIMEOUT is a module constant
         conn.execute(f"SET statement_timeout = '{STATEMENT_TIMEOUT}'")
         conn.execute("SELECT set_config('request.jwt.claims', %s, false)", (json.dumps(who.claims),))
+        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- db_role maps the caller's role onto one of the project's four platform-made role names
         conn.execute(f'SET ROLE "{pdb.db_role(who.role)}"')
         with deadline(conn):
             return stream_result(conn, query, single=True, max_rows=MAX_ROWS)

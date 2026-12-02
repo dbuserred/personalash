@@ -367,6 +367,7 @@ def verify_code(ref: str, request: Request, db, body: dict) -> dict:
                               next_step="Wait 15 minutes, then ask for a new code.")
 
     def fail(conn):
+        # nosemgrep: sqlalchemy-execute-raw-query -- LOCK_WINDOW and LOCK_AFTER are module constants; the phone number is bound
         conn.execute(f"""INSERT INTO auth.phone_attempts AS a (phone, failures) VALUES (%s, 1)
             ON CONFLICT (phone) DO UPDATE SET
               failures = CASE WHEN a.first_failure_at < now() - interval '{LOCK_WINDOW}' THEN 1 ELSE a.failures + 1 END,

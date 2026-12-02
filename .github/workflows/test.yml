@@ -122,7 +122,7 @@ jobs:
           cache-dependency-path: pyproject.toml
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
-          go-version: "1.24"
+          go-version: "1.26"
           cache-dependency-path: terraform-provider-cp/go.sum
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4
         with:
@@ -283,26 +283,45 @@ jobs:
 
   security:
     # Known vulnerabilities (CVEs) in what we ship: the Python packages the image installs
-    # (pip-audit, against PyPI's and OSV's advisories) and the image's OS packages (Trivy). Our
-    # image fails the job on a critical vulnerability that has a fix; the third-party images we
-    # deploy (engine, monitoring) are reported, since the fix there is a version bump.
+    # (pip-audit, against PyPI's and OSV's advisories; OSV-Scanner, which also reads the Terraform
+    # provider's Go modules) and the image's OS and Python packages (Trivy). Our image fails the job
+    # on a high or critical vulnerability that has a fix; the third-party images we deploy (engine,
+    # monitoring) are reported, since the fix there is a version bump. The image's SBOM (CycloneDX)
+    # is kept as an artifact. Runs on every pull request; docs/security-scanning.md.
     needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
     env:
-      TRIVY: aquasec/trivy:0.58.1
+      TRIVY: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+      OSV_SCANNER: ghcr.io/google/osv-scanner:v2.7.1@sha256:a70ffffc2bfd33482953e5d6b64c6fcdb30239717a07b0f0d3ab2859ce3e4cde
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.13"
       - name: Python dependencies (pip-audit)
         run: |
           python -m venv /tmp/audit
-          /tmp/audit/bin/pip install -q '.[postgres,datasets,dbt,valkey]' pip-audit
+          /tmp/audit/bin/pip install -q '.[postgres,datasets,dbt,valkey]' pip-audit==2.10.1
           /tmp/audit/bin/pip-audit --skip-editable --desc on
       - name: Build the image
         run: docker build -t control-plane:ci .
+      - name: Dependencies (OSV-Scanner; the image's Python packages and the Terraform provider's Go modules)
+        # No Python lockfile: the image's own installed packages, exactly as shipped, are the list.
+        # Fails on any known vulnerability; accepted ones go in osv-scanner.toml, with a reason and
+        # an ignoreUntil date.
+        run: |
+          mkdir -p "$RUNNER_TEMP/osv"
+          docker run --rm --entrypoint python control-plane:ci -c \
+            'import importlib.metadata as m; print("\n".join(sorted({d.metadata["Name"] + "==" + d.version for d in m.distributions()})))' \
+            | grep -viE '^control[-_]plane==' > "$RUNNER_TEMP/osv/requirements.txt"
+          wc -l < "$RUNNER_TEMP/osv/requirements.txt"
+          docker run --rm -v "$PWD:/src:ro" -v "$RUNNER_TEMP/osv:/osv:ro" "$OSV_SCANNER" scan --no-resolve \
+            --config /src/osv-scanner.toml -L /osv/requirements.txt -L /src/terraform-provider-cp/go.mod
       - name: Trivy's vulnerability database (once, with retries)
         # Each scan below used to download the database itself, a dozen downloads a run, and the
         # mirror answered "429 Too Many Requests". Now it is downloaded once and every scan reuses it.
@@ -314,11 +333,25 @@ jobs:
             echo "::warning::Trivy database download failed (try $i of 5)"; sleep $((i * 20))
           done
           exit 1
-      - name: Our image (Trivy; fails on a fixable critical)
+      - name: Our image (Trivy, OS and Python packages; fails on a fixable high or critical)
+        # Unfixed ones can't be acted on (the Dockerfile applies Debian's security updates on every
+        # build, so a fix is adopted as soon as Debian ships it); accepted ones: .trivyignore.yaml.
         run: |
-          scan="docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v $RUNNER_TEMP/trivy:/cache $TRIVY image --cache-dir /cache --skip-db-update --quiet"
-          $scan --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed control-plane:ci
-          $scan --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1 control-plane:ci
+          scan="docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v $RUNNER_TEMP/trivy:/cache -v $PWD:/src:ro $TRIVY image --cache-dir /cache --skip-db-update --quiet --ignorefile /src/.trivyignore.yaml"
+          $scan --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 control-plane:ci
+      - name: SBOM of the image (CycloneDX)
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/sbom"
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$RUNNER_TEMP/trivy:/cache" -v "$RUNNER_TEMP/sbom:/out" \
+            "$TRIVY" image --cache-dir /cache --skip-db-update --quiet --format cyclonedx \
+            --output /out/control-plane.cdx.json control-plane:ci
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: sbom-control-plane
+          path: ${{ runner.temp }}/sbom/control-plane.cdx.json
+          if-no-files-found: ignore
       - name: Images we deploy (Trivy; report only, but each must exist)
         run: |
           missing=0
@@ -339,6 +372,128 @@ jobs:
             echo "::endgroup::"
           done
           exit $missing
+
+  sast:
+    # Static analysis (SAST): Semgrep's security rules for Python, the dashboard's JavaScript, HTML,
+    # secrets and these workflows, from semgrep/semgrep-rules pinned by commit (reproducible: a run
+    # only changes when the code or the pin does), in the pinned Semgrep image with no network.
+    # Fails on a high-severity (ERROR) finding; the rest are listed. Runs on every pull request, in
+    # parallel with everything else; docs/security-scanning.md. Results: the semgrep-results artifact.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      SEMGREP: semgrep/semgrep:1.185.0@sha256:67518c174185a2043fdbed16c70631b79209499b3671178e7194379b48295a0d
+      SEMGREP_RULES_REF: a5ad1714f00c9f7fde980cab0ea1d6dc6d414fd2  # semgrep/semgrep-rules, develop on 2026-11-10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: src
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: semgrep/semgrep-rules
+          ref: ${{ env.SEMGREP_RULES_REF }}
+          path: rules
+          persist-credentials: false
+      - name: Semgrep (security rules; fails on a high-severity finding)
+        run: |
+          mkdir -p "$RUNNER_TEMP/semgrep"
+          # safe.directory: so Semgrep can ask git for the tracked files (the checkout isn't root's).
+          docker run --rm --network none -v "$PWD/src:/src:ro" -v "$PWD/rules:/rules:ro" -v "$RUNNER_TEMP/semgrep:/out" \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
+            -w /src --entrypoint sh "$SEMGREP" -c '
+              python3 deploy/ci/security_scan.py semgrep-rules /rules /out/rules.json \
+              && semgrep scan --config /out/rules.json --metrics off --disable-version-check --quiet \
+                   --timeout 30 --timeout-threshold 0 \
+                   --json-output /out/semgrep.json --sarif-output /out/semgrep.sarif . > /dev/null \
+              && python3 deploy/ci/security_scan.py semgrep-gate /out/semgrep.json'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: semgrep-results
+          path: |
+            ${{ runner.temp }}/semgrep/semgrep.json
+            ${{ runner.temp }}/semgrep/semgrep.sarif
+          if-no-files-found: ignore
+
+  secrets:
+    # Secret scanning (gitleaks): every commit of the pull request (the whole history on a manual
+    # run; .github/workflows/security.yml scans main's whole history after each merge). Fails on
+    # any finding; fake keys in tests are allowlisted one by one in .gitleaks.toml. Findings are
+    # printed redacted. Runs on every pull request; docs/security-scanning.md.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      GITLEAKS: zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Gitleaks (the pull request's commits; fails on a leak)
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          range=HEAD
+          [ -n "$base" ] && range="$base..HEAD"
+          echo "commits: $range ($(git rev-list --count "$range"))"
+          # safe.directory: the checkout belongs to the runner's user, the container runs as root;
+          # without it git refuses the repository and gitleaks scans nothing, and says no leaks.
+          # Hence also the check that it did scan commits.
+          docker run --rm --network none -v "$PWD:/repo" -w /repo -e GIT_CONFIG_COUNT=1 \
+            -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' "$GITLEAKS" git --no-banner --no-color \
+            --redact --config .gitleaks.toml --log-opts="$range" --exit-code 1 . 2>&1 | tee "$RUNNER_TEMP/gitleaks.log"
+          rc=${PIPESTATUS[0]}
+          grep -qE '[1-9][0-9]* commits scanned' "$RUNNER_TEMP/gitleaks.log" || { echo "::error::gitleaks scanned no commits"; exit 1; }
+          exit "$rc"
+
+  iac:
+    # Infrastructure as code: Trivy's misconfiguration checks on the Terraform (deploy/aws/terraform)
+    # and the Dockerfile, failing on HIGH or CRITICAL (accepted ones, with a reason and an expiry:
+    # .trivyignore.yaml); and kube-linter's security checks (.kube-linter.yaml) on every manifest
+    # deploy.sh and CI apply (placeholders filled in as deploy.sh fills them) and on the Helm chart
+    # rendered with each values file. Both run with no network: the checks are the ones built into
+    # the pinned images. Runs on every pull request; docs/security-scanning.md.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      TRIVY: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+      KUBE_LINTER: stackrox/kube-linter:v0.8.3@sha256:f2bfce7879206d32f69ab6572c376f916643f54ca291ac38cf7d01ef591ff3f9
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Terraform and the Dockerfile (Trivy config; fails on high or critical)
+        run: |
+          for target in deploy/aws/terraform Dockerfile; do
+            echo "::group::$target"
+            docker run --rm --network none -v "$PWD:/src:ro" -w /src "$TRIVY" config --quiet --skip-check-update \
+              --tf-exclude-downloaded-modules --ignorefile .trivyignore.yaml --severity HIGH,CRITICAL --exit-code 1 "$target"
+            echo "::endgroup::"
+          done
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
+        with:
+          version: v4.3.2
+      - name: Kubernetes manifests and the rendered chart (kube-linter)
+        run: |
+          r="$RUNNER_TEMP/k8s"
+          python3 deploy/ci/security_scan.py k8s-render "$r/manifests" deploy/aws/k8s/*.yaml deploy/ci/*.yaml deploy/monitoring/k8s/*.yaml
+          mkdir -p "$r/chart"
+          C=deploy/helm/control-plane
+          for v in values-primary.yaml values-standby.yaml values-kind.yaml; do
+            helm template cp $C -f "$C/$v" --set-string secrets.values.CP_MASTER_KEY=x > "$r/chart/$v"
+          done
+          helm template cp $C -f deploy/aws/values-staging.yaml > "$r/chart/staging.yaml"
+          helm template cp $C -f deploy/aws/values-staging.yaml -f deploy/aws/values-staging-standby.yaml \
+            --set-string config.CP_WRITER_REGION=us-east-1 > "$r/chart/staging-standby.yaml"
+          helm template cp $C -f deploy/aws/values-staging.yaml -f deploy/aws/values-rehearsal.yaml > "$r/chart/rehearsal.yaml"
+          docker run --rm --network none -v "$PWD:/src:ro" -v "$r:/k8s:ro" -w /src "$KUBE_LINTER" lint \
+            --config .kube-linter.yaml /k8s
 
   image-arm64:
     # Apple-silicon Macs run the image as linux/arm64: build it for that platform and import

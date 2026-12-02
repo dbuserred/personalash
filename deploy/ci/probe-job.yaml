@@ -7,6 +7,7 @@ spec:
   template:
     spec:
       restartPolicy: Never
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
       # Outside the zones under test, like a customer.
       nodeSelector: {node-role.kubernetes.io/control-plane: ""}
       tolerations:
@@ -16,6 +17,7 @@ spec:
           image: control-plane:ci
           imagePullPolicy: Never
           command: ["python", "/probe/probe.py"]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           env:
             - {name: CP_URL, value: "http://cp-control-plane:8080"}
             - {name: DURATION, value: "150"}

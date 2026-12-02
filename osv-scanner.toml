@@ -1,0 +1,14 @@
+# OSV-Scanner (CI: .github/workflows/test.yml, job `security`; docs/security-scanning.md): what it
+# scans is the image's installed Python packages and terraform-provider-cp/go.mod, and any known
+# vulnerability fails the job.
+#
+# An accepted vulnerability (one whose fix can't be adopted yet) is listed here with why, and with an
+# ignoreUntil date at most six months out: after it the job fails again until someone fixes it or
+# reviews it and moves the date. tests/test_ci_security_scanners.py checks each entry has all three.
+#
+# [[IgnoredVulns]]
+# id = "GHSA-xxxx-xxxx-xxxx"
+# ignoreUntil = 2027-06-01
+# reason = "Why it can't be fixed yet, and what would fix it."
+#
+# None are accepted now.

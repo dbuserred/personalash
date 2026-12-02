@@ -148,7 +148,9 @@ def load(pdb: ProjectDB, table: str, data: bytes, fmt: str) -> dict:
             exists = conn.execute("SELECT to_regclass('public.' || quote_ident(%s))", (table,)).fetchone()[0]
             if exists is None:
                 cols = ", ".join(f"{_q(n)} {t}" for n, t in zip(names, types))
+                # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- names checked by _q (letters, digits, underscores) and quoted; types from a fixed list
                 conn.execute(f"CREATE TABLE public.{_q(table)} ({cols})")
+                # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- table name checked by _q (letters, digits, underscores) and quoted
                 conn.execute(f"ALTER TABLE public.{_q(table)} ENABLE ROW LEVEL SECURITY")
                 created = True
             else:

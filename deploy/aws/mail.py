@@ -320,6 +320,7 @@ def dig(name: str, rtype: str) -> list[str]:
     """Answers from the operator's resolver (dig, from bind9-dnsutils / bind-utils)."""
     args = ["dig", "+short", "-x", name] if rtype == "PTR" else ["dig", "+short", rtype, name]
     try:
+        # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: dig with the record type and name the operator's check names
         out = subprocess.run(args, capture_output=True, text=True, timeout=15, check=False).stdout
     except FileNotFoundError:
         raise SystemExit("mail check needs dig (apt install bind9-dnsutils, or dnf install bind-utils)") from None

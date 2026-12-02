@@ -1,0 +1,39 @@
+# kube-linter (CI: .github/workflows/test.yml job `iac`), docs/security-scanning.md.
+#
+# kube-linter grades nothing by severity, so this file is the severity: the checks below are the
+# security ones (privileges, host access, secrets, image pinning, RBAC), and every one of them fails
+# the job. Its reliability checks (replica counts against disruption budgets, anti-affinity, CPU
+# requests, job TTLs, memory limits) are left out on purpose: they are availability choices that
+# the HA-02 kind run and the staging rehearsal test for real, not security findings.
+#
+# A finding that is accepted for one object is annotated on that object, with the reason:
+#   metadata.annotations: {ignore-check.kube-linter.io/<check>: "<why>"}
+# tests/test_ci_security_scanners.py checks every such annotation has a reason.
+checks:
+  doNotAutoAddDefaults: true
+  include:
+    # Containers: privileges and the host
+    - privileged-container
+    - privilege-escalation-container
+    - run-as-non-root
+    - no-read-only-root-fs
+    - drop-net-raw-capability
+    - unsafe-sysctls
+    - unsafe-proc-mount
+    - host-network
+    - host-pid
+    - host-ipc
+    - docker-sock
+    - sensitive-host-mounts
+    - writable-host-mount
+    - ssh-port
+    # Secrets and images
+    - env-var-secret
+    - latest-tag
+    # RBAC
+    - access-to-secrets
+    - access-to-create-pods
+    - cluster-admin-role-binding
+    - wildcard-in-rules
+    - non-existent-service-account
+    - deprecated-service-account-field

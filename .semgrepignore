@@ -1,0 +1,10 @@
+# Semgrep (CI job `sast`; docs/security-scanning.md): what the scan leaves out, and why. This file
+# replaces Semgrep's built-in list, so it repeats the parts of that list that apply here.
+.git/
+node_modules/
+__pycache__/
+# Tests hold on purpose what the rules look for (fake keys, SQL built in a test, shell commands);
+# gitleaks (job `secrets`) still scans them for real credentials.
+tests/
+# Go templates, not YAML: kube-linter checks the rendered chart (job `iac`).
+deploy/helm/control-plane/templates/

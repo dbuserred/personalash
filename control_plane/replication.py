@@ -559,5 +559,6 @@ def _reset_sequences(db: Session) -> None:
     for t in Base.metadata.sorted_tables:
         col = t.c.get("id")
         if col is not None and col.autoincrement is True and str(col.type) == "INTEGER":
+            # nosemgrep: avoid-sqlalchemy-text -- table names come from the ORM's own metadata (Base.metadata), not from input
             db.execute(text(f"SELECT setval(pg_get_serial_sequence('{t.name}', 'id'), "
                             f"COALESCE((SELECT MAX(id) FROM {t.name}), 1))"))

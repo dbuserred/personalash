@@ -29,6 +29,7 @@ import secrets
 import zlib
 from dataclasses import dataclass, field
 from urllib.parse import urlencode, urlsplit
+# nosemgrep: use-defused-xml -- only escape() and quoteattr() for writing XML; parsing is lxml with DTDs, entities and the network off (_parser)
 from xml.sax.saxutils import escape, quoteattr
 
 from ... import clock, errors

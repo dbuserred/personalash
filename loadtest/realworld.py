@@ -617,10 +617,12 @@ def main() -> int:
     env = {**os.environ, "CP_HEARTBEAT_FILE": str(heartbeat), "CP_DATABASE_URL": a.db, "CP_MASTER_KEY": master_key,
            "CP_ADMIN_TOKEN": a.admin_token, "CP_HOST": "127.0.0.1", "CP_PORT": str(port), "CP_DATA_DIR": str(work),
            "CP_AUTO_MIGRATE": "0"}
+    # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: this Python starting the control plane for the load test
     api = subprocess.Popen([sys.executable, "-m", "control_plane", "serve"],
                            env={**env, "CP_CONTROLLER_INTERVAL": "0", "CP_WORKERS": str(a.workers)},
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     controller_log = open(work / "controller.log", "w")  # its slow-pass breakdowns (controller.SLOW_PASS_S)
+    # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: this Python starting the load test's fleet controller
     controller = subprocess.Popen([sys.executable, "-m", "loadtest.fleet_controller"], env=env,
                                   stdout=controller_log, stderr=subprocess.STDOUT)
     try:

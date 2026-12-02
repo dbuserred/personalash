@@ -71,6 +71,7 @@ def _rows(cur) -> list[dict]:
 
 
 def passkeys_of(conn, user_id) -> list[dict]:
+    # nosemgrep: sqlalchemy-execute-raw-query -- COLS is a module constant; the user id is bound
     return _rows(conn.execute(f"SELECT {COLS} FROM auth.passkeys WHERE user_id = %s ORDER BY created_at", (user_id,)))
 
 
@@ -234,6 +235,7 @@ async def authenticate_verify(ref: str, request: Request, db: DB):
         challenge = _use_challenge(conn, cred, "authenticate")
         if challenge is None or rid is None:
             return wa.rejected()
+        # nosemgrep: sqlalchemy-execute-raw-query -- COLS is a module constant; the credential id is bound
         rows = _rows(conn.execute(f"SELECT {COLS} FROM auth.passkeys WHERE credential_id = %s FOR UPDATE", (rid,)))
         if not rows:
             return wa.rejected()
@@ -292,6 +294,7 @@ async def rename_passkey(ref: str, passkey_id: str, request: Request, db: DB):
     name = str((body or {}).get("friendly_name") or "")[:100] if isinstance(body, dict) else ""
     if not name:
         raise errors.InvalidRequest("send friendly_name")
+    # nosemgrep: sqlalchemy-execute-raw-query -- COLS is a module constant; the values are bound
     rows = _run(pdb, _owner(pdb), lambda conn: _rows(conn.execute(
         f"UPDATE auth.passkeys SET friendly_name = %s WHERE id = %s AND user_id = %s RETURNING {COLS}",
         (name, pid, who.user_id))))

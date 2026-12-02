@@ -528,6 +528,7 @@ def _chunk(pdb, t: dict, after: list | None, lower: dict | None, cols_known: boo
         rel, sql.SQL(" WHERE ") + sql.SQL(" AND ").join(where) if where else sql.SQL(""), cols, sql.Literal(CHUNK_ROWS))
 
     def go(conn):
+        # nosemgrep: sqlalchemy-execute-raw-query -- psycopg sql.SQL composed from sql.Identifier, sql.Placeholder and sql.Literal
         cur = conn.execute(q, params)
         desc = [{"name": d.name, "type_code": d.type_code, "precision": d.precision, "scale": d.scale}
                 for d in cur.description]

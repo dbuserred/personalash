@@ -88,6 +88,7 @@ def _read(pdb, fn, *, owner: bool = False):
         conn.execute("SET TRANSACTION READ ONLY")
         from ..tools import LOCK_TIMEOUT
 
+        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- LOCK_TIMEOUT is a module constant
         conn.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
         return fn(conn)
 
@@ -159,8 +160,11 @@ def _concurrently(db, ctx, proj, pdb, what: str, sql: str, schema: str, index: s
     except psycopg.OperationalError as exc:
         raise errors.Unavailable("the project's database can't be reached", retry_after=2) from exc
     try:
+        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- the owner role, quoted by ident() (quote_ident)
         conn.execute(f"SET ROLE {ident(pdb.owner)}")
+        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- STATEMENT_TIMEOUT is a module constant
         conn.execute(f"SET statement_timeout = '{STATEMENT_TIMEOUT}'")
+        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- CONCURRENT_LOCK_TIMEOUT is a module constant
         conn.execute(f"SET lock_timeout = '{CONCURRENT_LOCK_TIMEOUT}'")
         try:
             with deadline(conn):
@@ -206,6 +210,7 @@ def _drop_invalid(conn, schema: str, index: str) -> str | None:
         if not invalid():
             return None
         with deadline(conn):
+            # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- schema and index quoted by qname() (quote_ident)
             conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {qname(schema, index, 'index')}")
         return None
     except psycopg.Error:

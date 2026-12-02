@@ -12,6 +12,9 @@ kind: Deployment
 metadata:
   name: vault
   namespace: cp-testing
+  annotations:
+    ignore-check.kube-linter.io/run-as-non-root: "test fixture (a Vault dev server holding only the test tenant's keys); the upstream image's entrypoint starts as root to drop to its vault user"
+    ignore-check.kube-linter.io/no-read-only-root-fs: "test fixture (a Vault dev server, in memory); the upstream image writes its config and dev token under its home at start"
 spec:
   replicas: 1
   selector:
