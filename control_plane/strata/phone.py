@@ -92,9 +92,9 @@ def _ip(request: Request) -> str:
     return (getattr(request.state, "client_ip", None) or "-")[:64]
 
 
-def _ip_limit(request: Request) -> None:
+async def _ip_limit(request: Request) -> None:
     """A bucket for SMS sends per client address, before the database is touched: the region's with
-    CP_VALKEY_URL, else this process's."""
+    CP_VALKEY_URL, else this process's. Its Valkey round trip runs off the event loop (TM-VALKEY-6)."""
     from ..limits import AnonymousLimiter
 
     st = request.app.state
@@ -102,7 +102,7 @@ def _ip_limit(request: Request) -> None:
     if lim is None:
         # Twice the hourly count: the shared count in the project database is the exact limit.
         lim = st.strata_sms_ip = AnonymousLimiter(2 * PER_IP_HOUR, PER_IP_HOUR / 3600, name="sms.ip")
-    if not lim.allow(_ip(request)):
+    if not await lim.allow_async(_ip(request)):
         raise errors.Throttled("too many codes requested from this address", retry_after=600,
                                next_step="Wait a while before asking for another code.")
 
@@ -157,7 +157,7 @@ def _message(proj, code: str, st) -> str:
     return text
 
 
-def send_code(request: Request, db, pdb, phone: str, purpose: str, user_id: str | None, *, deliver: bool) -> dict:
+async def send_code(request: Request, db, pdb, phone: str, purpose: str, user_id: str | None, *, deliver: bool) -> dict:
     """Make a code for `phone` and send it (when `deliver`; otherwise everything but the send, so the
     reply and the work look the same). What the reply may carry beyond SENT: only a code shown in
     show-links mode with the test provider."""
@@ -175,7 +175,7 @@ def send_code(request: Request, db, pdb, phone: str, purpose: str, user_id: str 
         raise errors.InvalidRequest("this project doesn't send codes to this country",
                                     next_step="Use a number from a country the app supports.")
     provider, ctx = _provider_ctx(request, db, proj, row)
-    _ip_limit(request)
+    await _ip_limit(request)
     ip = _ip(request)
 
     def limits(conn):
@@ -235,14 +235,14 @@ def send_code(request: Request, db, pdb, phone: str, purpose: str, user_id: str 
 async def otp(ref: str, request: Request, db: DB):
     """Send a sign-in code: to a phone number here, or (a body with `email` and no `phone`) a magic
     link and email code, handed to strata/oauth/otp.py. One route, so neither shadows the other."""
-    from .dataplane import _anon_limit, _body_json, _fetch_user, _owner, _run, caller, project_db
+    from .dataplane import _anon_limit_async, _body_json, _fetch_user, _owner, _run, caller, project_db
 
     body = await _body_json(request)  # Starlette caches the body, so the email path can read it again
     if isinstance(body, dict) and not body.get("phone") and body.get("email"):
         from .oauth.otp import otp_request
 
         return await otp_request(ref, request, db)
-    _anon_limit(request)
+    await _anon_limit_async(request)
     pdb = project_db(request, db, ref)
     caller(pdb, request.headers.get("apikey"), request.headers.get("authorization"))
     if not isinstance(body, dict) or not body.get("phone"):
@@ -250,7 +250,7 @@ async def otp(ref: str, request: Request, db: DB):
     phone = normalize(body["phone"])
     create = body.get("create_user", (body.get("options") or {}).get("shouldCreateUser", True)) is not False
     exists = _run(pdb, _owner(pdb), lambda conn: _fetch_user(conn, "phone = %s", phone) is not None)
-    out = send_code(request, db, pdb, phone, "sms", None, deliver=exists or create)
+    out = await send_code(request, db, pdb, phone, "sms", None, deliver=exists or create)
     return {**SENT, **out}
 
 
@@ -262,9 +262,9 @@ class PhoneChangeIn(BaseModel):
 async def update_user(ref: str, request: Request, db: DB):
     """Change the signed-in user's phone number: a code goes to the new number, and
     `POST /verify {"type": "phone_change"}` finishes. Only `phone` is handled here."""
-    from .dataplane import _anon_limit, _body_json, _fetch_user, _owner, _run, _signed_in, project_db
+    from .dataplane import _anon_limit_async, _body_json, _fetch_user, _owner, _run, _signed_in, project_db
 
-    _anon_limit(request)
+    await _anon_limit_async(request)
     pdb = project_db(request, db, ref)
     who = _signed_in(pdb, request.headers.get("apikey"), request.headers.get("authorization"))
     body = await _body_json(request)
@@ -273,7 +273,7 @@ async def update_user(ref: str, request: Request, db: DB):
     phone = normalize(body["phone"])
     taken = _run(pdb, _owner(pdb), lambda conn: (_fetch_user(conn, "phone = %s", phone) or {}).get("id"))
     # A number another user has gets the same answer and no code (no enumeration).
-    out = send_code(request, db, pdb, phone, "phone_change", who.user_id, deliver=taken is None)
+    out = await send_code(request, db, pdb, phone, "phone_change", who.user_id, deliver=taken is None)
     return {**SENT, **out}
 
 

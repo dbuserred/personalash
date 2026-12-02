@@ -421,3 +421,158 @@ def test_every_valkey_image_is_the_same_pin_by_tag_and_digest():
     wf = (ROOT / ".github/workflows/test.yml").read_text()
     assert "deploy/aws/k8s deploy/ci/valkey.yaml" in wf  # the security job scans it
     assert "CP_TEST_VALKEY_URL" in wf
+
+
+# ---- TM-VALKEY-6: the per-address limiter never blocks the event loop ---------------------------------------
+
+class _FakeValkey:
+    """A Valkey client that answers every script with "taken" after `delay` seconds (under the
+    250 ms read timeout, so no fallback), and keeps plain keys in a dict."""
+
+    def __init__(self, delay: float = 0.0):
+        self.delay, self.calls, self.data = delay, 0, {}
+
+    def register_script(self, src):
+        def run(keys, args):
+            self.calls += 1
+            time.sleep(self.delay)
+            return [1, "5"]
+        return run
+
+    def get(self, key):
+        return self.data.get(key)
+
+    def set(self, key, value, px=None):
+        self.data[key] = value
+
+    def delete(self, key):
+        self.data.pop(key, None)
+
+    def close(self):
+        pass
+
+
+async def _take_async(lim, key, n):
+    return [await lim.allow_async(key) for _ in range(n)]
+
+
+def test_a_slow_valkey_never_stalls_other_requests_on_the_pod(settings):
+    """Anonymous POSTs wait for Valkey in worker threads: /healthz answers meanwhile."""
+    import asyncio
+
+    import httpx
+
+    app = create_app(settings)
+    with TestClient(app):
+        shared.use(shared.Valkey("redis://x", client=_FakeValkey(delay=0.2)), region="t")
+
+        async def go():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+                t0 = time.perf_counter()
+
+                async def health():
+                    await asyncio.sleep(0.01)
+                    r = await c.get("/healthz")
+                    return r.status_code, time.perf_counter() - t0 - 0.01
+                res = await asyncio.gather(*[c.post("/v1/signup", json={}) for _ in range(5)], health())
+                return res[-1]
+        status, waited = asyncio.run(go())
+    assert status == 200
+    assert waited < 0.1, f"/healthz waited {waited:.2f}s behind anonymous POSTs' Valkey calls"
+
+
+def test_anonymous_limiter_refuses_a_flood_here_without_asking_valkey():
+    import asyncio
+
+    fake = _FakeValkey()  # Valkey always says yes: only this pod's own bucket can refuse
+    shared.use(shared.Valkey("redis://x", client=fake), region="t")
+    lim = AnonymousLimiter(3, 0.001, name="t.flood")
+    assert [lim.allow("203.0.113.8") for _ in range(10)] == [True] * 3 + [False] * 7
+    assert fake.calls == 3  # the 7 refused never reached Valkey
+    got = asyncio.run(_take_async(AnonymousLimiter(2, 0.001, name="t.flood2"), "203.0.113.9", 6))
+    assert got == [True] * 2 + [False] * 4 and fake.calls == 5
+
+
+def test_anonymous_limiter_without_valkey_is_unchanged():
+    import asyncio
+
+    shared.use(None)
+    lim = AnonymousLimiter(2, 0.001, name="t.plain")
+    assert [lim.allow("a") for _ in range(3)] == [True, True, False]
+    assert asyncio.run(_take_async(lim, "b", 3)) == [True, True, False]
+    assert set(lim._b) == {"a", "b"}
+
+
+def test_no_async_code_calls_the_blocking_limiter():
+    """Every per-address limit taken in async code awaits the thread-pool version (TM-VALKEY-6)."""
+    import ast
+
+    blocking = {"allow", "_anon_limit", "_project_sync"}
+    found = []
+    for path in (ROOT / "control_plane").rglob("*.py"):
+        for fn in ast.walk(ast.parse(path.read_text())):
+            if not isinstance(fn, ast.AsyncFunctionDef):
+                continue
+            todo = list(fn.body)
+            while todo:
+                n = todo.pop()
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                    continue
+                if isinstance(n, ast.Call):
+                    f = n.func
+                    name = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", None)
+                    # (the terminal's redaction `self.allow()` and allow_async's own thread call aren't limiters' takes)
+                    if name in blocking and ast.unparse(f) != "self.allow":
+                        found.append(f"{path.relative_to(ROOT)}:{n.lineno} {fn.name}")
+                todo.extend(ast.iter_child_nodes(n))
+    assert not found, found
+
+
+# ---- TM-VALKEY-7: a sealed cache entry expires with its signed time -------------------------------------
+
+def test_a_sealed_cache_entry_replayed_past_its_ttl_is_a_miss(monkeypatch):
+    import hashlib
+    import hmac
+
+    fake = _FakeValkey()
+    shared.use(shared.Valkey("redis://x", client=fake), region="t")
+    c = shared.Cache("t.exp")
+    c.set("prj_1", {"read_only": True}, 60)
+    key = shared.key_for("t.exp", "prj_1")
+    sealed = fake.data[key]
+    assert c.get("prj_1") == {"read_only": True}
+    now = time.time()
+    monkeypatch.setattr(shared.time, "time", lambda: now + 61)
+    fake.data[key] = sealed  # written back with no TTL by someone holding the Valkey token
+    assert fake.data[key] == sealed and c.get("prj_1") is None
+    # An entry sealed without an expiry (an older release's) is a miss too.
+    monkeypatch.setattr(shared.time, "time", lambda: now)
+    body = b'{"read_only":true}'
+    mac = hmac.new(shared._state.mac_key, key.encode() + b"\0" + body, hashlib.sha256).hexdigest().encode()
+    fake.data[key] = mac + b"." + body
+    assert c.get("prj_1") is None
+
+
+def test_a_tool_catalog_older_than_its_ttl_is_never_served(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from control_plane.strata.teradata import emcp
+
+    shared.use(None)
+    old = emcp.Catalog(tools=[], skipped=0, server={"v": "old"}, protocol=None, capabilities={},
+                       fetched_at=time.time() - 10 * emcp.CACHE_TTL_S)
+    new = emcp.Catalog(tools=[], skipped=0, server={"v": "new"}, protocol=None, capabilities={})
+    monkeypatch.setattr(emcp, "load", lambda db, platform, pid: (object(), "tok"))
+    monkeypatch.setattr(emcp, "_fingerprint", lambda row: "fp")
+    monkeypatch.setattr(emcp.Config, "of", staticmethod(lambda row: object()))
+    monkeypatch.setattr(emcp, "slot", lambda pid: nullcontext())
+    monkeypatch.setattr(emcp, "fetch", lambda cfg, token, allow_private: new)
+    db = SimpleNamespace(commit=lambda: None)
+    platform = SimpleNamespace(settings=SimpleNamespace(allow_private_webhooks=False))
+    try:
+        emcp._tools.set("prj_stale", ("fp", old), emcp.CACHE_TTL_S)  # the cache still holds it
+        assert emcp.catalog(platform, db, "prj_stale") is new
+        assert emcp.catalog(platform, db, "prj_stale") is new  # the fresh one, now from the cache
+    finally:
+        emcp.forget("prj_stale")

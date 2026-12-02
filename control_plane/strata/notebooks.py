@@ -292,8 +292,13 @@ class RunAllIn(BaseModel):
     params: dict = Field(default_factory=dict)
 
 
+# Control characters and the other line breaks (NEL, LINE/PARAGRAPH SEPARATOR): in a title they
+# would end the `-- title` comment of the .sql export and let the rest run as SQL (TM-NB-7).
+_TITLE_BREAKS = re.compile("[\x00-\x1f\x7f\x85\u2028\u2029]+")
+
+
 def _title(t: str) -> str:
-    t = (t or "").strip()
+    t = _TITLE_BREAKS.sub(" ", t or "").strip()
     if not t:
         raise errors.InvalidRequest("give the notebook a title")
     return t[:200]
@@ -765,8 +770,10 @@ def saved(res: dict) -> dict:
     """A result as a notebook keeps it: SAVED_ROWS rows and SAVED_BYTES of JSON at most."""
     from .dashboards import bound
 
-    b = bound(res, SAVED_ROWS, SAVED_BYTES)
-    b.update(command=res.get("command"), rowcount=res.get("rowcount", -1), row_count=res.get("row_count", 0),
+    command = res.get("command")
+    command = str(command)[:64] if command is not None else None
+    b = bound(res, SAVED_ROWS, SAVED_BYTES - 512)  # room for the fields added below
+    b.update(command=command, rowcount=res.get("rowcount", -1), row_count=res.get("row_count", 0),
              saved_rows=len(b["rows"]), cells_truncated=bool(res.get("cells_truncated")),
              truncated=bool(b["truncated"] or res.get("truncated")))
     return b
@@ -887,7 +894,10 @@ def to_ipynb(db, nb: StrataNotebook) -> dict:
 
 def to_sql(db, nb: StrataNotebook) -> str:
     """The notebook's SQL as one script: each cell's kind as a comment, Markdown as comments."""
-    out = [f"-- {nb.title}", "-- Exported from a Strata notebook. Cells run one statement each, in order; "
+    # Every line of the title is commented: a title saved before _title folded line breaks could
+    # otherwise end the comment and run as SQL (TM-NB-7).
+    out = ["-- " + line for line in (nb.title or "").splitlines() or [""]]
+    out += ["-- Exported from a Strata notebook. Cells run one statement each, in order; "
            "Markdown is in comments."]
     if nb.params:
         out.append("-- Parameters (bound as query parameters in Strata; replace them to run this elsewhere):")

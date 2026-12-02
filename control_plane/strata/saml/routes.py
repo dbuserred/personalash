@@ -108,10 +108,10 @@ def _provider_for(db, proj: Project, body: dict) -> StrataSamlProvider:
 
 @router.post("/auth/v1/sso")
 async def sso(ref: str, request: Request, db: DB):
-    from ..dataplane import _anon_limit, _body_json, _owner, _run, caller, project_db
+    from ..dataplane import _anon_limit_async, _body_json, _owner, _run, caller, project_db
     from ..endusers import check_redirect, settings_for
 
-    _anon_limit(request)
+    await _anon_limit_async(request)
     pdb = project_db(request, db, ref)
     caller(pdb, request.headers.get("apikey"), request.headers.get("authorization"))
     _plan_ok(db, pdb.project)
@@ -193,10 +193,10 @@ def _page(title: str, body: str, status: int = 200, form_action: str | None = No
 @router.post("/auth/v1/sso/saml/acs")
 async def acs(ref: str, request: Request, db: DB):
     from ..authmethods import methods_for
-    from ..dataplane import _anon_limit, _fetch_user, _owner, _run, _session, project_db
+    from ..dataplane import _anon_limit_async, _fetch_user, _owner, _run, _session, project_db
     from ..endusers import allowed_origins, origin, settings_for
 
-    _anon_limit(request)
+    await _anon_limit_async(request)
     pdb = project_db(request, db, ref)
     proj = pdb.project
     raw = await request.body()

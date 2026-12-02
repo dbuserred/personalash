@@ -69,7 +69,30 @@ class AnonymousLimiter:
         self._b = self._buckets.local.buckets
 
     def allow(self, key: str) -> bool:
-        return self._buckets.take(key, self.burst, self.refill, max_keys=self.max_keys)[0]
+        """Blocking when Valkey is configured (one round trip): from async code use `allow_async`.
+        This process's own bucket is asked first, and an address that has already used it up here
+        is refused without asking Valkey, so a flood of refused requests costs no round trips
+        (TM-VALKEY-6). When it allows, the shared bucket decides."""
+        b = self._buckets
+        if shared.remote() is None:  # no Valkey, or it failed lately: this process's own bucket only
+            return b.take(key, self.burst, self.refill, max_keys=self.max_keys)[0]
+        if not b.local.take(key, self.burst, self.refill, max_keys=self.max_keys)[0]:
+            return False
+        done, got = shared.on_valkey(b.name, key, lambda v, k: v.take(k, self.burst, self.refill, None, self.max_keys),
+                                     hashed=b.hashed)
+        return bool(got[0]) if done else True  # Valkey didn't answer: the local take above decided
+
+    async def allow_async(self, key: str) -> bool:
+        """`allow` for async code: the Valkey round trip runs in a worker thread, never on the event
+        loop, so a slow Valkey slows only the requests it limits (TM-VALKEY-6). Without Valkey it
+        is `allow` itself (no thread)."""
+        if shared.remote() is None:
+            return self.allow(key)
+        if self._buckets.local.level(key, self.burst, self.refill) < 1:
+            return False  # already empty here: refused on the loop, no thread, no round trip
+        from starlette.concurrency import run_in_threadpool
+
+        return await run_in_threadpool(self.allow, key)
 
 
 class SharedRateLimiter(RateLimiter):

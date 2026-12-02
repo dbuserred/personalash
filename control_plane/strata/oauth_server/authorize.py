@@ -462,10 +462,10 @@ def _signed_in(request: Request, ref: str, ctx, aid: str, user: dict, aal: str, 
 
 @router.post("/signin")
 async def signin(ref: str, request: Request, db: DB):
-    from ..dataplane import _anon_limit, password_user
+    from ..dataplane import _anon_limit_async, password_user
     from ..endusers import has_verified_factor
 
-    _anon_limit(request)
+    await _anon_limit_async(request)
     form = await _form(request)
     aid = form.get("authorization_id") or ""
     ctx = _context(request, db, ref, aid)
@@ -512,11 +512,11 @@ def _mfa_page(ref: str, aid: str, ctx, error: str | None = None, status: int = 2
 async def signin_mfa(ref: str, request: Request, db: DB):
     """The second factor, for a user who has one: aal2, like /factors/{id}/verify (ten wrong codes lock
     each factor for 15 minutes; a code works once)."""
-    from ..dataplane import _anon_limit, _fetch_user
+    from ..dataplane import _anon_limit_async, _fetch_user
     from ..endusers import FACTOR_LOCK_AFTER, FACTOR_LOCK_FOR, factors_of
     from .. import mfa
 
-    _anon_limit(request)
+    await _anon_limit_async(request)
     form = await _form(request)
     aid = form.get("authorization_id") or ""
     ctx = _context(request, db, ref, aid)
@@ -598,12 +598,12 @@ def signin_provider(ref: str, request: Request, db: DB, authorization_id: str = 
 
 @router.post("/signin/email")
 async def signin_email(ref: str, request: Request, db: DB):
-    from ..dataplane import _anon_limit
+    from ..dataplane import _anon_limit_async
     from ..endusers import settings_for
     from ..oauth.flow import s256
     from ..oauth.otp import EMAIL, send_sign_in
 
-    _anon_limit(request)
+    await _anon_limit_async(request)
     form = await _form(request)
     aid = form.get("authorization_id") or ""
     ctx = _context(request, db, ref, aid)

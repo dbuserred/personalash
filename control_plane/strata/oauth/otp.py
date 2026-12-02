@@ -120,10 +120,10 @@ def send_sign_in(request: Request, pdb, st, *, email: str, create: bool, data: d
 
 # Served through strata/phone.py's POST /auth/v1/otp (one route for phone and email).
 async def otp_request(ref: str, request: Request, db: DB):
-    from ..dataplane import _anon_limit, _body_json, caller, project_db
+    from ..dataplane import _anon_limit_async, _body_json, caller, project_db
     from ..endusers import check_redirect, settings_for
 
-    _anon_limit(request)
+    await _anon_limit_async(request)
     pdb = project_db(request, db, ref)
     caller(pdb, request.headers.get("apikey"), request.headers.get("authorization"))
     body = await _body_json(request)

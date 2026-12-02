@@ -100,6 +100,19 @@ def test_results_are_capped_in_rows_and_bytes():
     assert small == {"columns": ["n"], "types": ["int4"], "rows": [[1]], "truncated": False}
 
 
+def test_results_count_column_names_and_types_against_the_cap():
+    from control_plane.strata.dashboards import MAX_BYTES, MAX_COLUMNS, bound
+
+    huge = {"columns": ["c" * 1000 + str(i) for i in range(2000)], "types": ["t" * 1000] * 2000,
+            "rows": [list(range(2000)) for _ in range(50)]}
+    out = bound(huge)
+    assert len(json.dumps(out)) <= MAX_BYTES and out["truncated"] and out["columns_truncated"]
+    assert len(out["columns"]) == len(out["types"]) == MAX_COLUMNS and all(len(c) <= 63 for c in out["columns"])
+    assert out["rows"] and all(len(r) == MAX_COLUMNS for r in out["rows"])
+    small = bound(huge, max_bytes=2048)
+    assert len(json.dumps(small)) <= 2048 and small["rows"] == [] and small["truncated"]
+
+
 def test_a_chart_is_picked_from_the_result_when_none_was_chosen():
     from control_plane.strata.dashboards import infer_chart
 

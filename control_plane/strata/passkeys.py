@@ -193,9 +193,9 @@ def _decoy_id(request: Request, project_id: str, email: str) -> bytes:
 
 @router.post("/auth/v1/passkeys/authenticate/options")
 async def authenticate_options(ref: str, request: Request, db: DB):
-    from .dataplane import _anon_limit, _body_json, _fetch_user, _owner, _run, caller, project_db
+    from .dataplane import _anon_limit_async, _body_json, _fetch_user, _owner, _run, caller, project_db
 
-    _anon_limit(request)
+    await _anon_limit_async(request)
     pdb = project_db(request, db, ref)
     caller(pdb, request.headers.get("apikey"), request.headers.get("authorization"))
     rp_id, _ = _rp(db, pdb)
@@ -218,9 +218,9 @@ async def authenticate_options(ref: str, request: Request, db: DB):
 
 @router.post("/auth/v1/passkeys/authenticate/verify")
 async def authenticate_verify(ref: str, request: Request, db: DB):
-    from .dataplane import _anon_limit, _body_json, _fetch_user, _owner, _run, _session, caller, project_db
+    from .dataplane import _anon_limit_async, _body_json, _fetch_user, _owner, _run, _session, caller, project_db
 
-    _anon_limit(request)
+    await _anon_limit_async(request)
     pdb = project_db(request, db, ref)
     caller(pdb, request.headers.get("apikey"), request.headers.get("authorization"))
     rp_id, origins = _rp(db, pdb)

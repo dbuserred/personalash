@@ -147,11 +147,19 @@ def _after_cursor(cursor: str):
     import base64
     from datetime import datetime
 
+    import re
+
+    from .. import clock
+
     try:
         raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode()
         at, pid = raw.split("|", 1)
-        at = datetime.fromisoformat(at)
-    except (ValueError, UnicodeDecodeError) as exc:
+        # Converted here, not at query time: an edge date with an offset (0001-01-01T00:00+14:00)
+        # overflows in the conversion to UTC, which was a 500 from inside the query.
+        at = clock.as_utc(datetime.fromisoformat(at))
+        if not re.fullmatch(r"[a-z]{2,8}_[0-9A-Za-z_]{1,40}", pid):
+            raise ValueError("not a project id")
+    except (ValueError, UnicodeDecodeError, OverflowError) as exc:
         raise errors.InvalidRequest("cursor is not one this API returned") from exc
     return or_(Project.created_at > at, and_(Project.created_at == at, Project.id > pid))
 
@@ -172,24 +180,26 @@ def list_projects(db: DB, ctx: CTX, workspace_id: str | None = None,
     stmt = stmt.order_by(Project.created_at, Project.id)
     # A tenant-wide grant covers every project, so it is checked once, not per project.
     whole_tenant = effective_level(db, ctx, ctx.tenant_id)[0] >= VIEWER
-    items, last, more = [], None, False
+    items, last, shown, more = [], None, None, False
     # Without a tenant-wide grant some projects are hidden, so read in batches until a page is full.
     batch = limit + 1 if whole_tenant else max(limit * 4, 200)
     while True:
         page = stmt.where(_after_cursor(_project_cursor(last))) if last is not None else stmt
         rows = list(db.scalars(page.limit(batch)))
         for pr in rows:
+            last = pr  # where this scan has reached: hidden projects included
             if not (whole_tenant or effective_level(db, ctx, pr.tenant_id, pr.workspace_id, pr.id)[0] >= VIEWER):
-                last = pr
                 continue
             if len(items) == limit:
                 more = True
                 break
             items.append(project_view(db, pr))
-            last = pr
+            shown = pr
         if more or len(rows) < batch:
             break
-    return {"items": items, "next_cursor": _project_cursor(last) if more and last is not None else None}
+    # The cursor names the last project shown, never a hidden one: it decodes to an id and a time,
+    # and a member mustn't learn of projects they can't see (the next page re-reads past them).
+    return {"items": items, "next_cursor": _project_cursor(shown) if more and shown is not None else None}
 
 
 def _project_for(db, ctx, project_id: str, level: int, action: str) -> Project:

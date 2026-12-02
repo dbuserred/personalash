@@ -492,6 +492,41 @@ def test_two_processes_metering_one_compute_bill_each_second_once(client, dev, r
         assert round(billed(db) - before, 6) == round(first, 6)  # the minute billed once
 
 
+
+def test_metering_never_moves_backwards_or_bills_a_second_twice(client, dev, run, platform):
+    """Threat-model review: a meter with an earlier `until` (a pod whose clock is behind, a cut at
+    an earlier time) wrote metered_until back, and the next meter billed the overlap again."""
+    from sqlalchemy import func, select
+
+    from control_plane import clock
+    from control_plane.models import Resource, UsageEvent
+
+    pid, _ = dev.create_project(run=run)
+    ep_id = dev.one(pid, "endpoint")["id"]
+    with platform.sessions() as db:
+        platform.meter(db, db.get(Resource, ep_id))
+        db.commit()
+        start = db.get(Resource, ep_id).metered_until
+        before = db.scalar(select(func.coalesce(func.sum(UsageEvent.quantity), 0.0))
+                           .where(UsageEvent.resource_id == ep_id))
+        cu = db.get(Resource, ep_id).current_cu
+    clock.advance(100)
+    with platform.sessions() as db:
+        platform.meter(db, db.get(Resource, ep_id))  # bills 100 s
+        db.commit()
+    with platform.sessions() as db:
+        assert platform.meter(db, db.get(Resource, ep_id), until=start) == 0.0  # stale: bills nothing
+        db.commit()
+    with platform.sessions() as db:
+        assert db.get(Resource, ep_id).metered_until > start  # the mark stayed where it was
+    clock.advance(10)
+    with platform.sessions() as db:
+        platform.meter(db, db.get(Resource, ep_id))
+        db.commit()
+        total = db.scalar(select(func.coalesce(func.sum(UsageEvent.quantity), 0.0))
+                          .where(UsageEvent.resource_id == ep_id)) - before
+    assert cu > 0 and cu * 110 <= total < cu * 111  # 110 s billed once (plus the test's own run time), not 210
+
 def test_sli_counters_from_several_processes_add_up_without_colliding(platform):
     """Found by the capacity test on staging: two API processes flushing the same minute both
     inserted the row (uq_sli_minute) or, updating rows in different orders, deadlocked. Each row
@@ -647,6 +682,46 @@ def test_a_member_pages_through_only_the_projects_granted_to_them(client, dev, r
         if not cursor:
             break
     assert sorted(seen) == sorted(granted)
+
+
+def test_a_members_cursor_never_names_a_project_hidden_from_them(client, dev, run, platform):
+    """Threat-model review: the cursor was built from the last project scanned, which could be one
+    the member can't see; decoded, it gave that project's id and creation time."""
+    import base64
+
+    from tests.conftest import auth
+
+    pid, _ = dev.create_project(run=run)
+    ids = _many_projects(platform, pid, 30)
+    member = client.post(f"/v1/tenants/{dev.tenant_id}/members", json={"email": "c@x.example", "name": "C"},
+                         headers=dev.h).json()
+    granted = set(ids[::3])
+    for p in granted:
+        client.post(f"/v1/projects/{p}/grants", json={"principal_id": member["principal"]["id"], "role": "viewer"},
+                    headers=dev.h)
+    cursor, named = None, []
+    while True:
+        page = client.get("/v1/projects", params={"limit": 2, **({"cursor": cursor} if cursor else {})},
+                          headers=auth(member["token"])).json()
+        cursor = page["next_cursor"]
+        if not cursor:
+            break
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode()
+        named.append(raw.split("|", 1)[1])
+    assert named and set(named) <= granted
+
+
+def test_a_tampered_cursor_is_refused_not_a_server_error(client, dev, run):
+    """Threat-model review: an edge date with an offset overflowed converting to UTC inside the
+    query (a 500); an id with a NUL or other characters reached the database."""
+    import base64
+
+    dev.create_project(run=run)
+    for raw in ("0001-01-01T00:00:00+14:00|prj_x", "9999-12-31T23:59:59-14:00|prj_x",
+                "2026-01-01T00:00:00+00:00|prj_\x00x", "2026-01-01T00:00:00+00:00|' or 1=1 --"):
+        c = base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+        r = client.get("/v1/projects", params={"cursor": c}, headers=dev.h)
+        assert r.status_code == 422, (raw, r.status_code, r.text)
 
 
 def test_the_sdk_and_cli_still_list_every_project(client, dev, run, platform, tmp_path, monkeypatch):

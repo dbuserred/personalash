@@ -1116,9 +1116,7 @@ def _fetch_user(conn, where: str, arg) -> dict | None:
     return dict(zip([c.name for c in cur.description], row)) if row else None
 
 
-def _anon_limit(request: Request) -> None:
-    """Sign-up and token requests carry no credential to charge, so they draw on a per-address
-    bucket (the same limits as the control plane's own sign-in, SR-13; TM-DATAPLANE-4)."""
+def _anon_limiter(request: Request):
     from ..limits import AnonymousLimiter
 
     st = request.app.state
@@ -1126,8 +1124,26 @@ def _anon_limit(request: Request) -> None:
     if lim is None:
         s = st.platform.settings
         lim = st.strata_anon = AnonymousLimiter(s.anon_burst, s.anon_refill, name="strata.anon")
-    if not lim.allow(getattr(request.state, "client_ip", None) or "-"):
-        raise errors.Throttled("too many requests from this address", retry_after=10, next_step="Retry later.")
+    return lim
+
+
+def _anon_throttled() -> errors.Throttled:
+    return errors.Throttled("too many requests from this address", retry_after=10, next_step="Retry later.")
+
+
+def _anon_limit(request: Request) -> None:
+    """Sign-up and token requests carry no credential to charge, so they draw on a per-address
+    bucket (the same limits as the control plane's own sign-in, SR-13; TM-DATAPLANE-4).
+    Blocking (a Valkey round trip): for sync endpoints, which run in a worker thread. Async code
+    uses `_anon_limit_async` (TM-VALKEY-6)."""
+    if not _anon_limiter(request).allow(getattr(request.state, "client_ip", None) or "-"):
+        raise _anon_throttled()
+
+
+async def _anon_limit_async(request: Request) -> None:
+    """`_anon_limit` for async endpoints: the Valkey round trip stays off the event loop."""
+    if not await _anon_limiter(request).allow_async(getattr(request.state, "client_ip", None) or "-"):
+        raise _anon_throttled()
 
 
 @router.post("/auth/v1/signup")
@@ -1138,7 +1154,7 @@ async def auth_signup(ref: str, request: Request, db: DB, apikey: Key = None, au
     already has an account answers 409."""
     from .endusers import check_redirect, settings_for, signup_confirming
 
-    _anon_limit(request)
+    await _anon_limit_async(request)
     pdb = project_db(request, db, ref)
     caller(pdb, apikey, authorization)
     body = await _body_json(request)
@@ -1216,7 +1232,7 @@ def password_user(conn, email: str, password: str):
 @router.post("/auth/v1/token")
 async def auth_token(ref: str, request: Request, db: DB, grant_type: str = "password", apikey: Key = None,
                      authorization: Auth = None):
-    _anon_limit(request)
+    await _anon_limit_async(request)
     pdb = project_db(request, db, ref)
     caller(pdb, apikey, authorization)
     body = await _body_json(request)

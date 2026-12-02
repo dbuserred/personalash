@@ -212,7 +212,7 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
         except errors.ControlPlaneError as exc:
             return JSONResponse(exc.body(rid), status_code=exc.status_code)
         if request.method == "POST" and request.url.path.startswith(ANONYMOUS_PATHS) \
-                and not anon.allow(request.state.client_ip or "-"):
+                and not await anon.allow_async(request.state.client_ip or "-"):
             err = errors.ControlPlaneError("too many requests from this address", retry_after=10,
                                            next_step="Retry later.")
             err.status_code, err.code = 429, "throttled"

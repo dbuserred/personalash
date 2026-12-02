@@ -266,7 +266,7 @@ def test_every_tm_infra_row_names_tests_that_exist():
     """Each TM-INFRA row of docs/threat-model.md names its regression tests, and they exist."""
     doc = (ROOT / "docs/threat-model.md").read_text()
     rows = re.findall(r"^\| (TM-INFRA-\d+) \|.*$", doc, re.M)
-    assert len(rows) == 10, rows
+    assert len(rows) == 12, rows
     defined = set()
     for f in (ROOT / "tests").glob("test_*.py"):
         defined |= set(re.findall(r"^def (test_\w+)", f.read_text(), re.M))

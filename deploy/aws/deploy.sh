@@ -73,17 +73,20 @@ CONFIG_REGION="${CP_CONFIG_REGION:-us-east-1}"   # where to read the deploy conf
 # (renovate.json reads the "# renovate:" comments and the *_IMAGE pins).
 # renovate: datasource=helm registryUrl=https://cloudnative-pg.github.io/charts depName=cloudnative-pg
 CNPG_CHART_VERSION="${CNPG_CHART_VERSION:-0.23.0}"
+CNPG_CHART_SHA256="${CNPG_CHART_SHA256:-}"  # the .tgz's SHA-256: see fetch_chart
 ENGINE_IMAGE="${ENGINE_IMAGE:-ghcr.io/cloudnative-pg/postgresql:17.12-system-trixie}"  # major 17: not newer than the image's pg_dump; "system" has barman-cloud for backups, and pgvector
 # renovate: datasource=helm registryUrl=https://aws.github.io/eks-charts depName=aws-load-balancer-controller
 LBC_CHART_VERSION="${LBC_CHART_VERSION:-1.13.0}"  # eks/aws-load-balancer-controller
+LBC_CHART_SHA256="${LBC_CHART_SHA256:-}"
 # Outbound email (deploy/aws/mail.py): pinned by tag and digest.
-MAILPIT_IMAGE="${MAILPIT_IMAGE:-axllent/mailpit:v1.33.1@sha256:aef2aacc11f075ec0fb6874275ee4a421e688e11a96ebb296134d1735c7761ce}"
+MAILPIT_IMAGE="${MAILPIT_IMAGE:-axllent/mailpit:v1.34.0@sha256:23a2ef85bc50853ab3093645d1d64679afd8887e89da5e48a88940c172591a4e}"
 POSTFIX_IMAGE="${POSTFIX_IMAGE:-boky/postfix:v5.2.1-alpine@sha256:f88cc3667ca4f48e0f96edc63fb1689b8f47430724b383938908449d17aa060b}"
 export MAILPIT_IMAGE POSTFIX_IMAGE
 # External Secrets Operator (staging; terraform/staging/external_secrets.tf): chart 2.15.0 and its
 # image, released 2026-11-10, pinned by tag and digest.
 # renovate: datasource=helm registryUrl=https://charts.external-secrets.io depName=external-secrets
 ESO_CHART_VERSION="${ESO_CHART_VERSION:-2.15.0}"
+ESO_CHART_SHA256="${ESO_CHART_SHA256:-}"
 ESO_IMAGE="${ESO_IMAGE:-ghcr.io/external-secrets/external-secrets:v2.15.0@sha256:6888f243e5f8f7592c6d7fae2a5547c9e33531441b47b53807b9093b25a00e31}"
 NS=cp
 
@@ -214,7 +217,11 @@ secret_json() {  # the credentials Terraform generated (Secrets Manager, replica
 # Third-party charts are downloaded from their publishers (GitHub release assets, mostly), which
 # now and then fail a fetch ("failed to fetch ... : 618" failed two staging runs in a row). The
 # download is retried with backoff; the install itself runs once, from the downloaded file.
-CHART_CACHE="${CHART_CACHE:-${TMPDIR:-/tmp}/cp-charts}"
+# The cache is the operator's own (not a shared /tmp path another user of the machine could fill
+# first), and every chart, cached or just downloaded, is checked against its pinned SHA-256 before
+# it is installed with cluster-admin: a version number alone doesn't stop a publisher's release
+# asset being replaced under the same version.
+CHART_CACHE="${CHART_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/cp-charts}"
 
 retry_net() {  # retry_net <what> <command...>: up to 5 tries, 5/10/20/40 s apart
   local what=$1 i delay=5
@@ -229,22 +236,41 @@ retry_net() {  # retry_net <what> <command...>: up to 5 tries, 5/10/20/40 s apar
   return 1
 }
 
-fetch_chart() {  # fetch_chart <repo>/<chart> <version>: prints the downloaded chart's path
-  local name=${1#*/} f
+chart_sha256() {  # chart_sha256 <file>
+  python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+}
+
+fetch_chart() {  # fetch_chart <repo>/<chart> <version> [sha256]: prints the verified chart's path
+  local name=${1#*/} want=${3:-} f got
   f="$CHART_CACHE/$name-$2.tgz"
-  mkdir -p "$CHART_CACHE"
+  (umask 077 && mkdir -p "$CHART_CACHE") || return 1
+  if [ ! -O "$CHART_CACHE" ] || [ -n "$(find "$CHART_CACHE" -maxdepth 0 -perm /077)" ]; then
+    die "chart cache $CHART_CACHE must be yours and private (chmod 700); set CHART_CACHE to one that is"
+  fi
+  if [ -s "$f" ] && [ -n "$want" ] && [ "$(chart_sha256 "$f")" != "$want" ]; then
+    rm -f "$f"  # a stale or tampered copy: download it again, then check again
+  fi
   if [ ! -s "$f" ]; then
     retry_net "repo index for ${1%%/*}" helm repo update "${1%%/*}" >/dev/null || return 1
     retry_net "download of chart $1 $2" helm pull "$1" --version "$2" -d "$CHART_CACHE" >/dev/null || return 1
   fi
-  [ -s "$f" ] && printf '%s\n' "$f"
+  [ -s "$f" ] || return 1
+  got="$(chart_sha256 "$f")"
+  if [ -z "$want" ]; then
+    printf 'warning: chart %s %s is not pinned (sha256 %s); pin it next to its version\n' "$1" "$2" "$got" >&2
+  elif [ "$got" != "$want" ]; then
+    rm -f "$f"
+    printf 'error: chart %s %s has sha256 %s, not the pinned %s: not installing it\n' "$1" "$2" "$got" "$want" >&2
+    return 1
+  fi
+  printf '%s\n' "$f"
 }
 
 operator() {
   log "CloudNativePG operator $CNPG_CHART_VERSION"
   helm repo add cnpg https://cloudnative-pg.github.io/charts >/dev/null 2>&1 || true
   local chart
-  chart="$(fetch_chart cnpg/cloudnative-pg "$CNPG_CHART_VERSION")" \
+  chart="$(fetch_chart cnpg/cloudnative-pg "$CNPG_CHART_VERSION" "$CNPG_CHART_SHA256")" \
     || die "couldn't download the CloudNativePG chart $CNPG_CHART_VERSION (see the warnings above)"
   helm upgrade --install cnpg "$chart" \
     --namespace cnpg-system --create-namespace --wait --timeout 10m
@@ -609,7 +635,7 @@ external_secrets_operator() {  # external_secrets_operator <primary|recovery>
   role="$(eso_role "$1")"
   log "External Secrets Operator (chart $ESO_CHART_VERSION)"
   helm repo add external-secrets https://charts.external-secrets.io >/dev/null 2>&1 || true
-  chart="$(fetch_chart external-secrets/external-secrets "$ESO_CHART_VERSION")" \
+  chart="$(fetch_chart external-secrets/external-secrets "$ESO_CHART_VERSION" "$ESO_CHART_SHA256")" \
     || die "couldn't download the External Secrets chart $ESO_CHART_VERSION (see the warnings above); if it doesn't exist, set ESO_CHART_VERSION (or terraform apply -var enable_external_secrets=false)"
   # Pinned by tag and digest (the same image for the controller, its webhook and cert controller).
   # It reconciles only the control plane's namespace, with RBAC scoped to it.
@@ -745,7 +771,7 @@ lb_controller() {  # lb_controller <primary|recovery>
   log "load balancer controller (chart $LBC_CHART_VERSION)"
   helm repo add eks https://aws.github.io/eks-charts >/dev/null 2>&1 || true
   local chart
-  chart="$(fetch_chart eks/aws-load-balancer-controller "$LBC_CHART_VERSION")" \
+  chart="$(fetch_chart eks/aws-load-balancer-controller "$LBC_CHART_VERSION" "$LBC_CHART_SHA256")" \
     || die "couldn't download the load balancer controller chart $LBC_CHART_VERSION (see the warnings above)"
   helm upgrade --install aws-load-balancer-controller "$chart" --namespace kube-system \
     --set-string clusterName="$(cfg "c['regions']['$mode']['cluster']")" \
@@ -2085,6 +2111,11 @@ store_query() {  # store_query <sql>: run one statement on the control plane's s
     sh -c 'exec psql "$(printf %s "$CP_DATABASE_URL" | sed "s/+psycopg//")" -tAc "$1"' psql "$1"
 }
 
+store_script() {  # store_script < sql: statements on stdin, for SQL that carries a secret (never in argv)
+  kubectl exec -i -n "$NS" deploy/cp-control-plane-api -c api -- \
+    sh -c 'exec psql "$(printf %s "$CP_DATABASE_URL" | sed "s/+psycopg//")" -v ON_ERROR_STOP=1 -tAq'
+}
+
 capacity_job() {  # capacity_job <name> <command, as a JSON list's items> <deadline s> <cpu>
   local image
   # Staging's image, the one the test's API and controller run: the migration job runs before they
@@ -2117,17 +2148,31 @@ capacity_start() {
     opts+=", \"$x\""
   done
   image="$(kubectl get deploy -n "$NS" cp-control-plane-api -o jsonpath='{.spec.template.spec.containers[0].image}')"
-  log "capacity test: its own database, cp_capacity, on the control plane's store"
-  if [ "$(store_query "select count(*) from pg_database where datname = 'cp_capacity'")" != 1 ]; then
-    store_query "create database cp_capacity" >/dev/null
-  fi
-  # The store's URL, pointing at cp_capacity, goes from secret to secret: never on a command line.
+  log "capacity test: its own login and database, cp_capacity, on the control plane's store"
+  # Its own login, owning only cp_capacity: never the store's master user, which could read every
+  # tenant's records in the control plane's database. A database left by an interrupted run is
+  # test data; it is made again, owned by the new login. The password travels on stdin.
+  CAP_DB_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+  export CAP_DB_PASSWORD
+  python3 -c '
+import os
+pw = os.environ["CAP_DB_PASSWORD"]
+print("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = %s) THEN "
+      "CREATE ROLE cp_capacity LOGIN; END IF; END $$;" % "'"'"'cp_capacity'"'"'")
+print("ALTER ROLE cp_capacity LOGIN PASSWORD %s;" % ("'"'"'" + pw + "'"'"'"))
+print("GRANT cp_capacity TO CURRENT_USER;")  # so the store user may make it a database owner
+print("DROP DATABASE IF EXISTS cp_capacity WITH (FORCE);")
+print("CREATE DATABASE cp_capacity OWNER cp_capacity;")' | store_script >/dev/null
+  # The URL (cp_capacity's login, same host) goes from secret to secret: never on a command line.
   url="$(secret_field cp-secrets CP_DATABASE_URL | python3 -c '
-import sys, urllib.parse as u
+import os, sys, urllib.parse as u
 p = u.urlsplit(sys.stdin.read().strip())
 q = dict(u.parse_qsl(p.query))
 q.setdefault("sslmode", "require")
-print(u.urlunsplit(p._replace(path="/cp_capacity", query=u.urlencode(q))))')"
+host = p.hostname if ":" not in (p.hostname or "") else f"[{p.hostname}]"
+netloc = "cp_capacity:%s@%s%s" % (u.quote(os.environ["CAP_DB_PASSWORD"], safe=""), host, f":{p.port}" if p.port else "")
+print(u.urlunsplit(p._replace(netloc=netloc, path="/cp_capacity", query=u.urlencode(q))))')"
+  unset CAP_DB_PASSWORD
   master="$(python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
   admin="$(python3 -c 'import secrets; print("cap-" + secrets.token_urlsafe(24))')"
   kubectl create namespace "$CAP_NS" >/dev/null
@@ -2148,7 +2193,7 @@ print(u.urlunsplit(p._replace(path="/cp_capacity", query=u.urlencode(q))))')"
   log "capacity test started. It runs for hours; the report grows after each stage:"
   log "  deploy/aws/deploy.sh capacity status   (progress)"
   log "  deploy/aws/deploy.sh capacity report   (writes capacity-report.md here)"
-  log "  deploy/aws/deploy.sh capacity stop     (deletes the namespace and the cp_capacity database)"
+  log "  deploy/aws/deploy.sh capacity stop     (deletes the namespace, the cp_capacity database and its login)"
 }
 
 capacity_report() {
@@ -2166,9 +2211,10 @@ capacity_report() {
 }
 
 capacity_stop() {
-  log "capacity test: deleting namespace $CAP_NS and database cp_capacity"
+  log "capacity test: deleting namespace $CAP_NS, database cp_capacity and its login"
   kubectl delete namespace "$CAP_NS" --ignore-not-found --wait=true >/dev/null
   store_query "drop database if exists cp_capacity with (force)" >/dev/null
+  store_query "drop role if exists cp_capacity" >/dev/null
   log "capacity test removed"
 }
 
