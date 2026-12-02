@@ -6,6 +6,9 @@ project's `<owner>_readonly` role (USAGE and SELECT on the project's schemas, an
 row-level security like the owner, but owns nothing and can't write or take a lock stronger than
 ACCESS SHARE, so it can't block the API's writers: TM-AI-3), one statement at a time (a prepared
 statement, so no `; COMMIT; ...` tail), inside a READ ONLY transaction with a short lock_timeout.
+They connect through `<owner>_readonly_login`, which is a member of that role and of nothing else, so
+no SQL can SET or RESET its way back to the owner (TM-DATAPLANE-13); and SQL a caller sends must be
+one query (strata/sqlguard.py).
 Results are streamed and bounded (TM-AI-1). Writes are a separate tool (`apply_migration`) that
 only read-write agents get (and the dashboard's assistant, after the person approves each call:
 strata/assistant.py), run as the owner; every migration is recorded in the project's
@@ -55,14 +58,18 @@ def _run_read(pdb: ProjectDB, fn):
 
 
 def run_sql(pdb: ProjectDB, query: str, *, read_only: bool) -> dict:
-    """One statement. Read-only: as the read-only role, in a READ ONLY transaction, as a
-    prepared statement. Rows are streamed and bounded: ROW_LIMIT rows, MAX_RESULT_BYTES in all,
-    MAX_CELL_BYTES a value, with `truncated` (and `cells_truncated`) saying so."""
+    """One statement. Read-only: one query (strata/sqlguard.py), as the read-only role through its
+    own login (ProjectDB.connect_isolated), in a READ ONLY transaction, as a prepared statement.
+    Rows are streamed and bounded: ROW_LIMIT rows, MAX_RESULT_BYTES in all, MAX_CELL_BYTES a value,
+    with `truncated` (and `cells_truncated`) saying so."""
     if not isinstance(query, str) or not query.strip():
         raise errors.InvalidRequest("query is empty")
     if len(query) > 100_000:
         raise errors.InvalidRequest("query is too long")
     if read_only:
+        from .sqlguard import check_query
+
+        check_query(query, what="execute_sql")  # one query, never SET, RESET or DO (TM-DATAPLANE-13)
         return _run_read(pdb, lambda conn: stream_result(conn, query, single=True, max_rows=ROW_LIMIT,
                                                          stop_early=True))
     return _run_owner(pdb, lambda conn: stream_result(conn, query, single=False, max_rows=ROW_LIMIT))
@@ -313,9 +320,13 @@ def get_logs(db, project_id: str, limit: int = 50, level: str | None = None,
     """The project's recent logs from the control plane (API requests, connections, operations).
     `environment_id`: only that environment's resources' logs, as /v1 logs does for an
     environment-bound identity (SR-22)."""
-    from ..models import LogEntry, Resource
+    from ..models import LogEntry, Project, Resource
 
-    q = select(LogEntry).where(LogEntry.project_id == project_id).order_by(LogEntry.id.desc()).limit(
+    proj = db.get(Project, project_id)
+    # The owner's logs only: a transferred project's earlier logs are its old owner's.
+    q = select(LogEntry).where(LogEntry.project_id == project_id,
+                               LogEntry.tenant_id == (proj.tenant_id if proj is not None else None)
+                               ).order_by(LogEntry.id.desc()).limit(
         max(1, min(limit, 200)))
     if environment_id:
         q = q.where(LogEntry.resource_id.in_(select(Resource.id).where(Resource.environment_id == environment_id)))

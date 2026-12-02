@@ -119,6 +119,9 @@ def _pg_runner(pdb):
     from .tools import _run_read
 
     def run(query: str) -> dict:
+        from .sqlguard import check_query
+
+        check_query(query, what="a widget")  # one query, as the read-only role's own login (TM-DATAPLANE-13)
         return _run_read(pdb, lambda conn: stream_result(conn, query, single=True, max_rows=MAX_ROWS,
                                                          stop_early=True, max_bytes=MAX_BYTES))
     return run

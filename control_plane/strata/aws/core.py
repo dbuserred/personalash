@@ -234,6 +234,22 @@ class _Cache:
 cache = _Cache()
 
 
+def owned(db, project_id: str, tenant_id: str | None = None):
+    """The project's AWS connection, only while it belongs to the project's current tenant. A
+    connection is its creator's: a project transferred to another tenant (transfers.py) loses it,
+    and one left behind by an older transfer is never used by the new owner (it is the old
+    owner's AWS account and role)."""
+    from ...models import Project, StrataAwsConnection
+
+    c = db.get(StrataAwsConnection, project_id)
+    if c is None:
+        return None
+    if tenant_id is None:
+        proj = db.get(Project, project_id)
+        tenant_id = proj.tenant_id if proj is not None else None
+    return c if c.tenant_id == tenant_id else None
+
+
 def sts_region(settings) -> str:
     r = getattr(settings, "aws_sts_region", "") or ""
     if r:

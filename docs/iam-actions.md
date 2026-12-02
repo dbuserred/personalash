@@ -24,6 +24,7 @@ Level: the least built-in role that holds the action (viewer < editor < owner; a
 | `strata:ManageServiceIdentities` | owner | project | Create service identities for a project | `service_identity.create` | API (/v1, /strata/v1) |
 | `strata:ManageAccessGrants` | owner | project | Share a workspace or project with someone, or stop sharing | `workspace.share`, `workspace.unshare`, `project.share`, `project.unshare` | API (/v1, /strata/v1) |
 | `strata:GetWorkspace` | viewer | workspace | Read a workspace | `workspace.read` | API (/v1, /strata/v1) |
+| `strata:CreateWorkspace` | editor | organization | Create a workspace (its creator owns it) | `workspace.create` | API (/v1, /strata/v1) |
 | `strata:ManageWorkspaceResources` | editor | workspace | Create and delete workspace-level resources | `workspace_resource.create`, `workspace_resource.delete` | API (/v1, /strata/v1) |
 | `strata:ReadWorkspaceResources` | viewer | workspace | List and read workspace-level resources | `workspace_resource.list`, `workspace_resource.read` | API (/v1, /strata/v1) |
 | `strata:ConfigureSso` | admin | organization | Configure enterprise SSO for the organization | `sso.configure` | API (/v1, /strata/v1) |

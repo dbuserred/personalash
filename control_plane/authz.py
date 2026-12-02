@@ -47,6 +47,9 @@ class Ctx:
     source_ip: str | None = None
     secure: bool | None = None
     credential_id: str | None = None
+    # A signed `cpt.` access token from the token exchange (or the MCP server), not an API token:
+    # short-lived and derived from another credential, so it never mints API tokens (POST /v1/me/tokens).
+    exchanged: bool = False
 
     @property
     def is_platform(self) -> bool:
@@ -94,6 +97,7 @@ def authenticate(db: Session, signer: Signer, token: str, *, admin_token: str, c
     if sso_required(db, principal, cred):
         raise errors.Unauthorized("this tenant requires SSO sign-in for members",
                                   next_step="Sign in through your organisation's SSO (GET /v1/auth/sso/<tenant>/start).")
+    member_mfa(db, principal)
     if cred.last_used_at is None or (now - cred.last_used_at).total_seconds() > 60:
         cred.last_used_at = now  # bookkeeping, at most once a minute
     if principal.kind == "agent":
@@ -115,8 +119,44 @@ def _active_principal(db: Session, pid: str) -> Principal:
     return p
 
 
+def member_mfa(db: Session, person: Principal) -> None:
+    """An organization's "Require MFA for members" (Strata, TM-ACCOUNTS-11), applied to every
+    credential a person's principal presents, whenever it was issued: a token made before the
+    rule, or before the person turned two-factor sign-in off, stops working with it (403,
+    `mfa_enrollment_required`). One primary-key read unless the organization has the rule on.
+    Agents, service identities and AWS IAM sign-ins aren't people and aren't affected; a
+    delegated call is checked for the person it acts for."""
+    if person.kind != "user" or person.tenant_id is None:
+        return
+    from .models import StrataOrgSettings
+
+    st = db.get(StrataOrgSettings, person.tenant_id)
+    if st is None or not st.require_mfa:
+        return
+    from .strata.accounts import require_member_mfa
+
+    require_member_mfa(db, person.tenant_id, person.id)
+
+
+def _source_credential(db: Session, claims: dict, subject: Principal) -> str | None:
+    """An exchanged token lives no longer than the credential it was exchanged for: revoking that
+    credential (a member removed, an IAM trust binding disabled, a sign-out) ends it too. Tokens
+    issued before this claim existed carry no `cid` and simply run out (token_ttl_s)."""
+    cid = claims.get("cid")
+    if cid is None:
+        return None
+    cred = db.get(Credential, cid)
+    if cred is None or cred.principal_id != subject.id or cred.revoked_at is not None \
+            or (cred.expires_at is not None and clock.as_utc(cred.expires_at) < clock.now()):
+        raise errors.Unauthorized("the credential this token was exchanged for has ended",
+                                  next_step="Sign in again and exchange the new token.")
+    return cid
+
+
 def _ctx_from_claims(db: Session, claims: dict, base: dict) -> Ctx:
     subject = _active_principal(db, claims["sub"])
+    cid = _source_credential(db, claims, subject)
+    member_mfa(db, subject)
     actor = claims.get("act", {}).get("sub")
     dlg_id = claims.get("dlg")
     if actor:
@@ -129,12 +169,14 @@ def _ctx_from_claims(db: Session, claims: dict, base: dict) -> Ctx:
                                       next_step="Ask the person to delegate access again.")
         return Ctx(principal_id=agent.id, kind="agent", tenant_id=subject.tenant_id,
                    person_id=subject.id, agent_id=agent.id, delegation_id=dlg.id,
-                   via=claims.get("azp"), **base)
+                   via=claims.get("azp"), exchanged=True, **base)
     kind = subject.kind
+    # The source credential's token context (an AWS IAM sign-in's aws:PrincipalArn, a member's MFA)
+    # carries over, so IAM conditions apply to the exchanged token as to the credential itself.
     return Ctx(principal_id=subject.id, kind=kind, tenant_id=subject.tenant_id,
                person_id=subject.id if kind == "user" else None,
                agent_id=subject.id if kind == "agent" else None, via=claims.get("azp"),
-               environment_id=subject.environment_id, **base)
+               environment_id=subject.environment_id, credential_id=cid, exchanged=True, **base)
 
 
 # ---- authorization ----------------------------------------------------------------------------------
@@ -294,6 +336,20 @@ def require_tenant_admin(db: Session, ctx: Ctx, tenant_id: str, action: str) -> 
         raise errors.NotFound("not found")
     raise errors.Forbidden(f"'{action}' requires a tenant administrator", scope=tenant_id,
                            next_step="Ask a tenant administrator.")
+
+
+def refuse_operator(db: Session, ctx: Ctx, tenant_id: str, action: str) -> None:
+    """Operator access is time-limited and scoped to one tenant (TEN-02): an operator reads and
+    repairs through a grant, but never creates the tenant's own principals or credentials (members,
+    agents, service identities) or changes its sign-in (SSO, which can create members on first
+    sign-in). Those outlive the grant: an operator who made an admin and kept its token would still
+    administer the tenant after the grant expired."""
+    if ctx.kind != "operator":
+        return
+    deny(db, ctx, action, "operator-cannot-create-identities", tenant_id, None, None)
+    raise errors.Forbidden(f"operators can't perform '{action}': it creates identities or credentials that "
+                           f"outlive an operator grant", scope=tenant_id,
+                           next_step="Ask a tenant administrator to do it.", policy="operator-scope")
 
 
 def require_platform(ctx: Ctx) -> None:

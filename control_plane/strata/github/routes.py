@@ -521,7 +521,7 @@ async def webhook(request: Request, db: DB):
         raise errors.NotFound("unknown installation")
     try:
         db.add(StrataGithubDelivery(delivery_id=delivery, event=event, installation_id=inst,
-                                    project_id=conns[0].project_id, outcome="received"))
+                                    project_id=_delivery_project(event, payload, conns), outcome="received"))
         db.flush()
     except IntegrityError:
         db.rollback()
@@ -534,6 +534,24 @@ async def webhook(request: Request, db: DB):
     db.execute(delete(StrataGithubRun).where(StrataGithubRun.created_at < now - RUN_RETENTION))
     db.commit()
     return JSONResponse({"ok": True, "outcome": outcome}, status_code=202)
+
+
+def _delivery_project(event: str, payload: dict, conns: list) -> str | None:
+    """The project a delivery is listed under: the one project it is about, or none. One GitHub App
+    installation can serve several Strata organizations (repositories of one GitHub organization
+    connected to different projects), so a delivery about one repository is never shown on
+    another repository's project, whoever connected first."""
+    if event == "installation":
+        about = conns
+    elif event == "installation_repositories":
+        ids = {str(r.get("id")) for key in ("repositories_added", "repositories_removed")
+               for r in payload.get(key) or [] if isinstance(r, dict)}
+        about = [c for c in conns if c.repository_id and c.repository_id in ids]
+    else:
+        rid = str((payload.get("repository") or {}).get("id") or "")
+        about = [c for c in conns if rid and c.repository_id == rid]
+    projects = {c.project_id for c in about}
+    return projects.pop() if len(projects) == 1 else None
 
 
 def _dispatch(db, platform, event: str, payload: dict, delivery: str, conns: list) -> str:

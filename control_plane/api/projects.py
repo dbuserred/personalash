@@ -607,10 +607,16 @@ def create_resource(project_id: str, body: ResourceIn, request: Request, db: DB,
                 check(siblings, declared[lname], name=lname, scope=f"project:{proj.id}/service:{body.service}",
                       plan=plan.name)
     spec = dict(body.spec)
-    if body.kind == "branch" and spec.get("from_branch"):
-        src = db.get(Resource, spec["from_branch"])
-        if src is None or src.kind != "branch" or src.parent_id != parent.id or src.deleted_at:
-            raise errors.InvalidRequest("from_branch must be a live branch of the same database")
+    from ..templates import SYSTEM_SET_FIELDS, reference_problem
+
+    if set(spec) & SYSTEM_SET_FIELDS:
+        raise errors.InvalidRequest(f"{sorted(set(spec) & SYSTEM_SET_FIELDS)} is set by the platform",
+                                    next_step=f"Restore a backup with POST /v1/projects/{proj.id}/backups/"
+                                              "{backup_id}:restore.")
+    problem = reference_problem(db, tenant_id=proj.tenant_id, project_id=proj.id, kind=body.kind,
+                                parent_id=parent.id, spec=spec)
+    if problem:
+        raise errors.InvalidRequest(problem, next_step="Name a live branch of the same database.")
     if kind.compute:
         _validate_capacity(spec, plan)
         from ..environments import check_spec
@@ -695,6 +701,14 @@ def update_resource(project_id: str, resource_id: str, body: ResourcePatch, requ
     kind = adapter.manifest.kinds[res.kind]
     if "update" not in kind.actions:
         raise errors.Unsupported(f"{res.service} {res.kind} cannot be updated")
+    from ..templates import REFERENCE_FIELDS
+
+    # What an entity was created from is fixed: a changed from_branch would be used by a retried
+    # create, which copies whatever database it names (TM-MGMT-2).
+    fixed = sorted(k for k in set(body.spec) & REFERENCE_FIELDS if body.spec[k] != res.spec.get(k))
+    if fixed:
+        raise errors.InvalidRequest(f"{', '.join(fixed)} is set when the {res.kind} is created and can't be changed",
+                                    scope=res.id, next_step="Create a new branch from the branch you want.")
     new_spec = {**res.spec, **body.spec}
     plan = project_plan(db, proj)
     if kind.compute:
@@ -1014,10 +1028,12 @@ def health(project_id: str, request: Request, db: DB, ctx: CTX):
     for svc in db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.kind == "service",
                                                  Resource.deleted_at.is_(None))):
         h = p.registry.get(svc.service).health()
+        # An environment-bound identity (PRJ-06) sees its own environment's resources only.
         degraded = [r for r in db.scalars(select(Resource).where(Resource.project_id == proj.id,
                                                                  Resource.service == svc.service,
                                                                  Resource.deleted_at.is_(None)))
-                    if r.state in ("degraded", "unavailable", "failed")]
+                    if r.state in ("degraded", "unavailable", "failed")
+                    and (not ctx.environment_id or r.environment_id == ctx.environment_id)]
         state = "degraded" if degraded or h.get("status") != "healthy" else svc.state
         services.append({"service": svc.service, "state": state, "since": svc.state_changed_at.isoformat(),
                          "engine_health": h, "observed_at": svc.observed_at.isoformat() if svc.observed_at else None,
@@ -1029,8 +1045,11 @@ def health(project_id: str, request: Request, db: DB, ctx: CTX):
                  for i in db.scalars(select(Incident).where(Incident.region == proj.region,
                                                             Incident.resolved_at.is_(None)))
                  if not i.services or set(i.services) & {s["service"] for s in services}]
-    ops = db.scalars(select(Operation).where(Operation.project_id == proj.id)
-                     .order_by(Operation.created_at.desc()).limit(10)).all()
+    ops_q = select(Operation).where(Operation.project_id == proj.id, Operation.tenant_id == proj.tenant_id)
+    if ctx.environment_id:  # its environment's operations, as GET /operations/{id} allows it
+        ops_q = ops_q.where(Operation.resource_id.in_(
+            select(Resource.id).where(Resource.environment_id == ctx.environment_id)))
+    ops = db.scalars(ops_q.order_by(Operation.created_at.desc()).limit(10)).all()
     return {"project": project_view(db, proj), "services": services, "platform_incidents": incidents,
             "recent_operations": [{"id": o.id, "type": o.type, "state": o.state, "at": o.updated_at.isoformat(),
                                    "failure_class": o.failure_class} for o in ops],
@@ -1056,7 +1075,14 @@ def logs(project_id: str, db: DB, ctx: CTX, request_id: str | None = None, servi
     if since:
         from datetime import datetime
 
-        stmt = stmt.where(LogEntry.created_at >= datetime.fromisoformat(since))
+        try:
+            when = clock.as_utc(datetime.fromisoformat(since))
+        except ValueError:
+            raise errors.InvalidRequest("since must be an ISO 8601 time",
+                                        next_step="e.g. since=2026-01-31T09:00:00Z") from None
+        stmt = stmt.where(LogEntry.created_at >= when)
+    if limit < 1:
+        raise errors.InvalidRequest("limit must be at least 1")
     rows = db.scalars(stmt.order_by(LogEntry.id.desc()).limit(min(limit, 1000))).all()
     return {"items": [{"at": e.created_at.isoformat(), "service": e.service, "level": e.level, "message": e.message,
                        "request_id": e.request_id, "resource_id": e.resource_id, "region": e.region, "attrs": e.attrs}
@@ -1069,7 +1095,7 @@ def metrics(project_id: str, request: Request, db: DB, ctx: CTX):
     from ..telemetry import console_metrics
 
     proj = _project_for(db, ctx, project_id, VIEWER, "metrics.read")
-    return console_metrics(db, proj, _p(request).registry)
+    return console_metrics(db, proj, _p(request).registry, environment_id=ctx.environment_id)
 
 
 @router.get("/projects/{project_id}/metrics/series", tags=["observability"])
@@ -1081,6 +1107,10 @@ def metric_series(project_id: str, db: DB, ctx: CTX, metric: str = "management.r
 
     proj = _project_for(db, ctx, project_id, VIEWER, "metrics.read")
     now = clock.now()
+    if ctx.environment_id:
+        # The series are kept per project (every environment's requests together), so an identity
+        # bound to one environment (PRJ-06) reads none: its own resources are in GET /metrics and /logs.
+        return {"metric": metric, "tolerance": TOLERANCE, "points": [], "environment_id": ctx.environment_id}
     return {"metric": metric, "tolerance": TOLERANCE,
             "points": query(db, proj.id, metric, now - timedelta(minutes=min(minutes, 7 * 1440)), now, step_s)}
 
@@ -1102,7 +1132,22 @@ def _op_for(db, ctx, op_id: str, level: int, action: str) -> Operation:
         return op
     if op.project_id:
         proj = db.get(Project, op.project_id)
-        authorize(db, ctx, action, level, tenant_id=op.tenant_id, workspace_id=proj.workspace_id, project_id=proj.id)
+        if op.type == "project.transfer_tenant" and (proj is None or proj.tenant_id != op.tenant_id):
+            # The accepting tenant's own operation, before the project became its own (or after a
+            # failed attempt): the destination's administrators, as for accepting it.
+            from ..authz import require_tenant_admin
+
+            require_tenant_admin(db, ctx, op.tenant_id, action)
+            return op
+        if proj is None or proj.tenant_id != op.tenant_id:
+            # The project moved to another tenant (PRJ-07): its earlier operations stay the
+            # history of the tenant that ran them, and no one can act on them any more, nor read
+            # them through the project: not the old owner (it lost the project), nor the new one.
+            if ctx.is_platform and level <= VIEWER:
+                return op
+            raise errors.NotFound("operation not found")
+        authorize(db, ctx, action, level, tenant_id=proj.tenant_id, workspace_id=proj.workspace_id,
+                  project_id=proj.id)
         if ctx.environment_id and not _in_environment(db, op.resource_id, ctx.environment_id):
             raise errors.NotFound("operation not found")  # an environment-bound identity sees its own only
     elif op.workspace_id:
@@ -1139,7 +1184,8 @@ def list_operations(project_id: str, db: DB, ctx: CTX, limit: int = 50, state: s
     (the controller pausing an idle database, a request waking it), counted in
     `automatic_hidden`; each item says whether it is `automatic`."""
     proj = _project_for(db, ctx, project_id, VIEWER, "operation.list")
-    stmt = select(Operation).where(Operation.project_id == proj.id)
+    # The current owner's operations only: a transferred project's earlier ones are its old owner's.
+    stmt = select(Operation).where(Operation.project_id == proj.id, Operation.tenant_id == proj.tenant_id)
     if state:
         stmt = stmt.where(Operation.state.in_(state.split(",")[:20]))
     if type:
@@ -1298,7 +1344,9 @@ def approve_operation(op_id: str, db: DB, ctx: CTX):
     if ctx.is_delegated or ctx.kind == "agent":
         raise errors.Forbidden("an agent cannot approve actions", scope=op.id)
     proj = db.get(Project, op.project_id)
-    level = effective_level(db, ctx, op.tenant_id, proj.workspace_id, proj.id)[0]
+    if proj is None or proj.tenant_id != op.tenant_id:  # _op_for lets only the transfer's own through
+        raise errors.Conflict("this operation does not wait on a project of its tenant", scope=op.id)
+    level = effective_level(db, ctx, proj.tenant_id, proj.workspace_id, proj.id)[0]
     is_owner = level >= OWNER
     if ctx.principal_id != op.on_behalf_of and not is_owner:
         raise errors.Forbidden("only the delegating person or a project owner can approve", scope=op.id)
@@ -1582,20 +1630,13 @@ def list_alerts(tenant_id: str, db: DB, ctx: CTX, project_id: str | None = None,
     from ..models import Alert
 
     get_tenant(db, tenant_id)
-    if ctx.tenant_id != tenant_id and not ctx.is_platform:
-        raise errors.NotFound("not found")
+    alert_reader(db, ctx, tenant_id)
     stmt = select(Alert).where(Alert.tenant_id == tenant_id)
     if project_id:
         stmt = stmt.where(Alert.project_id == project_id)
     if state:
         stmt = stmt.where(Alert.state == state)
-    items = []
-    for a in db.scalars(stmt.order_by(Alert.created_at)):
-        if a.project_id and not ctx.is_platform:
-            pr = db.get(Project, a.project_id)
-            if effective_level(db, ctx, tenant_id, pr.workspace_id, pr.id)[0] < VIEWER:
-                continue
-        items.append(_alert_view(a))
+    items = [_alert_view(a) for a in db.scalars(stmt.order_by(Alert.created_at)) if alert_visible(db, ctx, a)]
     from ..integrations import links_for
 
     tickets = links_for(db, [a["id"] for a in items])
@@ -1607,6 +1648,40 @@ def list_alerts(tenant_id: str, db: DB, ctx: CTX, project_id: str | None = None,
         if not a["test"]:
             totals[a["state"]] = totals.get(a["state"], 0) + 1
     return {"items": items, "totals": totals, "tests": sum(1 for a in items if a["test"])}
+
+
+def alert_reader(db, ctx, tenant_id: str, action: str = "alert.read") -> None:
+    """Who may read a tenant's alerts at all (GET /tenants/{id}/alerts and GET /alerts/{id} alike):
+    the platform; an operator through an active grant, as for the rest of the tenant; any other
+    credential of the tenant except a publishable key, which ships inside client apps. Which alerts
+    each reader sees is alert_visible."""
+    from ..authz import deny, require_tenant_admin
+
+    if ctx.is_platform:
+        return
+    if ctx.kind == "operator":
+        require_tenant_admin(db, ctx, tenant_id, action)
+        return
+    if ctx.tenant_id != tenant_id:
+        raise errors.NotFound("not found")
+    if ctx.kind == "publishable":
+        deny(db, ctx, action, "publishable-key", tenant_id, None, None)
+        raise errors.Forbidden("a publishable key cannot read alerts", scope=tenant_id,
+                               next_step="Use a member's credential.")
+
+
+def alert_visible(db, ctx, a) -> bool:
+    """A project's alert: whoever reads that project. A tenant-level alert (budgets, the tenant's
+    channels, keys): the tenant's members, i.e. a credential with a tenant role (not a project or
+    environment identity) or an operator with a grant. Call after alert_reader."""
+    from ..authz import has_tenant_role
+
+    if ctx.is_platform:
+        return True
+    if a.project_id:
+        pr = db.get(Project, a.project_id)
+        return pr is not None and effective_level(db, ctx, a.tenant_id, pr.workspace_id, pr.id)[0] >= VIEWER
+    return ctx.kind == "operator" or has_tenant_role(db, ctx, a.tenant_id)
 
 
 def _alert_view(a) -> dict:

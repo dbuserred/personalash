@@ -120,8 +120,19 @@ Everything a self-serve developer needs once there are paying customers and team
   bound to `development` cannot see, change or connect to production.
 - **Transfer between tenants (PRJ-07):** one tenant's administrator offers a project and the
   other's accepts. Usage is cut at a recorded instant, so billing moves with no gap or duplicate.
-  The old tenant's grants, identities, publishable key and endpoint passwords stop working, and
-  the endpoint address stays the same.
+  The old tenant's grants, identities, publishable key, endpoint passwords and Strata API keys
+  stop working, and the endpoint address stays the same. Every table that carries a project is
+  classified (`TRANSFER_RULES` in `control_plane/transfers.py`, enforced by a test):
+  - **moves:** the project's data, resources, secrets, backups (re-encrypted under the new owner's
+    key or the platform's when the old owner's customer-managed key held them), environments,
+    alert rules, metrics, and its definitions (dashboards, notebooks, functions' code, pipelines,
+    paused, dbt set-up, terminal scripts, end-user sign-in configuration);
+  - **revoked:** the old owner's configuration and credentials: operations still in flight, links
+    into its own accounts (AWS, GitHub, Vercel, Teradata, Enterprise MCP, Fivetran, dbt Cloud), its
+    OpenTelemetry export, the Postgres endpoint's logins, its agent tokens and service identities,
+    and its people's assistant conversations, memories and terminal history (deleted);
+  - **stays with the old owner:** its history (operations, logs, audit, usage and ledger, alerts,
+    which are resolved, budgets, channels): every reader filters by the project's current tenant.
 - **Billing (FIN-04):** free, then a card, then a contract, through a `BillingProvider` interface
   (cards, fraud screening, tax, invoices). Usage is rated at the plan in effect when it occurred,
   so replaying the ledger after upgrades gives the same result.

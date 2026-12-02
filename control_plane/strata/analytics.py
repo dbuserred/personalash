@@ -208,6 +208,9 @@ def _session(request: Request, db, ctx, project_id: str, session_id: str, level:
     from ..api.projects import _project_for
 
     proj = _project_for(db, ctx, project_id, level, "project.read")
+    from . import obs
+
+    obs.note_dashboard(proj.id)  # the project's own console, for its log entry (strata/obs.py)
     from .dataplane import require_production_scope
 
     # Imports read the project's Postgres (main by default): an identity bound to a

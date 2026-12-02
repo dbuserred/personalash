@@ -8,10 +8,13 @@ with `resource=<base>/p/<ref>/mcp` (RFC 8707) and the `mcp` scope, and sends the
 The token must be this project's, for the MCP resource (its `aud`), with the `mcp` scope, for a user
 (client_credentials tokens have no user and are refused). The user gets what they could do through
 the REST API, read-only: every tool runs as `authenticated` with the token's claims, so row-level
-security decides what they see, inside a READ ONLY transaction, one statement, bounded results
-(TM-OAUTHSRV-15). Never the read-only tools' role (which reads past RLS) and never service_role:
-the agent-token tools (migrations, logs, advisors, keys) are for the project's own people only.
-Agent tokens (`sat_…`) keep working as before (strata/agents.py).
+security decides what they see, inside a READ ONLY transaction, one query (SELECT, WITH, EXPLAIN,
+TABLE, VALUES, SHOW: never SET or DO; strata/sqlguard.py), bounded results (TM-OAUTHSRV-15); the
+claims can't be rewritten from SQL (TM-DATAPLANE-11), and the SQL runs on a login that is a member
+of `authenticated` only, so nothing in it can switch to the owner (TM-DATAPLANE-13). Never the
+read-only tools' role (which reads past RLS) and never service_role: the agent-token tools
+(migrations, logs, advisors, keys) are for the project's own people only. Agent tokens (`sat_…`)
+keep working as before (strata/agents.py).
 
 The project's Teradata Enterprise MCP tools (strata/teradata/emcp.py) are offered here only when the
 owner turned on "app users" for them, and then only the read-only ones: they run with the project's
@@ -79,7 +82,9 @@ def _as_user(pdb, claims: dict, fn):
     from ..dataplane import _pg_error, deadline
 
     try:
-        conn = pdb.connect("authenticated", claims)  # the grant and the user are checked here
+        # The grant and the user are checked first; the SQL then runs on a login that can't become
+        # more than `authenticated` (TM-DATAPLANE-13).
+        conn = pdb.connect_isolated("authenticated", claims)
     except psycopg.OperationalError as exc:
         raise errors.Unavailable("the project's database can't be reached", retry_after=2) from exc
     try:
@@ -118,6 +123,9 @@ def call(pdb, claims: dict, name: str, args: dict) -> dict:
         q = args.get("query")
         if not isinstance(q, str) or not q.strip() or len(q) > 100_000:
             raise errors.InvalidRequest("query must be one SQL statement")
+        from ..sqlguard import check_query
+
+        check_query(q, what="execute_sql")
         return _as_user(pdb, claims, lambda conn: stream_result(conn, q, single=True, max_rows=ROW_LIMIT,
                                                                 stop_early=True))
     raise errors.NotFound(f"unknown tool {name}")

@@ -141,7 +141,7 @@ def detach(db, m: StrataMembership) -> None:
 
 def _member(db, authorization: str | None, tenant_id: str) -> tuple[StrataAccount, StrataMembership]:
     acc = A.current_account(db, authorization)
-    m = A._membership(db, acc, tenant_id)
+    m = A._membership(db, acc, tenant_id)  # 404 unless the member's principal is active
     t = db.get(Tenant, tenant_id)
     if t is None or t.state in ("offboarding", "deleted"):
         raise errors.NotFound("organization not found")
@@ -563,7 +563,9 @@ def _live(db, token: str) -> tuple[StrataInvitation, Tenant]:
         raise _bad_invite()
     by = db.scalars(select(StrataMembership).where(StrataMembership.tenant_id == inv.tenant_id,
                                                    StrataMembership.account_id == inv.invited_by)).first()
-    if by is None or not _may_grant(by.role, inv.role):
+    inviter = db.get(Principal, by.principal_id) if by is not None else None
+    # An inviter removed since (here, or through DELETE /v1/tenants/{id}/members/{principal}) can't.
+    if by is None or inviter is None or inviter.status != "active" or not _may_grant(by.role, inv.role):
         raise _bad_invite()
     return inv, t
 

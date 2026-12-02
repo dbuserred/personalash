@@ -205,9 +205,10 @@ def _pipeline(db, proj, pid: str) -> StrataPipeline:
 
 
 def _destinations(db, platform, proj) -> dict:
-    from ...models import StrataAwsConnection, StrataAwsResource, StrataFivetran
+    from ...models import StrataAwsResource, StrataFivetran
+    from ..aws.core import owned as aws_owned
 
-    conn = db.get(StrataAwsConnection, proj.id)
+    conn = aws_owned(db, proj.id, proj.tenant_id)
     aws_ok = bool(conn and conn.status == "verified" and conn.verified_role_arn == conn.role_arn)
     buckets = [r.name for r in db.scalars(select(StrataAwsResource).where(StrataAwsResource.project_id == proj.id,
                                                                           StrataAwsResource.kind == "s3"))]

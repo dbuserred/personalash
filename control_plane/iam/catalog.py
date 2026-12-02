@@ -68,6 +68,8 @@ ACTIONS: list[Action] = [
     _A("ManageAccessGrants", "owner", "project", "Share a workspace or project with someone, or stop sharing",
        ("workspace.share", "workspace.unshare", "project.share", "project.unshare")),
     _A("GetWorkspace", "viewer", "workspace", "Read a workspace", ("workspace.read",)),
+    _A("CreateWorkspace", "editor", "organization", "Create a workspace (its creator owns it)",
+       ("workspace.create",)),
     _A("ManageWorkspaceResources", "editor", "workspace", "Create and delete workspace-level resources",
        ("workspace_resource.create", "workspace_resource.delete")),
     _A("ReadWorkspaceResources", "viewer", "workspace", "List and read workspace-level resources",

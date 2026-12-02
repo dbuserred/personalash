@@ -77,7 +77,7 @@ def account_of(db, ctx) -> str:
 
 
 def _conn(db, proj, *, verified: bool = True) -> StrataAwsConnection:
-    c = db.get(StrataAwsConnection, proj.id)
+    c = core.owned(db, proj.id, proj.tenant_id)
     if c is None:
         raise errors.NotFound("this project isn't connected to an AWS account",
                               next_step="An owner connects one in Settings, Integrations, AWS.")
@@ -125,7 +125,7 @@ def get_aws(project_id: str, request: Request, db: DB, ctx: CTX):
     from ...authz import VIEWER
 
     proj = _project(db, ctx, project_id, VIEWER, "project.read", production=False)
-    return _view(request, db, proj, db.get(StrataAwsConnection, proj.id))
+    return _view(request, db, proj, core.owned(db, proj.id, proj.tenant_id))
 
 
 class SetupIn(BaseModel):
@@ -162,6 +162,10 @@ def setup_aws(project_id: str, body: SetupIn, request: Request, db: DB, ctx: CTX
     if body.preset == "custom" and not custom:
         raise errors.InvalidRequest("a custom preset needs a permissions policy (JSON)")
     c = db.get(StrataAwsConnection, proj.id)
+    if c is not None and c.tenant_id != proj.tenant_id:
+        remove(db, proj.id)  # an earlier owner's connection (its account and role): never reused
+        db.flush()
+        c = None
     if c is None:
         c = StrataAwsConnection(project_id=proj.id, tenant_id=proj.tenant_id, external_id=core.new_external_id(),
                                 partition=body.partition, created_by=ctx.principal_id)
@@ -268,7 +272,7 @@ def connect_aws(project_id: str, body: ConnectIn, request: Request, db: DB, ctx:
     db.commit()
     if c.role_arn and (changed or c.status != "verified"):
         _verify(request, db, ctx, proj, c)
-    return _view(request, db, proj, db.get(StrataAwsConnection, proj.id))
+    return _view(request, db, proj, core.owned(db, proj.id, proj.tenant_id))
 
 
 @router.post("/projects/{project_id}/aws:verify")
@@ -281,7 +285,7 @@ def verify_aws(project_id: str, request: Request, db: DB, ctx: CTX):
     if not c.role_arn:
         raise errors.Conflict("no role ARN yet", next_step="An owner pastes it in Settings, Integrations, AWS.")
     who = _verify(request, db, ctx, proj, c)
-    return {**_view(request, db, proj, db.get(StrataAwsConnection, proj.id)), "identity": who}
+    return {**_view(request, db, proj, core.owned(db, proj.id, proj.tenant_id)), "identity": who}
 
 
 @router.delete("/projects/{project_id}/aws")

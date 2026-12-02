@@ -9,6 +9,7 @@ itself through the API: clients treat tool hints as advice.
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from dataclasses import dataclass, field
 from urllib.parse import quote
@@ -110,6 +111,12 @@ def _unauthorized(msg: str) -> JSONResponse:
 
 
 def _caller(request: Request):
+    """Authenticate, then the same tenant network policy as every management request (get_ctx):
+    a tenant with management_access=private_only is answered only through its private endpoint."""
+    from dataclasses import replace
+
+    from .api.deps import _where, tenant_gate
+
     p = request.app.state.platform
     auth = request.headers.get("authorization", "")
     if not auth.lower().startswith("bearer "):
@@ -120,7 +127,33 @@ def _caller(request: Request):
             raise errors.Unauthorized("this server accepts only tokens issued for it (audience cp-mcp)")
         claims = p.signer.verify(db, token, AUD_MCP)
         ctx = _ctx_from_claims(db, claims, {"client": "mcp", "request_id": uuid.uuid4().hex, "correlation_id": None})
+        ctx = replace(ctx, network=request.state.network, **_where(request))
+        tenant_gate(request, db, ctx, None)
         return claims, ctx
+
+
+def _request_id(request: Request) -> str | None:
+    return getattr(request.state, "request_id", None)
+
+
+def _answers_itself(m) -> bool:
+    """A request this server answers without calling the management API (which applies the
+    tenant's rate limit to the calls it makes): everything but a tools/call of an API tool."""
+    if not isinstance(m, dict) or "id" not in m:
+        return False  # a notification gets no answer; a malformed entry is refused unread
+    params = m.get("params")
+    name = params.get("name") if m.get("method") == "tools/call" and isinstance(params, dict) else None
+    tool = TOOL_BY_NAME.get(name) if isinstance(name, str) else None
+    return tool is None or tool.method == "SQL"
+
+
+def _rate_limit(request: Request, ctx, n: int) -> None:
+    """The tenant's read rate limit, one token per request the server answers itself."""
+    from .api.deps import tenant_gate
+
+    with request.app.state.platform.sessions() as db:
+        for _ in range(n):
+            tenant_gate(request, db, ctx, "read")
 
 
 def _visible_tools(request: Request, ctx) -> list[Tool]:
@@ -159,12 +192,21 @@ def resource_metadata(request: Request):
 async def mcp(request: Request):
     try:
         claims, ctx = await run_in_threadpool(_caller, request)
-    except errors.ControlPlaneError as exc:
+    except errors.Unauthorized as exc:
         return _unauthorized(exc.message)
+    except errors.ControlPlaneError as exc:  # the tenant's network policy
+        return JSONResponse(exc.body(_request_id(request)), status_code=exc.status_code)
     try:
         msg = json.loads(await request.body())
     except ValueError:  # malformed JSON or not UTF-8
         return JSONResponse(_rpc(None, error={"code": -32700, "message": "parse error"}), status_code=400)
+    own = sum(1 for m in (msg if isinstance(msg, list) else [msg]) if _answers_itself(m))
+    if own:
+        try:
+            await run_in_threadpool(_rate_limit, request, ctx, own)
+        except errors.ControlPlaneError as exc:  # throttled
+            headers = {"Retry-After": str(max(1, round(exc.retry_after)))} if exc.retry_after else None
+            return JSONResponse(exc.body(_request_id(request)), status_code=exc.status_code, headers=headers)
     if isinstance(msg, list):
         if not msg:
             return JSONResponse(_rpc(None, error={"code": -32600, "message": "empty batch"}), status_code=400)
@@ -194,6 +236,21 @@ def _invalid_arguments(tool: Tool, args: dict) -> str | None:
     return None
 
 
+def _invalid_ids(tool: Tool, args: dict) -> str | None:
+    """An ID goes into a path segment (or names an entity in a body): only an ID's characters, so
+    "P/environments/production/secrets/NAME" can't reach another route once the ASGI server
+    decodes %2F. Answered as a failed tool call (isError), like any refusal the API gives."""
+    for k in sorted((ID_ARGS | set(_PLACEHOLDER.findall(tool.path))) & args.keys()):
+        if args[k] is not None and not _ID.fullmatch(str(args[k])):
+            return f"argument {k} must be an ID (letters, digits, '_' and '-')"
+    return None
+
+
+ID_ARGS = frozenset({"project_id", "operation_id", "workspace_id", "database_id", "endpoint_id", "from_branch"})
+_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_PLACEHOLDER = re.compile(r"{(\w+)}")
+
+
 async def _handle(request: Request, claims: dict, ctx, msg: dict) -> dict:
     method, id_, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
     if method == "initialize":
@@ -218,6 +275,9 @@ async def _handle(request: Request, claims: dict, ctx, msg: dict) -> dict:
         problem = _invalid_arguments(tool, args)
         if problem:
             return _rpc(id_, error={"code": -32602, "message": problem})
+        bad_id = _invalid_ids(tool, args)
+        if bad_id:
+            return _rpc(id_, _tool_error(bad_id))
         if tool.method == "SQL":
             return _rpc(id_, await run_in_threadpool(_query, request, claims, ctx, args))
         return _rpc(id_, await _call_api(request, claims, tool, args))
@@ -229,6 +289,8 @@ def _management_token(request: Request, claims: dict) -> str:
     issued for the management API, never the client's token."""
     p = request.app.state.platform
     out = {"sub": claims["sub"], "aud": AUD_MANAGEMENT, "tid": claims.get("tid"), "azp": "mcp-server"}
+    if claims.get("cid"):
+        out["cid"] = claims["cid"]  # still bound to the credential the client's token was exchanged for
     if claims.get("act"):
         out["act"], out["dlg"] = claims["act"], claims.get("dlg")
     with p.sessions() as db:

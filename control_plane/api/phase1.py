@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from .. import clock, errors
 from ..authz import require_platform
+from ..gateway import WorkIn  # one request shape, cu > 0, for both hosts of /work
 from ..models import ReplicationWatermark, WriterLease
 from ..tiers import published as published_tiers
 from .deps import CTX, DB
@@ -154,15 +155,15 @@ def move_compute_design(body: DesignMove, request: Request, db: DB, ctx: CTX):
             "version": row.version}
 
 
-class WorkIn(BaseModel):
-    endpoint_id: str
-    workload_class: str
-    cu: float
-
-
 @router.post("/dataplane/work", tags=["data-path"])
 def admit_work(body: WorkIn, request: Request):
-    """LIM-03 through the control-plane host; the gateway serves the same call on its own."""
+    """LIM-03 through the control-plane host; the gateway serves the same call on its own. Like
+    the other data-plane routes it takes the data-plane credential: work admitted here holds an
+    endpoint's class reservation, so anyone else could use up a tenant's share."""
+    from ..crypto import dataplane_caller
+
+    if not dataplane_caller(request):
+        raise errors.Unauthorized("data-plane credential required")
     return _p(request).gateway.admit_work(body.endpoint_id, body.workload_class, body.cu)
 
 

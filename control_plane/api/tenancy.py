@@ -248,8 +248,12 @@ def list_tenants(db: DB, ctx: CTX, active: bool = False, newest: bool = False, l
                          "offboarded": db.scalar(select(func.count()).select_from(Tenant)
                                                  .where(Tenant.state.in_(GONE_STATES))) or 0}
         return out
+    from ..authz import has_tenant_role
+
+    # The same credentials GET /v1/tenants/{id} answers (_tenant_member): a publishable key, or an
+    # environment-bound or project-scoped identity, has no tenant role and reads no tenant view.
     t = db.get(Tenant, ctx.tenant_id) if ctx.tenant_id else None
-    return {"items": [tenant_view(t)] if t else []}
+    return {"items": [tenant_view(t)] if t and has_tenant_role(db, ctx, t.id) else []}
 
 
 def _tenant_member(db, ctx, tenant_id: str) -> Tenant:
@@ -296,12 +300,14 @@ class TenantPatch(BaseModel):
 def patch_tenant(tenant_id: str, body: TenantPatch, request: Request, db: DB, ctx: CTX):
     t = get_tenant(db, tenant_id)
     changes = body.model_dump(exclude_none=True)
+    # Authorized first, whatever the body: an empty PATCH still returns the tenant's full view and
+    # writes an audit row in it, so it needs what any change needs (a tenant administrator, or the
+    # platform). A stranger gets 404 before learning which fields are the platform's.
+    if not ctx.is_platform:
+        require_tenant_admin(db, ctx, tenant_id, "tenant.update")
     platform_fields = {"state", "state_reason", "plan", "limit_overrides"} & set(changes)
     if platform_fields:
         require_platform(ctx)
-    tenant_fields = set(changes) - platform_fields
-    if tenant_fields and not ctx.is_platform:
-        require_tenant_admin(db, ctx, tenant_id, "tenant.update")
     policy = dict(t.policy)
     if changes.get("enforce_sso"):
         from ..models import IdentityProvider
@@ -459,6 +465,8 @@ def audit_log(tenant_id: str, db: DB, ctx: CTX, action: str | None = None, proje
     get_tenant(db, tenant_id)
     if not ctx.is_platform:
         require_tenant_admin(db, ctx, tenant_id, "audit.read")
+    if limit < 1:
+        raise errors.InvalidRequest("limit must be at least 1", next_step="Send a limit from 1 to 500.")
     rows = _audit_rows(db, tenant_id, action, project_id, min(limit, 500), cursor)
     return {"items": [_audit_view(e) for e in rows], "next_cursor": rows[-1].id if len(rows) == min(limit, 500) else None}
 
@@ -548,6 +556,9 @@ def _principal_view(p: Principal) -> dict:
 def add_member(tenant_id: str, body: MemberIn, db: DB, ctx: CTX):
     get_tenant(db, tenant_id)
     require_tenant_admin(db, ctx, tenant_id, "member.add")
+    from ..authz import refuse_operator
+
+    refuse_operator(db, ctx, tenant_id, "member.add")  # its token would outlive the operator's grant
     if body.role == "owner":
         _require_owner(db, ctx, tenant_id, "member.add_owner")
     user = Principal(tenant_id=tenant_id, kind="user", name=body.name, email=body.email)
@@ -591,7 +602,20 @@ def remove_member(tenant_id: str, principal_id: str, db: DB, ctx: CTX):
                .values(revoked_at=clock.now()))
     db.execute(update(Delegation).where((Delegation.person_id == p.id) | (Delegation.agent_id == p.id),
                                         Delegation.revoked_at.is_(None)).values(revoked_at=clock.now()))
-    audit(db, ctx, "member.remove", tenant_id=tenant_id, resource_id=p.id, result="ok")
+    from ..models import StrataMembership
+
+    m = db.scalars(select(StrataMembership).where(StrataMembership.principal_id == p.id,
+                                                  StrataMembership.tenant_id == tenant_id)).first()
+    strata_role = m.role if m is not None else None
+    if m is not None:
+        # A Strata organization's member: the same removal as the Team page's (TM-TEAM-5), so the
+        # membership doesn't keep the team powers (invitations, the Team page, its agent tokens),
+        # and the invitations they sent stop working.
+        from ..strata.team import detach
+
+        detach(db, m)
+    audit(db, ctx, "member.remove", tenant_id=tenant_id, resource_id=p.id, result="ok",
+          **({"strata_role": strata_role} if strata_role else {}))
     db.commit()
     return _principal_view(p)
 
@@ -621,6 +645,9 @@ class AgentIn(BaseModel):
 def register_agent(tenant_id: str, body: AgentIn, db: DB, ctx: CTX):
     """A registered workload identity for an agent (TEN-03). Grant it access like any principal."""
     require_tenant_admin(db, ctx, tenant_id, "agent.register")
+    from ..authz import refuse_operator
+
+    refuse_operator(db, ctx, tenant_id, "agent.register")
     agent = Principal(tenant_id=tenant_id, kind="agent", name=body.name, auth_source="token")
     db.add(agent)
     db.flush()
@@ -641,6 +668,9 @@ def service_identity(project_id: str, body: ServiceIdentityIn, db: DB, ctx: CTX)
     proj = get_project(db, project_id)
     authorize(db, ctx, "service_identity.create", OWNER, tenant_id=proj.tenant_id, workspace_id=proj.workspace_id,
               project_id=proj.id)
+    from ..authz import refuse_operator
+
+    refuse_operator(db, ctx, proj.tenant_id, "service_identity.create")
     env_id = None
     if body.environment:
         from ..environments import get_env
@@ -770,10 +800,12 @@ class TokenExchange(BaseModel):
     delegation_id: str | None = None
 
 
-def _principal_for_token(db, token: str) -> Principal:
+def _credential_for_token(db, token: str) -> tuple[Principal, Credential]:
     """The exchange accepts exactly the credentials the API itself would: not revoked, not expired,
-    and (when the tenant requires SSO) issued by SSO. Otherwise an expired or pre-SSO token could be
-    swapped for a fresh one and from there for a token that never expires."""
+    (when the tenant requires SSO) issued by SSO, and (when a Strata organization requires MFA)
+    held by a person with it. Otherwise an expired or pre-SSO token could be swapped for a fresh
+    one and from there for a token that never expires."""
+    from ..authz import member_mfa
     from ..crypto import eq
     from ..sso import sso_required
 
@@ -789,18 +821,33 @@ def _principal_for_token(db, token: str) -> Principal:
     if sso_required(db, p, cred):
         raise errors.Unauthorized("this tenant requires single sign-on",
                                   next_step="Sign in through your organization's identity provider.")
-    return p
+    member_mfa(db, p)
+    return p, cred
+
+
+def _principal_for_token(db, token: str) -> Principal:
+    return _credential_for_token(db, token)[0]
+
+
+def _remaining_s(cred: Credential) -> int | None:
+    if cred.expires_at is None:
+        return None
+    return max(1, int((clock.as_utc(cred.expires_at) - clock.now()).total_seconds()))
 
 
 @router.post("/oauth/token", tags=["identity"])
 def token_exchange(body: TokenExchange, request: Request, db: DB):
     """OAuth 2.0 token exchange (RFC 8693). With an actor token, the issued token names the person
-    as subject and the agent as actor, and is bound to an active delegation."""
+    as subject and the agent as actor, and is bound to an active delegation.
+
+    The issued token is bound to the subject credential (`cid`): every request checks that
+    credential, so revoking it (a removed member, a disabled IAM trust binding, a sign-out) ends
+    the token too, and the token never lasts longer than the credential has left."""
     if body.grant_type != "urn:ietf:params:oauth:grant-type:token-exchange":
         raise errors.InvalidRequest("unsupported grant_type")
     p = _platform(request)
-    subject = _principal_for_token(db, body.subject_token)
-    claims = {"sub": subject.id, "aud": body.audience, "tid": subject.tenant_id}
+    subject, cred = _credential_for_token(db, body.subject_token)
+    claims = {"sub": subject.id, "aud": body.audience, "tid": subject.tenant_id, "cid": cred.id}
     if body.actor_token:
         agent = _principal_for_token(db, body.actor_token)
         if agent.kind != "agent" or agent.tenant_id != subject.tenant_id:
@@ -814,10 +861,12 @@ def token_exchange(body: TokenExchange, request: Request, db: DB):
             raise errors.Forbidden("no active delegation from this person to this agent",
                                    next_step="The person must delegate access to the agent.")
         claims.update({"act": {"sub": agent.id}, "dlg": dlg.id})
-    token = p.signer.sign(db, claims, p.settings.token_ttl_s)
+    left = _remaining_s(cred)
+    ttl = min(p.settings.token_ttl_s, left) if left is not None else p.settings.token_ttl_s
+    token = p.signer.sign(db, claims, ttl)
     db.commit()
     return {"access_token": token, "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
-            "token_type": "Bearer", "expires_in": p.settings.token_ttl_s, "audience": body.audience}
+            "token_type": "Bearer", "expires_in": ttl, "audience": body.audience}
 
 
 @router.get("/whoami", tags=["identity"])
@@ -827,7 +876,7 @@ def whoami(ctx: CTX):
             "client": ctx.client, "via": ctx.via}
 
 
-RESERVED_TOKEN_NAMES = frozenset({"sso", "git", "signup", "invite", "session", "strata"})
+RESERVED_TOKEN_NAMES = frozenset({"sso", "git", "signup", "invite", "session", "strata", "iam"})
 
 
 class TokenIn(BaseModel):
@@ -837,25 +886,65 @@ class TokenIn(BaseModel):
 
 @router.post("/me/tokens", status_code=201, tags=["identity"])
 def new_token(body: TokenIn, request: Request, db: DB, ctx: CTX):
+    """A new API token for the calling principal. It never turns a short-lived or conditional
+    credential into a permanent one:
+    - an exchanged `cpt.` access token, and an AWS IAM sign-in (strata/iam), are refused: such a
+      session lasts as long as its binding allows, under its token context (aws:PrincipalArn);
+    - a Strata dashboard org token makes another org token: the same expiry and token context,
+      and it ends with the org tokens (sign-out, "Require MFA", MFA off, password change, removal);
+    - under enforced SSO, a member's token lasts no longer than an SSO session;
+    - a member of a Strata organization that requires MFA needs it (authentication checks it too).
+    """
+    from ..authz import member_mfa
+    from ..models import IamTokenContext
+
     if ctx.kind not in ("user", "agent", "service", "operator") or ctx.is_delegated:
         raise errors.Forbidden("tokens are issued to principals, not to delegated sessions")
+    if ctx.exchanged:
+        raise errors.Forbidden("an exchanged access token can't create API tokens",
+                               next_step="Call POST /v1/me/tokens with the API token that was exchanged.")
     p = db.get(Principal, ctx.principal_id)
+    caller = db.get(Credential, ctx.credential_id) if ctx.credential_id else None
+    tc = db.get(IamTokenContext, caller.id) if caller is not None else None
+    if caller is not None and (caller.name == "iam" or (tc is not None and tc.source == "iam")):
+        raise errors.Forbidden("an AWS IAM sign-in can't create API tokens: its session lasts as long as its "
+                               "trust binding allows", next_step="Sign in with AWS IAM again when the session "
+                                                                 "ends (cpctl iam login).")
+    member_mfa(db, p)
     name, ttl = body.name, body.ttl_s
     if name in RESERVED_TOKEN_NAMES:
         # These name credentials the platform issues itself; a chosen one must not pass for them
         # (an "sso" token is what an SSO-enforcing tenant lets through).
         raise errors.InvalidRequest(f"the token name {name!r} is reserved", next_step="Choose another name.")
-    t = db.get(Tenant, p.tenant_id) if p.tenant_id else None
-    if t is not None and t.policy.get("enforce_sso") and p.kind == "user" and tenant_role(db, p.id, t.id) != "owner":
-        # Under SSO, a member's tokens last no longer than their SSO session (TEN-02).
-        from ..sso import SSO_CREDENTIAL
+    expires_at = None
+    if caller is not None and caller.name == "strata":
+        # Another dashboard org token, as short-lived as this one and revoked with it.
+        token = _token_for(db, p, "strata")
+        db.flush()
+        new = db.scalars(select(Credential).where(Credential.prefix == parse_api_token(token))).one()
+        expires_at = caller.expires_at
+        if ttl and expires_at is not None:  # a shorter lifetime asked for is fine
+            expires_at = min(clock.as_utc(expires_at), clock.now() + timedelta(seconds=ttl))
+        new.expires_at = expires_at
+        if tc is not None:
+            db.add(IamTokenContext(credential_id=new.id, tenant_id=tc.tenant_id, source=tc.source,
+                                   mfa_at=tc.mfa_at, expires_at=tc.expires_at))
+    else:
+        t = db.get(Tenant, p.tenant_id) if p.tenant_id else None
+        if t is not None and t.policy.get("enforce_sso") and p.kind == "user" \
+                and tenant_role(db, p.id, t.id) != "owner":
+            # Under SSO, a member's tokens last no longer than their SSO session (TEN-02).
+            from ..sso import SSO_CREDENTIAL
 
-        cap = request.app.state.platform.settings.session_token_ttl_s
-        name, ttl = SSO_CREDENTIAL, min(ttl or cap, cap)
-    token = _token_for(db, p, name, ttl)
-    audit(db, ctx, "token.create", result="ok", name=body.name)
+            cap = request.app.state.platform.settings.session_token_ttl_s
+            name, ttl = SSO_CREDENTIAL, min(ttl or cap, cap)
+        token = _token_for(db, p, name, ttl)
+    audit(db, ctx, "token.create", result="ok", name=body.name, **({"org_token": True} if expires_at else {}))
     db.commit()
-    return {"token": token}
+    out: dict = {"token": token}
+    if expires_at is not None:
+        out["expires_at"] = clock.as_utc(expires_at).isoformat()
+    return out
 
 
 # ---- workspaces (TEN-07) -------------------------------------------------------------------------------------
@@ -864,10 +953,39 @@ class WorkspaceIn(BaseModel):
     name: str
 
 
+def _may_create_workspace(db, ctx, tenant_id: str) -> bool:
+    """Creating a workspace (whose creator owns it, and can then create billable projects in it)
+    needs a tenant owner or administrator, or a member who can edit (create projects in) one of
+    the tenant's default workspaces: a /v1 member's own, a Strata developer's organization
+    workspace. Not a read-only member, an agent with no tenant role, a delegation limited to some
+    projects, or an environment-bound identity. Delegated: both the person and the agent."""
+    from ..authz import EDITOR, TENANT_ADMIN_ROLES, effective_level, has_tenant_role
+
+    if not has_tenant_role(db, ctx, tenant_id):
+        return False
+    if has_tenant_role(db, ctx, tenant_id, TENANT_ADMIN_ROLES):
+        return True
+    if not has_tenant_role(db, ctx, tenant_id, ("member",)):
+        return False  # billing
+    return any(effective_level(db, ctx, tenant_id, w.id, None)[0] >= EDITOR for w in db.scalars(
+        select(Workspace).where(Workspace.tenant_id == tenant_id, Workspace.is_default.is_(True))))
+
+
 @router.post("/workspaces", status_code=201, tags=["workspaces"])
 def create_workspace(body: WorkspaceIn, db: DB, ctx: CTX):
     if ctx.kind not in ("user", "agent") or not ctx.tenant_id:
         raise errors.Forbidden("workspaces are created by tenant members")
+    from ..authz import EDITOR, deny
+    from ..iam.enforce import decide as iam_decide, refuse as iam_refuse
+
+    ok = _may_create_workspace(db, ctx, ctx.tenant_id)
+    d = iam_decide(db, ctx, "workspace.create", allowed=ok, level=EDITOR if ok else 0, tenant_id=ctx.tenant_id)
+    if d is not None and not d.allowed:
+        iam_refuse(db, ctx, "workspace.create", d, tenant_id=ctx.tenant_id)
+    if not ok and not (d is not None and d.allowed):
+        deny(db, ctx, "workspace.create", "tenant-editor-required", ctx.tenant_id, None, None)
+        raise errors.Forbidden("creating a workspace needs a tenant administrator, or a member who can create "
+                               "projects", scope=ctx.tenant_id, next_step="Ask a tenant administrator.")
     from ..limits import check, count_live, override
     from ..metering import tenant_plan
 

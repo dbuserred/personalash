@@ -1,0 +1,50 @@
+# Who may open a Postgres connection to the engine's instances (TM-DATAPLANE-10). deploy.sh applies
+# it with the engine cluster, in staging and the kind rehearsal. Port 5432 only from:
+#   - the control plane's pods (API, controller, migration job): the engine adapter's superuser;
+#   - the public endpoint's PgBouncer poolers (deploy/aws/pg_endpoint.py), which carry the
+#     projects' logins and PgBouncer's auth_query user;
+#   - the engine's own pods: the other instances (streaming replication, pg_rewind) and
+#     CloudNativePG's join and backup jobs;
+#   - the restore drill's job (k8s/restore-drill-cronjob.yaml), which writes its canary through
+#     engine-rw;
+#   - the guided tour (k8s/tour-job.yaml, the verification job, and k8s/tour-live.yaml, the
+#     interactive demo pod): both carry a cp-tour label and open the test tenant's database with
+#     the connection string the API hands out;
+#   - CloudNativePG's operator (cnpg-system).
+# Everything else in the cluster (and a pod a tenant's code could ever reach from) can't even
+# attempt a login. The instance manager's status port (8000: the operator, and the kubelet's
+# probes) and the metrics port (9187: Prometheus, deploy/monitoring) stay open as they were.
+# The poolers are not selected here: their own policy is engine-pooler (pg_endpoint.py).
+# EKS enforces NetworkPolicies only with the VPC CNI's policy agent (deploy.sh netpol_enforced).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: engine
+  labels: {app.kubernetes.io/part-of: cp-engine}
+spec:
+  podSelector:
+    matchLabels: {cnpg.io/cluster: engine}
+    matchExpressions:
+      - {key: cnpg.io/poolerName, operator: DoesNotExist}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: control-plane, app.kubernetes.io/instance: cp}
+        - podSelector:
+            matchExpressions:
+              - {key: cnpg.io/poolerName, operator: Exists}
+        - podSelector:
+            matchLabels: {cnpg.io/cluster: engine}
+        - podSelector:
+            matchLabels: {app.kubernetes.io/part-of: cp-restore-drill}
+        - podSelector:
+            matchExpressions:
+              - {key: cp-tour, operator: Exists}
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: cnpg-system}
+      ports:
+        - {port: 5432, protocol: TCP}
+    - ports:
+        - {port: 8000, protocol: TCP}
+        - {port: 9187, protocol: TCP}

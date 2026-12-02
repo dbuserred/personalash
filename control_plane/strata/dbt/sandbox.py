@@ -15,7 +15,8 @@ command is a separate process:
     detects once): new user, network, mount and PID namespaces (util-linux `unshare`). In the
     network namespace there is no interface but a downed loopback: no egress at all (TM-DBT-3).
     In the mount namespace every mount is remounted read-only except the run's directory, and
-    the data directory, home directories and /dev/shm are covered by empty tmpfs; the PID
+    the data directory, home directories, the work directory (the other runs' directories) and
+    /dev/shm are covered by empty tmpfs, the run's own directory bound back in; the PID
     namespace has its own /proc, so the control plane's processes (and their environments)
     aren't visible. The project's database is reached through a Unix socket in the run's
     directory, which Strata's side forwards to the database host and port only: the bridge is
@@ -142,12 +143,24 @@ if spec["ns"]:
             mnt(None, mp, None, flags)
         except OSError:
             kept.append(mp)
+    # The run's own directory, held open: a hidden folder that contains it (the work directory,
+    # where the other runs' directories are) is covered with an empty tmpfs, and this run's
+    # directory alone is bound back in at its path (TM-DBT-9).
+    wsfd = os.open(ws, os.O_RDONLY | os.O_DIRECTORY)
     for d in spec["hide"] + ["/dev/shm"]:
         try:
-            if os.path.isdir(d) and not (ws == d or ws.startswith(d.rstrip("/") + "/")):
+            if not os.path.isdir(d) or ws == d.rstrip("/"):
+                continue
+            if ws.startswith(d.rstrip("/") + "/"):
+                mnt(b"none", d, b"tmpfs", NOSUID | NODEV | NOEXEC)
+                os.makedirs(ws, mode=0o700, exist_ok=True)
+                mnt(("/proc/self/fd/%d" % wsfd).encode(), ws, None, BIND | REC)
+                mnt(None, d, None, REMOUNT | RDONLY | NOSUID | NODEV | NOEXEC)
+            else:
                 mnt(b"none", d, b"tmpfs", NOSUID | NODEV | NOEXEC)
         except OSError:
             kept.append(d)
+    os.close(wsfd)
     if kept:
         sys.stderr.write("strata sandbox: could not make read-only: " + ", ".join(kept[:5]) + "\n")
 lim = spec["limits"]
@@ -301,11 +314,20 @@ def environment(ws: Path) -> dict:
 CREDENTIAL_DIRS = ("/run/secrets", "/var/run/secrets")
 
 
+def work_base(settings) -> str:
+    """Where runs make their directories (CP_DBT_WORK_DIR, else the system's temporary directory)."""
+    import tempfile
+
+    return str(Path(getattr(settings, "dbt_work_dir", "") or tempfile.gettempdir()).resolve())
+
+
 def hidden_paths(settings) -> list[str]:
     """What the sandbox covers with empty tmpfs (namespace mode): the data directory, home
-    directories and the pod's credential folders."""
+    directories, the pod's credential folders, and the work directory, where every concurrent
+    run keeps its directory (profiles.yml with that run's password, its database socket): only
+    the run's own directory is bound back in (TM-DBT-9)."""
     return sorted({p for p in (getattr(settings, "data_dir", None), os.path.expanduser("~"), "/root", "/home",
-                               *CREDENTIAL_DIRS) if p})
+                               *CREDENTIAL_DIRS, work_base(settings)) if p})
 
 
 def _read_json(path: Path) -> dict | None:
@@ -473,6 +495,9 @@ def prepare_role(backend, *, database: str, owner: str, readonly: str, target: s
         sql.Identifier(role), sql.Literal(f"{int(statement_timeout_s)}s")))
     backend._run(guard_sql(role, target), dbname=database)
     backend._run(f'GRANT CONNECT, TEMPORARY, CREATE ON DATABASE "{database}" TO "{role}"')
+    from ..auth_schema import GRANT_SET_CONFIG  # set_config isn't PUBLIC's there (TM-DATAPLANE-11)
+
+    backend._run(GRANT_SET_CONFIG.format(role=role), dbname=database)
     rows = backend._run(
         "SELECT n.nspname, pg_catalog.pg_get_userbyid(n.nspowner) FROM pg_catalog.pg_namespace n "
         "WHERE n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'", dbname=database, fetch=True)

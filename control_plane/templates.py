@@ -11,13 +11,14 @@ one at a time (`service.enable` and `resource.create` share `enable_service_step
 """
 from __future__ import annotations
 
+import re
 from datetime import timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import clock, errors
-from .models import Project, Resource, Template
+from .models import Backup, Project, Resource, Template
 
 PLATFORM = "platform"
 
@@ -57,6 +58,48 @@ def ensure_platform_templates(db: Session) -> None:
     db.flush()
 
 
+# Spec fields that name another entity by its ID. They are fixed when the entity is created (a
+# PATCH can't change them) and must name an entity of the same project: from_branch a live branch
+# of the same database, since the new database is copied from it. In a template, from_branch is
+# template, or one changed by a PATCH, let a tenant copy another tenant's database (TM-MGMT-1, 2).
+# template, or one changed by a PATCH, let a tenant copy another tenant's database (TM-MGMT-1, TM-MGMT-2).
+REFERENCE_FIELDS = frozenset({"from_branch", "restore_from_backup"})
+# Set by the platform itself (a restore into a new branch), never by a template or POST /resources.
+SYSTEM_SET_FIELDS = frozenset({"restore_from_backup"})
+_RAW_ID = re.compile(r"^[a-z]{2,12}_[0-9a-f]{20}$")
+
+
+def reference_problem(db: Session, *, tenant_id: str, project_id: str, kind: str, parent_id: str | None,
+                      spec: dict, self_id: str | None = None) -> str | None:
+    """Why the ID-valued fields of `spec` don't name entities a new `kind` under `parent_id` may
+    use, or None. Checked when the entity is requested and again just before the engine creates it
+    (workflows.bring_up), so a value stored by any other path (an older template, a retried create)
+    is checked where it matters."""
+    src_id = spec.get("from_branch")
+    if src_id not in (None, ""):  # absent or empty: a new, empty database
+        src = db.get(Resource, src_id) if isinstance(src_id, str) else None
+        if kind != "branch" or src is None or src.kind != "branch" or src.tenant_id != tenant_id \
+                or src.project_id != project_id or src.parent_id != parent_id or src.deleted_at is not None \
+                or src.id == self_id:
+            return "from_branch must be a live branch of the same database"
+    backup_id = spec.get("restore_from_backup")
+    if backup_id not in (None, ""):
+        b = db.get(Backup, backup_id) if isinstance(backup_id, str) else None
+        if kind != "branch" or b is None or b.tenant_id != tenant_id or b.project_id != project_id:
+            return "restore_from_backup must be a backup of this project"
+    return None
+
+
+def _template_entity_problem(registry, svc: str, kind: str, name: str, spec: dict) -> str | None:
+    """A template entity's settings, checked as the engine checks them on create (unknown settings
+    are refused). No plan: limits that depend on the plan are checked when a project uses it."""
+    from .adapters.base import ActionRequest, Snapshot
+
+    snap = Snapshot("res_" + "0" * 20, "", "", None, None, svc, kind, name, spec, {}, {}, "", "", 0.0, 1, {})
+    problems = registry.get(svc).validate(ActionRequest("validate", "create", snap, None, ""))
+    return "; ".join(problems) or None
+
+
 def validate_spec(spec: dict, registry) -> dict:
     """Structural checks at publish time. Entitlement is checked when a project uses it."""
     from .api.common import check_name
@@ -80,6 +123,8 @@ def validate_spec(spec: dict, registry) -> dict:
         enabled.add(s)
     names = {("service", s) for s in enabled} | {("database", "main"), ("branch", "main"),
                                                  ("endpoint", "main-rw")}
+    parents = {("database", "main"): "service:mercury", ("branch", "main"): "database:main",
+               ("endpoint", "main-rw"): "branch:main"}
     for r in resources:
         svc, kind, name = r.get("service"), r.get("kind"), r.get("name")
         if svc not in enabled:
@@ -93,10 +138,29 @@ def validate_spec(spec: dict, registry) -> dict:
         if pkind != (k.parent or "") or (pkind, pname) not in names:
             raise errors.InvalidRequest(f"resource {name}: parent must be an earlier {k.parent} "
                                         f"(\"{k.parent}:<name>\")")
-        for key, ref in (r.get("spec") or {}).items():
-            if isinstance(ref, str) and ref.startswith("branch:") and ("branch", ref[7:]) not in names:
-                raise errors.InvalidRequest(f"resource {name}: {key} refers to unknown {ref}")
+        rspec = r.get("spec") or {}
+        if not isinstance(rspec, dict):
+            raise errors.InvalidRequest(f"resource {name}: spec must be an object")
+        for key, ref in rspec.items():
+            if key in SYSTEM_SET_FIELDS:
+                raise errors.InvalidRequest(f"resource {name}: {key} can't be set in a template")
+            if key in REFERENCE_FIELDS:
+                # Only a branch this template names, under the same database: never a raw ID.
+                if kind != "branch" or not (isinstance(ref, str) and ref.startswith("branch:")):
+                    raise errors.InvalidRequest(f"resource {name}: {key} must be \"branch:<name>\", a branch the "
+                                                f"template names under the same database",
+                                                next_step="A template can't refer to an existing entity by ID.")
+                if ("branch", ref[7:]) not in names:
+                    raise errors.InvalidRequest(f"resource {name}: {key} refers to unknown {ref}")
+                if parents.get(("branch", ref[7:])) != parent:
+                    raise errors.InvalidRequest(f"resource {name}: {key} must be a branch of the same database")
+            elif isinstance(ref, str) and (ref.startswith("branch:") or _RAW_ID.match(ref)):
+                raise errors.InvalidRequest(f"resource {name}: {key} can't refer to another entity")
+        problem = _template_entity_problem(registry, svc, kind, name, rspec)
+        if problem:
+            raise errors.InvalidRequest(f"resource {name}: {problem}")
         names.add((kind, name))
+        parents[(kind, name)] = parent
     allowed_policy = {"idle_window_s", "require_approval"}
     if set(policy) - allowed_policy:
         raise errors.InvalidRequest(f"project_policy may set only {sorted(allowed_policy)}")
@@ -191,6 +255,11 @@ def apply_step(w):
     plan = project_plan(w.db, proj)
     for r in tpl["spec"].get("resources", []):
         parent = _find(w, proj, r.get("parent") or f"service:{r['service']}", r["service"])
+        for k, v in (r.get("spec") or {}).items():
+            # A version published before references were checked may hold a raw ID: refused, never used.
+            if k in REFERENCE_FIELDS and not (isinstance(v, str) and v.startswith("branch:")):
+                raise errors.PermanentStepError(f"template entity {r['name']}: {k} must be \"branch:<name>\"",
+                                                "validation")
         spec = {k: (_find(w, proj, v, r["service"]).id if isinstance(v, str) and v.startswith("branch:") else v)
                 for k, v in (r.get("spec") or {}).items()}
         from .workflows import uniq_key

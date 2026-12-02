@@ -15,12 +15,14 @@ reconciled once when the control plane returns.
 from __future__ import annotations
 
 import hashlib
+import math
 import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from starlette.requests import Request  # resolved from module globals by the gateway app's routes
 
 from . import clock, errors
 
@@ -207,6 +209,8 @@ class Gateway:
     def admit_work(self, endpoint_id: str, cls: str, cu: float) -> dict:
         """LIM-03: admit work against its class's reservation on this resource. Background classes
         never take serving's share, so one tenant's builds can't starve its own queries."""
+        if not (isinstance(cu, (int, float)) and math.isfinite(cu) and cu > 0):
+            raise errors.InvalidRequest("cu must be a positive number", next_step="Send the work's CU, > 0.")
         with self._lock:
             ep = self.endpoints.get(endpoint_id)
             if ep is None:
@@ -496,13 +500,17 @@ class ConnectIn(BaseModel):
 class WorkIn(BaseModel):
     endpoint_id: str
     workload_class: str
-    cu: float
+    cu: float = Field(gt=0, allow_inf_nan=False)  # negative work would free share that isn't free
 
 
-def create_gateway_app(gw: Gateway):
-    """The gateway as its own service: it has no route to the control plane's stores."""
+def create_gateway_app(gw: Gateway, dataplane_token: str = ""):
+    """The gateway as its own service: it has no route to the control plane's stores. /connect
+    checks the endpoint's password; /work takes the data-plane credential (`dataplane_token`), and
+    without one configured it admits nothing."""
     from fastapi import FastAPI
     from fastapi.responses import JSONResponse
+
+    from .crypto import bearer_is
 
     app = FastAPI(title="Data-plane gateway")
 
@@ -515,7 +523,9 @@ def create_gateway_app(gw: Gateway):
         return gw.connect(body.endpoint_id, body.user, body.password)
 
     @app.post("/work")
-    def work(body: WorkIn):
+    def work(body: WorkIn, request: Request):
+        if not bearer_is(request, dataplane_token):
+            raise errors.Unauthorized("data-plane credential required")
         return gw.admit_work(body.endpoint_id, body.workload_class, body.cu)
 
     @app.get("/health")

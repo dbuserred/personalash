@@ -76,15 +76,23 @@ def get_ctx(request: Request, db: Annotated[Session, Depends(get_db)],
                 raise
         cache[_key(token)] = (ctx, clock.now())
         ctx = replace(ctx, network=request.state.network, **_where(request))
-    if ctx.tenant_id:
-        tenant = db.get(Tenant, ctx.tenant_id)
-        if tenant is not None and tenant.policy.get("management_access") == "private_only" \
-                and ctx.network != "private":
-            raise errors.Forbidden("this tenant accepts management requests only through its private endpoint",
-                                   scope=tenant.id, next_step="Connect through the private endpoint.")
-        cls = "read" if request.method in ("GET", "HEAD", "OPTIONS") else "change"
-        request.app.state.ratelimiter.take(tenant, platform.settings.region, cls, db=db)
+    tenant_gate(request, db, ctx, "read" if request.method in ("GET", "HEAD", "OPTIONS") else "change")
     return ctx
+
+
+def tenant_gate(request: Request, db: Session, ctx: Ctx, cls: str | None) -> None:
+    """The caller's tenant's management network policy (API-01: `private_only` refuses anything not
+    through the private endpoint) and its management rate limit (`cls` read or change; None skips
+    it). Every management entry point applies it: get_ctx, and the MCP server (mcp._caller)."""
+    if not ctx.tenant_id:
+        return
+    tenant = db.get(Tenant, ctx.tenant_id)
+    if tenant is not None and tenant.policy.get("management_access") == "private_only" \
+            and ctx.network != "private":
+        raise errors.Forbidden("this tenant accepts management requests only through its private endpoint",
+                               scope=tenant.id, next_step="Connect through the private endpoint.")
+    if cls is not None:
+        request.app.state.ratelimiter.take(tenant, request.app.state.platform.settings.region, cls, db=db)
 
 
 DB = Annotated[Session, Depends(get_db)]

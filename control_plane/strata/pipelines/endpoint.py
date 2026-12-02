@@ -275,6 +275,14 @@ def ensure_direct(backend, database: str, owner: str, password: str | None, limi
     return role
 
 
+def _keep_set_config(backend, database: str, role: str) -> None:
+    """set_config isn't PUBLIC's in a Strata project's database (strata/auth_schema.py CLAIMS_SQL);
+    the integration's logins keep it, as every login that may connect there does."""
+    from ..auth_schema import GRANT_SET_CONFIG
+
+    backend._run(GRANT_SET_CONFIG.format(role=role), dbname=database)
+
+
 def ensure_loader(backend, database: str, owner: str, password: str | None) -> str:
     """Fivetran's loader: may create schemas (which it then owns) and temporary tables in the
     project's database, which Fivetran's PostgreSQL destination requires, and nothing else: it is
@@ -284,6 +292,7 @@ def ensure_loader(backend, database: str, owner: str, password: str | None) -> s
     if password is not None:
         _create_login(backend, role, password, LOADER_CONN_LIMIT, "NOBYPASSRLS")
     backend._run(f"GRANT CONNECT, CREATE, TEMPORARY ON DATABASE {_ident(database)} TO {_ident(role)}")
+    _keep_set_config(backend, database, role)
     return role
 
 
@@ -298,6 +307,7 @@ def ensure_reader(backend, database: str, owner: str, password: str | None, tabl
         _create_login(backend, role, password, READER_CONN_LIMIT, "BYPASSRLS")
     backend._run(f"GRANT CONNECT ON DATABASE {_ident(database)} TO {_ident(role)}")
     backend._run(f"ALTER ROLE {_ident(role)} SET default_transaction_read_only = on")
+    _keep_set_config(backend, database, role)
     have = backend._run("SELECT table_schema, table_name FROM information_schema.role_table_grants "
                         "WHERE grantee = %s AND privilege_type = 'SELECT'", (role,), dbname=database, fetch=True)
     want = {(s, t) for s, t in tables}

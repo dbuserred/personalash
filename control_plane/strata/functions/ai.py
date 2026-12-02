@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from sqlalchemy import select
 
-from ...models import StrataAwsConnection, StrataFunction
+from ...models import StrataFunction
 from . import service as S
 
 READ = frozenset({"list_functions", "get_function_logs"})
@@ -42,7 +42,9 @@ invoke_function and deploy_function pause for the person's approval like any cha
 
 
 def availability(db, project_id: str) -> bool:
-    c = db.get(StrataAwsConnection, project_id)
+    from ..aws.core import owned as aws_owned
+
+    c = aws_owned(db, project_id)
     return bool(c is not None and c.status == "verified" and c.role_arn and c.verified_role_arn == c.role_arn)
 
 

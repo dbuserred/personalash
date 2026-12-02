@@ -273,6 +273,9 @@ def _project(db, ctx, project_id: str):
     from .dataplane import require_production_scope
 
     proj = _project_for(db, ctx, project_id, EDITOR, "project.read")
+    from . import obs
+
+    obs.note_dashboard(proj.id)  # the project's own console, for its log entry (strata/obs.py)
     require_production_scope(db, ctx, proj, "project.read")
     return proj
 

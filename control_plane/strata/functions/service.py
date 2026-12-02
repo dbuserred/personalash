@@ -61,7 +61,9 @@ def require_owner(db, ctx, proj, what: str) -> None:
 
 def aws_status(request, db, proj) -> dict:
     s = request.app.state.platform.settings
-    c = db.get(StrataAwsConnection, proj.id)
+    from ..aws.core import owned as aws_owned
+
+    c = aws_owned(db, proj.id, proj.tenant_id)
     out = {"configured": bool(s.aws_trust_principal_arn), "connected": False, "status": None, "account_id": None,
            "default_region": None, "regions": [], "functions_enabled": False,
            "settings_path": "settings#aws", "execution_role": F.execution_role(proj.id), "prefix": F.prefix(proj.id)}

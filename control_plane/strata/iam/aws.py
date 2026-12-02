@@ -22,7 +22,6 @@ from ... import errors
 from ...api.deps import CTX, DB
 from ...iam import catalog as C
 from ...iam import policy as P
-from ...models import StrataAwsConnection
 
 router = APIRouter(prefix="/strata/v1", tags=["strata aws"])
 
@@ -63,7 +62,9 @@ def guardrails(project_id: str, request: Request, db: DB, ctx: CTX):
     from ..aws.routes import _project
 
     proj = _project(db, ctx, project_id, VIEWER, "project.read", production=False)
-    c = db.get(StrataAwsConnection, proj.id)
+    from ..aws.core import owned as aws_owned
+
+    c = aws_owned(db, proj.id, proj.tenant_id)
     if c is None:
         raise errors.NotFound("this project isn't connected to an AWS account")
     session = json.loads(c.session_policy) if c.session_policy else None

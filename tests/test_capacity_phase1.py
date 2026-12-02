@@ -4,6 +4,7 @@ from sqlalchemy import select
 
 from control_plane import errors
 from control_plane.models import Resource
+from tests.conftest import ADMIN, auth
 
 
 def _ep(client, d, pid, name, branch_id, **spec):
@@ -92,7 +93,9 @@ def test_workload_classes_protect_serving(client, paid_tenant, run, platform):
     del maint
     with pytest.raises(errors.InvalidRequest):
         gw.admit_work(ep, "ingestion", 0.1)  # Mercury doesn't declare it
-    r = client.post("/v1/dataplane/work", json={"endpoint_id": ep, "workload_class": "build", "cu": 5})
+    # The route takes the data-plane credential (the operator token stands in without CP_DATAPLANE_TOKEN).
+    r = client.post("/v1/dataplane/work", json={"endpoint_id": ep, "workload_class": "build", "cu": 5},
+                    headers=auth(ADMIN))
     assert r.status_code == 429 and r.json()["error"]["details"]["workload_class"] == "build"
 
 
