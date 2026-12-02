@@ -407,6 +407,10 @@ _add(project("viewer"), *[f"GET {SP}/{p}" for p in (
     # Running a notebook as a viewer runs it read-only and keeps no outputs (strata/notebooks.py).
     f"POST {SP}/notebooks/{{notebook_id}}:run", f"POST {SP}/notebooks/{{notebook_id}}/cells/{{cell_id}}:run")
 _add(project("editor", env=True), f"POST {SP}/aws/role:inspect")
+# Inactive Free projects (strata/inactivity.py): anyone who can see the project sees its pause state;
+# restoring it takes an editor, as resuming does.
+_add(project("viewer"), f"GET {SP}/inactivity")
+_add(project("editor"), f"POST {SP}:restore")
 _add(project("editor"), *[f"{m} {SP}/{p}" for m, p in (
     ("DELETE", "agents/{token_id}"), ("POST", "analytics/{session_id}/import"), ("POST", "analytics/{session_id}/query"),
     ("POST", "assistant"), ("GET", "assistant/conversations"),

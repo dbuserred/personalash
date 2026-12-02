@@ -928,6 +928,11 @@ def inactivity(project_id: str, request: Request, db: DB, ctx: CTX):
     """The project's activity clock and auto-pause state (the dashboard's banner and paused page).
     Reading it is not activity."""
     proj = _project(db, ctx, project_id, VIEWER, "project.read")
+    # Project-wide: it lists every branch's pre-pause backups, production's included, so an
+    # identity bound to another environment is refused it (TM-ACCESS matrix, as for the database page).
+    from .dataplane import require_production_scope
+
+    require_production_scope(db, ctx, proj, "project.read")
     return view(db, proj, request.app.state.platform.settings, notices=True)
 
 
