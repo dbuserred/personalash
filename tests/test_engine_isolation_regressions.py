@@ -596,6 +596,10 @@ def test_engine_network_policy_admits_only_the_platforms_pods_on_5432():
              if d and d["kind"] == "CronJob"][0]
     drill_labels = drill["spec"]["jobTemplate"]["spec"]["template"]["metadata"]["labels"]
     assert {"podSelector": {"matchLabels": drill_labels}} in peers  # the restore drill's canary
+    # The tour's verification job connects to the test tenant's database directly (demo/tour.py).
+    tour = yaml.safe_load((ROOT / "deploy/aws/k8s/tour-job.yaml").read_text())
+    assert {"podSelector": {"matchLabels": tour["spec"]["template"]["metadata"]["labels"]}} in peers
+    assert "connection_uri" in (ROOT / "demo/tour.py").read_text()
     for p in peers:
         if "namespaceSelector" in p:
             assert p["namespaceSelector"] != {} and "podSelector" not in p
