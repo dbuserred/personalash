@@ -214,7 +214,9 @@ def _make_fake(tmp_path):
         def run(self, *args, config=ESO_CONFIG, check=True, input=None):
             env = {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "FAKE_STATE": str(state),
                    "FAKE_LOG": str(logf), "FAKE_CONFIG": json.dumps(config), "FAKE_SECRET": json.dumps(SECRET),
-                   "FAKE_TAG": "v1", "FAKE_DOWN": "", "CP_YES": "1", "CHART_CACHE": str(state / "charts")}
+                   "FAKE_TAG": "v1", "FAKE_DOWN": "", "CP_YES": "1", "CHART_CACHE": str(state / "charts"),
+                   # the fake helm writes stand-in charts: unpinned here, pins tested in test_deploy_charts
+                   "CNPG_CHART_SHA256": "", "LBC_CHART_SHA256": "", "ESO_CHART_SHA256": ""}
             env.pop("GITHUB_ACTIONS", None)
             r = subprocess.run(["bash", str(SCRIPT), *args], env=env, capture_output=True, text=True,
                                **({"input": input} if input is not None else {"stdin": subprocess.DEVNULL}),

@@ -710,6 +710,11 @@ deploy (the `# renovate:` comments and the `*_IMAGE` pins), and the Terraform pr
 - **Security fixes** (GitHub's alerts and OSV) open at any time, still after 14 days.
 - Nothing merges itself: CI runs on each PR, then a person reads and merges it. The Dependency
   Dashboard issue lists what is waiting.
+- **Chart bumps need their checksum too.** Each chart `deploy.sh` installs is pinned by version and
+  by the SHA-256 of its `.tgz` (`CNPG_CHART_SHA256`, `LBC_CHART_SHA256`, `ESO_CHART_SHA256`), and a
+  chart that doesn't match is refused. A Renovate PR changes only the version, so its staging
+  rehearsal fails with `has sha256 <new>, not the pinned <old>`: check the new release, then put
+  `<new>` in the pin on the same PR.
 
 **Install it (once, by a repository admin; nothing in the repository can do this):** open
 [github.com/apps/renovate](https://github.com/apps/renovate), choose **Configure**, pick the

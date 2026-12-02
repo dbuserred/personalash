@@ -73,11 +73,11 @@ CONFIG_REGION="${CP_CONFIG_REGION:-us-east-1}"   # where to read the deploy conf
 # (renovate.json reads the "# renovate:" comments and the *_IMAGE pins).
 # renovate: datasource=helm registryUrl=https://cloudnative-pg.github.io/charts depName=cloudnative-pg
 CNPG_CHART_VERSION="${CNPG_CHART_VERSION:-0.23.0}"
-CNPG_CHART_SHA256="${CNPG_CHART_SHA256:-}"  # the .tgz's SHA-256: see fetch_chart
+CNPG_CHART_SHA256="${CNPG_CHART_SHA256-a7ac3a9b0d5fe754819e0877fb2f1b0921e3f5009a25cbec876f6a147dffbb3e}"  # the .tgz's SHA-256 (fetch_chart); update it with the version. Set empty, a chart is unpinned (a warning)
 ENGINE_IMAGE="${ENGINE_IMAGE:-ghcr.io/cloudnative-pg/postgresql:17.12-system-trixie}"  # major 17: not newer than the image's pg_dump; "system" has barman-cloud for backups, and pgvector
 # renovate: datasource=helm registryUrl=https://aws.github.io/eks-charts depName=aws-load-balancer-controller
 LBC_CHART_VERSION="${LBC_CHART_VERSION:-1.13.0}"  # eks/aws-load-balancer-controller
-LBC_CHART_SHA256="${LBC_CHART_SHA256:-}"
+LBC_CHART_SHA256="${LBC_CHART_SHA256-fb73e7ef946419f571ae4bc8b2d15b775e29c9546e638190b2f82ef380404ae6}"
 # Outbound email (deploy/aws/mail.py): pinned by tag and digest.
 MAILPIT_IMAGE="${MAILPIT_IMAGE:-axllent/mailpit:v1.34.0@sha256:23a2ef85bc50853ab3093645d1d64679afd8887e89da5e48a88940c172591a4e}"
 POSTFIX_IMAGE="${POSTFIX_IMAGE:-boky/postfix:v5.2.1-alpine@sha256:f88cc3667ca4f48e0f96edc63fb1689b8f47430724b383938908449d17aa060b}"
@@ -86,7 +86,7 @@ export MAILPIT_IMAGE POSTFIX_IMAGE
 # image, released 2026-11-10, pinned by tag and digest.
 # renovate: datasource=helm registryUrl=https://charts.external-secrets.io depName=external-secrets
 ESO_CHART_VERSION="${ESO_CHART_VERSION:-2.15.0}"
-ESO_CHART_SHA256="${ESO_CHART_SHA256:-}"
+ESO_CHART_SHA256="${ESO_CHART_SHA256-ed94d41cc67e392ea45e370345eb491b0fdc21387f1aaaefcf8e2e6c85089e1d}"
 ESO_IMAGE="${ESO_IMAGE:-ghcr.io/external-secrets/external-secrets:v2.15.0@sha256:6888f243e5f8f7592c6d7fae2a5547c9e33531441b47b53807b9093b25a00e31}"
 NS=cp
 
