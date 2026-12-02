@@ -279,7 +279,8 @@ def test_names_visible_on_the_shared_cluster_are_opaque(sc, sapp):
         assert re.fullmatch(rf"b_{hexid}", b_db) and re.fullmatch(rf"o_{hexid}", b_owner) \
             and re.fullmatch(rf"e_{hexid}", b_login), (b_db, b_owner, b_login)
         own = [r for r in roles if r.startswith(b_owner)]
-        assert all(re.fullmatch(rf"o_{hexid}(_[a-z]+)?", r) for r in own), own
+        # Suffixes are the platform's own words (_anon, _readonly, _readonly_login, ...).
+        assert all(re.fullmatch(rf"o_{hexid}(_[a-z]+)*", r) for r in own), own
     finally:
         drop_all_branch_databases(sapp)
 
