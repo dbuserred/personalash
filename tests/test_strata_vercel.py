@@ -27,6 +27,7 @@ from control_plane.models import (
     StrataVercelLink,
 )
 from tests.fake_vercel import FakeVercel
+from tests.test_strata import needs_pg
 from tests.test_strata_github import account, drop_databases, org, run
 
 CLIENT_ID, CLIENT_SECRET, SLUG = "oac_testclient123", "SECRETvercelclient-0123456789", "strata-test"
@@ -579,6 +580,7 @@ def test_tm_vercel_6_calls_go_only_to_api_vercel_com(monkeypatch, vf):
     assert not vf.requests
 
 
+@needs_pg  # the shared URL is the real engine endpoint's; the simulated engine has none
 def test_database_url_is_opt_in_and_sensitive(c, vapp, vf):
     w = World(c, vapp, vf)
     iid, _ = installed(w)
