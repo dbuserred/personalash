@@ -156,7 +156,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
         with:
-          version: v3.16.3
+          version: v4.3.2
       - name: Lint and render the chart
         run: |
           helm lint deploy/helm/control-plane -f deploy/helm/control-plane/values-kind.yaml \
@@ -381,7 +381,7 @@ jobs:
           done
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
         with:
-          version: v3.16.3
+          version: v4.3.2
       - name: Render the chart with the staging values
         run: |
           C=deploy/helm/control-plane
@@ -431,7 +431,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
         with:
-          version: v3.16.3
+          version: v4.3.2
       - name: Free disk space
         # The image now carries pyarrow/pyiceberg (sample datasets) and the Teradata driver; kind's
         # nodes hold a copy of it plus every engine and monitoring image. The runner's preinstalled
