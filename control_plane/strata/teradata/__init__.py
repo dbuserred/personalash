@@ -495,38 +495,43 @@ def _type_name(t) -> str | None:
 
 def read_set(cur, max_rows: int, budget: dict) -> dict:
     """One result set, bounded: at most `max_rows` rows, and the shared `budget` of MAX_RESULT_BYTES
-    for the whole call; a value over MAX_CELL_BYTES is cut. `truncated` says rows were left out."""
+    for the whole call; a value over MAX_CELL_BYTES is cut (`cells_truncated`), and reading goes on.
+    `truncated` says rows were left out or a value was cut, as in the Postgres runner."""
+    return _read_set(cur, max_rows, budget)[0]
+
+
+def _read_set(cur, max_rows: int, budget: dict) -> tuple[dict, bool]:
+    """read_set, and whether rows were left out (a cap was reached: read no further sets)."""
     from ..dataplane import MAX_CELL_BYTES, MAX_RESULT_BYTES
 
     desc = cur.description or []
     out = {"columns": [d[0] for d in desc], "types": [_type_name(d[1]) if len(d) > 1 else None for d in desc],
            "rows": [], "truncated": False, "cells_truncated": False}
-    while True:
+    more = False
+    while not more:
         if len(out["rows"]) >= max_rows or budget["bytes"] >= MAX_RESULT_BYTES:
-            if cur.fetchone() is not None:  # one more row exists: say so, and read no further
-                out["truncated"] = True
+            more = cur.fetchone() is not None  # one more row exists: say so, and read no further
             break
         batch = cur.fetchmany(min(100, max_rows - len(out["rows"])))
         if not batch:
             break
         for raw in batch:
             if len(out["rows"]) >= max_rows or budget["bytes"] >= MAX_RESULT_BYTES:
-                out["truncated"] = True
+                more = True
                 break
             row = []
             for v in raw:
                 n = _size(v)
                 if n > MAX_CELL_BYTES:
-                    row.append(_cut(v, MAX_CELL_BYTES))
-                    out["cells_truncated"] = out["truncated"] = True
+                    row.append(_cut(v, MAX_CELL_BYTES))  # only this value is cut; reading goes on
+                    out["cells_truncated"] = True
                     n = MAX_CELL_BYTES
                 else:
                     row.append(_value(v))
                 budget["bytes"] += n
             out["rows"].append(row)
-        if out["truncated"]:
-            break
-    return out
+    out["truncated"] = more or out["cells_truncated"]
+    return out, more
 
 
 def execute(conn, sql: str, params: list | None, *, read_only: bool, max_rows: int, all_sets: bool) -> dict:
@@ -551,8 +556,9 @@ def execute(conn, sql: str, params: list | None, *, read_only: bool, max_rows: i
             sets = []
             while True:
                 if cur.description:
-                    sets.append(read_set(cur, max_rows, budget))
-                    if not all_sets or any(s["truncated"] for s in sets):
+                    s, more = _read_set(cur, max_rows, budget)
+                    sets.append(s)
+                    if not all_sets or more:
                         break
                 nxt = getattr(cur, "nextset", None)
                 if nxt is None or not nxt():

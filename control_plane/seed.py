@@ -47,6 +47,25 @@ def _lease_epoch(engine) -> int:
         return c.execute(select(func.max(WriterLease.epoch))).scalar() or 0
 
 
+def _tier0_rows(engine) -> list[str]:
+    """The Tier 0 tables in which a store holds any row. Tier 0 is replicated synchronously, so any
+    such row means the store is already a recovery copy (Strata accounts, say, can exist before any
+    tenant does). The writer lease alone (control, not Tier 0) does not count."""
+    from sqlalchemy import literal
+
+    from .db import Base
+    from .tiers import TIER0
+
+    present = set(inspect(engine).get_table_names())
+    held = []
+    with engine.connect() as c:
+        for name in sorted(TIER0 & present):
+            table = Base.metadata.tables[name]
+            if c.execute(select(literal(1)).select_from(table).limit(1)).first() is not None:
+                held.append(name)
+    return held
+
+
 def _wipe(engine) -> list[str]:
     from sqlalchemy import MetaData
 
@@ -85,10 +104,10 @@ def seed_recovery(primary_url: str, replica_url: str, directory_url: str, settin
                 raise NewerLease(f"the target holds a newer writer lease (epoch {have}) than the source "
                                  f"(epoch {want}): it is the authoritative copy, not a stale one")
             wiped = _wipe(target)
-        if "tenants" in inspect(target).get_table_names():
-            with target.connect() as c:
-                if c.execute(select(func.count()).select_from(Tenant.__table__)).scalar():
-                    raise NotEmpty("the recovery store already has tenants; seeding only fills an empty store")
+        held = _tier0_rows(target)
+        if held:
+            raise NotEmpty(f"the recovery store already holds Tier 0 rows (in {', '.join(held[:5])}"
+                           f"{', ...' if len(held) > 5 else ''}); seeding only fills an empty store")
     finally:
         target.dispose()
 

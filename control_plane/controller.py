@@ -197,6 +197,8 @@ class Controller:
 
             if self._due("gateway"):
                 t("gateway", sync_gateway, self.p)
+            t("gateway_reconcile", self._reconcile_gateway)
+            t("directory", self._directory_moves)
             if self.on_pass:
                 self.on_pass()
         except Fenced:
@@ -232,6 +234,66 @@ class Controller:
                 log.warning("could not harden branch %s; retrying next pass", rid, exc_info=True)
         if not failed and len(todo) <= self.HARDEN_BATCH:
             self._harden_pending = False
+
+    def _reconcile_gateway(self) -> None:
+        """HA-04: once the gateway is reachable again, record the usage it incurred and adopt the
+        endpoints it resumed while the control plane was away (gateway.reconcile). What fails to
+        commit goes back to the gateway, for the next pass."""
+        from .replication import Fenced
+
+        gw = self.p.gateway
+        if gw is None or not getattr(gw, "reachable", True):
+            return
+        pending = gw.has_offline_work() if hasattr(gw, "has_offline_work") else \
+            bool(getattr(gw, "offline_resumed", None) or getattr(gw, "pending_usage", None))
+        if not pending:
+            return
+        from .gateway import reconcile
+
+        try:
+            out = reconcile(self.p)
+        except Fenced:
+            raise
+        except Exception:  # noqa: BLE001 - retried next pass; never fails the pass
+            log.exception("gateway reconciliation failed; retrying next pass")
+            return
+        log.info("reconciled the gateway: %s usage events recorded of %s, resumes adopted: %s",
+                 out.get("usage_recorded"), out.get("usage_received"), out.get("adopted_resumes"))
+
+    DIRECTORY_RETRY_S = 30.0
+
+    def _directory_moves(self) -> None:
+        """A move of this region's tenants in the global directory that promotion couldn't make
+        (DirectoryMove): retried until it is made, while this control plane is still the writer it
+        names."""
+        from .models import DirectoryMove, WriterLease
+
+        d = self.p.directory
+        if d is None:
+            return
+        with self.p.sessions() as db:
+            moves = db.scalars(select(DirectoryMove)).all()
+            if not moves or not self._due("directory_moves", self.DIRECTORY_RETRY_S):
+                return
+            for m in moves:
+                lease = db.get(WriterLease, m.home_region)
+                if lease is None or lease.writer_region != m.to_region:
+                    log.warning("dropping the pending directory move of %s to %s: the writer is now %s",
+                                m.home_region, m.to_region, lease.writer_region if lease else None)
+                    db.delete(m)
+                    continue
+                try:
+                    n = d.fail_over(m.home_region, m.to_region)
+                except Exception as exc:  # noqa: BLE001 - the global layer is down: try again later
+                    m.attempts = (m.attempts or 0) + 1
+                    m.last_error = f"{exc.__class__.__name__}: {exc}"[:300]
+                    log.warning("the global directory is still unavailable: %s's tenants not yet moved to %s",
+                                m.home_region, m.to_region)
+                    continue
+                log.warning("global directory: %s tenants of %s now served by %s (pending since %s)",
+                            n, m.home_region, m.to_region, m.requested_at)
+                db.delete(m)
+            db.commit()
 
     def _deliver(self) -> None:
         """Alert notifications (OBS-04) and telemetry export (OBS-05). Network calls to customer

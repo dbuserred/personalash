@@ -272,6 +272,18 @@ class Gateway:
             resumed, self.offline_resumed = dict(self.offline_resumed), {}
             return usage, resumed
 
+    def requeue(self, usage: list[dict], resumed: dict[str, datetime]) -> None:
+        """Take back what drain() handed over when the control plane could not record it: the next
+        reconciliation hands it over again (usage events are recorded once, by event ID)."""
+        with self._lock:
+            self.pending_usage = usage + self.pending_usage
+            for eid, since in resumed.items():
+                self.offline_resumed.setdefault(eid, since)
+
+    def has_offline_work(self) -> bool:
+        with self._lock:
+            return bool(self.offline_resumed or self.pending_usage)
+
 
 # ---- control-plane side ---------------------------------------------------------------------------------
 
@@ -427,14 +439,24 @@ def sync(platform) -> None:
 
 
 def reconcile(platform) -> dict:
-    """After an impairment: record the gateway's usage once, and adopt its offline resumes."""
-    from .models import Resource, Tenant
-    from .states import transition
-
+    """After an impairment: record the gateway's usage once, and adopt its offline resumes. The
+    controller calls it on each pass that finds the gateway reachable with any of either; what the
+    control plane fails to record goes back to the gateway for the next pass."""
     gw = platform.gateway
     if gw is None:
         return {}
     usage, resumed = gw.drain()
+    try:
+        return _reconcile(platform, gw, usage, resumed)
+    except BaseException:
+        gw.requeue(usage, resumed)  # nothing was recorded: the next pass hands it over again
+        raise
+
+
+def _reconcile(platform, gw: Gateway, usage: list[dict], resumed: dict) -> dict:
+    from .models import Resource, Tenant
+    from .states import transition
+
     recorded = 0
     with platform.sessions() as db:
         from .metering import allowance_row, period_of

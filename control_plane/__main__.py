@@ -20,6 +20,9 @@ import sys
 from .config import Settings
 from .db import make_engine
 
+SHIP_BATCH = 5000        # rows per table per pass of `ship`
+SHIP_MAX_PASSES = 100    # `ship` stops (and says rows remain) after this many passes
+
 
 def main(argv: list[str]) -> None:
     cmd = argv[0] if argv else "serve"
@@ -147,17 +150,23 @@ def main(argv: list[str]) -> None:
         rep = app.state.platform.replicator
         if rep is None:
             raise SystemExit("this control plane has no recovery store to ship to (a standby, or no CP_REPLICA_URL)")
-        # Shipping resends each table's last row (its watermark is inclusive), so a pass never
-        # ships nothing: it is done once no table filled a whole batch.
-        total, limit = 0, 5000
-        for _ in range(100):
-            n = rep.ship(app.state.platform.sessions, (1, 2), limit=limit)
-            total += n
-            if rep.fenced:
-                raise SystemExit("fenced: another region holds the writer lease")
-            if n < limit:
-                break
-        app.state.close()
+        # Each pass ships a batch per table, deletions included, and lets the trailing (settling)
+        # pass catch up at once: done once a pass leaves nothing pending. A store with more than
+        # the passes allowed is reported, never called up to date.
+        total, done = 0, False
+        try:
+            for _ in range(SHIP_MAX_PASSES):
+                total += rep.ship(app.state.platform.sessions, (1, 2), limit=SHIP_BATCH, settle_all=True)
+                if rep.fenced:
+                    raise SystemExit("fenced: another region holds the writer lease")
+                if not rep.pending:
+                    done = True
+                    break
+        finally:
+            app.state.close()
+        if not done:
+            raise SystemExit(f"shipped {total} rows in {SHIP_MAX_PASSES} passes and more remain: "
+                             "run `python -m control_plane ship` again before stopping the writer")
         print(f"shipped {total} rows: the recovery store is up to date")
     elif cmd == "drill":
         import json

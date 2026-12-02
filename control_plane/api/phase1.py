@@ -51,9 +51,27 @@ def promote(body: PromoteIn, request: Request):
     if p.directory is not None:
         try:
             report["directory_tenants_moved"] = p.directory.fail_over(p.settings.region, body.served_by)
-        except errors.ControlPlaneError:
-            report["directory_tenants_moved"] = "pending: global directory unavailable"
+        except Exception as exc:  # noqa: BLE001 - the global layer is down (or unreachable)
+            _keep_directory_move(p, body.served_by, exc)
+            report["directory_tenants_moved"] = ("pending: global directory unavailable; each controller pass "
+                                                 "retries the move until it is made")
     return report
+
+
+def _keep_directory_move(p, served_by: str, exc: Exception) -> None:
+    """Promotion has happened; only the directory is behind. Keep the move, for the controller to
+    make once the directory is back (Controller._directory_moves)."""
+    from ..models import DirectoryMove
+
+    with p.sessions() as db:
+        m = db.get(DirectoryMove, p.settings.region)
+        if m is None:
+            m = DirectoryMove(home_region=p.settings.region, to_region=served_by, attempts=0)
+            db.add(m)
+        m.to_region, m.requested_at = served_by, clock.now()
+        m.attempts = (m.attempts or 0) + 1
+        m.last_error = f"{exc.__class__.__name__}: {exc}"[:300]
+        db.commit()
 
 
 @router.get("/platform/regional-state", tags=["platform"])
