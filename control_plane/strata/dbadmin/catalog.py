@@ -343,6 +343,9 @@ def roles(conn, names: Names) -> list[dict]:
         FROM pg_catalog.pg_roles r WHERE r.rolname = %s OR r.rolname LIKE %s ORDER BY r.rolname LIMIT 200""",
                         (pdb.owner, like)).fetchall()
     platform = {pdb.owner, pdb.anon, pdb.authenticated, pdb.readonly}
+    from ..dataplane import ISOLATED_LOGINS, isolated_login
+
+    isolated = {isolated_login(pdb.owner, r) for r in ISOLATED_LOGINS}  # TM-DATAPLANE-13
     out = []
     for name, login, inherit, bypass, sup, createrole, createdb, repl, member_of, members in rows:
         custom = name.startswith(names.custom_prefix)
@@ -352,7 +355,8 @@ def roles(conn, names: Names) -> list[dict]:
                     "attributes": {"login": login, "inherit": inherit, "bypassrls": bypass, "superuser": sup,
                                    "createrole": createrole, "createdb": createdb, "replication": repl},
                     "member_of": [names.logical(m) for m in member_of if m in platform or m.startswith(names.custom_prefix)],
-                    "members": [names.logical(m) if (m in platform or m.startswith(names.custom_prefix)) else "login (endpoint)"
+                    "members": [names.logical(m) if (m in platform or m.startswith(names.custom_prefix))
+                                else "login (read-only SQL)" if m in isolated else "login (endpoint)"
                                 for m in members]})
     return out
 

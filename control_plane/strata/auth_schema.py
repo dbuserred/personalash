@@ -117,7 +117,9 @@ RESET ROLE;
 # not PUBLIC's in a project database: the owner has it (the SQL editor, service_role, the read-write
 # endpoint logins and restores, which are its members), and so does every login that may connect
 # here (read-only endpoints, Pipelines' and dbt's logins: pg_dump and drivers call it); anon,
-# authenticated (and the custom roles it inherits) and the read-only tools' role don't. The platform
+# authenticated (and the custom roles it inherits), the read-only tools' role and the isolated logins
+# other people's SQL runs through (`<owner>_readonly_login`, `<owner>_authenticated_login`:
+# dataplane.ProjectDB.connect_isolated, TM-DATAPLANE-13) don't. The platform
 # sets the claims and the role settings before SET LOCAL ROLE, as the owner. Run as the superuser
 # (the function is the bootstrap superuser's) on every bootstrap, so existing projects get it;
 # nothing is changed when it is already so. A SET statement isn't a function call: the paths that
@@ -131,12 +133,13 @@ BEGIN
   FOR r IN SELECT a.rolname FROM pg_catalog.pg_roles a
             WHERE (a.rolname = '{owner}' OR (a.rolcanlogin AND NOT a.rolsuper
                    AND pg_catalog.has_database_privilege(a.oid, pg_catalog.current_database(), 'CONNECT')))
-              AND a.rolname NOT IN ('{anon}', '{authn}', '{ro}')
+              AND a.rolname NOT IN ('{anon}', '{authn}', '{ro}', '{ro_login}', '{authn_login}')
               AND NOT pg_catalog.has_function_privilege(a.oid, 'pg_catalog.set_config(text, text, boolean)', 'EXECUTE')
   LOOP
     EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) TO %I', r);
   END LOOP;
-  FOR r IN SELECT a.rolname FROM pg_catalog.pg_roles a WHERE a.rolname IN ('{anon}', '{authn}', '{ro}')
+  FOR r IN SELECT a.rolname FROM pg_catalog.pg_roles a
+            WHERE a.rolname IN ('{anon}', '{authn}', '{ro}', '{ro_login}', '{authn_login}')
               AND pg_catalog.has_function_privilege(a.oid, 'pg_catalog.set_config(text, text, boolean)', 'EXECUTE')
   LOOP
     EXECUTE pg_catalog.format('REVOKE EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) FROM %I', r);

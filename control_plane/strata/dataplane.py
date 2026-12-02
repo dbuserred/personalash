@@ -31,6 +31,7 @@ import json
 import math
 import re
 import secrets
+import threading
 import time
 from datetime import timedelta
 from decimal import Decimal
@@ -98,10 +99,15 @@ class ProjectDB:
         self.readonly = f"{owner}_readonly"  # what the read-only AI tools run as (TM-AI-3)
         self.secret, self.plan, self.files = secret, plan, data_dir / "strata" / project.id
 
+    backend = vault = database = None  # set by reach(): what connect_isolated needs to (re)make its logins
+
     def connect(self, role: str, claims: dict):
-        """A connection in a transaction, acting as `role` with `claims` visible to policies."""
+        """A connection in a transaction, acting as `role` with `claims` visible to policies. The
+        read-only tools' role always comes through its own login (connect_isolated)."""
         import psycopg
 
+        if role == "readonly":
+            return self.connect_isolated(role, claims)
         conn = psycopg.connect(self.dsn, autocommit=False, connect_timeout=10)
         try:
             conn.execute(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'")
@@ -131,6 +137,64 @@ class ProjectDB:
             conn.close()
             raise
         return conn
+
+    def connect_isolated(self, role: str, claims: dict):
+        """A READ ONLY transaction acting as `role` ("readonly" or "authenticated"), for SQL someone
+        else wrote, on a login that can't become anything more (TM-DATAPLANE-13).
+
+        The endpoint login `connect` uses is a member of the owner, and Postgres checks SET ROLE,
+        RESET ROLE and set_config('role') against the session's login, not the current role: SQL
+        running as `readonly` or `authenticated` there could switch itself back to the owner (a DO
+        block's SET LOCAL ROLE, a function of the project's that runs SQL it is given) and read
+        everything, password hashes included. So these paths connect as `<owner>_<role>_login`
+        (ISOLATED_LOGINS): NOINHERIT, a member of that one role and nothing else, no set_config;
+        RESET ROLE leaves it with PUBLIC's rights, and no SET can reach the owner. Its password is
+        derived from the platform's master key, never stored. The platform sets the timeouts, the
+        claims and the role with SET LOCAL before the caller's SQL runs. For `authenticated`, the
+        user and the app's grant are checked first, as the owner, on the endpoint login."""
+        from psycopg import sql
+
+        db_role = self.db_role(role)
+        if role == "authenticated":
+            self.connect(role, claims).close()  # still signed in, the grant still live; the role's timeouts read
+        conn = self._isolated_login(role)
+        try:
+            conn.execute("SET TRANSACTION READ ONLY")
+            conn.execute(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'")
+            if role == "authenticated":
+                for name, value in (self.role_settings_cache or {}).get(db_role, ()):
+                    conn.execute(sql.SQL("SET LOCAL {} = {}").format(sql.Identifier(name), sql.Literal(value)))
+            conn.execute(sql.SQL("SET LOCAL request.jwt.claims = {}").format(sql.Literal(json.dumps(claims))))
+            conn.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(db_role)))
+            if conn.execute("SELECT current_user").fetchone()[0] != db_role:  # a snapshot taken: READ ONLY holds
+                raise errors.Unavailable("the project's database refused the read-only role", retry_after=2)
+        except Exception:
+            conn.close()
+            raise
+        return conn
+
+    def _isolated_login(self, role: str):
+        import psycopg
+        from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+        if self.vault is None:
+            raise errors.Unavailable("the project's database can't be reached", retry_after=2)
+        login = isolated_login(self.owner, role)
+        dsn = make_conninfo(**{**conninfo_to_dict(self.dsn), "user": login,
+                               "password": isolated_password(self.vault, login)})
+        try:
+            return psycopg.connect(dsn, autocommit=False, connect_timeout=10)
+        except psycopg.OperationalError as exc:
+            # Made by another process's bootstrap, or its database restored (CONNECT goes with it):
+            # (re)made once, then tried again.
+            if self.backend is None or not any(m in str(exc) for m in LOGIN_REFUSED):
+                raise
+        with _remaking:  # one at a time in this process; another request may have just done it
+            try:
+                ensure_isolated_logins(self.backend, self.database, self.owner, self.vault)
+            except psycopg.Error:  # another process remaking them at the same moment: try the login anyway
+                pass
+        return psycopg.connect(dsn, autocommit=False, connect_timeout=10)
 
     role_settings_cache = None
 
@@ -531,17 +595,67 @@ def reach(platform, backend, db, proj: Project, ep: Resource, branch: str | None
     pdb.endpoint_id = ep.id  # plain: the cached object outlives the session that loaded `ep`
     pdb.password_ref = ep.outputs.get("secret_refs", {}).get("password")
     pdb.tenant_id = proj.tenant_id
+    pdb.backend, pdb.vault, pdb.database = backend, platform.vault, ep.outputs["database"]
     key = (ep.outputs["database"], ep.outputs["user"], owner)
     if key not in ready:
-        bootstrap(backend, ep.outputs["database"], owner, ep.outputs["user"])
+        bootstrap(backend, ep.outputs["database"], owner, ep.outputs["user"], platform.vault)
         ready.add(key)
     cache[ckey] = (time.monotonic() + 60, pdb)
     return pdb
 
 
-def bootstrap(backend, database: str, owner: str, login: str) -> None:
+# The logins that SQL someone else wrote runs through, one per role below the owner it may run as
+# (ProjectDB.connect_isolated, TM-DATAPLANE-13): `<owner>_<role>_login`, a member of that role only.
+ISOLATED_LOGINS = ("readonly", "authenticated")
+# What a refused login says (no SQLSTATE comes back from a failed connection attempt).
+LOGIN_REFUSED = ("password authentication failed", "permission denied for database", "not permitted to log in",
+                 "does not exist")
+
+
+_remaking = threading.Lock()
+
+
+def isolated_login(owner: str, role: str) -> str:
+    return f"{owner}_{role}_login"
+
+
+def isolated_password(vault, login: str) -> str:
+    """Derived from the platform's master key, the same on every API process, never stored."""
+    return vault.derive(f"strata-isolated-login:{login}")
+
+
+def ensure_isolated_logins(backend, database: str, owner: str, vault) -> None:
+    """The isolated logins, as connect_isolated needs them, in `database`. Idempotent (each
+    bootstrap, and whenever one is refused): LOGIN NOINHERIT with no other attribute, a member of
+    its role and of nothing else, CONNECT on the database, READ ONLY by default. set_config is
+    never theirs (auth_schema.CLAIMS_SQL leaves them out)."""
+    import psycopg
+    from psycopg import sql
+
+    for role in ISOLATED_LOGINS:
+        login, target = isolated_login(owner, role), f"{owner}_{role}"
+        attrs = sql.SQL(" ROLE {} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS "
+                        "PASSWORD {}").format(sql.Identifier(login), sql.Literal(isolated_password(vault, login)))
+        try:
+            backend._run(sql.SQL("CREATE") + attrs)
+        except psycopg.errors.DuplicateObject:  # made before (or by another process just now)
+            backend._run(sql.SQL("ALTER") + attrs)
+        for (other,) in backend._run(
+                "SELECT g.rolname FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles g ON g.oid = m.roleid "
+                "JOIN pg_catalog.pg_roles u ON u.oid = m.member WHERE u.rolname = %s AND g.rolname <> %s",
+                (login, target), fetch=True):
+            backend._run(sql.SQL("REVOKE {} FROM {} CASCADE").format(sql.Identifier(other), sql.Identifier(login)))
+        backend._run(sql.SQL("GRANT {} TO {}").format(sql.Identifier(target), sql.Identifier(login)))
+        backend._run(sql.SQL("ALTER ROLE {} SET default_transaction_read_only = on").format(sql.Identifier(login)))
+        backend._run(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(sql.Identifier(database),
+                                                                       sql.Identifier(login)))
+        backend._run(sql.SQL("REVOKE EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) FROM {}").format(
+            sql.Identifier(login)), dbname=database)
+
+
+def bootstrap(backend, database: str, owner: str, login: str, vault=None) -> None:
     """Prepare a project database once: the anon and authenticated roles, and the auth and
-    storage schemas. Idempotent."""
+    storage schemas; with `vault`, the isolated logins. Idempotent."""
     anon, authn, ro = f"{owner}_anon", f"{owner}_authenticated", f"{owner}_readonly"
     for role in (anon, authn, ro):
         backend._run(f"""DO $$ BEGIN
@@ -563,8 +677,12 @@ def bootstrap(backend, database: str, owner: str, login: str) -> None:
     from .auth_schema import CLAIMS_SQL, SQL as AUTH_METHODS_SQL  # passkeys, phone, SAML (strata/auth_schema.py)
 
     backend._run(AUTH_METHODS_SQL.format(owner=owner, ro=ro), dbname=database)
+    if vault is not None:  # before CLAIMS_SQL, which leaves them without set_config
+        ensure_isolated_logins(backend, database, owner, vault)
     # Claims only the platform sets: run on every bootstrap, so existing projects get it too.
-    backend._run(CLAIMS_SQL.format(owner=owner, anon=anon, authn=authn, ro=ro), dbname=database)
+    backend._run(CLAIMS_SQL.format(owner=owner, anon=anon, authn=authn, ro=ro,
+                                   ro_login=isolated_login(owner, "readonly"),
+                                   authn_login=isolated_login(owner, "authenticated")), dbname=database)
 
 
 BOOTSTRAP_SQL = r"""

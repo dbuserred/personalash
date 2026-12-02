@@ -74,7 +74,6 @@ RUNS_PER_MINUTE = 60         # cell runs per project (every replica's together, 
 PARAM_NAME = r"^[A-Za-z_][A-Za-z0-9_]{0,62}$"
 PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]{0,62})\s*\}\}")
 NUMBER = re.compile(r"^-?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?$")
-DOLLAR_TAG = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
 OPTION_KEYS = {"writes", "session_id", "chart", "x", "y"}
 
 _runs = shared.Window("notebooks")
@@ -83,68 +82,11 @@ _runs = shared.Window("notebooks")
 # ---- parameters ----------------------------------------------------------------------------------
 
 def _segments(sql: str) -> list[tuple[str, str]]:
-    """The SQL split into (kind, text): code, string ('...', E'...'), ident ("..."), dollar
-    ($tag$...$tag$) and comment (-- and /* */, nested as in Postgres). Unterminated quotes and
-    comments run to the end of the text."""
-    out: list[tuple[str, str]] = []
-    n, i, start = len(sql), 0, 0
+    """The SQL split into (kind, text): code, string, ident, dollar and comment, by the same
+    tokenizer that checks a read-only query (strata/sqlguard.py)."""
+    from .sqlguard import segments
 
-    def flush(upto: int):
-        if upto > start:
-            out.append(("code", sql[start:upto]))
-
-    while i < n:
-        c = sql[i]
-        if sql.startswith("--", i):
-            flush(i)
-            j = sql.find("\n", i)
-            j = n if j < 0 else j
-            out.append(("comment", sql[i:j]))
-            i = start = j
-            continue
-        if sql.startswith("/*", i):
-            flush(i)
-            depth, j = 1, i + 2
-            while j < n and depth:
-                if sql.startswith("/*", j):
-                    depth, j = depth + 1, j + 2
-                elif sql.startswith("*/", j):
-                    depth, j = depth - 1, j + 2
-                else:
-                    j += 1
-            out.append(("comment", sql[i:j]))
-            i = start = j
-            continue
-        if c in ("'", '"'):
-            flush(i)
-            backslash = c == "'" and i > 0 and sql[i - 1] in "eE" and (i < 2 or not (sql[i - 2].isalnum() or sql[i - 2] == "_"))
-            j = i + 1
-            while j < n:
-                if backslash and sql[j] == "\\":
-                    j += 2
-                    continue
-                if sql[j] == c:
-                    if j + 1 < n and sql[j + 1] == c:
-                        j += 2
-                        continue
-                    break
-                j += 1
-            j = min(j + 1, n)
-            out.append(("string" if c == "'" else "ident", sql[i:j]))
-            i = start = j
-            continue
-        if c == "$" and not (i > 0 and (sql[i - 1].isalnum() or sql[i - 1] == "_")):
-            m = DOLLAR_TAG.match(sql, i)
-            if m:
-                flush(i)
-                end = sql.find(m.group(0), m.end())
-                j = n if end < 0 else end + len(m.group(0))
-                out.append(("dollar", sql[i:j]))
-                i = start = j
-                continue
-        i += 1
-    flush(n)
-    return out
+    return segments(sql)
 
 
 def placeholders(sql: str) -> list[str]:
@@ -688,6 +630,9 @@ def _run_sql(request: Request, db, proj: Project, sql: str, params, writes: bool
     if writes:
         return _run_owner(pdb, lambda conn: stream_result(conn, sql, single=params is not None, max_rows=MAX_ROWS,
                                                           params=params))
+    from .sqlguard import check_query
+
+    check_query(sql, what="a read-only cell")  # unticked "Allow changes": one query (TM-DATAPLANE-13)
     return _run_read(pdb, lambda conn: stream_result(conn, sql, single=True, max_rows=MAX_ROWS, stop_early=True,
                                                      params=params))
 
