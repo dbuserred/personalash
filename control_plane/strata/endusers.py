@@ -322,9 +322,9 @@ async def verify(ref: str, request: Request, db: DB):
     the form from the emailed page answers with a redirect to the allowed `redirect_to`, the site
     URL, or a page saying it worked. With `password`, the link confirms only if it is the password
     of the sign-up the link was sent for."""
-    from .dataplane import _anon_limit, _owner, _run, project_db
+    from .dataplane import _anon_limit_async, _owner, _run, project_db
 
-    _anon_limit(request)
+    await _anon_limit_async(request)
     form = "application/x-www-form-urlencoded" in (request.headers.get("content-type") or "")
     if form:
         from urllib.parse import parse_qs
@@ -377,9 +377,9 @@ async def verify(ref: str, request: Request, db: DB):
 async def resend(ref: str, request: Request, db: DB):
     """Another confirmation email (`{"type": "signup", "email": ...}`). The same reply for every
     address."""
-    from .dataplane import _anon_limit, _body_json, _owner, _run, caller, project_db
+    from .dataplane import _anon_limit_async, _body_json, _owner, _run, caller, project_db
 
-    _anon_limit(request)
+    await _anon_limit_async(request)
     pdb = project_db(request, db, ref)
     caller(pdb, request.headers.get("apikey"), request.headers.get("authorization"))
     body = await _body_json(request)

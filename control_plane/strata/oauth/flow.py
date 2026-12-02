@@ -246,7 +246,7 @@ def _claim_state(db, ref: str, state: str) -> StrataOauthState | None:
 
 @router.get("/auth/v1/callback")
 async def callback_get(ref: str, request: Request, db: DB):
-    return _callback(ref, request, db, dict(request.query_params))
+    return await _callback(ref, request, db, dict(request.query_params))
 
 
 @router.post("/auth/v1/callback")
@@ -257,14 +257,14 @@ async def callback_post(ref: str, request: Request, db: DB):
     if len(raw) > 64 * 1024:
         raise errors.PayloadTooLarge("the callback is too large")
     form = {k: v[0] for k, v in parse_qs(raw.decode(errors="replace")).items()}
-    return _callback(ref, request, db, form)
+    return await _callback(ref, request, db, form)
 
 
-def _callback(ref: str, request: Request, db, params: dict):
-    from ..dataplane import _anon_limit
+async def _callback(ref: str, request: Request, db, params: dict):
+    from ..dataplane import _anon_limit_async
     from ..endusers import _page, redirect_allowed, settings_for
 
-    _anon_limit(request)
+    await _anon_limit_async(request)
     st = _claim_state(db, ref, str(params.get("state") or ""))
     if st is None:
         return _page("This sign-in has expired", "<p>It may have been used already, or it took longer than ten minutes. "

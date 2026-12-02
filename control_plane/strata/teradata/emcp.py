@@ -888,7 +888,8 @@ def catalog(platform, db, project_id: str, *, refresh: bool = False) -> Catalog 
     cfg, key = Config.of(row), _fingerprint(row)
     db.commit()
     hit = None if refresh else _tools.get(project_id)
-    if hit and hit[0] == key:
+    # A catalog older than CACHE_TTL_S is never served, whatever the cache handed back (TM-VALKEY-7).
+    if hit and hit[0] == key and time.time() - hit[1].fetched_at <= CACHE_TTL_S:
         return hit[1]
     with slot(project_id):
         cat = fetch(cfg, token, allow_private=platform.settings.allow_private_webhooks)

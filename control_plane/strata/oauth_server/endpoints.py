@@ -68,10 +68,26 @@ async def read_form(request: Request) -> dict:
     return out
 
 
-def _project(request: Request, db, ref: str):
-    from ..dataplane import _anon_limit, live_project
+def _project_sync(request: Request, db, ref: str):
+    """For sync endpoints (they run in a worker thread, so the limiter may block)."""
+    from ..dataplane import _anon_limit
 
     _anon_limit(request)
+    return _live(db, ref)
+
+
+async def _project(request: Request, db, ref: str):
+    """The project and its OAuth server, after the per-address limit (off the event loop,
+    TM-VALKEY-6)."""
+    from ..dataplane import _anon_limit_async
+
+    await _anon_limit_async(request)
+    return _live(db, ref)
+
+
+def _live(db, ref: str):
+    from ..dataplane import live_project
+
     try:
         proj = live_project(db, ref)
         srv = require_enabled(db, proj)
@@ -163,7 +179,7 @@ def _cp_error(exc: errors.ControlPlaneError) -> JSONResponse:
 @router.post("/token")
 async def token(ref: str, request: Request, db: DB):
     try:
-        proj, srv = _project(request, db, ref)
+        proj, srv = await _project(request, db, ref)
         form = await read_form(request)
         client = authenticate_client(request, db, proj, form)
         grant = form.get("grant_type")
@@ -372,7 +388,7 @@ async def revoke(ref: str, request: Request, db: DB):
     """RFC 7009. Revoking either token of a grant ends the grant (its refresh tokens and its access
     tokens). A token of another client, or an unknown one, is answered 200 all the same."""
     try:
-        proj, _ = _project(request, db, ref)
+        proj, _ = await _project(request, db, ref)
         form = await read_form(request)
         client = authenticate_client(request, db, proj, form)
         raw = form.get("token") or ""
@@ -409,7 +425,7 @@ async def introspect(ref: str, request: Request, db: DB):
     from .verify import live_clients
 
     try:
-        proj, _ = _project(request, db, ref)
+        proj, _ = await _project(request, db, ref)
         form = await read_form(request)
         client = authenticate_client(request, db, proj, form)
         if client.client_type != "confidential":
@@ -470,7 +486,7 @@ def userinfo(ref: str, request: Request, db: DB):
     from .verify import check, check_session
 
     try:
-        proj, _ = _project(request, db, ref)
+        proj, _ = _project_sync(request, db, ref)
     except OAuthError as exc:
         return exc.response()
     auth = request.headers.get("authorization") or ""
@@ -545,14 +561,14 @@ async def register(ref: str, request: Request, db: DB):
     from .console import client_limit
 
     try:
-        proj, srv = _project(request, db, ref)
+        proj, srv = await _project(request, db, ref)
         if not srv.dynamic_registration:
             raise OAuthError("invalid_request", "dynamic client registration is off for this project", 404)
         st = request.app.state
         lim = getattr(st, "strata_oauth_dcr", None)
         if lim is None:
             lim = st.strata_oauth_dcr = AnonymousLimiter(DCR_BURST, DCR_REFILL, name="oauth.dcr")
-        if not lim.allow(f"{proj.id}:{getattr(request.state, 'client_ip', None) or '-'}"):
+        if not await lim.allow_async(f"{proj.id}:{getattr(request.state, 'client_ip', None) or '-'}"):
             raise OAuthError("slow_down", "too many registrations from this address", 429, {"Retry-After": "120"})
         raw = await request.body()
         if len(raw) > 16 * 1024:

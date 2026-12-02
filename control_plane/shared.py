@@ -548,14 +548,17 @@ class Semaphore(_Shared):
 
 class Cache(_Shared):
     """Values with a TTL. In Valkey they are JSON (`dumps`/`loads` convert) under an HMAC keyed
-    from the platform key: an entry someone else wrote into Valkey is a miss, not a value."""
+    from the platform key: an entry someone else wrote into Valkey is a miss, not a value. The
+    signed body carries a wall-clock expiry (`exp`), so a sealed entry written back into Valkey
+    without its TTL is a miss once that has passed (TM-VALKEY-7)."""
 
     def __init__(self, name: str, *, dumps=None, loads=None, **kw):
         super().__init__(name, **kw)
         self.dumps, self.loads = dumps or (lambda v: v), loads or (lambda v: v)
 
-    def _seal(self, key: str, value) -> bytes:
-        body = json.dumps(self.dumps(value), separators=(",", ":"), sort_keys=True).encode()
+    def _seal(self, key: str, value, ttl_s: float) -> bytes:
+        body = json.dumps({"exp": time.time() + ttl_s, "v": self.dumps(value)},
+                          separators=(",", ":"), sort_keys=True).encode()
         mac = hmac.new(_state.mac_key, key.encode() + b"\0" + body, hashlib.sha256).hexdigest().encode()
         return mac + b"." + body
 
@@ -569,7 +572,11 @@ class Cache(_Shared):
             log.warning("shared cache: an entry of %s failed its check and was ignored", self.name)
             return None
         try:
-            return self.loads(json.loads(body))
+            doc = json.loads(body)
+            # No signed expiry (an older release's entry), or past it (written back): a miss.
+            if not isinstance(doc, dict) or set(doc) != {"exp", "v"} or not float(doc["exp"]) > time.time():
+                return None
+            return self.loads(doc["v"])
         except Exception:  # noqa: BLE001 - an entry an older release wrote
             return None
 
@@ -583,7 +590,7 @@ class Cache(_Shared):
         def put(b, k):
             if b is self.local:
                 return b.set(k, value, ttl_s)
-            sealed = self._seal(k, value)
+            sealed = self._seal(k, value, ttl_s)
             if len(sealed) > MAX_VALUE_BYTES:  # kept here only: a few large entries can't fill Valkey
                 self.local.set(key, value, ttl_s)
                 return None
