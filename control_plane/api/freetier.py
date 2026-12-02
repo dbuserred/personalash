@@ -17,7 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from .. import clock, errors
-from ..authz import EDITOR, OWNER, VIEWER, audit, authorize, effective_level, require_platform, require_tenant_admin, \
+from ..authz import EDITOR, OWNER, VIEWER, audit, authorize, require_platform, require_tenant_admin, \
     tenant_role
 from ..models import (Alert, AlertRule, Backup, ComplianceReport, Environment, Notification, NotificationChannel,
                       Project, ProjectTransfer, Resource, Secret, Template, TelemetryExport, Tenant)
@@ -59,7 +59,7 @@ def list_templates(db: DB, ctx: CTX, name: str | None = None):
     from ..templates import PLATFORM, ensure_platform_templates, view
 
     ensure_platform_templates(db)
-    pubs = [PLATFORM] + ([ctx.tenant_id] if ctx.tenant_id else [])
+    pubs = [PLATFORM] + ([ctx.tenant_id] if _sees_tenant_templates(db, ctx) else [])
     stmt = select(Template).where(Template.publisher.in_(pubs))
     if name:
         stmt = stmt.where(Template.name == name)
@@ -73,9 +73,19 @@ def get_template(template_id: str, db: DB, ctx: CTX):
     from ..templates import PLATFORM, view
 
     t = db.get(Template, template_id)
-    if t is None or t.publisher not in (PLATFORM, ctx.tenant_id):
+    if t is None or (t.publisher != PLATFORM and not (t.publisher == ctx.tenant_id and
+                                                      _sees_tenant_templates(db, ctx))):
         raise errors.NotFound("template not found")
     return view(t)
+
+
+def _sees_tenant_templates(db, ctx) -> bool:
+    """A tenant's own templates are for its members: the credentials that read the tenant
+    (GET /v1/tenants/{id}), not a publishable key shipped in a client app, nor an identity scoped
+    to one project or environment."""
+    from ..authz import has_tenant_role
+
+    return bool(ctx.tenant_id) and has_tenant_role(db, ctx, ctx.tenant_id)
 
 
 @router.post("/tenants/{tenant_id}/templates", status_code=201, tags=["templates"])
@@ -793,25 +803,31 @@ def get_alert(alert_id: str, db: DB, ctx: CTX):
     """The full record: what happened, who acted, and every delivery attempt."""
     from ..notify import notification_view
 
+    from .projects import alert_reader, alert_visible
+
     a = db.get(Alert, alert_id)
     if a is None or (ctx.tenant_id != a.tenant_id and ctx.kind != "operator" and not ctx.is_platform):
         raise errors.NotFound("not found")
-    if ctx.kind == "operator":  # an operator reads a tenant's alerts through a grant, like the rest of it
-        from ..authz import require_tenant_admin
-
-        require_tenant_admin(db, ctx, a.tenant_id, "alert.read")
-    if a.project_id and not ctx.is_platform:
-        pr = db.get(Project, a.project_id)
-        if pr is not None and effective_level(db, ctx, a.tenant_id, pr.workspace_id, pr.id)[0] < VIEWER:
-            raise errors.NotFound("not found")
+    # The same rules as the tenant's alert list: an operator through a grant, never a publishable
+    # key, and a tenant-level alert only for the tenant's members.
+    alert_reader(db, ctx, a.tenant_id)
+    if not alert_visible(db, ctx, a):
+        raise errors.NotFound("not found")
+    from ..authz import is_tenant_admin
     from ..integrations import links_for
 
+    # Channel targets (addresses, webhook hosts) are for those who may list the channels: tenant
+    # administrators, and operators through a grant (require_tenant_admin). Others see the kind only.
+    show_targets = ctx.kind == "operator" or is_tenant_admin(db, ctx, a.tenant_id)
     channels = {c.id: c for c in db.scalars(select(NotificationChannel).where(NotificationChannel.tenant_id == a.tenant_id))}
     deliveries = []
     for n in db.scalars(select(Notification).where(Notification.alert_id == a.id).order_by(Notification.created_at)):
         v = notification_view(n)
         ch = channels.get(n.channel_id)
-        v["channel_kind"], v["channel_target"] = (ch.kind, ch.target) if ch is not None else (None, None)
+        v["channel_kind"], v["channel_target"] = (ch.kind, ch.target if show_targets else None) \
+            if ch is not None else (None, None)
+        if not show_targets and v["last_error"]:
+            v["last_error"] = "delivery error (the details are for tenant administrators)"  # may name the target
         deliveries.append(v)
     from ..notify import resolved_at, rule_id_of
 

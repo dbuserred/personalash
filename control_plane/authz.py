@@ -296,6 +296,20 @@ def require_tenant_admin(db: Session, ctx: Ctx, tenant_id: str, action: str) -> 
                            next_step="Ask a tenant administrator.")
 
 
+def refuse_operator(db: Session, ctx: Ctx, tenant_id: str, action: str) -> None:
+    """Operator access is time-limited and scoped to one tenant (TEN-02): an operator reads and
+    repairs through a grant, but never creates the tenant's own principals or credentials (members,
+    agents, service identities) or changes its sign-in (SSO, which can create members on first
+    sign-in). Those outlive the grant: an operator who made an admin and kept its token would still
+    administer the tenant after the grant expired."""
+    if ctx.kind != "operator":
+        return
+    deny(db, ctx, action, "operator-cannot-create-identities", tenant_id, None, None)
+    raise errors.Forbidden(f"operators can't perform '{action}': it creates identities or credentials that "
+                           f"outlive an operator grant", scope=tenant_id,
+                           next_step="Ask a tenant administrator to do it.", policy="operator-scope")
+
+
 def require_platform(ctx: Ctx) -> None:
     if not ctx.is_platform:
         raise errors.Forbidden("platform administrator required", next_step="Contact the platform team.")

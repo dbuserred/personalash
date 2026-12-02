@@ -48,6 +48,10 @@ def configure_sso(tenant_id: str, body: SsoIn, request: Request, db: DB, ctx: CT
     p = _p(request)
     t = get_tenant(db, tenant_id)
     require_tenant_admin(db, ctx, tenant_id, "sso.configure")
+    from ..authz import refuse_operator
+
+    # An identity provider the operator controls would sign them in as a member (jit, default_role).
+    refuse_operator(db, ctx, tenant_id, "sso.configure")
     validate_target("webhook", body.issuer, p.settings)
     doc = discover(body.issuer, allow_private=p.settings.allow_private_webhooks)
     idp = db.scalars(select(IdentityProvider).where(IdentityProvider.tenant_id == t.id)).first()

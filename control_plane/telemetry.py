@@ -145,8 +145,11 @@ def traces_payload(proj: Project, ops: list[Operation]) -> dict:
     return {"resourceSpans": [{"resource": _resource(proj), "scopeSpans": [{"scope": SCOPE, "spans": spans}]}]}
 
 
-def console_metrics(db: Session, proj: Project, registry) -> dict:
-    """What GET /projects/{id}/metrics shows, computed the same way."""
+def console_metrics(db: Session, proj: Project, registry, environment_id: str | None = None) -> dict:
+    """What GET /projects/{id}/metrics shows, computed the same way. `environment_id`: for an
+    identity bound to one environment (PRJ-06), only what belongs to it: its resources, their log
+    counts and usage, and limits on its own entities. The per-minute performance series are kept per
+    project, not per environment, so it gets none."""
     from sqlalchemy import func
 
     from .limits import project_limits
@@ -154,27 +157,38 @@ def console_metrics(db: Session, proj: Project, registry) -> dict:
     from .models import LogEntry as L
 
     resources = []
-    for r in db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.deleted_at.is_(None))
-                        .order_by(Resource.created_at)):
+    live = select(Resource).where(Resource.project_id == proj.id, Resource.deleted_at.is_(None))
+    if environment_id:
+        live = live.where(Resource.environment_id == environment_id)
+    for r in db.scalars(live.order_by(Resource.created_at)):
         if r.kind in ("endpoint", "session", "branch"):
             resources.append({"id": r.id, "kind": r.kind, "name": r.name, "state": r.state, "current_cu": r.current_cu,
                               "environment_id": r.environment_id,
                               "connections": r.observed.get("connections"), "size_bytes": r.observed.get("size_bytes"),
                               "observed_at": r.observed_at.isoformat() if r.observed_at else None})
     since = clock.now() - timedelta(minutes=5)
+    # As GET /logs: an environment-bound identity counts its environment's resources' entries only.
+    in_env = (L.resource_id.in_(select(Resource.id).where(Resource.environment_id == environment_id)),) \
+        if environment_id else ()
     req_count = db.scalar(select(func.count()).select_from(L).where(
-        L.project_id == proj.id, L.service == "management-api", L.created_at >= since)) or 0
+        L.project_id == proj.id, L.service == "management-api", L.created_at >= since, *in_env)) or 0
     errs = db.scalar(select(func.count()).select_from(L).where(
-        L.project_id == proj.id, L.level == "error", L.created_at >= since)) or 0
+        L.project_id == proj.id, L.level == "error", L.created_at >= since, *in_env)) or 0
     from .models import MetricPoint
     from .series import summary as perf
 
-    names = sorted(set(db.scalars(select(MetricPoint.metric).where(
+    names = [] if environment_id else sorted(set(db.scalars(select(MetricPoint.metric).where(
         MetricPoint.project_id == proj.id, MetricPoint.minute >= since.replace(second=0, microsecond=0)))))
+    limits = project_limits(db, proj, registry) if registry is not None else None
+    if limits is not None and environment_id:
+        mine = set(db.scalars(select(Resource.id).where(Resource.project_id == proj.id,
+                                                        Resource.environment_id == environment_id)))
+        # Lines about one branch (its endpoints) are another environment's unless the branch is its own.
+        limits = [line for line in limits if not line["scope"].startswith("branch:") or line["scope"][7:] in mine]
     return {"resources": resources, "management_requests_5m": req_count, "errors_5m": errs,
             "performance_5m": {n: perf(db, proj.id, n) for n in names},
-            "usage": summary(db, proj.tenant_id, period_of(clock.now()), proj.id),
-            "limits": project_limits(db, proj, registry) if registry is not None else None}
+            "usage": summary(db, proj.tenant_id, period_of(clock.now()), proj.id, environment_id=environment_id),
+            "limits": limits}
 
 
 class Exporter:

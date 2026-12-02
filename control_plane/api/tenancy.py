@@ -248,8 +248,12 @@ def list_tenants(db: DB, ctx: CTX, active: bool = False, newest: bool = False, l
                          "offboarded": db.scalar(select(func.count()).select_from(Tenant)
                                                  .where(Tenant.state.in_(GONE_STATES))) or 0}
         return out
+    from ..authz import has_tenant_role
+
+    # The same credentials GET /v1/tenants/{id} answers (_tenant_member): a publishable key, or an
+    # environment-bound or project-scoped identity, has no tenant role and reads no tenant view.
     t = db.get(Tenant, ctx.tenant_id) if ctx.tenant_id else None
-    return {"items": [tenant_view(t)] if t else []}
+    return {"items": [tenant_view(t)] if t and has_tenant_role(db, ctx, t.id) else []}
 
 
 def _tenant_member(db, ctx, tenant_id: str) -> Tenant:
@@ -296,12 +300,14 @@ class TenantPatch(BaseModel):
 def patch_tenant(tenant_id: str, body: TenantPatch, request: Request, db: DB, ctx: CTX):
     t = get_tenant(db, tenant_id)
     changes = body.model_dump(exclude_none=True)
+    # Authorized first, whatever the body: an empty PATCH still returns the tenant's full view and
+    # writes an audit row in it, so it needs what any change needs (a tenant administrator, or the
+    # platform). A stranger gets 404 before learning which fields are the platform's.
+    if not ctx.is_platform:
+        require_tenant_admin(db, ctx, tenant_id, "tenant.update")
     platform_fields = {"state", "state_reason", "plan", "limit_overrides"} & set(changes)
     if platform_fields:
         require_platform(ctx)
-    tenant_fields = set(changes) - platform_fields
-    if tenant_fields and not ctx.is_platform:
-        require_tenant_admin(db, ctx, tenant_id, "tenant.update")
     policy = dict(t.policy)
     if changes.get("enforce_sso"):
         from ..models import IdentityProvider
@@ -459,6 +465,8 @@ def audit_log(tenant_id: str, db: DB, ctx: CTX, action: str | None = None, proje
     get_tenant(db, tenant_id)
     if not ctx.is_platform:
         require_tenant_admin(db, ctx, tenant_id, "audit.read")
+    if limit < 1:
+        raise errors.InvalidRequest("limit must be at least 1", next_step="Send a limit from 1 to 500.")
     rows = _audit_rows(db, tenant_id, action, project_id, min(limit, 500), cursor)
     return {"items": [_audit_view(e) for e in rows], "next_cursor": rows[-1].id if len(rows) == min(limit, 500) else None}
 
@@ -548,6 +556,9 @@ def _principal_view(p: Principal) -> dict:
 def add_member(tenant_id: str, body: MemberIn, db: DB, ctx: CTX):
     get_tenant(db, tenant_id)
     require_tenant_admin(db, ctx, tenant_id, "member.add")
+    from ..authz import refuse_operator
+
+    refuse_operator(db, ctx, tenant_id, "member.add")  # its token would outlive the operator's grant
     if body.role == "owner":
         _require_owner(db, ctx, tenant_id, "member.add_owner")
     user = Principal(tenant_id=tenant_id, kind="user", name=body.name, email=body.email)
@@ -621,6 +632,9 @@ class AgentIn(BaseModel):
 def register_agent(tenant_id: str, body: AgentIn, db: DB, ctx: CTX):
     """A registered workload identity for an agent (TEN-03). Grant it access like any principal."""
     require_tenant_admin(db, ctx, tenant_id, "agent.register")
+    from ..authz import refuse_operator
+
+    refuse_operator(db, ctx, tenant_id, "agent.register")
     agent = Principal(tenant_id=tenant_id, kind="agent", name=body.name, auth_source="token")
     db.add(agent)
     db.flush()
@@ -641,6 +655,9 @@ def service_identity(project_id: str, body: ServiceIdentityIn, db: DB, ctx: CTX)
     proj = get_project(db, project_id)
     authorize(db, ctx, "service_identity.create", OWNER, tenant_id=proj.tenant_id, workspace_id=proj.workspace_id,
               project_id=proj.id)
+    from ..authz import refuse_operator
+
+    refuse_operator(db, ctx, proj.tenant_id, "service_identity.create")
     env_id = None
     if body.environment:
         from ..environments import get_env

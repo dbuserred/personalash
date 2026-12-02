@@ -73,6 +73,14 @@ def bring_up(w: W, res: Resource):
     """Create-to-ready for one resource. Safe to repeat."""
     if res.state == "ready":
         return None
+    from .templates import reference_problem
+
+    # Whatever path stored the spec (the API, a template, an environment, a retry after a change),
+    # the engine copies only from a live branch of the same database (TM-MGMT-1, TM-MGMT-2).
+    problem = reference_problem(w.db, tenant_id=res.tenant_id, project_id=res.project_id, kind=res.kind,
+                                parent_id=res.parent_id, spec=res.spec or {}, self_id=res.id)
+    if problem:
+        raise errors.PermanentStepError(problem, "validation")
     if w.p.is_compute(res):
         admit_compute(w, res, "create")
     w.apply(res, "create")

@@ -106,7 +106,7 @@ Every request to an address a tenant chooses goes through [`control_plane/outbou
 | SR-51 | Medium | The staging EKS API endpoints are public by default (`api_allowed_cidrs = ["0.0.0.0/0"]`). | Documented. Access needs IAM credentials. [`deploy/aws/README.md`](../deploy/aws/README.md) says to narrow the CIDRs; production should use a private endpoint. |
 | SR-52 | Low | Audit export links are signed with the current key and stop working after a key rotation. | Documented. Re-export after rotating. Failing closed is the safe direction. |
 | SR-53 | Low | Postgres shows every role and database name on a server in its catalogs (`pg_database`, `pg_roles`) to any connected role. | Documented. Names are opaque ids (`b_<hex>`, `e_<hex>`) with no tenant names in them. Real isolation of catalog metadata needs a server per tenant (a dedicated plan). |
-| SR-54 | Low | Project health and metrics aren't filtered to an environment-bound caller's environment. | Accepted. They are aggregates that hold no data, and a caller may already read the project. |
+| SR-54 | Low | Project health and metrics aren't filtered to an environment-bound caller's environment. | Accepted at the time; fixed later: they list the other environments' resources (state, CU, connections), so they are now filtered to the caller's environment ([threat model](threat-model.md) TM-MGMT-8). |
 
 ## Configuration this adds
 
