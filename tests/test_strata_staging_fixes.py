@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from control_plane import clock
+from control_plane import clock, notify
 from tests.test_alerts_telemetry_reports import _channels, receiver  # noqa: F401
 from tests.test_strata import account, needs_pg, org, project, run, sapp, sc, sql  # noqa: F401
 
@@ -194,9 +194,10 @@ def test_a_test_alert_that_cannot_be_delivered_resolves_too(client, dev, run, re
     hook, _ = _channels(client, dev, receiver)
     receiver.fail_next = 100
     a = client.post(f"/v1/tenants/{dev.tenant_id}/notification-channels/{hook['id']}:test", headers=dev.h).json()
-    for _ in range(8):
+    # One pass per attempt, each past the longest retry wait, so every attempt is used up.
+    for _ in range(notify.MAX_ATTEMPTS + 1):
         run()
-        clock.advance(600)
+        clock.advance(notify.BACKOFF_S * 2 ** notify.MAX_ATTEMPTS)
     full = client.get(f"/v1/alerts/{a['alert_id']}", headers=dev.h).json()
     assert full["deliveries"][0]["state"] == "failed" and full["state"] == "resolved"
 
