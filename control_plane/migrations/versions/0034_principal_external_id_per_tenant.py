@@ -2,7 +2,7 @@
 (the same issuer and subject) can be a member of each through SSO; a Git sign-in identity
 ("github|<id>") stays one principal across all tenants
 
-Revision ID: 0035
+Revision ID: 0034
 Revises: 0033
 Create Date: 2026-12-02 20:00:00.000000
 """
@@ -12,7 +12,7 @@ import sqlalchemy as sa
 from alembic import op
 
 
-revision: str = '0035'
+revision: str = '0034'
 down_revision: Union[str, Sequence[str], None] = '0033'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
