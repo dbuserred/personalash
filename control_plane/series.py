@@ -2,9 +2,10 @@
 project and per minute.
 
 Each point keeps a count, a sum, a maximum and a histogram over log-spaced latency buckets (each
-25% wider than the last). Percentiles are read from the histogram by interpolating inside the
-bucket holding them, so a reported percentile is within one bucket of the exact value: the
-published tolerance is 12.5% of the value (half a bucket's width), plus 0.5 ms.
+25% wider than the last). A percentile is read as the middle of the bucket holding it, never more
+than the largest latency recorded, so it is within half a bucket of the exact value: the published
+tolerance is 12.5% of the value (half a bucket's width), plus 0.5 ms. (Interpolating across the
+bucket could be off by a whole bucket, 25%: requests that all took 85 ms read as a p95 of 106 ms.)
 
 Sources:
   * every management request against a project (recorded by the API itself);
@@ -72,19 +73,28 @@ def record(db: Session, *, tenant_id: str, project_id: str, metric: str, latenci
         return
 
 
-def percentile(hist: dict, q: float) -> float | None:
+def percentile(hist: dict, q: float, max_ms: float | None = None) -> float | None:
+    """The q-th percentile: the midpoint of the bucket holding it (every value in a bucket is within
+    half its width, 12.5% of the value, of the midpoint), clamped to `max_ms`, the largest latency
+    recorded, when it is known. No value is below its bucket's lower bound, so that end needs no
+    clamp."""
     total = sum(hist.values())
     if not total:
         return None
     rank = q * total
     seen = 0
-    for i in sorted(int(k) for k in hist):
-        n = hist[str(i)]
-        if seen + n >= rank:
-            lo, hi = bounds(i)
-            return round(lo + (hi - lo) * ((rank - seen) / n), 3)
-        seen += n
-    return round(bounds(max(int(k) for k in hist))[1], 3)
+    ordered = sorted(int(k) for k in hist)
+    at = ordered[-1]
+    for i in ordered:
+        seen += hist[str(i)]
+        if seen >= rank:
+            at = i
+            break
+    lo, hi = bounds(at)
+    value = (lo + hi) / 2
+    if max_ms is not None and max_ms > 0:
+        value = min(value, max_ms)
+    return round(value, 3)
 
 
 def query(db: Session, project_id: str, metric: str, since: datetime, until: datetime, step_s: int = 60) -> list[dict]:
@@ -104,10 +114,11 @@ def query(db: Session, project_id: str, metric: str, since: datetime, until: dat
             for k, v in (r.histogram or {}).items():
                 hist[k] = hist.get(k, 0) + v
         count = sum(r.count for r in rs)
+        top = max(r.max_ms for r in rs)
         out.append({"t": t.isoformat(), "step_s": step_s, "count": count, "rate_per_s": round(count / step_s, 4),
                     "errors": sum(r.errors for r in rs), "mean_ms": round(sum(r.sum_ms for r in rs) / count, 3)
-                    if count else None, "p50_ms": percentile(hist, 0.5), "p95_ms": percentile(hist, 0.95),
-                    "p99_ms": percentile(hist, 0.99), "max_ms": round(max(r.max_ms for r in rs), 3)})
+                    if count else None, "p50_ms": percentile(hist, 0.5, top), "p95_ms": percentile(hist, 0.95, top),
+                    "p99_ms": percentile(hist, 0.99, top), "max_ms": round(top, 3)})
     return out
 
 

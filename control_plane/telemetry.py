@@ -8,6 +8,13 @@ operation is a span.
 
 Delivery is at least once: a watermark per signal advances only after the collector accepts a
 batch, so a collector outage delays export and loses nothing still within log retention.
+
+Log entries are numbered when they are written but become visible when their transaction commits,
+which is not always in number order (two API processes flushing at once). So the log watermark is
+not a single id: entries are sent as soon as they are seen, and for a settle window
+(`CP_TELEMETRY_LOG_SETTLE_S`, 30 s by default) after each one sent, the export looks again below
+the newest for entries that committed late, keeping the ids it has sent so nothing goes twice. An
+entry whose transaction stays open longer than the settle window can be missed.
 """
 from __future__ import annotations
 
@@ -22,6 +29,10 @@ from . import clock
 from .models import LogEntry, Operation, Project, Resource, TelemetryExport
 
 BATCH = 500
+LOG_SETTLE_S = 30
+# Ids sent within the settle window, kept with the export's watermarks to dedupe the re-scan. A
+# project logging faster than this many entries per settle window has its window shortened.
+LOG_RECENT_MAX = 10_000
 METRICS_EVERY_S = 10
 SEVERITY_NUMBER = {"debug": 5, "info": 9, "warn": 13, "warning": 13, "error": 17}
 
@@ -193,15 +204,13 @@ class Exporter:
         out = {}
         try:
             if "logs" in exp.signals:
-                rows = list(db.scalars(select(LogEntry).where(LogEntry.project_id == proj.id,
-                                                              LogEntry.tenant_id == proj.tenant_id,
-                                                              LogEntry.id > int(wm.get("logs", 0)))
-                                       .order_by(LogEntry.id).limit(BATCH)))
+                rows = self._due_logs(db, proj, wm)
                 if rows:
                     self._post(db, exp, "/v1/logs", logs_payload(proj, rows))
-                    wm["logs"] = rows[-1].id
+                    self._sent_logs(wm, rows)
                     sent["logs"] = sent.get("logs", 0) + len(rows)
                     out["logs"] = len(rows)
+                self._settle_logs(wm)
             if "traces" in exp.signals:
                 after = wm.get("traces", "")
                 stmt = select(Operation).where(Operation.project_id == proj.id, Operation.finished_at.is_not(None))
@@ -231,6 +240,51 @@ class Exporter:
         if out:
             exp.last_export_at = clock.now()
         return out
+
+    # -- logs. The watermark is `logs` (the newest id sent), `logs_floor` (every id at or below it is
+    # settled: sent, or taken as never coming) and `logs_recent` ([id, created_at] of the ids above
+    # the floor that were sent). Ids between the floor and `logs` that aren't in it are looked for again.
+    @staticmethod
+    def _log_state(wm: dict) -> tuple[int, int, dict[int, float]]:
+        high = int(wm.get("logs", 0))
+        return high, int(wm.get("logs_floor", high)), {int(i): float(t) for i, t in wm.get("logs_recent", [])}
+
+    def _due_logs(self, db: Session, proj: Project, wm: dict) -> list[LogEntry]:
+        high, floor, recent = self._log_state(wm)
+        mine = (LogEntry.project_id == proj.id, LogEntry.tenant_id == proj.tenant_id)
+        late: list[LogEntry] = []
+        if high > floor:  # committed after a newer entry had already been sent
+            ids = db.scalars(select(LogEntry.id).where(*mine, LogEntry.id > floor, LogEntry.id <= high)).all()
+            missing = sorted(set(ids) - recent.keys())[:BATCH]
+            if missing:
+                late = list(db.scalars(select(LogEntry).where(*mine, LogEntry.id.in_(missing))
+                                       .order_by(LogEntry.id)))
+        if len(late) >= BATCH:
+            return late
+        return late + list(db.scalars(select(LogEntry).where(*mine, LogEntry.id > high).order_by(LogEntry.id)
+                                      .limit(BATCH - len(late))))
+
+    def _sent_logs(self, wm: dict, rows: list[LogEntry]) -> None:
+        high, floor, recent = self._log_state(wm)
+        for e in rows:
+            recent[e.id] = clock.as_utc(e.created_at).timestamp()
+        wm["logs"], wm["logs_floor"] = max(high, max(e.id for e in rows)), floor
+        wm["logs_recent"] = [[i, t] for i, t in sorted(recent.items())]
+
+    def _settle_logs(self, wm: dict) -> None:
+        """Move the floor up past entries older than the settle window: anything numbered below them
+        that still hasn't committed is taken as rolled back."""
+        if "logs" not in wm:
+            return
+        _, floor, recent = self._log_state(wm)
+        cutoff = clock.now().timestamp() - self.p.settings.telemetry_log_settle_s
+        settled = [i for i, t in recent.items() if t <= cutoff]
+        if settled:
+            floor = max(floor, max(settled))
+        if len(recent) > LOG_RECENT_MAX:
+            floor = max(floor, sorted(recent)[-LOG_RECENT_MAX - 1])
+        wm["logs_floor"] = floor
+        wm["logs_recent"] = [[i, t] for i, t in sorted(recent.items()) if i > floor]
 
     def run(self, db: Session, mine=lambda tenant_id: True) -> int:
         n = 0

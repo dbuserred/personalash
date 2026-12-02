@@ -326,6 +326,7 @@ python -m control_plane controller   # the controller alone
 | `CP_ANON_BURST` / `CP_ANON_REFILL` | `30` / `1.0` | Per-address limit on anonymous endpoints (sign-up, token exchange, sign-in) |
 | `CP_VALKEY_URL` / `CP_VALKEY_TOKEN` | (none) | Valkey (or Redis) for rate limits, concurrency caps and caches shared by every API replica of the region (`control_plane/shared.py`; `pip install '.[valkey]'`). `rediss://` for TLS; the AUTH token separately, from a secret. Unset, or unreachable: each process keeps its own |
 | `CP_ALLOW_PRIVATE_WEBHOOKS` | off | Let webhooks, OTLP collectors, OIDC issuers and sign-in redirects use http and private addresses (development only) |
+| `CP_TELEMETRY_LOG_SETTLE_S` | `30` | OTLP log export: how long, in seconds, it keeps looking for log entries that committed after a newer one was exported (an entry whose transaction stays open longer can be missed) |
 | `CP_GITHUB_CLIENT_ID` / `CP_GITHUB_CLIENT_SECRET` | (none) | GitHub OAuth app for Git sign-in (`CP_GITHUB_OAUTH_URL` / `CP_GITHUB_API_URL` for GitHub Enterprise) |
 | `CP_GITHUB_APP_ID` / `CP_GITHUB_APP_SLUG` / `CP_GITHUB_APP_PRIVATE_KEY` / `CP_GITHUB_WEBHOOK_SECRET` | (none) | Strata's GitHub integration: the GitHub App projects connect repositories through (the key and webhook secret are secrets); `CP_GITHUB_ALLOW_PRIVATE=1` for a GitHub Enterprise Server on a private network. See docs/strata.md |
 | `CP_TLS_CERT` / `CP_TLS_KEY` | (none) | Serve the API over TLS |

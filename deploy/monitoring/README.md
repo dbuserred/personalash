@@ -21,7 +21,7 @@ What tells an operator, before a customer does, that something is wrong, and whe
 | Backups (DAT-01) | branches covered, overdue, failed in 24 h | Overdue, failing |
 | Customer-managed keys (CMP-02) | keys by state | Cutoff (info), cutoff slower than the bound (page) |
 | Region (HA-05, HA-09) | `cp_writer_fenced`, drill last pass per scenario | Fenced (page), drills stale |
-| Delivery (OBS-04, HA-06) | oldest pending notification, usage outbox | Notifications stuck, usage held back |
+| Delivery (OBS-04, HA-06) | oldest pending notification, notifications given up in the last 15 minutes by channel kind, usage outbox | Notifications stuck, alert emails failing, usage held back |
 | Shared limits | `cp_shared_limits_fallback` (1 while the answering API process can't reach Valkey and uses its own limits) and `cp_shared_limits_fallbacks_total`: the one per-process reading here (control_plane/shared.py) | None yet: `/healthz` says `"shared_limits": "fallback"` too |
 | Canary | kube-state-metrics on the canary CronJob | Failing twice in 30 minutes (page), not running |
 | Engine | CloudNativePG: streaming standbys, lag, WAL archiver, last backup; kube-state-metrics: instance readiness | No synchronous standby (page), instances not ready, lag, archiving, stale backup |

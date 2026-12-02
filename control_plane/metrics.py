@@ -68,8 +68,8 @@ def render(platform) -> str:
 
 
 def collect(platform) -> str:
-    from .models import (Backup, ControllerHeartbeat, Notification, Operation, Project, RecoveryTest, Resource,
-                         SliCounter, Tenant, TenantKey, UsageOutbox)
+    from .models import (Backup, ControllerHeartbeat, Notification, NotificationChannel, Operation, Project,
+                         RecoveryTest, Resource, SliCounter, Tenant, TenantKey, UsageOutbox)
     from .operations import TERMINAL_OPS
     from .rebuild import release_digest
 
@@ -221,6 +221,19 @@ def collect(platform) -> str:
         for state, n in db.execute(select(Notification.state, func.count()).group_by(Notification.state)):
             out.metric("cp_notifications", "gauge", "Alert notifications to customers, by delivery state.", n,
                        state=state)
+        # Given up (out of attempts) in the last 15 minutes, by channel kind: email always present, so
+        # CPNotificationsFailing has a series to watch before the first failure.
+        failed_recent = {"email": 0}
+        for kind, n in db.execute(select(NotificationChannel.kind, func.count())
+                                  .join(Notification, Notification.channel_id == NotificationChannel.id)
+                                  .where(Notification.state == "failed",
+                                         Notification.updated_at >= now - timedelta(minutes=15))
+                                  .group_by(NotificationChannel.kind)):
+            failed_recent[kind] = n
+        for kind, n in sorted(failed_recent.items()):
+            out.metric("cp_notifications_failed_recent", "gauge",
+                       "Alert notifications given up as failed in the last 15 minutes, by channel kind.", n,
+                       kind=kind)
         oldest_pending = db.scalar(select(func.min(Notification.created_at)).where(Notification.state == "pending"))
         out.metric("cp_notification_oldest_pending_age_seconds", "gauge",
                    "Age of the oldest undelivered notification (0 when none).",

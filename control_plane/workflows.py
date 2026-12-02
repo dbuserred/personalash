@@ -630,6 +630,11 @@ def _project_finalize(w: W):
     from .strata.dataplane import purge
 
     purge(w.db, w.p, proj)  # Strata: the project's API-key secret and stored files
+    from .notify import retire_project_rules
+
+    # Its alert rules go with it, and their open alerts are resolved (the channels told), since
+    # nothing would ever evaluate them again.
+    retire_project_rules(w.db, proj.id)
     proj.state, proj.state_changed_at = TERMINAL, clock.now()
     proj.deleted_at, proj.uniq_key = clock.now(), None
     w.emit("project.deleted")

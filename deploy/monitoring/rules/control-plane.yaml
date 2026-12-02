@@ -145,7 +145,8 @@ groups:
           summary: This control plane was fenced by a failover; it can no longer confirm writes.
           runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/region-failover.md
       - alert: CPRecoveryDrillsStale
-        expr: (time() - min(cp_drill_last_pass_timestamp_seconds) > 92 * 86400) or (count(cp_drill_last_pass_timestamp_seconds) < 4)
+        # No drill ever passed means no series at all, and count() of nothing is nothing: `or vector(0)`.
+        expr: (time() - min(cp_drill_last_pass_timestamp_seconds) > 92 * 86400) or ((count(cp_drill_last_pass_timestamp_seconds) or vector(0)) < 4)
         for: 1h
         labels: {severity: warning}
         annotations:
@@ -175,6 +176,15 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: A customer alert notification has waited over 15 minutes to be delivered.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/delivery-backlog.md
+      - alert: CPNotificationsFailing
+        # Alert email goes through the platform's own SMTP relay, so an email given up after every
+        # retry (about half an hour) is the platform's failure: a customer missed an alert. Webhook
+        # and integration failures are the customer's endpoint, shown on their channel.
+        expr: max(cp_notifications_failed_recent{kind="email"}) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: Alert emails to customers were given up as undeliverable in the last 15 minutes.
           runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/delivery-backlog.md
       - alert: CPUsageHeldBack
         expr: max(cp_usage_outbox) > 0

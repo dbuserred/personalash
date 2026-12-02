@@ -175,7 +175,7 @@ def main(argv: list[str]) -> None:
     elif cmd == "ship-logs":
         import argparse
 
-        from .logship import ship
+        from .logship import UnknownLogTimezone, ship
 
         ap = argparse.ArgumentParser(prog="python -m control_plane ship-logs")
         ap.add_argument("path")
@@ -183,7 +183,10 @@ def main(argv: list[str]) -> None:
         ap.add_argument("--token", required=True)
         ap.add_argument("--follow", action="store_true")
         a = ap.parse_args(argv[1:])
-        print(f"shipped {ship(a.path, a.url, a.token, a.follow)} entries")
+        try:
+            print(f"shipped {ship(a.path, a.url, a.token, a.follow)} entries")
+        except UnknownLogTimezone as exc:
+            raise SystemExit(f"ship-logs: {exc}") from None
     elif cmd == "datasets":
         # Strata's shared sample datasets: build the Iceberg catalog, mirror it, show it.
         from .datasets_build import run_cli as datasets_cli

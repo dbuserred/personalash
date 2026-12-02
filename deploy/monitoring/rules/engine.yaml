@@ -4,7 +4,9 @@ groups:
   - name: engine
     rules:
       - alert: EngineInstancesNotReady
-        expr: count(kube_pod_status_ready{namespace="cp", pod=~"engine-[0-9]+", condition="true"} == 1) < 3
+        # sum, not count(... == 1): with none ready, count() of nothing is nothing and the alert stayed
+        # silent. With no series at all (no engine pods), `or vector(0)` still reads as zero ready.
+        expr: (sum(kube_pod_status_ready{namespace="cp", pod=~"engine-[0-9]+", condition="true"}) or vector(0)) < 3
         for: 5m
         labels: {severity: warning}
         annotations:

@@ -1000,7 +1000,7 @@ call still goes through the platform's outbound checks: https only, public addre
 redirects.
 
 **Delivery.** The same pipeline as email and webhooks: each alert's delivery to each channel is
-retried with doubling backoff (6 attempts), and the alert's history shows every delivery's state,
+retried with doubling backoff (8 attempts over about half an hour), and the alert's history shows every delivery's state,
 attempts, last HTTP status and error. A failing integration never holds up rule evaluation or the
 other channels. Each channel takes at most 30 messages a minute; the rest wait and go out in the
 next minute. A resolution waits until the alert's first message or ticket has gone out.

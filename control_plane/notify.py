@@ -28,7 +28,11 @@ from .models import (Alert, AlertRule, LedgerEntry, LogEntry, Notification, Noti
 
 SEVERITY = {"info": 0, "warning": 1, "critical": 2}
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-MAX_ATTEMPTS = 6
+# Doubling backoff from 15 s: the 8th and last attempt is about 32 minutes after the first, so an
+# outage (an SMTP relay down) keeps notifications pending long enough for CPNotificationsStuck
+# (oldest pending over 15 minutes, for 10 minutes) to fire before any is given up; one given up
+# anyway shows in cp_notifications_failed_recent (CPNotificationsFailing for email).
+MAX_ATTEMPTS = 8
 BACKOFF_S = 15
 # At most this many messages a minute to one channel; the rest wait (not counted as attempts), so a
 # burst of alerts can't flood a Slack channel or open a hundred tickets in a minute.
@@ -187,14 +191,21 @@ class Notifier:
         from .integrations import TICKETING, Defer
 
         now = clock.now()
-        due = db.scalars(select(Notification).where(Notification.state == "pending",
-                                                    Notification.next_attempt_at <= now)
-                         .order_by(Notification.created_at).limit(limit)).all()
+        stmt = select(Notification).where(Notification.state == "pending", Notification.next_attempt_at <= now)
+        if tenant_filter is not None:
+            # The shard filter goes into the query, before the LIMIT: filtering the first `limit` rows
+            # afterwards lets another cell's backlog starve this replica's tenants. Only the tenants
+            # with something due are asked about (a handful), not every notification.
+            tenants = db.scalars(select(Notification.tenant_id).where(
+                Notification.state == "pending", Notification.next_attempt_at <= now).distinct()).all()
+            mine = [t for t in tenants if tenant_filter(t)]
+            if not mine:
+                return 0
+            stmt = stmt.where(Notification.tenant_id.in_(mine))
+        due = db.scalars(stmt.order_by(Notification.created_at).limit(limit)).all()
         sent = 0
         recent: dict[str, int] = {}  # channel -> messages sent to it in the last minute
         for n in due:
-            if tenant_filter is not None and not tenant_filter(n.tenant_id):
-                continue
             alert, channel = db.get(Alert, n.alert_id), db.get(NotificationChannel, n.channel_id)
             if alert is None or channel is None or channel.deleted_at is not None or not channel.enabled:
                 n.state, n.last_error = "failed", "channel removed or disabled"
@@ -276,7 +287,11 @@ class Notifier:
         msg["From"], msg["To"] = self.settings.smtp_from, channel.target
         from .mail import header_text
 
-        msg["Subject"] = header_text(f"[{a['severity'].upper()}] {a['kind']}: {a['reason']}", 200)
+        resolved = n.event == "resolved"
+        # A recovery must not read like the alert it ends: its own subject, the time it resolved and
+        # the value at recovery (the same facts every integration renders).
+        msg["Subject"] = header_text(f"[RESOLVED] {a['kind']}: {a['reason']}" if resolved
+                                     else f"[{a['severity'].upper()}] {a['kind']}: {a['reason']}", 200)
         msg["X-CP-Delivery"] = n.id
         # Alerts are the one email someone may want to stop: the page where its channels are managed.
         # (A link, not one-click: removing a channel is an owner's decision, made signed in.)
@@ -286,9 +301,14 @@ class Notifier:
             if a.get("project_id"):
                 where += f"/project/{a['project_id']}/alerts"
             msg["List-Unsubscribe"] = f"<{where}>"
-        msg.set_content(f"{a['reason']}\n\nAction required: {a['action_required'] or 'none'}\n"
-                        f"Project: {a['project_id'] or '-'}\nAlert: {a['id']} ({a['href']})\n"
-                        f"Raised: {a['created_at']}\n")
+        if resolved:
+            from .integrations import _plain, facts
+
+            msg.set_content(_plain(facts(db, self.settings, alert), "resolved") + "\n")
+        else:
+            msg.set_content(f"{a['reason']}\n\nAction required: {a['action_required'] or 'none'}\n"
+                            f"Project: {a['project_id'] or '-'}\nAlert: {a['id']} ({a['href']})\n"
+                            f"Raised: {a['created_at']}\n")
         from .mail import send as mail
 
         mail(self.settings, msg)
@@ -366,6 +386,21 @@ def resolve_rule_alerts(db: Session, rule: AlertRule, **note) -> int:
     return n
 
 
+def retire_rule(db: Session, rule: AlertRule, note: str = "project deleted") -> int:
+    """A rule whose project is gone: deleted, and every alert it still has open resolved (the
+    channels are told). Returns how many alerts it resolved."""
+    if rule.deleted_at is None:
+        rule.deleted_at = clock.now()
+    rule.state = "ok"
+    return resolve_rule_alerts(db, rule, note=note)
+
+
+def retire_project_rules(db: Session, project_id: str) -> int:
+    """Retire every live rule of a project being deleted."""
+    return sum(retire_rule(db, r) for r in db.scalars(select(AlertRule).where(
+        AlertRule.project_id == project_id, AlertRule.deleted_at.is_(None))))
+
+
 def evaluate_rules(db: Session, mine=lambda tenant_id: True) -> int:
     """Raise an alert when a rule starts breaching; resolve its alerts when it stops. The rule's
     state and its alerts agree: firing while any alert it raised is open, and every one of them
@@ -378,6 +413,9 @@ def evaluate_rules(db: Session, mine=lambda tenant_id: True) -> int:
             continue
         proj = db.get(Project, rule.project_id)
         if proj is None or proj.deleted_at is not None:
+            # Deleting a project retires its rules (workflows._project_finalize); a rule of a project
+            # deleted before that is retired here, so none of its alerts stays open forever.
+            retire_rule(db, rule)
             continue
         value = metric_value(db, rule)
         rule.last_value, rule.last_evaluated_at = value, clock.now()
