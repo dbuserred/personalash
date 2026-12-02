@@ -109,6 +109,20 @@ def test_saved_outputs_are_capped_in_rows_and_bytes():
     assert small["rows"] == [[1]] and not small["truncated"] and small["saved_rows"] == 1
 
 
+def test_saved_outputs_count_column_names_and_types():
+    huge = {"columns": [f"c{i}_" + "x" * 1000 for i in range(2000)], "types": ["t" * 1000] * 2000,
+            "rows": [[i] * 2000 for i in range(100)], "row_count": 100, "command": "SELECT " + "y" * 10_000}
+    out = NB.saved(huge)
+    assert len(json.dumps(out)) <= NB.SAVED_BYTES and out["truncated"] and out["columns_truncated"]
+    assert 0 < len(out["columns"]) <= 1000 and all(len(c) <= 63 for c in out["columns"] + out["types"])
+    assert all(len(r) == len(out["columns"]) for r in out["rows"])
+    # A header that alone would fill the cap keeps no rows.
+    from control_plane.strata.dashboards import bound
+
+    tiny = bound(huge, NB.SAVED_ROWS, 4096)
+    assert len(json.dumps(tiny)) <= 4096 and tiny["rows"] == [] and tiny["truncated"] and tiny["columns_truncated"]
+
+
 def test_every_notebook_check_and_tool_is_in_the_iam_catalog():
     from control_plane.iam import catalog as C
 
@@ -342,6 +356,51 @@ def test_ipynb_export_then_import_round_trips_and_sql_export(sc, sapp, project):
     assert "-- [1] Markdown\n-- # Trips\n-- Per **day**." in text and "select {{day}}::date as d;" in text
     assert "-- [3] Analytics (DuckDB)" in text and "-- [4] Teradata (allows changes)\nSELECT 1;" in text
     assert '{{day}} (date), default "2024-01-01"' in text
+
+
+def test_tm_nb_7_titles_cannot_break_out_of_the_sql_exports_comment(sc, project):
+    import re
+
+    p = project
+    bad = re.compile("[\\x00-\\x1f\\x7f\\x85\\u2028\\u2029]")
+    cells = [{"kind": "sql", "source": "select 1"}]
+
+    def sql_header(nb_id):
+        s = sc.get(f"{base(p)}/{nb_id}/export?format=sql", headers=p["h"])
+        assert s.status_code == 200, s.text
+        head = s.text.split("-- [1] ")[0].splitlines()
+        assert head and all(ln.startswith("--") or ln == "" for ln in head), head
+        assert not any(ln.strip() and not ln.startswith("--") for ln in head)
+        assert "\nDROP" not in s.text and "\rDROP" not in s.text
+
+    made = new(sc, p, title="Weekly\rDROP TABLE orders;", cells=cells)
+    assert made["title"] == "Weekly DROP TABLE orders;"
+    sql_header(made["id"])
+    nb = new(sc, p, title="Orders", cells=cells)
+    r = sc.patch(f"{base(p)}/{nb['id']}", json={"version": 1, "title": "Monthly\n\r\x0bDROP TABLE orders;\u2028--"},
+                 headers=p["h"])
+    assert r.status_code == 200 and r.json()["title"] == "Monthly DROP TABLE orders; --"
+    sql_header(nb["id"])
+    doc = {"nbformat": 4, "metadata": {"strata": {"title": "Daily\nDROP TABLE orders;"}},
+           "cells": [{"cell_type": "code", "source": "select 1", "metadata": {"strata_kind": "sql"}}]}
+    h = {**p["h"], "Content-Type": "application/x-ipynb+json"}
+    imp = sc.post(f"{base(p)}:import", content=json.dumps(doc).encode(), headers=h)
+    assert imp.status_code == 201, imp.text
+    assert imp.json()["title"] == "Daily DROP TABLE orders;"
+    sql_header(imp.json()["id"])
+    imp = sc.post(f"{base(p)}:import", params={"title": "Hourly\r\nDROP TABLE orders;\x85x"},
+                  content=json.dumps(doc).encode(), headers=h)
+    assert imp.status_code == 201 and imp.json()["title"] == "Hourly DROP TABLE orders; x"
+    sql_header(imp.json()["id"])
+    for nb_id in (made["id"], nb["id"], imp.json()["id"]):
+        assert not bad.search(sc.get(f"{base(p)}/{nb_id}", headers=p["h"]).json()["title"])
+
+
+def test_tm_nb_7_to_sql_comments_every_line_of_a_title_already_stored(monkeypatch):
+    stored = NB.StrataNotebook(id="nb_x", title="Old\nDROP TABLE orders;\r\u2028drop table x", params=[])
+    monkeypatch.setattr(NB, "_cells", lambda db, nb_id: [])
+    text = NB.to_sql(None, stored)
+    assert all(ln.startswith("--") for ln in text.splitlines() if ln), text
 
 
 def test_import_checks_size_and_structure_and_never_runs_anything(sc, sapp, project):

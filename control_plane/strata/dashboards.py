@@ -66,6 +66,8 @@ PROFILE_SAMPLE = 100_000     # rows a table's profile reads at most
 PROFILE_COLUMNS = 40
 EXACT_COUNT_BELOW = 2_000_000  # above this (by the planner's estimate) the row count is estimated
 PAUSED_NOTE = "Paused while the database sleeps: refreshes resume when it wakes."
+MAX_COLUMNS = 1_000           # columns a kept result has at most (rows are cut to match)
+NAME_CHARS = 63               # a kept column name or type is clipped to Postgres' identifier length
 IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 OPTION_KEYS = {"format", "wide", "histogram", "unit", "ai", "stack"}
 
@@ -78,12 +80,25 @@ class Paused(Exception):
 
 def bound(out: dict, max_rows: int = MAX_ROWS, max_bytes: int = MAX_BYTES) -> dict:
     """A query's answer as a widget keeps it: at most MAX_ROWS rows and MAX_BYTES of JSON (a
-    notebook's saved output passes its own, smaller caps)."""
+    notebook's saved output passes its own, smaller caps). The header counts too: at most
+    MAX_COLUMNS columns, names and types clipped to NAME_CHARS, and no rows when it alone fills the cap."""
     rows = list(out.get("rows") or [])
-    res = {"columns": list(out.get("columns") or []), "types": list(out.get("types") or []),
+    columns, types = list(out.get("columns") or []), list(out.get("types") or [])
+    res = {"columns": [str(c)[:NAME_CHARS] for c in columns[:MAX_COLUMNS]],
+           "types": [str(t)[:NAME_CHARS] for t in types[:MAX_COLUMNS]],
            "rows": [], "truncated": bool(out.get("truncated") or out.get("cells_truncated"))}
+    if len(columns) > MAX_COLUMNS or len(types) > MAX_COLUMNS:
+        res["truncated"] = res["columns_truncated"] = True
+        rows = [r[:MAX_COLUMNS] if isinstance(r, (list, tuple)) else r for r in rows]
     if len(rows) > max_rows:
         rows, res["truncated"] = rows[:max_rows], True
+    if len(json.dumps(res, default=str)) + 16 > max_bytes:
+        # The header alone is too big: keep no rows, and halve the columns until it fits the cap.
+        res["truncated"] = True
+        while (res["columns"] or res["types"]) and len(json.dumps(res, default=str)) + 16 > max_bytes:
+            res["columns"], res["types"] = res["columns"][:len(res["columns"]) // 2], res["types"][:len(res["types"]) // 2]
+            res["columns_truncated"] = True
+        return res
     room = max_bytes - len(json.dumps(res, default=str)) - 16
     kept = []
     for r in rows:
