@@ -136,7 +136,12 @@ step, the timeline (`/v1/operations/{id}/events`), and Retry from a failed step.
   - **Sessions:** enable the analytics engine and start a session, a control-plane resource that
     is metered, parked when idle and expired.
   - **Data:** import tables from Postgres (main or a branch), then run DuckDB SQL
-    (`/strata/v1/projects/{id}/analytics/{session}/import`, `/query`, `/tables`).
+    (`/strata/v1/projects/{id}/analytics/{session}/import`, `/query`, `/tables`). An import copies
+    at most **1,000,000 rows**; a table with more is cut there, and the answer says so
+    (`"truncated": true, "row_cap": 1000000`). Columns keep their Postgres types (numbers, booleans,
+    dates and times, UUIDs; everything else, JSON and arrays included, comes in as text), and an
+    empty string stays distinct from NULL. NaN and Infinity in a result come back as the text
+    `"NaN"`, `"Infinity"` and `"-Infinity"` (JSON has no such numbers).
   - **Isolation:** each query runs in its own process with external access off and locked (no
     files, ATTACH, COPY TO, extensions or URLs). The only files it can read are the read-only
     sample datasets (next section). Limits: 512 MB of memory, 2 threads, 60 s of CPU and 30 s of

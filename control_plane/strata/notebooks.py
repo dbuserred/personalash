@@ -366,7 +366,11 @@ def cell_view(c: StrataNotebookCell, outputs: bool = True) -> dict:
     out = {"id": c.id, "kind": c.kind, "source": c.source, "options": c.options or {}, "position": c.position,
            "params": placeholders(c.source) if c.kind in RUNNABLE else []}
     if outputs:
-        out.update(output=c.output, output_at=_iso(c.output_at), output_ms=c.output_ms, output_error=c.output_error)
+        from .dataplane import json_safe
+
+        # An output saved before NaN was kept as text can still hold one.
+        out.update(output=json_safe(c.output), output_at=_iso(c.output_at), output_ms=c.output_ms,
+                   output_error=c.output_error)
     return out
 
 
@@ -637,7 +641,9 @@ def _shape(out: dict, kind: str) -> dict:
     cols = out.get("columns")
     res = {"kind": kind, "command": out.get("command"), "rowcount": out.get("rowcount", -1)}
     if cols is not None and (cols or out.get("rows")):
-        rows = out.get("rows") or []
+        from .dataplane import json_safe
+
+        rows = json_safe(list(out.get("rows") or []))
         res.update(columns=list(cols), types=list(out.get("types") or []), rows=rows, row_count=len(rows),
                    truncated=bool(out.get("truncated")), cells_truncated=bool(out.get("cells_truncated")))
     else:
@@ -911,7 +917,13 @@ def to_sql(db, nb: StrataNotebook) -> str:
             continue
         out.append(f"-- [{i}] {KIND_NAMES[c.kind]}" + (" (allows changes)" if (c.options or {}).get("writes") else ""))
         body = c.source.rstrip()
-        out.append(body + ("" if not body or body.endswith(";") else ";"))
+        if body and "--" in body.splitlines()[-1]:
+            # The last line may end in a line comment, which would swallow a ';' on it: the
+            # terminator goes on a line of its own (an extra empty statement runs as nothing).
+            body += "\n;"
+        elif body and not body.endswith(";"):
+            body += ";"
+        out.append(body)
     return "\n".join(out) + "\n"
 
 

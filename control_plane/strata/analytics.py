@@ -104,25 +104,66 @@ def out(obj):
 from decimal import Decimal
 def cell(v):
     # DECIMAL keeps its exact text, and so does an integer beyond what a browser holds exactly (2^53).
+    # NaN and +/-Infinity, which JSON has no numbers for, become "NaN", "Infinity" and "-Infinity".
     if isinstance(v, Decimal) or (type(v) is int and abs(v) > 2 ** 53 - 1):
         return str(v)
+    if type(v) is float and v - v != 0:
+        return "NaN" if v != v else ("Infinity" if v > 0 else "-Infinity")
+    if isinstance(v, (list, tuple)):
+        return [cell(x) for x in v]
+    if isinstance(v, dict):
+        return {k: cell(x) for k, x in v.items()}
     return v
 # read: a dashboard widget's query, on a read-only connection (nothing it runs can change the session).
 con = duckdb.connect(":memory:" if mode == "import" else db, read_only=mode == "read", config=config)
 try:
     if mode == "import":
         spec = json.loads(sys.stdin.read())
-        # numeric(p,s) columns stay DECIMAL(p,s) instead of being guessed as DOUBLE (which drops
-        # trailing zeros and, past 15 digits, precision).
-        types = ", ".join("'" + k.replace("'", "''") + "': '" + v + "'" for k, v in spec.get("types", {}).items())
-        n = con.execute('CREATE TABLE memory.main._cp_import AS SELECT * FROM system.main.read_csv(?, header=true, '
-                        'auto_detect=true, sample_size=-1' + (f', types={{{types}}}' if types else '') + ')',
-                        [spec["csv"]]).fetchone()[0]
+        # Every column gets the DuckDB type its Postgres type maps to (nothing is guessed from the
+        # contents, so text stays text and an empty table keeps its types), and only an unquoted empty
+        # field is NULL: Postgres's CSV writes NULL as nothing and an empty string as "".
+        cols, limit = [list(c) for c in spec["columns"]], int(spec["limit"])
+        # Dates and timestamps are read as text first: DuckDB's CSV reader would take Postgres's
+        # "0044-03-15 BC" as the year 44 AD. Each is cast below, unless a value can't be (a BC date).
+        when = {k: t for k, t in cols if t in ("DATE", "TIMESTAMP", "TIMESTAMPTZ")}
+        for c in cols:
+            if c[0] in when:
+                c[1] = "VARCHAR"
+        for _ in range(len(cols) + 1):
+            spec_cols = ", ".join("'" + k.replace("'", "''") + "': '" + t + "'" for k, t in cols)
+            try:
+                n = con.execute('CREATE OR REPLACE TABLE memory.main._cp_import AS SELECT * FROM system.main.read_csv(?, '
+                                "header=true, auto_detect=false, delim=',', quote='\"', escape='\"', "
+                                "allow_quoted_nulls=false, columns={" + spec_cols + "}) LIMIT " + str(limit + 1),
+                                [spec["csv"]]).fetchone()[0]
+                break
+            except duckdb.ConversionException as e:
+                # A value the DuckDB type can't hold (numeric NaN in a DECIMAL, say): that column
+                # comes in as text.
+                m = re.search(r'converting column "(.+?)"\.', str(e))
+                bad = [c for c in cols if m and c[0] == m.group(1) and c[1] != "VARCHAR"]
+                if not bad:
+                    raise
+                bad[0][1] = "VARCHAR"
+        def ident(k):
+            return '"' + k.replace('"', '""') + '"'
+        if when:
+            # NULL where every value casts (and none is BC), else the count of those that don't.
+            bad = con.execute("SELECT " + ", ".join(
+                f"count(*) FILTER (WHERE {ident(k)} IS NOT NULL AND (ends_with({ident(k)}, ' BC') "
+                f"OR TRY_CAST({ident(k)} AS {t}) IS NULL))" for k, t in when.items())
+                + " FROM memory.main._cp_import").fetchone()
+            when = {k: t for (k, t), b in zip(when.items(), bad) if not b}
+        select = ", ".join(f"CAST({ident(k)} AS {when[k]}) AS {ident(k)}" if k in when else ident(k) for k, _ in cols)
         con.execute("ATTACH '" + db.replace("'", "''") + "' AS session")
         lock(con)
-        con.execute(f'CREATE OR REPLACE TABLE session.main."{spec["table"]}" AS SELECT * FROM memory.main._cp_import')
+        con.execute(f'CREATE OR REPLACE TABLE session.main."{spec["table"]}" AS '
+                    f'SELECT {select} FROM memory.main._cp_import LIMIT {limit}')
         con.execute("CHECKPOINT session")
-        out({"table": spec["table"], "rows": n})
+        res = {"table": spec["table"], "rows": min(n, limit)}
+        if n > limit:  # the source has more rows than an import copies: say so
+            res.update(truncated=True, row_cap=limit)
+        out(res)
     elif mode == "compact":
         lock(con)
         # A checkpoint that writes something truncates free blocks at the end of the file.
@@ -332,17 +373,40 @@ class ImportIn(BaseModel):
     branch: str | None = None
 
 
-def duckdb_decimals(cols: dict[str, str]) -> dict[str, str]:
-    """Postgres numeric(p,s) columns as DuckDB DECIMAL(p,s) (DuckDB holds up to 38 digits).
-    Unconstrained numeric has no fixed scale, so DuckDB's guess stands for it."""
-    import re
+_SIMPLE_TYPES = {"smallint": "SMALLINT", "integer": "INTEGER", "bigint": "BIGINT", "real": "FLOAT",
+                 "double precision": "DOUBLE", "boolean": "BOOLEAN", "date": "DATE", "uuid": "UUID"}
 
-    out = {}
-    for name, t in cols.items():
-        m = re.fullmatch(r"numeric\((\d+),(\d+)\)", t.replace(" ", ""))
-        if m and int(m.group(1)) <= 38:
-            out[name] = f"DECIMAL({m.group(1)},{m.group(2)})"
-    return out
+
+def duckdb_type(pg: str) -> str:
+    """The DuckDB type a Postgres column (its format_type) is imported as. numeric(p,s) is
+    DECIMAL(p,s) up to 38 digits (DuckDB's most); wider or unconstrained numeric is DOUBLE;
+    timestamps and times keep their kind; text, JSON, arrays, enums, intervals, money, time with
+    time zone and every other type come in as their Postgres text (VARCHAR)."""
+    t = " ".join(pg.lower().split())
+    if t.endswith("]"):
+        return "VARCHAR"
+    if t in _SIMPLE_TYPES:
+        return _SIMPLE_TYPES[t]
+    m = re.fullmatch(r"numeric(?:\((\d+), ?(-?\d+)\)|\((\d+)\))?", t)
+    if m:
+        p, sc = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), "0")
+        return f"DECIMAL({p},{sc})" if p and int(p) <= 38 and 0 <= int(sc) <= int(p) else "DOUBLE"
+    m = re.fullmatch(r"(timestamp|time)(?:\(\d+\))? (with|without) time zone", t)
+    if m:
+        if m.group(1) == "timestamp":
+            return "TIMESTAMPTZ" if m.group(2) == "with" else "TIMESTAMP"
+        return "TIME" if m.group(2) == "without" else "VARCHAR"
+    return "VARCHAR"
+
+
+def duckdb_types(cols: dict[str, str]) -> dict[str, str]:
+    """Each column's DuckDB type (duckdb_type), in the table's order."""
+    return {name: duckdb_type(t) for name, t in cols.items()}
+
+
+def duckdb_decimals(cols: dict[str, str]) -> dict[str, str]:
+    """Postgres numeric(p,s) columns as DuckDB DECIMAL(p,s) (DuckDB holds up to 38 digits)."""
+    return {name: t for name, t in duckdb_types(cols).items() if t.startswith("DECIMAL")}
 
 
 @router.post("/projects/{project_id}/analytics/{session_id}/import")
@@ -364,15 +428,23 @@ def import_table(project_id: str, session_id: str, body: ImportIn, request: Requ
         with os.fdopen(fd, "wb") as f:
             def go(conn):
                 cols = _columns(conn, body.table)  # 404 for a table that isn't there
-                types.update(duckdb_decimals(cols))
-                with conn.cursor().copy(f"COPY (SELECT * FROM public.{_q(body.table)} LIMIT {IMPORT_ROWS}) "
-                                        f"TO STDOUT WITH (FORMAT csv, HEADER true)") as cp:
+                types.update(duckdb_types(cols))
+                # The output settings and CSV options the runner reads it with, spelled out (a role's
+                # own settings could change them): ISO dates (timestamptz with its offset), floats in
+                # full, ',' and '"', and NULL as an unquoted empty field (an empty string is written "").
+                conn.execute("SET LOCAL DateStyle = 'ISO, YMD'")
+                conn.execute("SET LOCAL extra_float_digits = 1")
+                # One row past the cap, so the runner can tell a table that was cut.
+                with conn.cursor().copy(f"COPY (SELECT * FROM public.{_q(body.table)} LIMIT {IMPORT_ROWS + 1}) "
+                                        f"TO STDOUT WITH (FORMAT csv, HEADER true, DELIMITER ',', QUOTE '\"', "
+                                        f"ESCAPE '\"', NULL '')") as cp:
                     for chunk in cp:
                         f.write(chunk)
 
             _run_owner(pdb, go)
         name = body.as_name or body.table
-        out = _run(path, "import", json.dumps({"table": name, "csv": csv_path, "types": types}), cap)
+        out = _run(path, "import", json.dumps({"table": name, "csv": csv_path, "columns": list(types.items()),
+                                               "limit": IMPORT_ROWS}), cap)
     finally:
         Path(csv_path).unlink(missing_ok=True)
     audit(db, ctx, "analytics.import", tenant_id=proj.tenant_id, project_id=proj.id, resource_id=res.id,

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import secrets
 import time
@@ -1622,15 +1623,37 @@ def column_types(conn, cur) -> list[str | None]:
     return [getattr(reg.get(c.type_code), "name", None) for c in cur.description]
 
 
+def _nonfinite(v: float) -> str:
+    return "NaN" if v != v else ("Infinity" if v > 0 else "-Infinity")
+
+
+def json_safe(v):
+    """v with every NaN / Infinity float (at any depth) as the text "NaN", "Infinity" or "-Infinity":
+    JSON has no such numbers, so a response holding one would fail to encode. Used on results as
+    they're kept and as they're read back (rows saved before results were cleaned can hold one)."""
+    if isinstance(v, float):
+        return v if math.isfinite(v) else _nonfinite(v)
+    if isinstance(v, list):
+        return [json_safe(x) for x in v]
+    if isinstance(v, tuple):
+        return [json_safe(x) for x in v]
+    if isinstance(v, dict):
+        return {k: json_safe(x) for k, x in v.items()}
+    return v
+
+
 def _cell(v):
     """A value for a result grid (SQL editor, MCP execute_sql). numeric keeps its exact text
     ("806663.00", not 806663.0), and so does an integer a browser can't hold exactly (beyond
-    2^53); other numbers stay JSON numbers. The REST API is unaffected: it answers what Postgres's
+    2^53); NaN and +/-Infinity become the text "NaN", "Infinity", "-Infinity" (JSON has no such
+    numbers); other numbers stay JSON numbers. The REST API is unaffected: it answers what Postgres's
     json does, numbers as numbers, like PostgREST."""
     if isinstance(v, Decimal):
         return str(v)
     if isinstance(v, int) and not isinstance(v, bool) and abs(v) > JS_SAFE_INT:
         return str(v)
+    if isinstance(v, float) and not math.isfinite(v):
+        return _nonfinite(v)
     if v is None or isinstance(v, (bool, int, float, str, list, dict)):
         return v
     if isinstance(v, (bytes, memoryview)):
