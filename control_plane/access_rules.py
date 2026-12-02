@@ -275,7 +275,7 @@ _add(platform(), "POST /v1/tenants", "POST /v1/tenants/{tenant_id}/invoices/{per
          ("GET", "availability"), ("POST", "billing/contracts"), ("GET", "compliance/controls"),
          ("GET", "compliance/evidence"), ("POST", "compliance/reports"), ("POST", "compute-designs:move"),
          ("POST", "drills"), ("POST", "failover:promote"), ("POST", "failures"), ("POST", "impairments"),
-         ("POST", "incidents"), ("POST", "incidents/{incident_id}:resolve"), ("POST", "operator-grants"),
+         ("POST", "incidents"), ("POST", "incidents/{incident_id}:resolve"), ("POST", "isolation-canary"), ("POST", "operator-grants"),
          ("POST", "operators"), ("GET", "recovery-tests"), ("GET", "regional-state"), ("POST", "restore-drills"),
          ("POST", "rollouts"), ("GET", "rollouts/{rollout_id}"), ("POST", "signing-keys/{kid}:revoke"),
          ("POST", "signing-keys:rotate"), ("POST", "templates"))])
