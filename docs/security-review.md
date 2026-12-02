@@ -72,6 +72,40 @@ that file unless another file is named.
 | SR-28 | Low | Operators (platform staff) could read any tenant's alert by id without the tenant-admin check that applies everywhere else. | `require_tenant_admin` for operators. | Code fix (`freetier.get_alert`) |
 | SR-29 | Low | An alert could be assigned to a principal from another tenant. | The assignee must be in the alert's tenant. | Code fix |
 
+### Access rules
+
+Every HTTP route has a declared access rule in
+[`control_plane/access_rules.py`](../control_plane/access_rules.py), one entry per method and path
+template, written with a few rule kinds: `public`, `credential` (the request carries it: a sign-in,
+a link, a code), `webhook`, `nobody` (a credential no ordinary caller holds), `account` and
+`org(role)` (Strata dashboard sessions), `authenticated`, `tenant(role)`, `workspace(level)`,
+`project(level)`, `platform` and `dataplane(role)`.
+[`tests/test_access_matrix.py`](../tests/test_access_matrix.py) reads the routes from the live app
+and drives each one with every kind of caller (two tenants' members by role, agents under scoped
+and unscoped delegations, project and environment identities, publishable and data-plane keys,
+operators with and without a grant, the platform token, anonymous callers), checking that a refused
+caller gets 401 (no usable credential), 404 (another tenant's object) or 403/404 (inside the
+tenant) and none of another tenant's data, and that an allowed caller isn't refused. About two and
+a half minutes; the data plane's rows need Postgres and run in the Postgres CI shard.
+
+**Adding a route.** The matrix fails with "add a rule to control_plane/access_rules.py for METHOD
+PATH" until it has one:
+
+1. Find the rule kind the handler implements: the level its `authorize(...)` asks for
+   (`project("editor")`), `require_tenant_admin` (`tenant("admin", operator=True)`), a Strata
+   session's membership (`org("manager")`), and so on. Say `env=True` when an identity bound to one
+   environment may do it (`authz.ENV_ACTIONS`), `operator=True` when an operator's grant lets them,
+   and `plus=`/`minus=` with a comment for the exceptions (agents, the publishable key).
+2. Add the route with `_add(rule, "METHOD /path/{template}")` next to its neighbours.
+3. If the schema can't give a body that reaches the handler's authorization (a 422 for every
+   caller), or the route acts on the data plane's Postgres, give one in `BODIES` in the test.
+4. Run `pytest tests/test_access_matrix.py -k "<path fragment>"`: only the selected routes run.
+
+A mismatch is a bug in the code or in the rule; never loosen a rule to pass. If it isn't clear which,
+keep the rule strict and add a strict xfail with the reason to `XFAIL` in `access_rules.py`. Removing
+a route fails `test_every_rule_names_a_live_route` until its rule goes too. Findings: TM-ACCESS-* in
+the [threat model](threat-model.md).
+
 ### Outbound requests (SSRF)
 
 Every request to an address a tenant chooses goes through [`control_plane/outbound.py`](../control_plane/outbound.py). That covers alert webhooks, telemetry collectors, customer key services, and SSO discovery, token and JWKS endpoints. Alert integrations (Slack, Teams, ServiceNow, Freshservice, Jira: [`control_plane/integrations.py`](../control_plane/integrations.py)) also go through it, always with private addresses refused, and accept only their vendor's own hosts on top (tests in `tests/test_integrations.py`). httpx's own request log is off, since a Slack or Teams webhook URL is a credential.

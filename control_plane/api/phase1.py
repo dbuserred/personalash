@@ -293,6 +293,9 @@ def tenant_availability(tenant_id: str, request: Request, db: DB, ctx: CTX, mont
     t = db.get(Tenant, tenant_id)
     if t is None or (ctx.tenant_id != tenant_id and not ctx.is_platform):
         raise errors.NotFound("not found")
+    if ctx.kind == "publishable":  # TM-ACCESS-1: it ships inside client apps; the plan isn't theirs to read
+        raise errors.Forbidden("a publishable key cannot read the tenant's plan or availability", scope=tenant_id,
+                               next_step="Use a member's credential.")
     request.app.state.sli.flush(db)
     db.commit()
     r = report(db, _p(request).settings, month or clock.now().strftime("%Y-%m"))

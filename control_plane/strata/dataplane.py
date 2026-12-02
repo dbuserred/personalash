@@ -2352,8 +2352,10 @@ def database_stats(project_id: str, request: Request, db: DB, ctx: CTX):
     from ..authz import VIEWER
 
     proj = _project_for(db, ctx, project_id, VIEWER, "metrics.read")
-    branches = list(db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.service == "mercury",
-                                                      Resource.kind == "branch", Resource.deleted_at.is_(None))
+    in_scope = [Resource.project_id == proj.id, Resource.service == "mercury", Resource.deleted_at.is_(None)]
+    if ctx.environment_id:  # TM-ACCESS-2: an identity bound to one environment sees only its branches
+        in_scope.append(Resource.environment_id == ctx.environment_id)
+    branches = list(db.scalars(select(Resource).where(*in_scope, Resource.kind == "branch")
                                .order_by(Resource.created_at)))
     live: dict = {}
     mercury = request.app.state.platform.registry.get("mercury")
@@ -2367,8 +2369,7 @@ def database_stats(project_id: str, request: Request, db: DB, ctx: CTX):
             import logging
 
             logging.getLogger("control_plane.strata").warning("database stats query failed", exc_info=True)
-    eps = list(db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.service == "mercury",
-                                                 Resource.kind == "endpoint", Resource.deleted_at.is_(None))))
+    eps = list(db.scalars(select(Resource).where(*in_scope, Resource.kind == "endpoint")))
     out = []
     for b in branches:
         size, conns = live.get(db_name(b.id), (None, None))

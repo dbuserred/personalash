@@ -25,6 +25,7 @@ plane itself.
   the Database pages' (TM-DBADMIN-*) in `tests/test_strata_dbadmin.py`;
   infrastructure, deployment and CI (TM-INFRA-*) in `tests/test_threat_model_infra.py`;
   the control plane's management API (TM-MGMT-*) in `tests/test_api_isolation_regressions.py`;
+  the access-rule matrix's (TM-ACCESS-*) in `tests/test_access_matrix.py`;
   the third bug hunt's isolation regressions (TM-TOKENS-*, and the rows that say "bug hunt 3") in
   `tests/test_strata_isolation_regressions.py` and `tests/test_token_minting_regressions.py`.
 - **Severity:** as in the security review.
@@ -597,6 +598,20 @@ checks. Rows marked *apply* need `terraform apply` (and the chart a deploy) to t
 | TM-INFRA-11 | Medium | **The capacity test held the store's master login.** `deploy.sh capacity start` gave the test's pods (namespace `cp-capacity`, an API with open sign-up) the store's own URL with only the database name changed: the master user (`rds_superuser`), one connection string from every tenant's records in the `cp` database, for the hours or days a test runs. The namespace had no NetworkPolicy, so its pods could also reach the instance metadata service (the node's role) and be reached from any pod. | `capacity start` makes a `cp_capacity` login that owns only the `cp_capacity` database (its SQL sent on stdin, never in argv) and `capacity stop` drops it; the namespace gets a NetworkPolicy: ingress only from its own pods, egress anywhere but `169.254.169.254/32`. `test_the_test_logs_in_as_its_own_role_never_the_stores_master`, `test_the_test_namespace_is_closed_and_cant_reach_instance_metadata`. |
 | TM-INFRA-12 | Low | **Charts installed on their version number alone, from a shared cache.** `deploy.sh` installs CloudNativePG, the load balancer controller and the secrets operator with cluster-admin; a release asset replaced under the same version would have been installed, and the default cache (`/tmp/cp-charts`) could be filled first by another user of the operator's machine, whose file was used as long as it wasn't empty. | The cache is the operator's own (`~/.cache/cp-charts`, private; a shared or foreign one is refused), and every chart, cached or downloaded, is checked against its SHA-256 pinned next to its version (`*_CHART_SHA256`): a mismatch is deleted, downloaded again and refused if it still differs; an unpinned chart prints its digest so it can be pinned. `test_a_pinned_chart_is_installed_only_when_its_sha256_matches`, `test_a_tampered_cached_chart_is_downloaded_again`, `test_a_shared_or_foreign_chart_cache_is_refused`, `test_the_default_chart_cache_is_per_user_and_every_chart_passes_its_pin`. |
 
+### Access-rule matrix
+
+Every route's declared access rule (`control_plane/access_rules.py`), checked for every kind of
+caller against the live app by `tests/test_access_matrix.py` (docs/security-review.md, "Access
+rules"). Besides each rule, every answer is checked for another tenant's data, an identity scoped to
+the project or one environment is checked to see neither the tenant's other project nor its name and
+people, and an environment's identity to see no production resource. Each row's tests are in that
+file; the matrix rows named failed against the unfixed code.
+
+| ID | Severity | Finding | Fix |
+|---|---|---|---|
+| TM-ACCESS-1 | Low | **A publishable key read the tenant's plan and commitment.** `GET /v1/tenants/{id}/availability` answered any credential carrying the tenant's ID, the publishable key too (it ships inside client apps), unlike alerts and the tenant's other reads. | Refused to a publishable key (403), as `alert_reader` does. `test_tm_access_1_a_publishable_key_cannot_read_the_tenants_availability`; matrix row `GET /v1/tenants/{tenant_id}/availability \| a_publishable`. |
+| TM-ACCESS-2 | Medium | **An environment's identity saw production's database.** `GET /strata/v1/projects/{id}/database` listed every branch with its size and open connections, production's `main` included, to an identity bound to another environment: the same disclosure TM-MGMT-8 closed for `/metrics` and `/health`. | Filtered to the caller's environment (its branches and their endpoints). `test_tm_access_2_an_environment_identity_sees_only_its_own_branches`; matrix row `GET /strata/v1/projects/{project_id}/database \| a_env`. |
+
 ## Detective controls
 
 The fixes above are preventive, and their regression tests run in CI. One control watches the
@@ -629,6 +644,12 @@ that flow in tests.
 
 ## Open, accepted or documented
 
+- **Operators reading credentials that outlive their grant** (access matrix, undecided). An operator
+  with an editor grant reads the project's API keys (`GET /strata/v1/projects/{id}/api`, and new ones
+  from `:rotate`; the `service_role` key doesn't expire), an endpoint's password (`credentials:reveal`)
+  and an environment's secrets. TM-MGMT-5 refuses operators *creating* identities or credentials
+  because they outlive the grant; reading existing ones may be how an operator repairs a project.
+  The rules are strict (refused) and the four matrix rows are strict xfails until this is decided.
 - **A request without a valid key can wake a sleeping database** (scale to zero). The project API
   wakes the database before it checks the caller's key, so anyone who knows a project's address
   can keep it from sleeping. Accepted: an end user's OAuth sign-in page, magic links, one-time codes
