@@ -549,7 +549,9 @@ charges once and is ready. Vector search runs on pgvector either way and never n
 - **Checked first:** Strata signs in and runs `SELECT 1` before it saves anything, and says why
   when it can't (wrong password, unreachable host, refused address).
 - **The password is write-only:** it is kept in the regional secret store by reference and never
-  returned, logged or audited. A change without a password keeps the stored one.
+  returned, logged or audited. A change without a password keeps the stored one, but only for the
+  same host and port (and, through the Query Service, the same URL and TLS setting): a change of
+  destination asks for the password again (422 "password is required (the destination changed)").
 - **Enabling EC** with a system attached runs the same check as its readiness check: the operation
   fails with the reason if the system doesn't answer, and Retry runs it again. Enabling EC first and
   attaching later works too; the form offers **Check, save and enable** when EC is off.
@@ -924,7 +926,8 @@ rules; organization owners manage delivery channels and act on alerts.
   `/pg/v1` and `/mcp`, and the dashboard's assistant and analytics calls. Each becomes a log entry
   (service `strata-<source>`) with the time, source (`rest`, `auth`, `storage`, `sql`, `mcp`,
   `assistant`, `analytics`), method, path, status, latency, role (`anon`, `authenticated`,
-  `service_role`, `agent`, `dashboard`, or `unauthenticated` when no valid key or token was sent),
+  `service_role`, `agent`, `dashboard` once the caller is authorized on the project, or
+  `unauthenticated` when no valid key or token was sent, or the token is another organization's),
   the MCP tool, and on failure the error's message. Each Teradata query is an entry too (source
   `ec`), with its SQL redacted: see Elastic Compute above.
 - **Wake waits:** a request that reaches a sleeping database (scale to zero) is answered 503 "the
@@ -1246,7 +1249,8 @@ connection details stay in the dashboard.
 
 - **Webhook** (`POST /strata/v1/github/webhook`): the signature (`X-Hub-Signature-256`) is checked
   before the body is parsed; bodies are capped at 2 MB; deliveries for installations no project
-  connected are refused; each delivery ID is accepted once. The reply is immediate: the work is a
+  connected are refused; each delivery ID is accepted once. A delivery is listed on the project of
+  the repository it is about, never on another project that shares the installation. The reply is immediate: the work is a
   durable operation (`strata.github.sync`: prepare, database, migrate, report), retried when GitHub
   or the database is briefly unavailable, and visible on the Operations page. It decides from
   GitHub's API, not the payload: a stale or replayed `opened` for a pull request that is closed now
@@ -1692,7 +1696,9 @@ to confirm the team by name: confirm only if you just installed it yourself.
 
 **Uninstall** stops every link through that team and asks Vercel to remove the integration (Vercel
 then removes the variables the integration created). Removing the integration in Vercel's own
-dashboard does the same in Strata, through the webhook.
+dashboard does the same in Strata, through the webhook. If the team installs it again for another
+organization, the installation moves there without the old organization's (stopped) links: they
+are removed, and the old organization's audit log says so.
 
 ### 4. Link a Vercel project (organization owner)
 
@@ -2519,12 +2525,18 @@ app): the old ones stop working.
 a recovery code, for turning it off after losing your phone). Turning it off sends a notice to
 your email.
 
+**API tokens from the dashboard's token.** `POST /v1/me/tokens` called with an organization token
+(the dashboard's one-hour `strata` credential) makes another organization token: it expires with
+the one that made it (`expires_at` in the reply) and ends with it. An AWS IAM sign-in and an
+exchanged `cpt.` access token can't make API tokens at all (403).
+
 **For organizations.** An owner can open the organization's **Settings** (on its projects page)
 and tick **Require two-factor authentication for members**. The owner must have it on first.
 Members without it can still sign in, but see only a page asking them to set it up: they get no
 token for that organization (no projects, keys or AI agent tokens), and AI agent tokens they made
 stop working, until they turn it on. Turning the setting on signs such members out of the
-organization at once.
+organization at once, and every other token they hold for it (such as one made with
+`POST /v1/me/tokens`) is refused until they turn it on; so is a token of a member who turns it off.
 
 How it works, for the curious:
 
@@ -2574,8 +2586,10 @@ and a passkey `pkr_` code when a passkey is on),
 What a reset does, all in one transaction:
 
 - sets the new password, and **signs you out everywhere**: every dashboard session ends, and so
-  do the dashboard's one-hour organization tokens and any sign-in that is waiting for its second
-  step;
+  do the dashboard's one-hour organization tokens, every other control-plane token of yours in your
+  organizations (such as one made with `POST /v1/me/tokens`; AI agent tokens stay), and any sign-in
+  that is waiting for its second step (changing the password or email, or turning two-factor
+  sign-in on, ends the same tokens and every session but the one you're using);
 - uses up the link and voids any other links still out for the account (older reset links,
   pending email-change links);
 - clears the failed sign-in count and any pause;
@@ -2693,7 +2707,8 @@ open its projects (see "Two-factor sign-in and email" above).
 - **Remove a member:** press **Remove** on their row. Their access ends **at once**: their
   organization tokens stop working, AI agent tokens they made for its projects are revoked, and
   invitations they sent that are still pending are revoked. Their Strata account stays (it is
-  theirs, and may be in other organizations). Project **API keys** they have seen keep working
+  theirs, and may be in other organizations). Removing someone through the control plane's API
+  (`DELETE /v1/tenants/{id}/members/{principal}`) does the same. Project **API keys** they have seen keep working
   until you rotate them (the project's **Settings, API keys**): rotate them if that matters.
 - **Leave team:** press **Leave team** at the top of the page. To come back, someone must invite
   you again.

@@ -289,6 +289,8 @@ def _management_token(request: Request, claims: dict) -> str:
     issued for the management API, never the client's token."""
     p = request.app.state.platform
     out = {"sub": claims["sub"], "aud": AUD_MANAGEMENT, "tid": claims.get("tid"), "azp": "mcp-server"}
+    if claims.get("cid"):
+        out["cid"] = claims["cid"]  # still bound to the credential the client's token was exchanged for
     if claims.get("act"):
         out["act"], out["dlg"] = claims["act"], claims.get("dlg")
     with p.sessions() as db:

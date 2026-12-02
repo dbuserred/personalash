@@ -115,6 +115,18 @@ def get_teradata(project_id: str, request: Request, db: DB, ctx: CTX):
     return _state(db, request, proj)
 
 
+def _sign_in(cfg: "TD.Config") -> tuple:
+    return cfg.method, cfg.auth if cfg.method == "query_service" else ""
+
+
+def _destination(cfg: "TD.Config") -> tuple:
+    """Where a stored secret would be sent: the host and port (the native driver), and for the
+    Query Service its URL path and TLS verification too."""
+    if cfg.method == "query_service":
+        return cfg.method, cfg.host.lower(), cfg.port, cfg.path, cfg.tls, cfg.ca_pem or ""
+    return cfg.method, cfg.host.lower(), cfg.port
+
+
 @router.put("/projects/{project_id}/ec/teradata")
 def put_teradata(project_id: str, body: TeradataIn, request: Request, db: DB, ctx: CTX):
     """Attach (or change) the project's Teradata system. It must answer SELECT 1 before it is saved."""
@@ -133,12 +145,16 @@ def put_teradata(project_id: str, body: TeradataIn, request: Request, db: DB, ct
         cfg = body.config(keep_env=old_cfg.cloud_env)  # still the cloud account's environment
     password = body.secret()
     if password is None:
-        # The stored secret is kept only for the same kind of sign-in: a password is never sent
-        # as a token, nor a token as a password.
-        if old_cfg is None or (old_cfg.method, old_cfg.auth if old_cfg.method == "query_service" else "") != \
-                (cfg.method, cfg.auth if cfg.method == "query_service" else ""):
-            raise errors.InvalidRequest({"bearer": "token is required", "lake": "pat and private_key are required"}
-                                        .get(cfg.auth if cfg.method == "query_service" else "", "password is required"))
+        # The stored secret is kept only for the same kind of sign-in (a password is never sent as
+        # a token, nor a token as a password) and the same destination: it is never sent to a new
+        # host, port or Query Service URL, nor over weaker TLS (as Enterprise MCP's stored token).
+        required = {"bearer": "token is required", "lake": "pat and private_key are required"} \
+            .get(cfg.auth if cfg.method == "query_service" else "", "password is required")
+        if old_cfg is None or _sign_in(old_cfg) != _sign_in(cfg):
+            raise errors.InvalidRequest(required)
+        if _destination(old_cfg) != _destination(cfg):
+            raise errors.InvalidRequest(f"{required} (the destination changed)",
+                                        next_step="Enter the secret again for the new destination.")
         _, password = TD.load(db, platform, proj.id)
     db.commit()  # no transaction held open while the check signs in
     try:

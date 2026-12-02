@@ -126,15 +126,29 @@ def _revoke_org_tokens(db, account_id: str, tenant_id: str | None = None) -> Non
                .values(revoked_at=clock.now()).execution_options(synchronize_session=False))
 
 
+def _revoke_member_credentials(db, account_id: str) -> None:
+    """Revoke every control-plane credential of the account's member principals (the person in
+    each organization): org tokens and any other token the person holds, such as one made with
+    POST /v1/me/tokens. Agents' credentials (their own principals, through a delegation) and
+    service identities aren't the person's and stay."""
+    principals = select(StrataMembership.principal_id).join(
+        Principal, Principal.id == StrataMembership.principal_id).where(
+        StrataMembership.account_id == account_id, Principal.kind == "user")
+    db.execute(update(Credential)
+               .where(Credential.principal_id.in_(principals), Credential.revoked_at.is_(None))
+               .values(revoked_at=clock.now()).execution_options(synchronize_session=False))
+
+
 def _end_other_sessions(db, account_id: str, keep: str | None) -> None:
-    """End every session of the account but `keep` (a session token), and the org tokens sessions
-    hand out: after two-factor sign-in is turned on, or the password or email changes, a session
-    that predates it (perhaps a stolen one) doesn't carry on."""
+    """End every session of the account but `keep` (a session token), and every token of the
+    person in the account's organizations (the org tokens sessions hand out, and any token made
+    from one): after two-factor sign-in is turned on, or the password or email changes, a session
+    that predates it (perhaps a stolen one) doesn't carry on, nor does anything it minted."""
     q = delete(StrataSession).where(StrataSession.account_id == account_id)
     if keep:
         q = q.where(StrataSession.token_hash != sha256(keep))
     db.execute(q.execution_options(synchronize_session=False))
-    _revoke_org_tokens(db, account_id)
+    _revoke_member_credentials(db, account_id)
 
 
 def current_account(db, authorization: str | None) -> StrataAccount:
@@ -155,7 +169,9 @@ Auth = Annotated[str | None, Header()]
 
 def _account_view(db, acc: StrataAccount) -> dict:
     rows = db.execute(select(StrataMembership, Tenant).join(Tenant, Tenant.id == StrataMembership.tenant_id)
-                      .where(StrataMembership.account_id == acc.id, Tenant.state.notin_(("offboarding", "deleted")))
+                      .join(Principal, Principal.id == StrataMembership.principal_id)
+                      .where(StrataMembership.account_id == acc.id, Tenant.state.notin_(("offboarding", "deleted")),
+                             Principal.status == "active")
                       .order_by(StrataMembership.created_at)).all()
     on = mfa_enabled(db, acc.id)
     return {"id": acc.id, "email": acc.email, "mfa": {"enabled": on}, "has_password": has_password(acc),
@@ -889,7 +905,8 @@ class ReauthIn(BaseModel):
 @router.post("/mfa/disable")
 def mfa_disable(body: ReauthIn, request: Request, db: DB, authorization: Auth = None):
     """Turn two-factor sign-in off: needs the password and a current code (or a recovery code, for
-    a lost phone). Org tokens end, and the account's email gets a notice."""
+    a lost phone). Org tokens end, and the account's email gets a notice. In an organization that
+    requires MFA, the person's other credentials stop working too (authz.member_mfa)."""
     acc = current_account(db, authorization)
     if not totp_enabled(db, acc.id):
         raise errors.Conflict("two-factor authentication is already off")
@@ -1262,9 +1279,13 @@ def create_org(body: OrgIn, request: Request, db: DB, authorization: Auth = None
 
 
 def _membership(db, acc: StrataAccount, tenant_id: str) -> StrataMembership:
+    """The account's membership of the organization, while its principal is active: a member
+    removed through the control plane's API (DELETE /v1/tenants/{id}/members/{principal}) has no
+    say here either, whatever role the membership row still names."""
     m = db.scalars(select(StrataMembership).where(StrataMembership.account_id == acc.id,
                                                   StrataMembership.tenant_id == tenant_id)).first()
-    if m is None:
+    p = db.get(Principal, m.principal_id) if m is not None else None
+    if m is None or p is None or p.status != "active":
         raise errors.NotFound("organization not found")
     return m
 
@@ -1280,7 +1301,7 @@ def org_token(tenant_id: str, db: DB, authorization: Auth = None):
     m = _membership(db, acc, tenant_id)
     user = db.get(Principal, m.principal_id)
     t = db.get(Tenant, tenant_id)
-    if user is None or t is None or t.state in ("offboarding", "deleted"):
+    if user is None or user.status != "active" or t is None or t.state in ("offboarding", "deleted"):
         raise errors.NotFound("organization not found")
     require_member_mfa(db, t.id, m.principal_id)
     # Expired dashboard tokens are tidied as new ones are issued.
@@ -1315,8 +1336,10 @@ class OrgSettingsIn(BaseModel):
 
 @router.patch("/orgs/{tenant_id}/settings")
 def update_org_settings(tenant_id: str, body: OrgSettingsIn, request: Request, db: DB, authorization: Auth = None):
-    """The organization's settings (owners only). Requiring two-factor sign-in needs it on the
-    owner's own account first; turning it on ends the org tokens of members without it."""
+    """The organization's settings (owners only, with an active principal). Requiring two-factor
+    sign-in needs it on the owner's own account first; turning it on ends the org tokens of members
+    without it, and every other credential of theirs stops working while they're without it
+    (authz.member_mfa, checked on every request)."""
     acc = current_account(db, authorization)
     m = _membership(db, acc, tenant_id)
     if m.role != "owner":

@@ -56,7 +56,9 @@ PATHS = [
 # "ec": each query on the project's Teradata system (strata/teradata), recorded by the code that runs
 # it rather than per request, with its SQL redacted.
 SOURCES = [s for _, s in PATHS] + ["ec"]
-DASHBOARD, DASHBOARD_ROLE = ("assistant", "analytics"), "dashboard"  # called with a control-plane token
+# The assistant and analytics are called with a control-plane token: their handlers note this role once
+# the caller is authorized on the project (note_dashboard), never before.
+DASHBOARD, DASHBOARD_ROLE = ("assistant", "analytics"), "dashboard"
 MAX_BUFFER = 10_000
 MAX_PER_PROJECT = 2_000       # entries of one project in the buffer
 MAX_UNAUTHENTICATED = 1_000   # entries of requests refused before authentication, all projects
@@ -78,8 +80,9 @@ def match(path: str) -> tuple[str, str] | None:
     return None
 
 
-def begin() -> dict:
-    d: dict = {}
+def begin(project_id: str | None = None) -> dict:
+    """A recorded request to `project_id` (the one its path names) starts: handlers note into this."""
+    d: dict = {"_project": project_id} if project_id else {}
     _note.set(d)
     return d
 
@@ -94,6 +97,15 @@ def note(**kv) -> None:
     d = _note.get()
     if d is not None:
         d.update({k: v for k, v in kv.items() if v is not None})
+
+
+def note_dashboard(project_id: str) -> None:
+    """The assistant's and analytics' handlers, once the caller is authorized on `project_id`: the
+    request is the project's own console's. Anything refused before (another organization's
+    token, which gets a 404) stays unauthenticated, under the cap for those."""
+    d = _note.get()
+    if d is not None and not d.get("role") and d.get("_project") in (None, project_id):
+        d["role"] = DASHBOARD_ROLE
 
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
@@ -154,8 +166,9 @@ class Recorder:
         info = info or {}
         role = info.get("role")
         if not role:
-            # No handler accepted a credential: refused before authentication (or no route at all).
-            role = DASHBOARD_ROLE if source in DASHBOARD and status != 401 else UNAUTHENTICATED
+            # No handler accepted a credential, or none authorized it on this project: refused
+            # before authentication, a token of another organization (or no route at all).
+            role = UNAUTHENTICATED
         error = info.get("error")
         # Only the wake's own answer: a request that waited for the wake and then failed otherwise
         # is that failure.

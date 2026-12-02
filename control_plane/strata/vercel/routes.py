@@ -154,7 +154,8 @@ def _token(request: Request, db, inst: StrataVercelInstallation) -> str:
 
 
 def installation_view(db, inst: StrataVercelInstallation) -> dict:
-    links = db.scalars(select(StrataVercelLink).where(StrataVercelLink.installation_id == inst.id)).all()
+    links = db.scalars(select(StrataVercelLink).where(StrataVercelLink.installation_id == inst.id,
+                                                      StrataVercelLink.tenant_id == inst.tenant_id)).all()
     return {"id": inst.id, "configuration_id": inst.configuration_id, "status": inst.status,
             "scope": "team" if inst.team_id else "personal", "team_id": inst.team_id,
             "team_name": inst.team_name or (None if inst.team_id else "Personal account"),
@@ -274,6 +275,11 @@ def callback(body: CallbackIn, request: Request, db: DB, authorization: Auth = N
                               next_step="Uninstall it there first.")
     sec = put_secret(db, request.app.state.platform.vault, tenant_id=pend.tenant_id, project_id=None,
                      region=s.region, name="vercel-access-token", value=token)
+    if inst is not None and inst.tenant_id != pend.tenant_id:
+        # A removed installation installed again for another organization: it moves there without
+        # the previous organization's links (dead since the uninstall; Vercel removed their
+        # variables with the integration), which would otherwise count, and block, in the new one.
+        _release_links(db, inst, pend.tenant_id)
     if inst is None:
         inst = StrataVercelInstallation(tenant_id=pend.tenant_id, configuration_id=cfg)
         db.add(inst)
@@ -313,6 +319,22 @@ def confirm(tenant_id: str, inst_id: str, db: DB, ctx: CTX):
     audit(db, ctx, "strata.vercel.confirm", tenant_id=tenant_id, result="ok", configuration_id=inst.configuration_id)
     db.commit()
     return installation_view(db, inst)
+
+
+def _release_links(db, inst: StrataVercelInstallation, new_tenant: str) -> int:
+    """Drop the links other organizations than `new_tenant` hold on this installation (audited in
+    their own log). Returns how many."""
+    from ...authz import SYSTEM, audit
+
+    gone = db.scalars(select(StrataVercelLink).where(StrataVercelLink.installation_id == inst.id,
+                                                     StrataVercelLink.tenant_id != new_tenant)).all()
+    for link in gone:
+        audit(db, SYSTEM, "strata.vercel.unlink", tenant_id=link.tenant_id, project_id=link.project_id,
+              result="ok", vercel_project=link.vercel_project_id, reason="installation connected to another "
+                                                                         "organization")
+        db.delete(link)
+    db.flush()
+    return len(gone)
 
 
 def _remove_installation(db, platform, inst: StrataVercelInstallation, why: str) -> int:
@@ -450,6 +472,11 @@ def create_links(project_id: str, body: LinkIn, request: Request, db: DB, ctx: C
         taken = db.scalars(select(StrataVercelLink).where(StrataVercelLink.installation_id == inst.id,
                                                           StrataVercelLink.vercel_project_id == info["id"],
                                                           StrataVercelLink.git_branch == branch)).first()
+        if taken is not None and taken.tenant_id != proj.tenant_id:
+            # Left by the organization this installation belonged to before (a reclaim recorded
+            # before links were released on reclaim): never this organization's to report or keep.
+            _release_links(db, inst, proj.tenant_id)
+            taken = None
         if taken is not None:
             raise errors.Conflict(f"{info['name']} is already linked" + (" to this project" if
                                   taken.project_id == proj.id else " to another Strata project"),

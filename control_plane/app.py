@@ -228,7 +228,7 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
         if dp is None:
             response = await call_next(request)
         else:
-            info = strata_obs.begin()
+            info = strata_obs.begin(dp[0])
             try:
                 response = await call_next(request)
             except Exception:
