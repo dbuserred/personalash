@@ -353,7 +353,10 @@ class Session:
     async def cmd_help(self, rest, out, **_):
         w = T.split(rest)
         if w:
-            hits = [h for h in HELP if h[0].split()[0].lstrip("\\") == w[0].lstrip("\\") or h[0].startswith(w[0])]
+            want = w[0].lstrip("\\")
+            # An entry can cover several commands ("tables / describe <table>", "echo <text> / sleep <s>").
+            hits = [h for h in HELP if want in {p.split()[0].lstrip("\\") for p in h[0].split(" / ") if p.strip()}
+                    or h[0].startswith(w[0])]
             if not hits:
                 raise CommandError(f"no command {w[0]!r}")
             for u, d in hits:
@@ -613,8 +616,7 @@ class Session:
                 anon, payload = True, payload[:-len(part)].strip()
         if path == "--anon":
             anon, (path, payload) = True, T.first(payload)
-        if not path.startswith("/") or not re.match(r"^/[A-Za-z0-9_\-.,:;=&?*()!~'+@$%]*$", path) \
-                or ".." in path or "//" in path or re.search(r"%(2e|2f|5c|00)", path, re.I):
+        if not _rest_path_ok(path):
             raise CommandError("the path must be under the REST API, e.g. /todos?select=*")
         body = None
         if payload:
@@ -1307,17 +1309,37 @@ def _file_bytes(file: dict, limit: int = MAX_FILE) -> bytes:
     return data
 
 
+_REST_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.,:;=&*()!~'+@$%")
+
+
+def _rest_path_ok(path: str) -> bool:
+    """`rest`'s path stays under /rest/v1: it starts with one /, so it holds no scheme or host, and
+    has no .., //, backslash, space or encoded . / \\ NUL. The table part may use letters beyond
+    ASCII (a table named café); the query string, sent as parameters, also PostgREST's double
+    quotes (in.("a,b")) and any printable text (name=eq.Zürich)."""
+    if not path.startswith("/") or ".." in path or "//" in path or re.search(r"%(2e|2f|5c|00)", path, re.I):
+        return False
+    table, _, query = path.partition("?")
+    return (all(c in _REST_CHARS or (ord(c) > 127 and c.isalnum()) for c in table[1:])
+            and all(c in _REST_CHARS or c in '?"' or (ord(c) > 127 and c.isprintable()) for c in query))
+
+
 def _lines(body: str):
-    """Script lines; a line ending with a backslash continues on the next."""
-    buf = ""
+    """Script lines, one per line of the editor so the n-th is line n there ("stopped at line n"); a
+    line ending with a backslash continues on the next: the joined line comes at the line it starts
+    on, and each line it took in after that comes as an empty line (skipped)."""
+    buf, joined = "", 0
     for raw in body.splitlines():
         if raw.endswith("\\") and not raw.endswith("\\\\"):
             buf += raw[:-1] + " "
+            joined += 1
             continue
         yield buf + raw
-        buf = ""
+        yield from [""] * joined
+        buf, joined = "", 0
     if buf:
         yield buf
+        yield from [""] * (joined - 1)
 
 
 _VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]{0,63})\}")

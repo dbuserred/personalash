@@ -33,7 +33,10 @@ projects, the Mercury engine and the secret store), so it doubles as an end-to-e
      and delete rows.
    - **SQL editor:** run any SQL as the project's owner. A Postgres error comes back with its
      message and SQLSTATE (`details.pg_code`); a missing table or view (42P01, "relation does not
-     exist") is a 400 with code `undefined_table`, not a 404, as from the terminal's `sql`.
+     exist") is a 400 with code `undefined_table`, not a 404, as from the terminal's `sql`. A
+     script runs in one transaction; a statement Postgres won't run in one (`VACUUM`,
+     `CREATE INDEX CONCURRENTLY`...) runs outside it when it is the whole script, with the same
+     role and limits, and is refused with that explanation when other statements come with it.
    - **Authentication:** list, add and delete the app's end users.
    - **Storage:** buckets and files.
    - **API docs:** generated from the project's own tables.
@@ -246,6 +249,8 @@ Every form has **Preview SQL**, which shows the exact statement before anything 
 The form writes `CREATE [OR REPLACE] FUNCTION` from its fields: schema, name, arguments (name and
 type), return type (`void`, a type, `setof <type>` or `trigger`), language (`sql` or `plpgsql`),
 volatility, and the body. Functions in `public` can be called over REST at `/rest/v1/rpc/<name>`.
+Saving **Edit** with other argument types, argument names or return type replaces the function:
+the old one is dropped first, in the same migration, rather than left beside a new overload.
 
 **SECURITY DEFINER** makes a function run with the database owner's rights, past row-level
 security. Use it only when a function must do something its caller can't (for example, read one
@@ -263,6 +268,7 @@ limit; if that's not enough, it stops, drops the unfinished index, and tells you
 when the table is quieter (or to build without CONCURRENTLY). If the unfinished index can't be
 dropped right away (whatever blocked the build blocks that too), it is listed as **invalid**
 (Postgres doesn't use it): delete it from the page. Deleting an index is also done concurrently.
+On a partitioned table both are done without CONCURRENTLY (Postgres can't), so writes wait for them.
 
 A **partial index** ("Only rows where") takes one expression on the table's columns, such as
 `status = 'active'`; Postgres checks it before anything runs. `hnsw` and `ivfflat` appear when
@@ -313,7 +319,8 @@ port, database, user; never the password).
 - the project's `strata.schema_migrations` table: files the GitHub integration applied, with their
   commit;
 - the control plane's audit trail, which keeps each change's SQL SHA-256 and first 200 characters,
-  and who made it.
+  and who made it. GitHub migrations (and `seed.sql`) applied to a pull request's preview branch
+  aren't listed: they changed that branch, not `main`.
 
 The two tables live in your database, so anyone with the service key could edit them; the audit
 trail can't be edited. An entry whose SHA-256 is in the audit is marked **audited**; one that

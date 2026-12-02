@@ -32,6 +32,7 @@ import math
 import re
 import secrets
 import time
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any
@@ -240,8 +241,19 @@ def stream_result(conn, query: str, *, single: bool, max_rows: int, stop_early: 
         cols = [(res.fname(i).decode(enc, "replace"), res.ftype(i), res.fformat(i)) for i in range(res.nfields)]
         reg = conn.adapters.types
         return {"columns": [c[0] for c in cols], "types": [getattr(reg.get(c[1]), "name", None) for c in cols],
-                "loaders": [tx.get_loader(c[1], c[2]) for c in cols], "rows": [], "bytes": 0,
+                "loaders": [tx.get_loader(_LOAD_AS_TEXT.get(c[1], c[1]) if c[2] == 0 else c[1], c[2])
+                            for c in cols],
+                "cells": [json_safe if c[1] in _JSON_OIDS else _cell for c in cols], "rows": [], "bytes": 0,
                 "truncated": False, "cells_truncated": False}
+
+    def load(loader, val, fmt):
+        """A value as its Python type; one Python can't hold (a date before year 1 or 'infinity',
+        a timestamp beyond year 9999) as Postgres's own text, rather than failing the whole result."""
+        try:
+            return loader.load(val)
+        except (psycopg.DataError, ValueError, OverflowError):
+            raw = bytes(val)
+            return raw.decode(enc, "replace") if fmt == 0 else "\\x" + raw.hex()
 
     try:
         with conn.lock:
@@ -269,7 +281,7 @@ def stream_result(conn, query: str, *, single: bool, max_rows: int, stop_early: 
                             conn.cancel_safe(timeout=5)
                     else:
                         row = []
-                        for i, loader in enumerate(cur["loaders"]):
+                        for i, (loader, cell) in enumerate(zip(cur["loaders"], cur["cells"])):
                             val = res.get_value(0, i)
                             if val is None:
                                 row.append(None)
@@ -281,7 +293,7 @@ def stream_result(conn, query: str, *, single: bool, max_rows: int, stop_early: 
                                 cur["cells_truncated"] = cur["truncated"] = True
                                 n = MAX_CELL_BYTES
                             else:
-                                row.append(_cell(loader.load(val)))
+                                row.append(cell(load(loader, val, res.fformat(i))))
                             cur["bytes"] += n
                         cur["rows"].append(row)
                 elif st in (S.TUPLES_OK, S.COMMAND_OK, S.EMPTY_QUERY):
@@ -798,9 +810,19 @@ def _run(pdb: ProjectDB, who: Caller, fn):
 # ---- REST: /rest/v1 --------------------------------------------------------------------------------------
 
 def _q(name: str) -> str:
+    """A name for something new (an imported table, its columns): letters, digits and underscores."""
     if not IDENT.match(name):
         raise errors.InvalidRequest(f"invalid name {name[:80]!r}", next_step="Use letters, digits and underscores.")
     return '"' + name + '"'
+
+
+def _qi(name: str) -> str:
+    """An existing table's, column's or function's name, as quote_ident quotes it: any name Postgres
+    allows ("order items", café), a double quote in it doubled so it can't end the identifier. The
+    REST handlers only quote names they found in the catalog first (_columns, the function lookup)."""
+    if not isinstance(name, str) or not name or "\x00" in name or len(name.encode()) > 63:
+        raise errors.InvalidRequest(f"invalid name {str(name)[:80]!r}")
+    return '"' + name.replace('"', '""') + '"'
 
 
 def _columns(conn, table: str) -> dict[str, str]:
@@ -827,7 +849,7 @@ def _where(params, cols: dict[str, str]) -> tuple[str, list]:
             raise errors.InvalidRequest(f"unknown column {col!r}", next_step=f"Columns: {', '.join(cols)}.")
         neg = raw.startswith("not.")
         op, _, val = (raw[4:] if neg else raw).partition(".")
-        c = _q(col)
+        c = _qi(col)
         if op in OPS:
             v = val.replace("*", "%") if op in ("like", "ilike") else val
             expr, a = f"{c} {OPS[op]} %s", [v]
@@ -889,7 +911,7 @@ def _select_list(params, cols) -> str:
     for n in names:
         if n not in cols:
             raise errors.InvalidRequest(f"unknown column {n!r} in select")
-    return ", ".join(_q(n) for n in names)
+    return ", ".join(_qi(n) for n in names)
 
 
 def _order(params, cols) -> str:
@@ -900,7 +922,7 @@ def _order(params, cols) -> str:
             raise errors.InvalidRequest(f"unknown column {col!r} in order")
         d = " DESC" if "desc" in mods else " ASC"
         n = " NULLS FIRST" if "nullsfirst" in mods else (" NULLS LAST" if "nullslast" in mods else "")
-        out.append(_q(col) + d + n)
+        out.append(_qi(col) + d + n)
     return (" ORDER BY " + ", ".join(out)) if out else ""
 
 
@@ -947,12 +969,12 @@ def rest_read(ref: str, table: str, request: Request, db: DB, apikey: Key = None
         cols = _columns(conn, table)
         where, args = _where(params, cols)
         limit, offset = _int(params, "limit", MAX_ROWS, MAX_ROWS), _int(params, "offset", 0)
-        sql_ = (f"SELECT {_select_list(params, cols)} FROM public.{_q(table)}{where}{_order(params, cols)}"
+        sql_ = (f"SELECT {_select_list(params, cols)} FROM public.{_qi(table)}{where}{_order(params, cols)}"
                 f" LIMIT {limit} OFFSET {offset}")
         rows = conn.execute(f"SELECT coalesce(json_agg(r), '[]'::json) FROM ({sql_}) r", args).fetchone()[0]
         headers = {}
         if prefer.get("count") == "exact":
-            total = conn.execute(f"SELECT count(*) FROM public.{_q(table)}{where}", args).fetchone()[0]
+            total = conn.execute(f"SELECT count(*) FROM public.{_qi(table)}{where}", args).fetchone()[0]
             end = offset + len(rows) - 1
             headers["Content-Range"] = f"{offset}-{end}/{total}" if rows else f"*/{total}"
         return _one_row(request, rows), headers
@@ -977,17 +999,17 @@ async def rest_insert(ref: str, table: str, request: Request, db: DB, apikey: Ke
 
     def insert(conn, cols, batch, target):
         names = sorted({k for r in batch for k in r})
-        ql = ", ".join(_q(n) for n in names)
+        ql = ", ".join(_qi(n) for n in names)
         conflict = ""
         if target is not None:
             if prefer["resolution"] == "ignore-duplicates":
-                conflict = f" ON CONFLICT ({', '.join(_q(c) for c in target)}) DO NOTHING"
+                conflict = f" ON CONFLICT ({', '.join(_qi(c) for c in target)}) DO NOTHING"
             else:
-                sets = ", ".join(f"{_q(n)} = EXCLUDED.{_q(n)}" for n in names if n not in target)
-                conflict = (f" ON CONFLICT ({', '.join(_q(c) for c in target)}) "
+                sets = ", ".join(f"{_qi(n)} = EXCLUDED.{_qi(n)}" for n in names if n not in target)
+                conflict = (f" ON CONFLICT ({', '.join(_qi(c) for c in target)}) "
                             + (f"DO UPDATE SET {sets}" if sets else "DO NOTHING"))
-        sql_ = (f"INSERT INTO public.{_q(table)} ({ql}) SELECT {ql} FROM "
-                f"json_populate_recordset(NULL::public.{_q(table)}, %s){conflict}")
+        sql_ = (f"INSERT INTO public.{_qi(table)} ({ql}) SELECT {ql} FROM "
+                f"json_populate_recordset(NULL::public.{_qi(table)}, %s){conflict}")
         if prefer.get("return") == "representation":
             return conn.execute(f"WITH ins AS ({sql_} RETURNING {_select_list(params, cols)}) "
                                 "SELECT coalesce(json_agg(ins), '[]'::json) FROM ins",
@@ -1046,9 +1068,9 @@ async def rest_update(ref: str, table: str, request: Request, db: DB, apikey: Ke
         if not where:
             raise errors.InvalidRequest("an update needs a filter", next_step="Add one, e.g. ?id=eq.1.")
         names = list(body)
-        ql = ", ".join(_q(n) for n in names)
-        sql_ = (f"UPDATE public.{_q(table)} SET ({ql}) = (SELECT {ql} FROM "
-                f"json_populate_record(NULL::public.{_q(table)}, %s)){where}")
+        ql = ", ".join(_qi(n) for n in names)
+        sql_ = (f"UPDATE public.{_qi(table)} SET ({ql}) = (SELECT {ql} FROM "
+                f"json_populate_record(NULL::public.{_qi(table)}, %s)){where}")
         a = [json.dumps(body), *args]
         if prefer.get("return") == "representation":
             return _one_row(request, conn.execute(
@@ -1072,7 +1094,7 @@ def rest_delete(ref: str, table: str, request: Request, db: DB, apikey: Key = No
         where, args = _where(params, cols)
         if not where:
             raise errors.InvalidRequest("a delete needs a filter", next_step="Add one, e.g. ?id=eq.1.")
-        sql_ = f"DELETE FROM public.{_q(table)}{where}"
+        sql_ = f"DELETE FROM public.{_qi(table)}{where}"
         if prefer.get("return") == "representation":
             return _one_row(request, conn.execute(
                 f"WITH d AS ({sql_} RETURNING {_select_list(params, cols)}) "
@@ -1104,13 +1126,13 @@ async def rest_rpc(ref: str, fn: str, request: Request, db: DB, apikey: Key = No
             raise errors.NotFound(f"function public.{fn} with arguments {sorted(body)} not found")
         names, types, setof, typtype = match[0]
         names = names or []  # a function without arguments has no argument names (NULL)
-        args = ", ".join(f"{_q(n)} => %s::{t}" for n, t in zip(names, types) if n in body)
+        args = ", ".join(f"{_qi(n)} => %s::{t}" for n, t in zip(names, types) if n in body)
         vals = [_rpc_arg(body[n], t) for n, t in zip(names, types) if n in body]
         if setof or typtype == "c":
-            sql_ = f"SELECT coalesce(json_agg(x), '[]'::json) FROM public.{_q(fn)}({args}) x"
+            sql_ = f"SELECT coalesce(json_agg(x), '[]'::json) FROM public.{_qi(fn)}({args}) x"
             out = conn.execute(sql_, vals).fetchone()[0]
             return out if setof else (out[0] if out else None)
-        return conn.execute(f"SELECT to_json(public.{_q(fn)}({args}))", vals).fetchone()[0]
+        return conn.execute(f"SELECT to_json(public.{_qi(fn)}({args}))", vals).fetchone()[0]
 
     return _json(_run(pdb, who, go))
 
@@ -1879,9 +1901,44 @@ async def pg_query(ref: str, request: Request, db: DB, branch: str | None = None
 
     # Several statements: the last one's result is shown. Rows are streamed and bounded
     # (MAX_ROWS, MAX_RESULT_BYTES, MAX_CELL_BYTES), never buffered whole (TM-AI-1).
-    out = _run(pdb, _owner(pdb), lambda conn: stream_result(conn, sql_, single=False, max_rows=MAX_ROWS))
+    try:
+        out = _run(pdb, _owner(pdb), lambda conn: stream_result(conn, sql_, single=False, max_rows=MAX_ROWS))
+    except errors.ControlPlaneError as exc:
+        if exc.details.get("pg_code") != "25001":
+            raise
+        out = _run_outside_transaction(pdb, _owner(pdb), sql_, exc)
     out["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 1)
     return out
+
+
+def _run_outside_transaction(pdb: ProjectDB, who: Caller, query: str, refused: errors.ControlPlaneError) -> dict:
+    """The SQL editor's script when Postgres refused it in a transaction block (25001: VACUUM, CREATE
+    or DROP INDEX CONCURRENTLY, REINDEX CONCURRENTLY...); the transaction it ran in was rolled back.
+    A script that is that one statement runs again on its own, outside a transaction: on a new
+    autocommit connection (closed after, never reused), as the same role with the same claims, under
+    the same statement_timeout and wall-clock deadline, as one statement of the extended protocol, so
+    nothing can follow it (TM-DATAPLANE-6). A script of several statements is refused with why."""
+    import psycopg
+
+    try:
+        conn = psycopg.connect(pdb.dsn, autocommit=True, connect_timeout=10)
+    except psycopg.OperationalError as exc:
+        raise errors.Unavailable("the project's database can't be reached", retry_after=2) from exc
+    try:
+        conn.execute(f"SET statement_timeout = '{STATEMENT_TIMEOUT}'")
+        conn.execute(f'SET ROLE "{pdb.db_role(who.role)}"')
+        conn.execute("SELECT set_config('request.jwt.claims', %s, false)", (json.dumps(who.claims),))
+        with deadline(conn):
+            return stream_result(conn, query, single=True, max_rows=MAX_ROWS)
+    except psycopg.Error as exc:
+        if getattr(getattr(exc, "diag", None), "sqlstate", None) == "42601" and "multiple commands" in str(exc):
+            raise errors.InvalidRequest(
+                f"{refused.message}: the SQL editor runs a script of several statements in one transaction",
+                pg_code="25001", next_step="Run that statement on its own (only it in the editor): a single "
+                                           "statement that can't run in a transaction runs outside one.") from None
+        raise _pg_error(exc) from None
+    finally:
+        conn.close()
 
 
 JS_SAFE_INT = 2 ** 53 - 1
@@ -1913,19 +1970,46 @@ def json_safe(v):
     return v
 
 
+# Result columns loaded through another type's text loader: an interval as Postgres's own text
+# ("1 mon", not timedelta's "30 days, 0:00:00", which loses months), an interval[] as a text[].
+_LOAD_AS_TEXT = {1186: 25, 1187: 1009}
+# json / jsonb: a document's numbers stay JSON numbers (only NaN / Infinity, which JSON lacks, change).
+_JSON_OIDS = {114, 3802}
+
+
+def _interval_text(v: timedelta) -> str:
+    """A Python timedelta in Postgres's interval text form ("1 day 02:00:00", "-00:00:01")."""
+    neg = "-" if v < timedelta(0) else ""
+    a = abs(v)
+    hh, rest = divmod(a.seconds, 3600)
+    hms = f"{hh:02d}:{rest // 60:02d}:{rest % 60:02d}" + (f".{a.microseconds:06d}".rstrip("0") if a.microseconds else "")
+    parts = [f"{neg}{a.days} day{'' if a.days == 1 else 's'}"] if a.days else []
+    if a.seconds or a.microseconds or not a.days:
+        parts.append(neg + hms)
+    return " ".join(parts)
+
+
 def _cell(v):
     """A value for a result grid (SQL editor, MCP execute_sql). numeric keeps its exact text
     ("806663.00", not 806663.0), and so does an integer a browser can't hold exactly (beyond
     2^53); NaN and +/-Infinity become the text "NaN", "Infinity", "-Infinity" (JSON has no such
-    numbers); other numbers stay JSON numbers. The REST API is unaffected: it answers what Postgres's
-    json does, numbers as numbers, like PostgREST."""
+    numbers); other numbers stay JSON numbers. An array's elements get the same treatment (a
+    numeric[] keeps "1.10", a bytea[] holds \\x text); a json document inside one is only made
+    JSON-safe. The REST API is unaffected: it answers what Postgres's json does, numbers as numbers,
+    like PostgREST."""
     if isinstance(v, Decimal):
         return str(v)
     if isinstance(v, int) and not isinstance(v, bool) and abs(v) > JS_SAFE_INT:
         return str(v)
     if isinstance(v, float) and not math.isfinite(v):
         return _nonfinite(v)
-    if v is None or isinstance(v, (bool, int, float, str, list, dict)):
+    if isinstance(v, (list, tuple)):
+        return [_cell(x) for x in v]
+    if isinstance(v, dict):
+        return json_safe(v)
+    if isinstance(v, timedelta):
+        return _interval_text(v)
+    if v is None or isinstance(v, (bool, int, float, str)):
         return v
     if isinstance(v, (bytes, memoryview)):
         return "\\x" + bytes(v).hex()
