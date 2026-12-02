@@ -88,3 +88,21 @@ spec:
       volumes:
         - {name: tmp, emptyDir: {}}
         - {name: loadtest, configMap: {name: cp-cap-loadtest}}
+---
+# The test's pods talk to each other, the store and DNS; nothing outside the namespace may reach
+# them (its API has open sign-up), and, like the control plane's own pods (cp.egress in the chart),
+# they may not reach the node's instance metadata service, so the node's role stays out of reach.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: cp-capacity}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: [{podSelector: {}}]
+  egress:
+    - to: [{podSelector: {}}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}}]
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+    - to:
+        - ipBlock: {cidr: 0.0.0.0/0, except: [169.254.169.254/32]}

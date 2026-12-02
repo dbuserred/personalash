@@ -2085,6 +2085,11 @@ store_query() {  # store_query <sql>: run one statement on the control plane's s
     sh -c 'exec psql "$(printf %s "$CP_DATABASE_URL" | sed "s/+psycopg//")" -tAc "$1"' psql "$1"
 }
 
+store_script() {  # store_script < sql: statements on stdin, for SQL that carries a secret (never in argv)
+  kubectl exec -i -n "$NS" deploy/cp-control-plane-api -c api -- \
+    sh -c 'exec psql "$(printf %s "$CP_DATABASE_URL" | sed "s/+psycopg//")" -v ON_ERROR_STOP=1 -tAq'
+}
+
 capacity_job() {  # capacity_job <name> <command, as a JSON list's items> <deadline s> <cpu>
   local image
   # Staging's image, the one the test's API and controller run: the migration job runs before they
@@ -2117,17 +2122,31 @@ capacity_start() {
     opts+=", \"$x\""
   done
   image="$(kubectl get deploy -n "$NS" cp-control-plane-api -o jsonpath='{.spec.template.spec.containers[0].image}')"
-  log "capacity test: its own database, cp_capacity, on the control plane's store"
-  if [ "$(store_query "select count(*) from pg_database where datname = 'cp_capacity'")" != 1 ]; then
-    store_query "create database cp_capacity" >/dev/null
-  fi
-  # The store's URL, pointing at cp_capacity, goes from secret to secret: never on a command line.
+  log "capacity test: its own login and database, cp_capacity, on the control plane's store"
+  # Its own login, owning only cp_capacity: never the store's master user, which could read every
+  # tenant's records in the control plane's database. A database left by an interrupted run is
+  # test data; it is made again, owned by the new login. The password travels on stdin.
+  CAP_DB_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+  export CAP_DB_PASSWORD
+  python3 -c '
+import os
+pw = os.environ["CAP_DB_PASSWORD"]
+print("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = %s) THEN "
+      "CREATE ROLE cp_capacity LOGIN; END IF; END $$;" % "'"'"'cp_capacity'"'"'")
+print("ALTER ROLE cp_capacity LOGIN PASSWORD %s;" % ("'"'"'" + pw + "'"'"'"))
+print("GRANT cp_capacity TO CURRENT_USER;")  # so the store user may make it a database owner
+print("DROP DATABASE IF EXISTS cp_capacity WITH (FORCE);")
+print("CREATE DATABASE cp_capacity OWNER cp_capacity;")' | store_script >/dev/null
+  # The URL (cp_capacity's login, same host) goes from secret to secret: never on a command line.
   url="$(secret_field cp-secrets CP_DATABASE_URL | python3 -c '
-import sys, urllib.parse as u
+import os, sys, urllib.parse as u
 p = u.urlsplit(sys.stdin.read().strip())
 q = dict(u.parse_qsl(p.query))
 q.setdefault("sslmode", "require")
-print(u.urlunsplit(p._replace(path="/cp_capacity", query=u.urlencode(q))))')"
+host = p.hostname if ":" not in (p.hostname or "") else f"[{p.hostname}]"
+netloc = "cp_capacity:%s@%s%s" % (u.quote(os.environ["CAP_DB_PASSWORD"], safe=""), host, f":{p.port}" if p.port else "")
+print(u.urlunsplit(p._replace(netloc=netloc, path="/cp_capacity", query=u.urlencode(q))))')"
+  unset CAP_DB_PASSWORD
   master="$(python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
   admin="$(python3 -c 'import secrets; print("cap-" + secrets.token_urlsafe(24))')"
   kubectl create namespace "$CAP_NS" >/dev/null
@@ -2148,7 +2167,7 @@ print(u.urlunsplit(p._replace(path="/cp_capacity", query=u.urlencode(q))))')"
   log "capacity test started. It runs for hours; the report grows after each stage:"
   log "  deploy/aws/deploy.sh capacity status   (progress)"
   log "  deploy/aws/deploy.sh capacity report   (writes capacity-report.md here)"
-  log "  deploy/aws/deploy.sh capacity stop     (deletes the namespace and the cp_capacity database)"
+  log "  deploy/aws/deploy.sh capacity stop     (deletes the namespace, the cp_capacity database and its login)"
 }
 
 capacity_report() {
@@ -2166,9 +2185,10 @@ capacity_report() {
 }
 
 capacity_stop() {
-  log "capacity test: deleting namespace $CAP_NS and database cp_capacity"
+  log "capacity test: deleting namespace $CAP_NS, database cp_capacity and its login"
   kubectl delete namespace "$CAP_NS" --ignore-not-found --wait=true >/dev/null
   store_query "drop database if exists cp_capacity with (force)" >/dev/null
+  store_query "drop role if exists cp_capacity" >/dev/null
   log "capacity test removed"
 }
 

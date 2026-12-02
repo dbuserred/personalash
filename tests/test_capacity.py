@@ -85,3 +85,28 @@ def test_start_migrates_before_the_api_and_reads_nothing_from_it_until_then():
     job = deploy[deploy.index("capacity_job() {"):deploy.index("capacity_wait() {")]
     assert start.index("capacity_wait cap-migrate") < start.index("k8s/capacity.yaml")
     assert "cp-cap-api" not in job and "cp-control-plane-api" in job
+
+
+def test_the_test_logs_in_as_its_own_role_never_the_stores_master():
+    """The test's pods held the store's master login (cpadmin, rds_superuser) pointed at
+    cp_capacity: one connection string away from every tenant's records in the cp database. It has
+    its own login now, owning only cp_capacity, made with SQL sent on stdin (never in argv), and
+    dropped on stop."""
+    deploy = (ROOT / "deploy/aws/deploy.sh").read_text()
+    start = deploy[deploy.index("capacity_start() {"):deploy.index("capacity_report() {")]
+    assert "CREATE DATABASE cp_capacity OWNER cp_capacity" in start
+    assert 'netloc = "cp_capacity:%s@' in start  # the URL's user is replaced, not just its path
+    assert "| store_script" in start and "PASSWORD" not in start.split("| store_script")[1].split("\n")[0]
+    helper = deploy[deploy.index("store_script() {"):]
+    assert "kubectl exec -i" in helper.split("}")[0]
+    stop = deploy[deploy.index("capacity_stop() {"):deploy.index("capacity_cmd() {")]
+    assert stop.index("drop database if exists cp_capacity") < stop.index("drop role if exists cp_capacity")
+
+
+def test_the_test_namespace_is_closed_and_cant_reach_instance_metadata():
+    docs = [d for d in yaml.safe_load_all((K8S / "capacity.yaml").read_text()) if d]
+    pol = next(d for d in docs if d["kind"] == "NetworkPolicy")
+    assert pol["spec"]["podSelector"] == {} and set(pol["spec"]["policyTypes"]) == {"Ingress", "Egress"}
+    assert pol["spec"]["ingress"] == [{"from": [{"podSelector": {}}]}]
+    blocks = [p["ipBlock"] for r in pol["spec"]["egress"] for p in r["to"] if "ipBlock" in p]
+    assert blocks and all("169.254.169.254/32" in b.get("except", []) for b in blocks)
