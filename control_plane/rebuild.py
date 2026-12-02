@@ -20,7 +20,8 @@ from .db import Base, make_engine, make_sessionmaker
 from .tiers import STORES, TIER0
 
 PACKAGE = Path(__file__).parent
-SKIP = {"ledger_entries", "schedules", "replication_watermarks", "controller_heartbeats"}  # rebuilt or local-only
+SKIP = {"ledger_entries", "schedules", "replication_watermarks", "replication_deletes", "directory_moves",
+        "controller_heartbeats"}  # rebuilt or local-only
 
 
 def release_digest(root: Path = PACKAGE) -> str:

@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from .. import errors
 from ..authz import Ctx
-from ..models import Operation, Project, Resource, Tenant, Workspace
+from ..models import Environment, Operation, Project, Resource, Tenant, Workspace
 from ..operations import commit_or_replay, find_replay, submit
 from .views import mutation, project_view, resource_view
 
@@ -32,7 +32,16 @@ def objects_for(db: Session, op: Operation) -> dict:
         r = db.get(Resource, op.resource_id)
         if r is not None:
             out["resource"] = resource_view(r)
+    if op.type == "environment.create" and op.request.get("environment_id"):
+        env = db.get(Environment, op.request["environment_id"])
+        if env is not None:
+            out["environment"] = environment_summary(env)
     return out
+
+
+def environment_summary(env: Environment) -> dict:
+    """What creating an environment answers with, the first time and on an idempotent replay."""
+    return {"id": env.id, "name": env.name, "tier": env.tier, "limits": env.limits, "state": env.state}
 
 
 def replay(db: Session, *, tenant_scope: str, scope_id: str, key: str | None, type: str,

@@ -504,11 +504,37 @@ class WriterLease(Base):
 
 
 class ReplicationWatermark(Base):
-    """How far asynchronous (Tier 1 and 2) shipping has got, per table."""
+    """How far asynchronous (Tier 1 and 2) shipping has got, per table. `value` is the forward
+    position's watermark-column value; `cursors` holds the full keyset positions (watermark value
+    and primary key) of the forward and the settling pass, and the marks the settling pass trails
+    (replication.Replicator.ship)."""
     __tablename__ = "replication_watermarks"
     table_name: Mapped[str] = mapped_column(String(64), primary_key=True)
     value: Mapped[str] = mapped_column(String(64))
+    cursors: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     shipped_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, onupdate=_now)
+
+
+class ReplicationDelete(Base):
+    """A row of a shipped (Tier 1 or 2) table deleted on the writer, not yet applied to the recovery
+    store. Written in the deleting transaction; shipping removes the row from the copy (unless the
+    writer has a row under that key again) and then forgets the entry. Local only."""
+    __tablename__ = "replication_deletes"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    table_name: Mapped[str] = mapped_column(String(64), index=True)
+    pk: Mapped[str] = mapped_column(Text)  # the key: its value, or a JSON list for a composite key
+    deleted_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+
+
+class DirectoryMove(Base):
+    """A move of a home region's tenants in the global directory that promotion could not make (the
+    directory was unavailable). Each controller pass of the new writer retries it until it is made."""
+    __tablename__ = "directory_moves"
+    home_region: Mapped[str] = mapped_column(String(32), primary_key=True)
+    to_region: Mapped[str] = mapped_column(String(32))
+    requested_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[str | None] = mapped_column(String(300), nullable=True)
 
 
 class RecoveryTest(Base):

@@ -40,7 +40,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--url", default=os.environ.get("CPCTL_URL"))
     p.add_argument("--token", default=os.environ.get("CPCTL_TOKEN"))
     p.add_argument("--idempotency-key", help="reuse to retry safely; defaults to a new key")
-    p.add_argument("--dry-run", action="store_true", help="show the estimate and admission outcome only")
+    p.add_argument("--dry-run", action="store_true",
+                   help="show the estimate and admission outcome only; nothing is changed")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("signup")
@@ -77,7 +78,9 @@ def build_parser() -> argparse.ArgumentParser:
     op.add_parser("get").add_argument("operation_id")
     w = op.add_parser("wait")
     w.add_argument("operation_id")
-    w.add_argument("--timeout", type=float, default=120)
+    w.add_argument("--timeout", type=float, default=120,
+                   help="seconds; exits 0 only if the operation succeeded, 1 if it failed or was cancelled, "
+                        "3 if it was still running when the timeout passed")
     op.add_parser("cancel").add_argument("operation_id")
 
     sub.add_parser("limits")
@@ -164,6 +167,11 @@ def run(argv: list[str], client: httpx.Client | None = None, out=sys.stdout) -> 
         return 0 if r.status_code < 400 else 1
 
     a = args
+    if a.dry_run and (a.cmd in ("signup", "iam") or (a.cmd == "ops" and a.action == "cancel")):
+        # Nothing to preview: refuse rather than do the real thing.
+        what = " ".join([a.cmd] + ([a.action] if getattr(a, "action", None) else []))
+        print(f"cpctl: --dry-run is not supported for '{what}'; nothing was done", file=sys.stderr)
+        return 2
     if a.cmd == "signup":
         r = client.post("/v1/signup", json={"email": a.email, "name": a.name}, headers=mutate)
         if r.status_code < 400:
@@ -176,7 +184,13 @@ def run(argv: list[str], client: httpx.Client | None = None, out=sys.stdout) -> 
     if a.cmd == "whoami":
         return show(client.get("/v1/whoami", headers=headers))
     if a.cmd == "limits":
-        return show(client.get(f"/v1/tenants/{cfg.get('tenant_id')}/limits", headers=headers))
+        # The tenant of the token in use, which a --token or CPCTL_TOKEN may not share with the saved sign-in.
+        who = client.get("/v1/whoami", headers=headers)
+        tenant_id = who.json().get("tenant_id") if who.status_code < 400 else None
+        if not tenant_id:
+            show(who)
+            return 1
+        return show(client.get(f"/v1/tenants/{tenant_id}/limits", headers=headers))
     if a.cmd == "projects":
         if a.action == "list":
             items, params = [], {"limit": 500}
@@ -202,17 +216,24 @@ def run(argv: list[str], client: httpx.Client | None = None, out=sys.stdout) -> 
         if a.action in ("health", "usage", "logs"):
             return show(client.get(f"/v1/projects/{pid}/{a.action}", headers=headers))
         if a.action == "delete":
-            return show(client.delete(f"/v1/projects/{pid}", headers=mutate))
+            return show(client.delete(f"/v1/projects/{pid}", headers=mutate, params=q))
         return show(client.post(f"/v1/projects/{pid}:{a.action}", headers=mutate, params=q))
     if a.cmd == "services":
         if a.action == "list":
             return show(client.get(f"/v1/projects/{a.project_id}/services", headers=headers))
-        return show(client.post(f"/v1/projects/{a.project_id}/services", json={"service": a.service}, headers=mutate))
+        return show(client.post(f"/v1/projects/{a.project_id}/services", json={"service": a.service}, headers=mutate,
+                                params=q))
     if a.cmd == "branches":
-        dbs = client.get(f"/v1/projects/{a.project_id}/resources", params={"kind": "database"}, headers=headers).json()
+        r = client.get(f"/v1/projects/{a.project_id}/resources", params={"kind": "database"}, headers=headers)
+        if r.status_code >= 400:
+            return show(r)
+        dbs = r.json().get("items") or []
+        if not dbs:
+            print(json.dumps({"error": "this project has no database to branch from"}, indent=2), file=out)
+            return 1
         spec = {k: v for k, v in (("from_branch", a.from_branch), ("ttl_s", a.ttl)) if v}
-        return show(client.post(f"/v1/projects/{a.project_id}/resources", headers=mutate, json={
-            "service": "mercury", "kind": "branch", "name": a.name, "parent_id": dbs["items"][0]["id"], "spec": spec}))
+        return show(client.post(f"/v1/projects/{a.project_id}/resources", headers=mutate, params=q, json={
+            "service": "mercury", "kind": "branch", "name": a.name, "parent_id": dbs[0]["id"], "spec": spec}))
     if a.cmd == "resources":
         return show(client.get(f"/v1/projects/{a.project_id}/resources", headers=headers))
     if a.cmd == "ops":
@@ -223,9 +244,16 @@ def run(argv: list[str], client: httpx.Client | None = None, out=sys.stdout) -> 
         deadline = time.monotonic() + a.timeout
         while True:  # CX-06: reopen and follow an operation after a disconnect
             r = client.get(f"/v1/operations/{a.operation_id}", headers=headers)
-            if r.status_code >= 400 or r.json()["state"] in ("succeeded", "failed", "cancelled") \
-                    or time.monotonic() > deadline:
+            if r.status_code >= 400:
                 return show(r)
+            state = r.json()["state"]
+            if state in ("succeeded", "failed", "cancelled"):
+                show(r)
+                return 0 if state == "succeeded" else 1
+            if time.monotonic() >= deadline:
+                show(r)
+                print(f"cpctl: timed out after {a.timeout:g}s; the operation is still {state}", file=sys.stderr)
+                return 3
             time.sleep(1)
     return 2
 

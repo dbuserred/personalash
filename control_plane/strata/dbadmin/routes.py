@@ -297,6 +297,44 @@ class FunctionIn(Body):
     search_path: list[str] | None = Field(default=None, max_length=10)
     allow_anon: bool = False
     replace: bool = False
+    oid: int | None = None  # with replace: the function the Edit form was opened on
+
+
+def _replaced_function(conn, body: FunctionIn, f: dict, types: list[str], rows: list) -> dict | None:
+    """The function an Edit replaces, when CREATE OR REPLACE can't: that only replaces a function with
+    the same argument types (a change makes a second overload, leaving the old one) and refuses a
+    new return type or renamed arguments. Then the old one is dropped first, in the same migration.
+    `rows`: the schema's functions of that name (oid, owner, extension, kind, result type, set,
+    argument names). The function edited is `body.oid`; without it, the one with the new arguments,
+    or the only one of that name."""
+    arg_types = types[:len(f["args"])]
+    sig = f"{qname(body.schema_, body.name)}({', '.join(arg_types)})"
+    same = conn.execute("SELECT pg_catalog.to_regprocedure(%s)::oid::bigint", (sig,)).fetchone()[0]
+    by_oid = {r[0]: r for r in rows}
+    if body.oid is not None:
+        if body.oid not in by_oid:
+            raise errors.NotFound(f"function {body.name[:63]} isn't there any more", next_step="Reload the page.")
+        if same is not None and same != body.oid:
+            raise errors.Conflict(f"{body.schema_}.{body.name}({', '.join(arg_types)}) already exists",
+                                  next_step="Edit that one, or choose other argument types.")
+        target = by_oid[body.oid]
+    elif same in by_oid:
+        target = by_oid[same]
+    elif len(rows) == 1:
+        target = rows[0]
+    else:
+        return None  # overloads, and no way to tell which one is meant: CREATE OR REPLACE as before
+    oid, _, _, kind, rettype, retset, argnames = target
+    if kind != "f":
+        return None
+    if oid == same:
+        ret, rtype = ddl.returns_clause(f["returns"])
+        new_ret = conn.execute("SELECT pg_catalog.to_regtype(%s)::oid::bigint", (rtype or ret,)).fetchone()[0]
+        old_names = list(argnames or []) + [""] * len(arg_types)
+        if (new_ret == rettype and ret.startswith("SETOF ") == retset
+                and old_names[:len(arg_types)] == [a.get("name") or "" for a in f["args"]]):
+            return None  # CREATE OR REPLACE does it in place (keeping its grants)
+    return catalog.function_ref(conn, oid)
 
 
 @router.get("/functions")
@@ -333,13 +371,18 @@ def save_function(project_id: str, body: FunctionIn, request: Request, db: DB, c
         sql, types = ddl.function_sql(f, names)
         check_types(conn, types)
         if body.replace:
-            row = conn.execute("""SELECT r.rolname, EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
-                    WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid = p.oid AND d.deptype = 'e')
+            rows = conn.execute("""SELECT p.oid::bigint, r.rolname, EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
+                    WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid = p.oid AND d.deptype = 'e'),
+                    p.prokind::text, p.prorettype::bigint, p.proretset,
+                    coalesce(p.proargnames[1:p.pronargs], '{}')
                 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
                 JOIN pg_catalog.pg_roles r ON r.oid = p.proowner WHERE n.nspname = %s AND p.proname = %s""",
-                               (body.schema_, body.name)).fetchone()
-            if row is not None and (row[0] != pdb.owner or row[1]):
+                                (body.schema_, body.name)).fetchall()
+            if any(r[1] != pdb.owner or r[2] for r in rows):
                 raise errors.Forbidden("that function belongs to an extension or the platform", policy="platform-schema")
+            drop = _replaced_function(conn, body, f, types, rows)
+            if drop is not None:
+                sql = ddl.drop_function_sql(drop) + "\n" + sql
         return sql
 
     sql = _read(pdb, check)
@@ -656,12 +699,16 @@ def create_index(project_id: str, body: IndexIn, request: Request, db: DB, ctx: 
             if row is None:
                 raise errors.InvalidRequest(f"operator class {body.opclass[:63]} doesn't exist for {body.method[:20]}")
             opclasses[body.opclass] = qname(row[0], body.opclass, "operator class")
+        if info["kind"] == "p":
+            # Postgres can't build an index on a partitioned table CONCURRENTLY (it builds one per
+            # partition in a single transaction): the form's default would always fail there.
+            spec["concurrently"] = False
         return ddl.index_sql(spec, info, where, opclasses)
 
     (sql, name) = _read(pdb, check, owner=True)
     if body.preview:
         return {"applied": False, "sql": sql}
-    if body.concurrently:
+    if spec["concurrently"]:
         return _concurrently(db, ctx, proj, pdb, "index.create", sql, body.schema_, name, True)
     return _apply(db, ctx, proj, pdb, "index.create", sql, body.table, name)
 
@@ -681,10 +728,11 @@ def drop_index(project_id: str, body: IndexDrop, request: Request, db: DB, ctx: 
         return ref
 
     ref = _read(pdb, check)
-    sql = ddl.drop_index_sql(ref, body.concurrently)
+    concurrently = body.concurrently and not ref["partitioned"]  # a partitioned index can't go CONCURRENTLY
+    sql = ddl.drop_index_sql(ref, concurrently)
     if body.preview:
         return {"applied": False, "sql": sql}
-    if body.concurrently:
+    if concurrently:
         return _concurrently(db, ctx, proj, pdb, "index.drop", sql, ref["schema"], ref["name"], False)
     return _apply(db, ctx, proj, pdb, "index.drop", sql, ref["name"])
 

@@ -144,17 +144,45 @@ def expanded(columns: list[str], rows: list[list]) -> str:
     return "\n".join(out)
 
 
+def _csv_value(v):
+    """A CSV field as the table shows it (and psql's --csv writes it): booleans t / f, NULL empty, a
+    json or array value as JSON with non-ASCII text as it is, not \\u escapes."""
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "t" if v else "f"
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, default=str, ensure_ascii=False)
+    return v
+
+
 def as_csv(columns: list[str], rows: list[list]) -> str:
     buf = io.StringIO()
     wr = csv.writer(buf, lineterminator="\n")
     wr.writerow(columns)
     for r in rows:
-        wr.writerow(["" if v is None else json.dumps(v) if isinstance(v, (dict, list)) else v for v in r])
+        wr.writerow([_csv_value(v) for v in r])
     return buf.getvalue().rstrip("\n")
 
 
+def _unique(columns: list[str]) -> list[str]:
+    """Column names as JSON keys: a name the result repeats (select a.id, b.id) becomes id_2, id_3, ...
+    so no column's values are lost (a JSON object keeps one value per key)."""
+    seen, counts, out = set(columns), {}, []
+    for c in columns:
+        n = counts[c] = counts.get(c, 0) + 1
+        if n == 1:
+            out.append(c)
+            continue
+        while f"{c}_{n}" in seen:
+            n += 1
+        seen.add(f"{c}_{n}")
+        out.append(f"{c}_{n}")
+    return out
+
+
 def as_json(columns: list[str], rows: list[list]) -> str:
-    return json.dumps([dict(zip(columns, r)) for r in rows], indent=2, default=str, ensure_ascii=False)
+    return json.dumps([dict(zip(_unique(columns), r)) for r in rows], indent=2, default=str, ensure_ascii=False)
 
 
 NUMERIC_TYPES = {"int2", "int4", "int8", "numeric", "float4", "float8", "oid", "money"}

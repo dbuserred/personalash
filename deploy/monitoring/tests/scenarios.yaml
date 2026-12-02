@@ -101,6 +101,17 @@
   series:
     'cp_drill_last_pass_timestamp_seconds{scenario="zone_loss"}': '0x90'
   fires: {CPRecoveryDrillsStale: 70m}
+- name: no drill ever passed (no series at all) warns too
+  series:
+    'cp_writer_fenced': '0x90'
+  fires: {CPRecoveryDrillsStale: 70m}
+- name: all four drills passed recently does not
+  series:
+    'cp_drill_last_pass_timestamp_seconds{scenario="zone_loss"}': '0x90'
+    'cp_drill_last_pass_timestamp_seconds{scenario="region_loss"}': '0x90'
+    'cp_drill_last_pass_timestamp_seconds{scenario="dependency_loss"}': '0x90'
+    'cp_drill_last_pass_timestamp_seconds{scenario="data_plane_independence"}': '0x90'
+  quiet: {CPRecoveryDrillsStale: 70m}
 
 # Restore drills: 691200 s is 8 days. Times before the test starts are negative.
 - name: a restore drill that last passed 9 days ago warns
@@ -158,6 +169,22 @@
     'kube_pod_status_ready{namespace="cp",pod="engine-2",condition="true"}': '1x10'
     'kube_pod_status_ready{namespace="cp",pod="engine-3",condition="true"}': '0x10'
   fires: {EngineInstancesNotReady: 8m}
+- name: no engine instance ready warns
+  series:
+    'kube_pod_status_ready{namespace="cp",pod="engine-1",condition="true"}': '0x10'
+    'kube_pod_status_ready{namespace="cp",pod="engine-2",condition="true"}': '0x10'
+    'kube_pod_status_ready{namespace="cp",pod="engine-3",condition="true"}': '0x10'
+  fires: {EngineInstancesNotReady: 8m}
+- name: no engine pods at all (no readiness series) warns
+  series:
+    'up{job="cp-api"}': '1x10'
+  fires: {EngineInstancesNotReady: 8m}
+- name: three engine instances ready does not
+  series:
+    'kube_pod_status_ready{namespace="cp",pod="engine-1",condition="true"}': '1x10'
+    'kube_pod_status_ready{namespace="cp",pod="engine-2",condition="true"}': '1x10'
+    'kube_pod_status_ready{namespace="cp",pod="engine-3",condition="true"}': '1x10'
+  quiet: {EngineInstancesNotReady: 8m}
 - name: a never-backed-up engine (no backups configured) doesn't warn about stale backups
   series:
     'cnpg_collector_last_available_backup_timestamp{pod="engine-1"}': '0x60'
@@ -181,6 +208,17 @@
     'cp_notification_oldest_pending_age_seconds': '1000+60x30'
     'cp_usage_outbox': '12x60'
   fires: {CPNotificationsStuck: 15m, CPUsageHeldBack: 40m}
+- name: alert emails given up as failed warn at once
+  series:
+    'cp_notifications_failed_recent{kind="email"}': '0 0 0 2x10'
+    'cp_notifications_failed_recent{kind="webhook"}': '0x13'
+  fires: {CPNotificationsFailing: 5m}
+  quiet: {CPNotificationsFailing: 1m}
+- name: a customer's failing webhook is theirs, not the platform's
+  series:
+    'cp_notifications_failed_recent{kind="email"}': '0x13'
+    'cp_notifications_failed_recent{kind="webhook"}': '3x13'
+  quiet: {CPNotificationsFailing: 10m}
 - name: a canary that stopped succeeding warns
   series:
     'kube_cronjob_status_last_successful_time{namespace="cp",cronjob="canary"}': '0x40'

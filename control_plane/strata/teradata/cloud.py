@@ -262,21 +262,29 @@ def limit(key: str, n: int, window_s: float, what: str) -> None:
 
 # ---- start and stop, as operations --------------------------------------------------------------------------
 
+_OPPOSITE = {"start": "stop", "stop": "start"}
+_PAST = {"start": "started", "stop": "stopped"}
+
+
 def live_operation(db, project_id: str, name: str, action: str):
-    """An operation already starting (or stopping) this environment, if one is in flight."""
+    """An operation already starting (or stopping) this environment, if one is in flight (one being
+    cancelled is not)."""
     from sqlalchemy import select
 
     from ...models import Operation
 
     for op in db.scalars(select(Operation).where(Operation.project_id == project_id, Operation.type == TYPES[action],
                                                  Operation.state.in_(("accepted", "running")))):
-        if (op.request or {}).get("environment") == name:
+        if (op.request or {}).get("environment") == name and not op.cancel_requested:
             return op
     return None
 
 
 def submit(db, ctx, platform, proj, name: str, action: str, *, key: str | None, trigger: str):
-    """Queue a start or stop. Returns (operation, replayed); never two at once for one environment."""
+    """Queue a start or stop. Returns (operation, replayed); never two at once for one environment.
+    A start (or stop) still in flight when the opposite is asked for is overtaken: it is cancelled,
+    so it neither waits out its 15 minutes for a state that won't come nor swallows the next request
+    (which would be returned that dead operation)."""
     from ...authz import audit
     from ...operations import submit as submit_op
 
@@ -291,6 +299,10 @@ def submit(db, ctx, platform, proj, name: str, action: str, *, key: str | None, 
                    project_id=proj.id, idempotency_key=key, trigger=trigger)
     audit(db, ctx, f"ec.teradata.environment.{action}", tenant_id=proj.tenant_id, project_id=proj.id,
           operation_id=op.id, result="submitted", environment=name, trigger=trigger)
+    other = live_operation(db, proj.id, name, _OPPOSITE[action])
+    if other is not None and other.id != op.id:
+        other.cancel_requested = True
+        other.next_step = f"Overtaken by a later {action} of the environment ({op.id})."
     return op, False
 
 
@@ -345,7 +357,47 @@ def _ready_step(w):
     state = state_of(env)
     if state in _target(action):
         return {"state": state, "host": env_view(env)["host"]}
+    opposite = _OPPOSITE[action]
+    if state in _target(opposite):
+        # It ended up the other way (stopped while starting, or started while stopping): waiting
+        # would only time out. Overtaken by a later operation of ours: fail now. Otherwise (changed
+        # outside Strata, or the request didn't take) ask once more, then fail.
+        again = f"{action.capitalize()} it again if you still want it {_target_word(action)}."
+        later = _later_operation(w, name, opposite)
+        if later is not None:
+            raise errors.PermanentStepError(
+                f"the environment {name} is {state.lower()}: a later {opposite} ({later.id}) overtook this {action}",
+                "teradata_cloud", next_step=again)
+        if (w.op.result or {}).get("asked_again"):
+            raise errors.PermanentStepError(
+                f"the environment {name} is {state.lower()} again: it was {_PAST[opposite]} outside this operation",
+                "teradata_cloud", next_step=again)
+        try:
+            _step(lambda: api.operate(name, action))
+        except errors.PermanentStepError as exc:
+            if "(409)" not in str(exc):
+                raise
+        w.op.result = {**(w.op.result or {}), "asked_again": True}
+        w.log(f"the Teradata environment {name} was {state.lower()}: asked again to {action} it")
     return Wait(STEP_POLL_S, f"the environment {name} is {state.lower() or 'changing'}")
+
+
+def _target_word(action: str) -> str:
+    return "running" if action == "start" else "stopped"
+
+
+def _later_operation(w, name: str, action: str):
+    """An operation to `action` this environment submitted after this one (not cancelled)."""
+    from sqlalchemy import select
+
+    from ...models import Operation
+
+    for op in w.db.scalars(select(Operation).where(
+            Operation.project_id == w.op.project_id, Operation.type == TYPES[action],
+            Operation.created_at > w.op.created_at, Operation.state != "cancelled")):
+        if (op.request or {}).get("environment") == name and not op.cancel_requested:
+            return op
+    return None
 
 
 def _register() -> None:

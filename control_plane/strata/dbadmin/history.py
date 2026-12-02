@@ -17,6 +17,8 @@ import hashlib
 
 from sqlalchemy import or_, select
 
+from ...clock import as_utc
+
 MAX_ENTRIES = 500
 AUDITED = ("mcp.apply_migration", "assistant.apply_migration", "strata.github.migration")
 
@@ -58,8 +60,11 @@ def history(db, pdb, project_id: str) -> dict:
         AuditEvent.project_id == project_id, AuditEvent.decision == "allow",
         or_(AuditEvent.action.in_(AUDITED), AuditEvent.action.like("strata.dbadmin.%")))
         .order_by(AuditEvent.id.desc()).limit(MAX_ENTRIES)))
-    # "submitted" precedes the result of a CREATE INDEX CONCURRENTLY: the result is the entry.
-    events = [e for e in events if (e.details or {}).get("sql_sha256") and e.result != "submitted"]
+    # "submitted" precedes the result of a CREATE INDEX CONCURRENTLY: the result is the entry. A GitHub
+    # migration (or seed.sql) applied to a pull request's preview branch (`target` pr-<n>) changed that
+    # branch, not main, which is the database this page shows.
+    events = [e for e in events if (e.details or {}).get("sql_sha256") and e.result != "submitted"
+              and not (e.action == "strata.github.migration" and e.details.get("target", "main") != "main")]
     people = {p.id: p.email or p.name for p in db.scalars(select(Principal).where(
         Principal.id.in_({e.on_behalf_of or e.requester_id for e in events} - {None})))}
     by_sha: dict[str, list] = {}
@@ -81,12 +86,12 @@ def history(db, pdb, project_id: str) -> dict:
     for version, name, sql, by, at in rows["migrations"]:
         sha = hashlib.sha256((sql or "").encode()).hexdigest()
         e = claim(sha)
-        entries.append({"at": at.isoformat(), "version": version, "name": name, "source": _source(by),
+        entries.append({"at": as_utc(at), "version": version, "name": name, "source": _source(by),
                         "author": who(e) or by, "sha256": sha, "sql": sql, "audited": e is not None,
                         "status": "partial" if by and "(partial" in by else "applied"})
     for version, name, sha, commit, at in rows["schema_migrations"]:
         e = claim(sha)
-        entries.append({"at": at.isoformat(), "version": version, "name": name, "source": "GitHub",
+        entries.append({"at": as_utc(at), "version": version, "name": name, "source": "GitHub",
                         "author": who(e) or "GitHub", "commit": commit,
                         "sha256": sha, "sql": None, "excerpt": e.details.get("sql_excerpt") if e else None,
                         "audited": e is not None, "status": "applied"})
@@ -94,9 +99,11 @@ def history(db, pdb, project_id: str) -> dict:
         if e.id in used:
             continue
         d = e.details or {}
-        entries.append({"at": e.created_at.isoformat(), "version": d.get("version"), "name": e.action,
+        entries.append({"at": as_utc(e.created_at), "version": d.get("version"), "name": e.action,
                         "source": _audit_source(e.action), "author": who(e), "sha256": d["sql_sha256"],
                         "sql": None, "excerpt": d.get("sql_excerpt"), "bytes": d.get("sql_bytes"),
                         "audited": True, "status": "failed" if e.result == "failed" else (e.result or "applied")})
     entries.sort(key=lambda x: x["at"], reverse=True)
+    for x in entries:
+        x["at"] = x["at"].isoformat()
     return {"entries": entries[:MAX_ENTRIES], "truncated": len(entries) > MAX_ENTRIES}

@@ -62,7 +62,7 @@ def graph(conn, schema: str) -> dict:
     """Tables, their columns (type, primary key, nullable) and foreign keys: the ER diagram."""
     rows = conn.execute("""SELECT c.oid::bigint, c.relname, c.relkind::text, c.relrowsecurity
         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = %s AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+        WHERE n.nspname = %s AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition
         ORDER BY c.relname LIMIT %s""", (schema, MAX_TABLES + 1)).fetchall()
     rows, cut = _cut(rows, MAX_TABLES)
     oids = [r[0] for r in rows]
@@ -84,7 +84,8 @@ def graph(conn, schema: str) -> dict:
              JOIN pg_catalog.pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.n)
         FROM pg_catalog.pg_constraint con
         JOIN pg_catalog.pg_class fc ON fc.oid = con.confrelid JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace
-        WHERE con.contype = 'f' AND con.conrelid = ANY(%s::oid[]) ORDER BY con.conname LIMIT %s""",
+        WHERE con.contype = 'f' AND con.conparentid = 0 AND con.conrelid = ANY(%s::oid[])
+        ORDER BY con.conname LIMIT %s""",
                        (oids, MAX_FKS)).fetchall()
     out_fks = []
     for name, rel, fschema, ftable, fcols, tcols in fks:
@@ -134,10 +135,13 @@ def function_detail(conn, oid: int) -> dict | None:
     names = list(argnames or [])
     search_path = next((c.split("=", 1)[1] for c in (config or []) if c.startswith("search_path=")), None)
     form_ok = kind == "f" and not modes and lang in ("sql", "plpgsql") and not result.upper().startswith("TABLE(")
+    # The form's schemas: pg_temp isn't one of them, the save adds it last on its own (ddl.function_sql),
+    # so a SECURITY DEFINER function saved here comes back as it was saved and can be saved again.
+    path = [s.strip().strip('"') for s in search_path.split(",")] if search_path else []
     return {"oid": oid, "schema": nsp, "name": name, "definition": definition, "body": src, "language": lang,
             "security_definer": sd, "volatility": VOLATILITY.get(vol, vol), "returns": result,
             "args": [{"name": names[i] if i < len(names) else "", "type": t} for i, t in enumerate(types)],
-            "search_path": [s.strip().strip('"') for s in search_path.split(",")] if search_path else [],
+            "search_path": [s for s in path if s and s != "pg_temp"],
             "form_editable": form_ok}
 
 
@@ -163,7 +167,7 @@ def triggers(conn, schema: str) -> dict:
         FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
         JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace
-        WHERE NOT t.tgisinternal AND n.nspname = %s ORDER BY c.relname, t.tgname LIMIT %s""",
+        WHERE NOT t.tgisinternal AND t.tgparentid = 0 AND n.nspname = %s ORDER BY c.relname, t.tgname LIMIT %s""",
                         (schema, MAX_LIST + 1)).fetchall()
     rows, cut = _cut(rows, MAX_LIST)
     out = []
@@ -245,6 +249,7 @@ def indexes(conn, schema: str) -> dict:
               i.indisvalid, pg_catalog.pg_get_indexdef(i.indexrelid), pg_catalog.pg_relation_size(i.indexrelid),
               coalesce(s.idx_scan, 0), con.conname IS NOT NULL,
               i.indrelid::text || '|' || i.indkey::text || '|' || i.indclass::text || '|' ||
+                i.indcollation::text || '|' || i.indoption::text || '|' ||
                 coalesce(pg_catalog.pg_get_expr(i.indexprs, i.indrelid), '') || '|' ||
                 coalesce(pg_catalog.pg_get_expr(i.indpred, i.indrelid), '')
         FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
@@ -276,7 +281,7 @@ def index_ref(conn, oid: int) -> dict | None:
         WHERE ic.oid = %s""", (oid,)).fetchone()
     if row is None:
         return None
-    return {"schema": row[0], "name": row[1], "table": row[3], "constraint": row[4]}
+    return {"schema": row[0], "name": row[1], "table": row[3], "constraint": row[4], "partitioned": row[2] == "I"}
 
 
 def publications(conn, owner: str) -> list[dict]:

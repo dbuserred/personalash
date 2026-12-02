@@ -62,8 +62,14 @@ NO_PASSWORD = "phone$"          # users made by phone sign-in have no password (
 SENT = {"message": "If this number can receive SMS, a code is on its way. It expires in 5 minutes."}
 
 
+# A trunk zero written after the country code, as UK (and other) numbers often are: "+44 (0)20 ...".
+# It isn't dialled from abroad and isn't part of the E.164 number.
+_TRUNK_ZERO = re.compile(r"^\s*(\+|00)\s*([1-9][0-9]{0,2})\s*\(\s*0\s*\)")
+
+
 def normalize(phone) -> str:
-    p = re.sub(r"[\s().-]", "", str(phone or ""))[:20]
+    p = _TRUNK_ZERO.sub(r"\1\2", str(phone or ""), count=1)
+    p = re.sub(r"[\s().-]", "", p)[:20]
     if p.startswith("00"):
         p = "+" + p[2:]
     if not E164.match(p):

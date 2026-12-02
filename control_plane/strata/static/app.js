@@ -377,7 +377,36 @@ function errorBox(e, title) {
     if (res.status === 204) return null;
     const text = await res.text();
     if (!text) return null;
-    try { return JSON.parse(text); } catch (e) { return text; }
+    try { return o.exact ? exactRows(text) : JSON.parse(text); } catch (e) { return text; }
+  }
+  // A REST answer's rows ([{column: value}, ...]) with every integer column value JavaScript can't
+  // hold exactly (a bigint beyond 2^53) kept as its text: JSON.parse would round 9007199254740993
+  // to ...992, and the table editor's ?id=eq. filter would then edit or delete another row. Only
+  // a row's own values (depth 2) change; numbers inside a json column's document stay numbers.
+  function exactRows(text) {
+    if (!/\d{16}/.test(text)) return JSON.parse(text);
+    let out = '', last = 0, depth = 0, i = 0;
+    const n = text.length;
+    while (i < n) {
+      const ch = text.charCodeAt(i);
+      if (ch === 34) { // a string: skip it, escapes included
+        i++;
+        while (i < n && text.charCodeAt(i) !== 34) i += text.charCodeAt(i) === 92 ? 2 : 1;
+        i++;
+      } else if (ch === 123 || ch === 91) { depth++; i++; }
+      else if (ch === 125 || ch === 93) { depth--; i++; }
+      else if (ch === 45 || (ch >= 48 && ch <= 57)) {
+        let j = i + 1;
+        while (j < n && /[0-9.eE+-]/.test(text[j])) j++;
+        const num = text.slice(i, j);
+        if (depth === 2 && /^-?\d+$/.test(num) && !Number.isSafeInteger(Number(num))) {
+          out += text.slice(last, i) + '"' + num + '"';
+          last = j;
+        }
+        i = j;
+      } else i++;
+    }
+    return JSON.parse(out + text.slice(last));
   }
 
   // Account (Strata session).
@@ -1176,13 +1205,16 @@ function errorBox(e, title) {
     }
     function enrolStep1(pk) {
       const pw = pwField('mfa-pw', 'current-password');
+      // An account made with Google or GitHub has no password: a recent sign-in stands in for it.
+      const via = (S.me || me).has_password === false ? ((S.me || me).signin_provider || 'Google or GitHub') : null;
       // A passkey already protects the account: adding an app needs it too (a passkey confirmation).
       const f = codeField('mfa-code', pk, false, pk);
       const err = h('div', { class: 'form-error' });
       const btn = h('button', { class: 'btn btn-primary', type: 'submit', text: 'Continue', 'data-busy': 'Checking…' });
       const cancel = h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: refresh });
       const form = h('form', { novalidate: true },
-        h('div', { class: 'field' }, h('label', { for: 'mfa-pw', text: 'Your password' }), pw.el, h('div', { class: 'hint', text: 'To make sure it is you before adding a second factor.' })),
+        via ? h('p', { class: 'small muted', text: 'You sign in with ' + via + '. Sign in again with ' + via + ' if this was a while ago.' })
+          : h('div', { class: 'field' }, h('label', { for: 'mfa-pw', text: 'Your password' }), pw.el, h('div', { class: 'hint', text: 'To make sure it is you before adding a second factor.' })),
         f.el, err, h('div', { class: 'row' }, btn, cancel));
       form.addEventListener('submit', function (e) {
         e.preventDefault();
@@ -1192,7 +1224,7 @@ function errorBox(e, title) {
         }, err);
       });
       mount(mfaCard, h('h2', { text: 'Set up two-factor authentication' }), h('p', { class: 'small muted', text: 'Step 1 of 3' }), form);
-      setTimeout(function () { pw.input.focus(); }, 0);
+      if (!via) setTimeout(function () { pw.input.focus(); }, 0);
     }
     function enrolStep2(r) {
       const code = otpInput('mfa-confirm');
@@ -2813,7 +2845,7 @@ function errorBox(e, title) {
         let res, rows;
         try {
           res = await dp(ctx, '/rest/v1/' + enc(t.name) + '?' + params.join('&'), { raw: true, headers: { Prefer: 'count=exact' } });
-          rows = await res.json();
+          rows = exactRows(await res.text());
         } catch (e) { if (e instanceof Halt) throw e; if (rowsHost.isConnected) mount(rowsHost, errorBox(e, "We couldn't load the rows")); return; }
         if (!rowsHost.isConnected) return;
         const cr = res.headers.get('Content-Range') || '';
@@ -2893,7 +2925,7 @@ function errorBox(e, title) {
           mount(td, h('span', { class: 'spinner' }));
           try {
             const body = {}; body[c.name] = val;
-            const out = await dp(ctx, '/rest/v1/' + enc(t.name) + '?' + pkFilter(t, row), { method: 'PATCH', body: body, headers: { Prefer: 'return=representation' } });
+            const out = await dp(ctx, '/rest/v1/' + enc(t.name) + '?' + pkFilter(t, row), { method: 'PATCH', body: body, exact: true, headers: { Prefer: 'return=representation' } });
             const updated = Array.isArray(out) && out[0] ? out[0] : Object.assign({}, row, body);
             Object.assign(row, updated);
             fillCell(td, row[c.name]);
@@ -7829,7 +7861,7 @@ function errorBox(e, title) {
       T.hpos = -1;
     }
 
-    const LOCAL_COMMANDS = ['help', 'whoami', 'project', 'branch', 'sql', 'tables', 'describe', 'rest', 'auth', 'storage', 'logs', 'ops', 'analytics', 'teradata', 'dashboards', 'dbt', 'ai', 'keys', 'aws', 'functions', 'script', 'run', 'var', 'env', 'echo', 'sleep', 'history', 'clear'];
+    const LOCAL_COMMANDS = ['help', 'whoami', 'project', 'branch', 'sql', 'tables', 'describe', 'rest', 'auth', 'storage', 'logs', 'ops', 'analytics', 'teradata', 'tdmcp', 'dashboards', 'dbt', 'ai', 'keys', 'aws', 'functions', 'script', 'run', 'var', 'env', 'echo', 'sleep', 'history', 'clear'];
     function commonPrefix(items) {
       if (!items.length) return '';
       let p = items[0];

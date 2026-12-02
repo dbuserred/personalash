@@ -423,8 +423,12 @@ class Client:
                 s["truncated"] = True
             if rowcount < 0 and i == 0:
                 rowcount = int(_get(res, "rowCount", "row_count", default=len(s["rows"])))
+            # Until here `truncated` meant rows were left out (a cap: read no further sets); a cut
+            # value only cut that value. Reported, as by the driver and Postgres, as truncated.
+            left_out = s["truncated"]
+            s["truncated"] = left_out or s["cells_truncated"]
             sets.append(s)
-            if not all_sets or s["truncated"]:
+            if not all_sets or left_out:
                 break
         if read_only:
             try:
@@ -477,7 +481,8 @@ def _new_set(res: dict) -> dict:
 
 
 def _add_rows(s: dict, data: list, max_rows: int, budget: dict) -> bool:
-    """Add a page's rows under the caps. True when rows were left out."""
+    """Add a page's rows under the caps. True when rows were left out (`truncated`); a value over
+    MAX_CELL_BYTES is cut (`cells_truncated`) and the rest still read."""
     from ..dataplane import MAX_CELL_BYTES, MAX_RESULT_BYTES
     from . import _cut, _size
 
@@ -494,7 +499,7 @@ def _add_rows(s: dict, data: list, max_rows: int, budget: dict) -> bool:
             n = _size(v)
             if n > MAX_CELL_BYTES:
                 row.append(_cut(v, MAX_CELL_BYTES))
-                s["cells_truncated"] = s["truncated"] = True
+                s["cells_truncated"] = True
                 n = MAX_CELL_BYTES
             else:
                 row.append(v)

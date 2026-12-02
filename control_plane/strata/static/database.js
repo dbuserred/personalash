@@ -401,7 +401,7 @@
       function (preview) {
         return post(ctx, '/functions', { preview: preview, schema: sch.value, name: name.value.trim(), args: args.filter(function (a) { return a.type.trim(); }).map(function (a) { return { name: a.name.trim(), type: a.type.trim() }; }),
           returns: returns.value.trim(), language: lang.value, volatility: vol.value, body: body.value, security_definer: definer.input.checked,
-          search_path: definer.input.checked ? sp.value.split(',').map(function (s) { return s.trim(); }).filter(Boolean) : null, allow_anon: anon.input.checked, replace: !!d });
+          search_path: definer.input.checked ? sp.value.split(',').map(function (s) { return s.trim(); }).filter(Boolean) : null, allow_anon: anon.input.checked, replace: !!d, oid: d ? d.oid : null });
       }, { wide: true, done: d ? 'Function updated' : 'Function created', after: after });
     }
 

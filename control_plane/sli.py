@@ -7,14 +7,17 @@ this purpose and are excluded; throttling is the customer's limit, not an outage
 from __future__ import annotations
 
 import calendar
+import re
 import threading
 from datetime import datetime, timezone
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import clock
+from . import clock, errors
 from .models import SliCounter
+
+MONTH = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 READ_TARGET_MS = 750.0  # p99 read and describe
 CHANGE_TARGET_MS = 500.0  # change acknowledgment
@@ -87,6 +90,10 @@ class SliRecorder:
 
 
 def report(db: Session, settings, month: str) -> dict:
+    month = month or ""
+    if not MONTH.match(month) or not 1 <= int(month[:4]) <= 9998:
+        raise errors.InvalidRequest(f"month must be YYYY-MM, like 2026-11 (got {month[:20]!r})",
+                                    next_step="Give a month as YYYY-MM, with the month from 01 to 12.")
     year, mon = (int(x) for x in month.split("-"))
     start = datetime(year, mon, 1, tzinfo=timezone.utc)
     days = calendar.monthrange(year, mon)[1]

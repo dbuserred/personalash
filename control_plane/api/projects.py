@@ -248,8 +248,20 @@ def patch_project(project_id: str, body: ProjectPatch, db: DB, ctx: CTX):
 
 
 @router.delete("/projects/{project_id}", status_code=202, tags=["projects"])
-def delete_project(project_id: str, request: Request, db: DB, ctx: CTX, key: IdemKey = None):
+def delete_project(project_id: str, request: Request, db: DB, ctx: CTX, key: IdemKey = None,
+                   dry_run: DryRun = False):
+    """dry_run=true shows what the delete would remove, and changes nothing."""
     proj = _project_for(db, ctx, project_id, OWNER, "project.delete")
+    if dry_run:
+        from ..states import can_transition
+
+        if proj.state != "deleting" and not can_transition(proj.state, "deleting"):
+            raise errors.Conflict(f"project is {proj.state}", scope=proj.id,
+                                  next_step="Wait for the current operation to finish.")
+        live = db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.deleted_at.is_(None)))
+        return {"estimate": None, "admission": {"allowed": True},
+                "requires_approval": needs_approval(ctx, proj, "project.delete"),
+                "impact": {"resources": [{"id": x.id, "kind": x.kind, "name": x.name} for x in live]}}
     return start_project_delete(db, ctx, _p(request), proj, key)
 
 
@@ -280,8 +292,15 @@ def _project_compute(db, proj: Project, p) -> list[Resource]:
 
 
 @router.post("/projects/{project_id}:suspend", status_code=202, tags=["projects"])
-def suspend_project(project_id: str, request: Request, db: DB, ctx: CTX, key: IdemKey = None):
+def suspend_project(project_id: str, request: Request, db: DB, ctx: CTX, key: IdemKey = None,
+                    dry_run: DryRun = False):
+    """dry_run=true shows the compute the suspend would release, and changes nothing."""
     proj = _project_for(db, ctx, project_id, EDITOR, "project.suspend")
+    if dry_run:
+        running = [c for c in _project_compute(db, proj, _p(request)) if c.state in ("ready", "degraded")]
+        return {"estimate": None, "admission": {"allowed": True},
+                "requires_approval": needs_approval(ctx, proj, "project.suspend"),
+                "impact": {"suspends": [{"id": c.id, "kind": c.kind, "name": c.name} for c in running]}}
     r = replay(db, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="project.suspend", request={})
     if r:
         return r
@@ -366,13 +385,17 @@ class ServiceIn(BaseModel):
 
 
 @router.post("/projects/{project_id}/services", status_code=202, tags=["services"])
-def enable_service(project_id: str, body: ServiceIn, request: Request, db: DB, ctx: CTX, key: IdemKey = None):
+def enable_service(project_id: str, body: ServiceIn, request: Request, db: DB, ctx: CTX, key: IdemKey = None,
+                   dry_run: DryRun = False):
+    """dry_run=true checks the request and shows the services it would enable, and changes nothing."""
     p = _p(request)
     proj = _project_for(db, ctx, project_id, EDITOR, "service.enable")
     request_ = body.model_dump()
-    r = replay(db, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="service.enable", request=request_)
-    if r:
-        return r
+    if not dry_run:
+        r = replay(db, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="service.enable",
+                   request=request_)
+        if r:
+            return r
     t = get_tenant(db, proj.tenant_id)
     require_tenant_ready(t)
     adapter = p.registry.get(body.service)
@@ -417,8 +440,13 @@ def enable_service(project_id: str, body: ServiceIn, request: Request, db: DB, c
     if existing is not None:
         # Two concurrent enables yield one service; the same request racing itself gets a replay.
         already.details.update(resource_id=existing.id, operation_id=existing.last_operation_id)
+        if dry_run:
+            raise already
         return conflict_or_replay(db, already, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key,
                                   type="service.enable", request=request_)
+    if dry_run:
+        return {"estimate": None, "admission": {"allowed": True}, "enables": chain[-1:] + new_deps,
+                "requires_approval": needs_approval(ctx, proj, "service.enable")}
     res = Resource(tenant_id=proj.tenant_id, workspace_id=proj.workspace_id, project_id=proj.id, service=body.service,
                    kind="service", name=body.service, region=proj.region, isolation=proj.isolation, uniq_key=key_,
                    adapter_version=adapter.manifest.version)
@@ -925,11 +953,13 @@ def restore_backup(project_id: str, backup_id: str, body: RestoreIn, request: Re
                                             scope=source.id, next_step="Resend with confirm=true, or restore into a new branch.")
         if source.deleted_at is not None:
             raise errors.Conflict("the source no longer exists; restore into a new branch")
+        params = {"revert_to": {source.id: source.state}}  # undone if cancelled before it starts
         transition(source, "updating", f"restoring backup {b.id}")
         target = source
         audit(db, ctx, "backup.restore.overwrite", tenant_id=proj.tenant_id, project_id=proj.id, resource_id=source.id,
               result="confirmed", backup_id=b.id)
     else:
+        params = None  # a cancel before it starts discards the new branch (_revert_pending)
         name = body.name or f"restore-{b.id[-8:]}"
         check_name(name)
         if source.kind != "branch":
@@ -949,7 +979,7 @@ def restore_backup(project_id: str, backup_id: str, body: RestoreIn, request: Re
                                       tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="backup.restore",
                                       request=request_)
     return accept(db, ctx, p, type="backup.restore", tenant_id=proj.tenant_id, scope_id=proj.id, request=request_,
-                  key=key, workspace_id=proj.workspace_id, project_id=proj.id, resource_id=target.id)
+                  key=key, workspace_id=proj.workspace_id, project_id=proj.id, resource_id=target.id, params=params)
 
 
 @router.get("/projects/{project_id}/backups/{backup_id}/download", tags=["backups"])
@@ -1202,7 +1232,8 @@ NOT_STARTED = "operation cancelled before it started"
 
 def _revert_pending(db, op: Operation) -> None:
     """An operation cancelled or rejected before any step ran leaves nothing mid-transition: a
-    create leaves no half-made resource behind, and an object a handler moved into updating,
+    create (a resource, a restore into a new branch, an environment, a manual backup) leaves
+    nothing half-made behind, nor holds a name; and an object a handler moved into updating,
     scaling, resuming or deleting goes back to the state recorded when the operation was accepted.
 
     Nothing ran, so nothing was allocated or released: the state is set back directly. Some of
@@ -1211,10 +1242,20 @@ def _revert_pending(db, op: Operation) -> None:
     from ..states import TERMINAL
 
     now = clock.now()
-    if op.type in ("resource.create", "service.enable") and op.resource_id:
+    creates = op.type in ("resource.create", "service.enable", "backup.restore_to_point") or \
+        (op.type == "backup.restore" and op.request.get("target", "new_branch") == "new_branch")
+    if creates and op.resource_id:
         r = db.get(Resource, op.resource_id)
         if r is not None and r.state == "creating":
             r.state, r.deleted_at, r.uniq_key = TERMINAL, now, None
+    if op.type == "backup.create" and op.request.get("backup_id"):
+        b = db.get(Backup, op.request["backup_id"])
+        if b is not None and b.state == "creating":
+            b.state, b.deleted_at = "cancelled", now  # never taken: nothing to keep or restore
+    if op.type == "environment.create" and op.request.get("environment_id"):
+        env = db.get(Environment, op.request["environment_id"])
+        if env is not None and env.state == "creating" and env.deleted_at is None:
+            env.state, env.deleted_at, env.uniq_key = "deleted", now, None  # frees the name
     if op.type == "service.enable" and op.project_id:
         # Dependencies this enable created with it (e.g. ec for vector) go too; ones that already
         # existed were never touched by it.
@@ -1242,6 +1283,11 @@ def _revert_pending(db, op: Operation) -> None:
             obj.generation = op.request.get("previous_generation", obj.generation)
 
 
+# The level a person needs to start each operation that policy can hold for approval (the handlers'
+# own checks): the delegating person approves only while they still hold it. EDITOR otherwise.
+OPERATION_LEVEL = {"project.delete": OWNER, "service.disable": OWNER}
+
+
 @router.post("/operations/{op_id}:approve", tags=["operations"])
 def approve_operation(op_id: str, db: DB, ctx: CTX):
     """An agent's action that policy holds for approval waits for the delegating person or a
@@ -1262,7 +1308,8 @@ def approve_operation(op_id: str, db: DB, ctx: CTX):
         from ..models import Delegation
 
         dlg = db.get(Delegation, op.delegation_id) if op.delegation_id else None
-        if level < EDITOR or (op.delegation_id and (dlg is None or dlg.revoked_at is not None)):
+        if level < OPERATION_LEVEL.get(op.type, EDITOR) \
+                or (op.delegation_id and (dlg is None or dlg.revoked_at is not None)):
             raise errors.Forbidden("you can no longer approve this: your access or the delegation changed",
                                    scope=op.id, next_step="Ask a project owner.")
     _apply_pending_transition(db, op)
@@ -1521,9 +1568,11 @@ def delete_workspace_resource(workspace_id: str, resource_id: str, request: Requ
         raise errors.NotFound("not found")
     from ..states import transition
 
+    revert_to = {r.id: r.state}  # undone if cancelled before it starts
     transition(r, "deleting")
     return accept(db, ctx, _p(request), type="resource.delete", tenant_id=w.tenant_id, scope_id=w.id,
-                  request={"resource_id": r.id}, key=key, workspace_id=w.id, resource_id=r.id)
+                  request={"resource_id": r.id}, key=key, workspace_id=w.id, resource_id=r.id,
+                  params={"revert_to": revert_to})
 
 
 # ---- alerts (OBS-04) -----------------------------------------------------------------------------------------

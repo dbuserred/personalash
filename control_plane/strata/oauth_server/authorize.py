@@ -475,9 +475,12 @@ async def signin(ref: str, request: Request, db: DB):
     if not _check_form(pdb, row, form):
         return error_page("Start again from the app", "This form has expired.", 403)
     email = str(form.get("email") or "").strip().lower()[:320]
+    from ..endusers import settings_for
+
+    confirm = bool(settings_for(db, proj).confirm_email)
 
     def go(conn):
-        user = password_user(conn, email, str(form.get("password") or ""))
+        user = password_user(conn, email, str(form.get("password") or ""), confirm_email=confirm)
         if isinstance(user, errors.ControlPlaneError):
             return user
         if has_verified_factor(conn, user["id"]):

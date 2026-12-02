@@ -102,6 +102,9 @@ class Settings:
     anthropic_api_key: str = field(default="", repr=False)
     strata_assistant_model: str = "claude-opus-5-5"
     notification_target_s: int = 60
+    # OTLP log export (telemetry.py): how long it keeps looking for log entries that committed after
+    # a newer one had already been exported.
+    telemetry_log_settle_s: int = 30
     # Git-provider sign-in (TEN-02): a GitHub OAuth app. The URLs point at GitHub by default and
     # can point at GitHub Enterprise.
     github_client_id: str = ""
@@ -251,6 +254,7 @@ class Settings:
             strata_project_emails_per_day=int(e("CP_STRATA_PROJECT_EMAILS_PER_DAY",
                                                 str(cls.strata_project_emails_per_day))),
             allow_private_webhooks=_bool(e("CP_ALLOW_PRIVATE_WEBHOOKS", "0")),
+            telemetry_log_settle_s=int(e("CP_TELEMETRY_LOG_SETTLE_S", str(cls.telemetry_log_settle_s))),
             strata_show_links=_bool(e("CP_STRATA_SHOW_LINKS", "0")),
             strata_datasets_dir=e("CP_STRATA_DATASETS_DIR", ""),
             anthropic_api_key=e("ANTHROPIC_API_KEY", "").strip(),  # a stray newline breaks the header

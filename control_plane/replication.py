@@ -10,22 +10,33 @@ writer lease at its epoch. Only then does the primary commit. So:
 """
 from __future__ import annotations
 
+import json
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from sqlalchemy import Table, delete, event, insert, select, text, update
+from sqlalchemy import String, Table, and_, cast, delete, event, insert, literal, not_, or_, select, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from . import clock, errors
-from .db import Base
-from .models import Operation, ReplicationWatermark, WriterLease
+from .db import Base, UTCDateTime
+from .models import Operation, ReplicationDelete, ReplicationWatermark, WriterLease
 from .tiers import SHIPPED, TIER0
 
 log = logging.getLogger(__name__)
 _TABLES: dict[str, Table] = Base.metadata.tables  # type: ignore[assignment]
 _ORDER = [t.name for t in Base.metadata.sorted_tables]
+_DELETES = ReplicationDelete.__table__
+
+# Asynchronous shipping reads each table in (watermark column, primary key) order from where it got
+# to. A transaction can commit a row behind that position: it took its id (or its updated_at) before
+# a later row was shipped, and committed after. So every row is shipped a second time once it has
+# settled: a trailing pass re-reads, in the same order, everything the forward pass had passed at
+# least SHIP_LOOKBACK ago. A row that commits up to SHIP_LOOKBACK late is still shipped, within
+# SHIP_LOOKBACK of committing (the Tier 1 RPO); upserts make the second copy harmless.
+SHIP_LOOKBACK = timedelta(seconds=60)
+_MARK_EVERY = SHIP_LOOKBACK / 4  # how often the forward position is noted for the trailing pass
 
 
 class Fenced(errors.ControlPlaneError):
@@ -46,6 +57,7 @@ class Replicator:
         self.available = True  # drills impair the recovery store
         self.last_sync_ms = 0.0
         self.last_tables: set[str] = set()
+        self.pending = False  # the last shipping pass left rows to ship (ship())
 
     # -- bootstrap ---------------------------------------------------------------------------
     def bootstrap(self) -> None:
@@ -84,12 +96,28 @@ class Replicator:
             mapper = obj.__mapper__
             pk = tuple(getattr(obj, mapper.get_property_by_column(c).key) for c in table.primary_key.columns)
             d[(table.name, pk)] = True
+        # Deletions of shipped (Tier 1 and 2) rows, recorded in the same transaction: shipping
+        # applies them to the recovery store (otherwise it only ever upserts what the writer has).
+        gone = []
+        for obj in session.deleted:
+            table = getattr(obj, "__table__", None)
+            if table is None or table.name not in SHIPPED:
+                continue
+            mapper = obj.__mapper__
+            pk = tuple(getattr(obj, mapper.get_property_by_column(c).key) for c in table.primary_key.columns)
+            gone.append({"table_name": table.name, "pk": _pk_text(pk), "deleted_at": clock.now()})
+        if gone:
+            session.connection().execute(insert(_DELETES), gone)
 
     def _on_execute(self, state) -> None:
         if not (state.is_update or state.is_delete):
             return
-        table = state.statement.table
-        if getattr(table, "name", None) not in TIER0 or state.statement.whereclause is None:
+        table = getattr(state.statement, "table", None)
+        name = getattr(table, "name", None)
+        if state.is_delete and name in SHIPPED:
+            self._record_bulk_delete(state, table)
+            return
+        if name not in TIER0 or state.statement.whereclause is None:
             return
         # Capture which rows the bulk statement touches, from its own WHERE clause.
         conn = state.session.connection()
@@ -98,6 +126,31 @@ class Replicator:
         d = self._dirty(state.session)
         for r in rows:
             d[(table.name, tuple(r))] = True
+
+    @staticmethod
+    def _record_bulk_delete(state, table: Table) -> None:
+        """A DELETE statement on a shipped table: record every row it is about to remove, from its own
+        WHERE clause, before it runs. With a one-column key (every shipped table but one) this is a
+        single INSERT ... SELECT in the store, so a retention delete of many rows never passes
+        through this process."""
+        conn = state.session.connection()
+        where = state.statement.whereclause
+        params = state.parameters or {}
+        pkc = list(table.primary_key.columns)
+        now = clock.now()
+        if len(pkc) == 1:
+            sel = select(literal(table.name, String(64)), cast(pkc[0], String), literal(now, UTCDateTime()))
+            if where is not None:
+                sel = sel.where(where)
+            conn.execute(insert(_DELETES).from_select(["table_name", "pk", "deleted_at"], sel), params)
+            return
+        sel = select(*pkc)
+        if where is not None:
+            sel = sel.where(where)
+        gone = [{"table_name": table.name, "pk": _pk_text(tuple(r)), "deleted_at": now}
+                for r in conn.execute(sel, params)]
+        for i in range(0, len(gone), 1000):
+            conn.execute(insert(_DELETES), gone[i:i + 1000])
 
     def _clear(self, session: Session) -> None:
         session.info.pop("repl_dirty", None)
@@ -155,39 +208,212 @@ class Replicator:
         self.last_tables = {t for t, rows in current.items() if rows}
 
     # -- asynchronous shipping (Tier 1 and 2) -------------------------------------------------------
-    def ship(self, sessions: sessionmaker, tiers: tuple[int, ...] = (1, 2), limit: int = 1000) -> int:
+    def ship(self, sessions: sessionmaker, tiers: tuple[int, ...] = (1, 2), limit: int = 1000, *,
+             settle_all: bool = False) -> int:
+        """One shipping pass over the shipped tables of `tiers`: deletions first, then for each table
+        a batch of rows after the forward position and a batch of the trailing (settling) pass.
+        `settle_all` (a planned switchover) lets the trailing pass catch up with the forward position
+        at once, instead of trailing it by SHIP_LOOKBACK. Afterwards `pending` says whether a batch
+        filled up (or, with `settle_all`, the trailing pass is still behind): more is left to ship."""
+        self.pending = False
         if self.fenced:
             return 0
         shipped = 0
+        names = [t for t, store in SHIPPED.items() if store.tier in tiers]
         with sessions() as db:
-            for tname, store in SHIPPED.items():
-                if store.tier not in tiers:
-                    continue
-                table = _TABLES[tname]
-                col = table.c[store.watermark]
-                wm = db.get(ReplicationWatermark, tname)
-                stmt = select(table).order_by(col).limit(limit)
-                if wm is not None:
-                    stmt = stmt.where(col >= _decode(wm.value, col))
-                rows = [dict(r) for r in db.execute(stmt).mappings()]
-                if not rows:
-                    continue
-                with self.replica.begin() as rc:
-                    ok = rc.execute(update(WriterLease.__table__).where(
-                        WriterLease.home_region == self.home_region, WriterLease.writer_region == self.writer_region,
-                        WriterLease.epoch == self.epoch).values(updated_at=clock.now())).rowcount
-                    if ok != 1:
-                        self.fenced = True
-                        return shipped
-                    _upsert_many(rc, table, rows, resolve_unique=True)
-                last = rows[-1][store.watermark]
-                if wm is None:
-                    db.add(ReplicationWatermark(table_name=tname, value=_encode(last)))
-                else:
-                    wm.value = _encode(last)
-                shipped += len(rows)
+            n = self._ship_deletes(db, names, limit)
+            if n is None:
+                return shipped
+            shipped += n
+            now = clock.now()
+            for tname in names:
+                n = self._ship_table(db, tname, limit, now, settle_all)
+                if n is None:
+                    return shipped
+                shipped += n
             db.commit()
         return shipped
+
+    def _lease_held(self, rc) -> bool:
+        ok = rc.execute(update(WriterLease.__table__).where(
+            WriterLease.home_region == self.home_region, WriterLease.writer_region == self.writer_region,
+            WriterLease.epoch == self.epoch).values(updated_at=clock.now())).rowcount
+        if ok != 1:
+            self.fenced = True
+            return False
+        return True
+
+    def _ship_deletes(self, db: Session, names: list[str], limit: int) -> int | None:
+        """Apply recorded deletions to the recovery store, children before parents. A key the writer
+        holds a row under again (deleted, then made again) is left alone: that row ships like any
+        other. Returns how many rows were removed from the copy, or None when fenced."""
+        todo: dict[str, list] = {}
+        for tname in reversed(_ORDER):
+            if tname not in names:
+                continue
+            rows = db.execute(select(_DELETES.c.id, _DELETES.c.pk).where(_DELETES.c.table_name == tname)
+                              .order_by(_DELETES.c.id).limit(limit)).all()
+            if rows:
+                todo[tname] = rows
+                self.pending = self.pending or len(rows) >= limit
+        if not todo:
+            return 0
+        gone: dict[str, list[tuple]] = {}
+        for tname, rows in todo.items():
+            table = _TABLES[tname]
+            keys = list({_pk_values(table, r.pk) for r in rows})
+            alive = _existing(db, table, keys)
+            gone[tname] = [k for k in keys if k not in alive]
+        with self.replica.begin() as rc:
+            if not self._lease_held(rc):
+                return None
+            for tname, keys in gone.items():
+                if keys:
+                    _delete_many(rc, _TABLES[tname], keys)
+        ids = [r.id for rows in todo.values() for r in rows]
+        for i in range(0, len(ids), 500):
+            db.execute(delete(_DELETES).where(_DELETES.c.id.in_(ids[i:i + 500])))
+        return sum(len(k) for k in gone.values())
+
+    def _ship_table(self, db: Session, tname: str, limit: int, now: datetime, settle_all: bool) -> int | None:
+        """One table: the next batch after the forward position, and the next batch of the trailing
+        pass, up to the forward position as noted at least SHIP_LOOKBACK ago. Both read in
+        (watermark, primary key) order from a keyset position, so any number of rows sharing one
+        watermark value ships batch by batch. Returns rows shipped, or None when fenced."""
+        store = SHIPPED[tname]
+        table = _TABLES[tname]
+        wmcol = table.c[store.watermark]
+        # (watermark, primary key); a watermark that is the key itself (an id) is the whole order.
+        keycols = [wmcol, *[c for c in table.primary_key.columns if c is not wmcol]]
+        wm = db.get(ReplicationWatermark, tname)
+        cur = _cursors(wm)
+        before = json.dumps(cur, sort_keys=True)
+        fwd_before = cur["fwd"]
+        rows = _read(db, table, keycols, cur["fwd"], None, limit)
+        if rows:
+            cur["fwd"] = _position(keycols, rows[-1])
+        self.pending = self.pending or len(rows) >= limit
+        # Note the forward position from time to time; the trailing pass may go up to a note once
+        # it is SHIP_LOOKBACK old. Older notes are then of no more use.
+        marks = cur["marks"]
+        if cur["fwd"] is not None and (not marks or now - _at(marks[-1]) >= _MARK_EVERY):
+            marks.append([cur["fwd"], now.isoformat()])
+        due = [m for m in marks if now - _at(m) >= SHIP_LOOKBACK]
+        if due:
+            cur["bound"] = due[-1][0]
+            cur["marks"] = [m for m in marks if now - _at(m) < SHIP_LOOKBACK]
+        if settle_all and fwd_before is not None:
+            cur["bound"] = fwd_before
+        settled: list[dict] = []
+        if cur["bound"] is not None and cur["settled"] != cur["bound"]:
+            settled = _read(db, table, keycols, cur["settled"], cur["bound"], limit)
+            if len(settled) >= limit:
+                cur["settled"] = _position(keycols, settled[-1])
+                self.pending = True
+            else:
+                cur["settled"] = cur["bound"]
+        if settle_all and cur["settled"] != cur["fwd"]:
+            self.pending = True
+        out = {_pk(table, r): r for r in settled}
+        out.update({_pk(table, r): r for r in rows})
+        if out:
+            with self.replica.begin() as rc:
+                if not self._lease_held(rc):
+                    return None
+                _upsert_many(rc, table, list(out.values()), resolve_unique=True)
+        if json.dumps(cur, sort_keys=True) != before:
+            value = cur["fwd"][0] if cur["fwd"] is not None else ""
+            if wm is None:
+                db.add(ReplicationWatermark(table_name=tname, value=value, cursors=cur))
+            else:
+                wm.value, wm.cursors = value, cur
+        return len(rows) + len(settled)
+
+
+# A keyset position is [watermark value (encoded), [the other primary key values]] (none when the
+# watermark is the key). A key of None (a watermark written before positions carried keys) sits just
+# before every row with that watermark value.
+
+def _cursors(wm) -> dict:
+    if wm is not None and wm.cursors:
+        cur = json.loads(json.dumps(wm.cursors))  # a copy: the stored value is replaced, not changed
+        cur.setdefault("marks", [])
+        return cur
+    if wm is not None and wm.value:  # shipped up to (and including) `value` under the previous scheme
+        pos = [wm.value, None]
+        return {"fwd": pos, "settled": pos, "bound": None, "marks": []}
+    return {"fwd": None, "settled": None, "bound": None, "marks": []}
+
+
+def _at(mark) -> datetime:
+    return clock.as_utc(datetime.fromisoformat(mark[1]))
+
+
+def _position(keycols, row: dict) -> list:
+    wm, *pk = keycols
+    return [_encode(row[wm.name]), [_jsonable(row[c.name]) for c in pk]]
+
+
+def _jsonable(v):
+    return v if v is None or isinstance(v, (int, str)) else str(v)
+
+
+def _after(keycols, pos):
+    """Rows strictly after a keyset position."""
+    wm, *pk = keycols
+    value = _decode(pos[0], wm)
+    if pos[1] is None:
+        return wm >= value
+    vals = [value, *[_coerce(c, v) for c, v in zip(pk, pos[1])]]
+    return or_(*[and_(*[keycols[j] == vals[j] for j in range(i)], keycols[i] > vals[i])
+                 for i in range(len(keycols))])
+
+
+def _read(db: Session, table: Table, keycols, after, upto, limit: int) -> list[dict]:
+    stmt = select(table).order_by(*keycols).limit(limit)
+    if after is not None:
+        stmt = stmt.where(_after(keycols, after))
+    if upto is not None:
+        stmt = stmt.where(not_(_after(keycols, upto)))
+    return [dict(r) for r in db.execute(stmt).mappings()]
+
+
+def _pk_text(pk: tuple) -> str:
+    return str(pk[0]) if len(pk) == 1 else json.dumps([_jsonable(v) for v in pk])
+
+
+def _pk_values(table: Table, s: str) -> tuple:
+    cols = list(table.primary_key.columns)
+    vals = [s] if len(cols) == 1 else json.loads(s)
+    return tuple(_coerce(c, v) for c, v in zip(cols, vals))
+
+
+def _coerce(col, v):
+    if v is None:
+        return None
+    try:
+        kind = col.type.python_type
+    except NotImplementedError:
+        return v
+    if kind is int and not isinstance(v, int):
+        return int(v)
+    if kind is datetime and isinstance(v, str):
+        return datetime.fromisoformat(v)
+    return v
+
+
+def _existing(db: Session, table: Table, keys: list[tuple]) -> set[tuple]:
+    """Which of these keys the store holds a row under."""
+    pkc = list(table.primary_key.columns)
+    have: set[tuple] = set()
+    for i in range(0, len(keys), 500):
+        part = keys[i:i + 500]
+        if len(pkc) == 1:
+            cond = pkc[0].in_([k[0] for k in part])
+        else:
+            cond = or_(*[and_(*[c == v for c, v in zip(pkc, k)]) for k in part])
+        have.update(tuple(r) for r in db.execute(select(*pkc).where(cond)))
+    return have
 
 
 def _upsert(conn, table: Table, row: dict) -> None:
