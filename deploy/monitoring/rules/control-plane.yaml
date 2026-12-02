@@ -212,3 +212,46 @@ groups:
         annotations:
           summary: The canary hasn't succeeded in 30 minutes, so availability isn't being measured continuously.
           runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/canary-failing.md
+
+  # The tenant isolation canary (control_plane/isolation_canary.py): two canary tenants try to reach
+  # each other's data through every customer-facing surface every five minutes; each run reports to
+  # the control plane, which exports cp_isolation_canary_* (absent until the first run).
+  - name: cp-isolation
+    rules:
+      - alert: CPIsolationBreach
+        # Any probe reached the other tenant's data. No `for`: one breach pages at once. The counter
+        # keeps it firing for half an hour after a run that breached, even if the next run is clean.
+        expr: |
+          max(cp_isolation_canary_last_run_breaches) > 0
+          or
+          sum(increase(cp_isolation_canary_breaches_total[30m])) > 0
+        labels: {severity: page}
+        annotations:
+          summary: The isolation canary reached another tenant's data; tenant isolation is broken.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/isolation-breach.md
+      - alert: CPIsolationCanaryStale
+        # No run has reported for 20 minutes: the newest is older (15 minutes, then 5 more), or none has
+        # reported since the CronJob was made. Where no canary is scheduled (the standby) it stays quiet.
+        expr: |
+          (time() - max(cp_isolation_canary_last_run_timestamp) > 900)
+          or
+          (absent(cp_isolation_canary_last_run_timestamp)
+            and on () (time() - max(kube_cronjob_created{namespace="cp", cronjob="isolation-canary"}
+              and on (namespace, cronjob) (kube_cronjob_spec_suspend == 0)) > 900))
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: The isolation canary hasn't reported for 20 minutes, so tenant isolation isn't being checked.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/isolation-breach.md
+      - alert: CPIsolationCanaryBroken
+        # A canary tenant can't reach its own data on some surface (its positive control), or probes
+        # can't tell: refusals there prove nothing. Three runs in a row.
+        expr: |
+          min(cp_isolation_canary_positive_control_ok) == 0
+          or
+          max(cp_isolation_canary_probes_inconclusive) > 0
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: The isolation canary can't tell whether tenants are isolated; its positive controls are failing.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/isolation-breach.md

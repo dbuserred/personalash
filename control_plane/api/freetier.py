@@ -1049,7 +1049,8 @@ def download_report(tenant_id: str, report_id: str, request: Request, db: DB, ct
     require_tenant_admin(db, ctx, tenant_id, "compliance.report.download")
     if report_id == CONTROLS_REPORT:
         drills = [{"scenario": d.scenario, "passed": d.passed, "at": d.started_at.isoformat()}
-                  for d in db.scalars(select(RecoveryTest).order_by(RecoveryTest.started_at.desc()).limit(20))]
+                  for d in db.scalars(select(RecoveryTest).where(RecoveryTest.scenario != "isolation_canary")  # every 5 min
+                                      .order_by(RecoveryTest.started_at.desc()).limit(20))]
         doc = {"generated_at": clock.now().isoformat(), "for_tenant": tenant_id,
                "frameworks": ["SOC 2 (2017 TSC)", "ISO/IEC 27001:2022 Annex A"], "controls": mapping(),
                "recent_recovery_tests": drills}

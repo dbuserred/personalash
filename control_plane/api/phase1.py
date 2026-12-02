@@ -2,8 +2,10 @@
 availability and drills."""
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from .. import clock, errors
@@ -342,13 +344,57 @@ def restore_drill(body: RestoreDrillIn, request: Request, ctx: CTX):
     return _drill_view(record_restore(_p(request), body.passed, body.rto_s, body.measured, body.details))
 
 
+class IsolationProbeIn(BaseModel):
+    probe: str = Field(max_length=80)
+    direction: str = Field(max_length=8)
+    surface: str = Field(max_length=40)
+    outcome: Literal["refused", "breach", "inconclusive"]
+
+
+class IsolationControlIn(BaseModel):
+    tenant: str = Field(max_length=8)
+    surface: str = Field(max_length=40)
+    ok: bool
+
+
+class IsolationBreachIn(BaseModel):
+    probe: str = Field(max_length=80)
+    direction: str = Field(max_length=8)
+    reason: str = Field(max_length=200)
+
+
+class IsolationCanaryIn(BaseModel):
+    passed: bool
+    duration_s: float = Field(ge=0)
+    engine: bool = True
+    probes: list[IsolationProbeIn] = Field(max_length=500)
+    positive_controls: list[IsolationControlIn] = Field(max_length=100)
+    breaches: list[IsolationBreachIn] = Field(default_factory=list, max_length=500)
+
+
+@router.post("/platform/isolation-canary", tags=["platform"])
+def isolation_canary(body: IsolationCanaryIn, request: Request, ctx: CTX):
+    """A tenant isolation canary run's result (control_plane/isolation_canary.py): every probe's
+    outcome and each positive control. It becomes cp_isolation_canary_* on /metrics; any breach
+    pages (CPIsolationBreach, docs/runbooks/isolation-breach.md)."""
+    from ..drills import record_isolation_canary
+
+    require_platform(ctx)
+    rec = record_isolation_canary(_p(request), body.model_dump())
+    return {"id": rec.id, "passed": rec.passed, "breaches": len(body.breaches),
+            "breaches_total": rec.details.get("breaches_total", 0)}
+
+
 @router.get("/platform/recovery-tests", tags=["platform"])
 def recovery_tests(request: Request, db: DB, ctx: CTX):
     from ..drills import record
+    from ..isolation_canary import SCENARIO
     from ..models import RecoveryTest
 
     require_platform(ctx)
-    rows = db.scalars(select(RecoveryTest).order_by(RecoveryTest.started_at.desc()).limit(100))
+    # The isolation canary records a run every five minutes: listed apart (cp_isolation_canary_*).
+    rows = db.scalars(select(RecoveryTest).where(RecoveryTest.scenario != SCENARIO)
+                      .order_by(RecoveryTest.started_at.desc()).limit(100))
     return {"record": record(db, _p(request).settings.region), "items": [_drill_view(r) for r in rows]}
 
 

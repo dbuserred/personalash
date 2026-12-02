@@ -57,6 +57,10 @@
 #                                   canary, delete it, record the RTO (weekly by itself, in the writer);
 #                                   --store also restores the control plane's RDS store to a throwaway
 #                                   instance and checks it (operator credentials; docs/runbooks/restore-drills.md)
+#   deploy/aws/deploy.sh isolation-canary [primary|rehearsal] [run|setup]
+#                                   the tenant isolation canary (docs/runbooks/isolation-breach.md): run it now
+#                                   and fail on any breach; setup makes or repairs its two canary tenants and
+#                                   their credentials (every deploy of the writer does it too)
 #
 # The tour, tokens, operator-token, report and console-service always use the region that writes.
 #
@@ -977,6 +981,61 @@ fixtures() {
   kubectl create configmap canary -n "$NS" --from-file=canary.py="$HERE/k8s/canary.py" --dry-run=client -o yaml \
     | kubectl apply -f -
   sed "s#__IMAGE__#$1#; s#__PULL__#$2#" "$HERE/k8s/canary-cronjob.yaml" | kubectl apply -n "$NS" -f -
+  # The tenant isolation canary: its tenants made or repaired, then its CronJob. A failed setup
+  # doesn't stop the deploy: the runs then report BROKEN (CPIsolationCanaryBroken).
+  isolation_canary_setup || true
+  sed "s#__IMAGE__#$1#; s#__PULL__#$2#" "$HERE/k8s/isolation-canary-cronjob.yaml" | kubectl apply -n "$NS" -f -
+}
+
+# ---- the tenant isolation canary (control_plane/isolation_canary.py; docs/runbooks/isolation-breach.md) ----
+# Two permanent canary tenants (zz-isolation-canary-a and -b, on a paid plan) try to reach each
+# other's data every five minutes, in the region that writes. Setup runs inside an API pod (it holds
+# the operator token and the store): the earlier credentials go in on stdin, the new ones come out on
+# stdout and go straight into the cp-isolation-canary secret. Never in argv, never on the screen.
+
+isolation_canary_setup() {  # in the current cluster (the writer's)
+  local existing creds
+  log "isolation canary: the two canary tenants (zz-isolation-canary-a, -b)"
+  existing="$(kubectl get secret -n "$NS" cp-isolation-canary -o jsonpath='{.data.credentials\.json}' 2>/dev/null \
+    | base64 -d 2>/dev/null || true)"
+  if ! creds="$(printf '%s' "$existing" | kubectl exec -i -n "$NS" deploy/cp-control-plane-api -c api -- \
+      python -m control_plane isolation-canary setup)" || [ -z "$creds" ]; then
+    log "isolation canary: setup failed (above); runs report BROKEN until it succeeds: deploy/aws/deploy.sh isolation-canary setup"
+    return 1
+  fi
+  printf '%s' "$creds" | kubectl create secret generic cp-isolation-canary -n "$NS" \
+    --from-file=credentials.json=/dev/stdin --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  creds=""
+  log "isolation canary: credentials in the cp-isolation-canary secret"
+}
+
+isolation_canary_cmd() {  # isolation_canary_cmd [primary|rehearsal] [run|setup], in either order
+  local mode=primary sub=run a job status=""
+  for a in "$@"; do
+    case "$a" in
+      primary|rehearsal) mode=$a ;;
+      run|setup) sub=$a ;;
+      *) die "usage: deploy/aws/deploy.sh isolation-canary [primary|rehearsal] [run|setup]" ;;
+    esac
+  done
+  [ "$mode" != rehearsal ] && use_writer
+  if [ "$sub" = setup ]; then isolation_canary_setup || die "isolation canary setup failed"; return 0; fi
+  kubectl get cronjob -n "$NS" isolation-canary >/dev/null 2>&1 \
+    || die "no isolation-canary CronJob here: deploy first (deploy/aws/deploy.sh $mode)"
+  job="isolation-canary-$(date +%s)"
+  log "isolation canary: $job (a minute or two)"
+  kubectl create job -n "$NS" "$job" --from=cronjob/isolation-canary >/dev/null
+  for _ in $(seq 72); do
+    status="$(kubectl get job -n "$NS" "$job" -o jsonpath='{.status.conditions[?(@.status=="True")].type}' 2>/dev/null || true)"
+    case "$status" in *Complete*|*Failed*) break ;; esac
+    sleep 5
+  done
+  # Only its findings: probe names, outcomes and HTTP statuses (it never prints a credential).
+  kubectl logs -n "$NS" "job/$job" --tail=-1 2>/dev/null | grep '^ISOLATION-CANARY' || true
+  case "$status" in
+    *Complete*) log "isolation canary: every probe refused, every positive control passed" ;;
+    *) die "isolation canary failed (${status:-timed out}): BREACH lines page (docs/runbooks/isolation-breach.md); BROKEN means it couldn't tell" ;;
+  esac
 }
 
 # ---- restore drills (k8s/restore_drill.py; docs/runbooks/restore-drills.md) ---------------------------
@@ -1119,7 +1178,7 @@ print(json.dumps({
     "receivers": [default, {"name": "quiet"}],
     # A page silences the warnings it explains.
     "inhibit_rules": [{"source_matchers": ['alertname="CPApiDown"'],
-                       "target_matchers": ['alertname=~"CPControllerStalled|CPCanary.*"']}],
+                       "target_matchers": ['alertname=~"CPControllerStalled|CPCanary.*|CPIsolationCanary.*"']}],
 }, indent=2))  # JSON is YAML: Alertmanager reads it as is
 PY
 }
@@ -1531,7 +1590,7 @@ deploy() {
     [ "$mode" = rehearsal ] && pull=Never
     fixtures "$image" "$pull"
   else
-    kubectl delete cronjob -n "$NS" canary --ignore-not-found >/dev/null  # the canary probes the writer
+    kubectl delete cronjob -n "$NS" canary isolation-canary --ignore-not-found >/dev/null  # they probe the writer
   fi
   [ "$mode" = rehearsal ] || restore_drill_cronjob "$mode" "$image"
   log "deployed ($mode)"
@@ -2010,8 +2069,8 @@ PY
   switch_lock on "$to"
   SWITCHING=1
 
-  log "1/8 $from stops writing: canary off, controller stopped, last changes shipped, API stopped"
-  "${fk[@]}" delete cronjob canary --ignore-not-found >/dev/null
+  log "1/8 $from stops writing: canaries off, controller stopped, last changes shipped, API stopped"
+  "${fk[@]}" delete cronjob canary isolation-canary --ignore-not-found >/dev/null
   "${fk[@]}" scale deploy/cp-control-plane-controller --replicas=0 >/dev/null
   "${fk[@]}" wait --for=delete pod -l app.kubernetes.io/component=controller --timeout=3m >/dev/null 2>&1 || true
   "${fk[@]}" exec deploy/cp-control-plane-api -c api -- python -m control_plane ship
@@ -2330,5 +2389,6 @@ case "$cmd" in
   cloudfront) load_config; load_topology lenient; use_cluster "$WRITER"; cloudfront_origin "$WRITER" ;;
   rotate) rotate "${arg:-both}" ;;
   restore-drill) restore_drill "${arg:-}" ;;
-  *) sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  isolation-canary) isolation_canary_cmd "${pos[@]}" ;;
+  *) sed -n '2,63p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

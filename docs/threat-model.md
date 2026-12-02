@@ -597,6 +597,36 @@ checks. Rows marked *apply* need `terraform apply` (and the chart a deploy) to t
 | TM-INFRA-11 | Medium | **The capacity test held the store's master login.** `deploy.sh capacity start` gave the test's pods (namespace `cp-capacity`, an API with open sign-up) the store's own URL with only the database name changed: the master user (`rds_superuser`), one connection string from every tenant's records in the `cp` database, for the hours or days a test runs. The namespace had no NetworkPolicy, so its pods could also reach the instance metadata service (the node's role) and be reached from any pod. | `capacity start` makes a `cp_capacity` login that owns only the `cp_capacity` database (its SQL sent on stdin, never in argv) and `capacity stop` drops it; the namespace gets a NetworkPolicy: ingress only from its own pods, egress anywhere but `169.254.169.254/32`. `test_the_test_logs_in_as_its_own_role_never_the_stores_master`, `test_the_test_namespace_is_closed_and_cant_reach_instance_metadata`. |
 | TM-INFRA-12 | Low | **Charts installed on their version number alone, from a shared cache.** `deploy.sh` installs CloudNativePG, the load balancer controller and the secrets operator with cluster-admin; a release asset replaced under the same version would have been installed, and the default cache (`/tmp/cp-charts`) could be filled first by another user of the operator's machine, whose file was used as long as it wasn't empty. | The cache is the operator's own (`~/.cache/cp-charts`, private; a shared or foreign one is refused), and every chart, cached or downloaded, is checked against its SHA-256 pinned next to its version (`*_CHART_SHA256`): a mismatch is deleted, downloaded again and refused if it still differs; an unpinned chart prints its digest so it can be pinned. `test_a_pinned_chart_is_installed_only_when_its_sha256_matches`, `test_a_tampered_cached_chart_is_downloaded_again`, `test_a_shared_or_foreign_chart_cache_is_refused`, `test_the_default_chart_cache_is_per_user_and_every_chart_passes_its_pin`. |
 
+## Detective controls
+
+The fixes above are preventive, and their regression tests run in CI. One control watches the
+running system for the class of bug most of them were: one tenant reaching another's data.
+
+**The tenant isolation canary** (`control_plane/isolation_canary.py`,
+[runbook](runbooks/isolation-breach.md)). Every five minutes on staging, and once in every kind
+rehearsal in CI, two permanent canary tenants (`zz-isolation-canary-a` and `-b`) try to reach each
+other's data through every customer-facing surface. These are the live versions of the most
+important regressions above:
+- the management API: TM-MGMT-*, and the API's "bug hunt 3" rows, such as an empty PATCH,
+  templates and PATCH naming another tenant's branch, idempotency replays and backup downloads;
+- the management MCP server;
+- Strata's dashboard API: org tokens, team, dashboards, notebooks, connections;
+- each project's data plane: keys, end-user tokens, storage paths, SQL, auth admin, MCP;
+- the shared engine from the SQL editor: CONNECT, `pg_stat_database`, server files and `SET ROLE`
+  (TM-DATAPLANE-8, -9);
+- a read-only agent trying to become its project's owner (TM-DATAPLANE-13).
+
+How it works:
+- Each probe must be refused, and the other tenant's marker must never appear in a response.
+- A positive control per tenant and surface keeps a broken canary from passing as "all refused".
+- Any breach pages at once (`CPIsolationBreach`). A stale canary or a failing control warns.
+- It goes through the API only, as a customer would. The engine's NetworkPolicy isn't widened for it.
+
+Two limits. It detects only what its probes try. A new surface needs a probe, and
+`tests/test_isolation_canary.py` proves each probe reaches a live route. It also doesn't cover
+the end-user OAuth flow to MCP, which needs a browser and Secure cookies; TM-OAUTHSRV-* covers
+that flow in tests.
+
 ## Open, accepted or documented
 
 - **A request without a valid key can wake a sleeping database** (scale to zero). The project API

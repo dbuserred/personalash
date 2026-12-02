@@ -293,7 +293,8 @@ curl -X POST localhost:8080/v1/oauth/token -H 'content-type: application/json' \
     Multi-AZ stores, EFS, and a per-region KMS key.
   - The standby region follows the primary through the recovery store and the engine's WAL archive.
   - A GitHub Actions workflow deploys and verifies with the guided tour; a canary and a daily
-    report run the availability burn-in.
+    report run the availability burn-in, and a tenant isolation canary pages if one tenant ever
+    reaches another's data.
   - CI validates the Terraform and rehearses the whole Kubernetes layer on kind.
   - It runs on AWS (us-east-1 and us-east-2). On 2026-11-25 a planned round trip moved the writer
     each way in 4 minutes with no data lost. Afterwards the guided tour passed every check, and

@@ -1,0 +1,52 @@
+# The tenant isolation canary (control_plane/isolation_canary.py; docs/runbooks/isolation-breach.md):
+# every five minutes, in the region that writes, the two canary tenants (zz-isolation-canary-a and
+# -b) try to reach each other's data through every customer-facing surface. Each run reports to the
+# control plane (POST /v1/platform/isolation-canary), which makes cp_isolation_canary_* metrics;
+# CPIsolationBreach pages on any breach. The job also fails on a breach (exit 1) or when the canary
+# can't tell (exit 2: a positive control failing).
+#
+# It only talks to the API (cp-control-plane:8080): the engine's NetworkPolicy doesn't admit it.
+# The canary tenants' credentials are the cp-isolation-canary secret, mounted as a file (never an
+# environment variable or an argument); `deploy.sh isolation-canary setup` writes it, and every
+# deploy of the writer repairs it. The operator token (cp-secrets) is used only to report.
+# deploy.sh fills in the image; nothing here is secret.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: isolation-canary
+  labels: {app.kubernetes.io/part-of: cp-isolation-canary}
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 10
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 270
+      template:
+        metadata:
+          labels: {app.kubernetes.io/part-of: cp-isolation-canary}
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext: {runAsNonRoot: true, runAsUser: 10001, fsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+          containers:
+            - name: isolation-canary
+              image: __IMAGE__
+              imagePullPolicy: __PULL__
+              command: ["python", "-m", "control_plane", "isolation-canary", "run"]
+              env:
+                - {name: CP_URL, value: "http://cp-control-plane:8080"}
+                - {name: CP_ISOLATION_CANARY_CREDENTIALS, value: /etc/cp-isolation-canary/credentials.json}
+                - name: CP_ADMIN_TOKEN
+                  valueFrom: {secretKeyRef: {name: cp-secrets, key: CP_ADMIN_TOKEN}}
+                - {name: PYTHONUNBUFFERED, value: "1"}
+              securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+              resources:
+                requests: {cpu: 20m, memory: 96Mi}
+              volumeMounts:
+                - {name: credentials, mountPath: /etc/cp-isolation-canary, readOnly: true}
+          volumes:
+            - name: credentials
+              secret: {secretName: cp-isolation-canary, defaultMode: 0440, optional: true}  # missing: the run says so (exit 2)

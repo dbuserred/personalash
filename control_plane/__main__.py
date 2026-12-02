@@ -14,6 +14,8 @@
     python -m control_plane datasets sync --from s3://<bucket>/iceberg [--to DIR]   # the region's read-only mirror
     python -m control_plane wipe-projects [--dry-run] [--yes] [--include-legal-hold]  # non-production only:
                                                   # delete every project and its backups (control_plane/wipe.py)
+    python -m control_plane isolation-canary setup   # the two canary tenants; credentials JSON in (stdin) and out
+    python -m control_plane isolation-canary run     # one run of the tenant isolation canary (its CronJob)
 """
 import sys
 
@@ -205,6 +207,10 @@ def main(argv: list[str]) -> None:
         from .wipe import main as wipe_main
 
         wipe_main(argv[1:], settings)
+    elif cmd == "isolation-canary":
+        from .isolation_canary import main as canary_main
+
+        canary_main(argv[1:], settings)
     elif cmd == "digest":
         from .rebuild import release_digest
 

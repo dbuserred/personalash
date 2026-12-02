@@ -457,6 +457,8 @@ jobs:
         run: bash deploy/aws/deploy.sh rehearsal
       - name: Verify (as staging does)
         run: bash deploy/aws/deploy.sh verify rehearsal
+      - name: Tenant isolation canary (two canary tenants try each other's data; any breach fails)
+        run: bash deploy/aws/deploy.sh isolation-canary rehearsal
       - name: Shared limits (every API replica uses the one Valkey)
         run: |
           for pod in $(kubectl -n cp get pods -l app.kubernetes.io/component=api --field-selector=status.phase=Running \
