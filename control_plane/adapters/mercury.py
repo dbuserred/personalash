@@ -11,7 +11,15 @@ Model: service > database > branch > endpoint (PRJ-02, PRJ-03, PRJ-04).
               recovery.
 
 Isolation: CONNECT is revoked from PUBLIC on every branch database, so a role can only reach
-the branches it was granted.
+the branches it was granted. The cluster's own databases (`postgres`, `template1`, CloudNativePG's
+`app`, and any other database sharing the server, such as a control plane store) are closed the
+same way on every start (harden_cluster), keeping CONNECT on `postgres` only for the platform roles
+that need it (CLUSTER_CONNECT). Other databases' activity counters (pg_stat_database and the
+pg_stat_get_db_* functions under it) are readable only by the superuser and pg_read_all_stats, in
+every branch, in template1 (so new databases start that way) and in the cluster's own databases.
+Database and role names stay visible in the shared catalogs (pg_database, pg_roles): they are
+opaque ids, never a tenant's or project's name (docs/threat-model.md, "Open, accepted or
+documented").
 
 Point-in-time restore (DAT-02): branches share one Postgres cluster, so physical WAL replay cannot
 restore one branch alone. Instead each branch database keeps a change journal in schema
@@ -316,9 +324,18 @@ class MercuryAdapter(Adapter):
         Path(artifact["path"]).unlink(missing_ok=True)
         return {"pitr_since": None}
 
+    def harden_cluster(self) -> list[str]:
+        """Close the cluster's own databases to tenant logins and hide other databases' activity
+        counters (TM-DATAPLANE-8, TM-DATAPLANE-9); idempotent, run by each controller on start.
+        Returns the databases it went over (none on the simulation)."""
+        if not self.real:
+            return []
+        return self.backend.harden_cluster()
+
     def harden(self, branch_id: str) -> bool:
         """Re-apply the platform's safe function definitions to one existing branch database
-        (TM-DATAPLANE-1); a no-op once done, and for a database that isn't there."""
+        (TM-DATAPLANE-1) and its statistics privileges (TM-DATAPLANE-9); a no-op once done, and
+        for a database that isn't there."""
         name = db_name(branch_id)
         if not self.backend.database_exists(name):
             return False
@@ -588,10 +605,13 @@ class RealPostgres:
                          "FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner "
                          "WHERE n.nspname IN ('_cp_pitr', '_cp_vector')", dbname=name, fetch=True)
         stale = {nsp: has_vector for nsp, note, su, has_vector in rows if note != PLATFORM_HARDENING or not su}
-        if not stale:
-            return False
         # One implicit transaction per script; concurrent passes on the same database wait their turn.
         lock = "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('cp-platform-harden'));\n"
+        stats_open = self._run(STATS_OPEN_SQL, dbname=name, fetch=True)[0][0]
+        if stats_open:
+            self._run(lock + STATS_SQL, dbname=name)
+        if not stale:
+            return bool(stats_open)
         if "_cp_pitr" in stale:
             self._run(lock + PITR_SQL, dbname=name)
             self._ensure_pitr_trigger(name)
@@ -613,6 +633,32 @@ class RealPostgres:
             self._run(f'CREATE DATABASE "{name}" OWNER "{owner}"')
             self._run(f'ALTER SCHEMA public OWNER TO "{owner}"', dbname=name)
         self._run(f'REVOKE ALL ON DATABASE "{name}" FROM PUBLIC')
+        # template1 carries this once harden_cluster has run; a copy of a branch from before it
+        # doesn't, nor does a database made before this controller's first pass.
+        self._run(STATS_SQL, dbname=name)
+
+    def harden_cluster(self) -> list[str]:
+        """Every database on the server that isn't a branch: no CONNECT or TEMPORARY for PUBLIC
+        (the owner, the superuser and CLUSTER_CONNECT's roles on `postgres` keep theirs), and the
+        statistics privileges of STATS_SQL. template0 accepts no connections and is left alone."""
+        from psycopg import sql
+
+        lock = "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('cp-platform-harden'));\n"
+        dbs = [r[0] for r in self._run(
+            "SELECT datname FROM pg_catalog.pg_database WHERE datallowconn AND datname <> 'template0' "
+            "AND datname !~ '^b_[0-9a-f]+$' ORDER BY 1", fetch=True)]
+        stmts = [sql.SQL("REVOKE CONNECT, TEMPORARY ON DATABASE {} FROM PUBLIC").format(sql.Identifier(d))
+                 for d in dbs]
+        if "postgres" in dbs:
+            keep = [r[0] for r in self._run("SELECT rolname FROM pg_catalog.pg_roles WHERE rolname = ANY(%s)",
+                                            (list(CLUSTER_CONNECT),), fetch=True)]
+            stmts += [sql.SQL("GRANT CONNECT ON DATABASE postgres TO {}").format(sql.Identifier(r))
+                      for r in sorted(keep)]
+        if stmts:
+            self._run(sql.SQL(lock) + sql.SQL(";\n").join(stmts))
+        for d in dbs:
+            self._run(lock + STATS_SQL, dbname=d)
+        return dbs
 
     def install_vector(self, name: str, max_dimensions: int) -> None:
         """pgvector in a branch database, with the plan's dimension limit enforced on DDL. The
@@ -802,6 +848,7 @@ END $$""", dbname=database)
         self._run(f'CREATE DATABASE "{name}" OWNER "{owner}"')
         self._run(f'ALTER SCHEMA public OWNER TO "{owner}"', dbname=name)
         self._run(f'REVOKE ALL ON DATABASE "{name}" FROM PUBLIC')
+        self._run(STATS_SQL, dbname=name)
         # The dump's tables carry journal triggers; their function must exist before they do.
         # Journaling stays off until the control plane turns it on for this branch.
         self.install_pitr(name, enabled=False, fresh=True)
@@ -946,6 +993,42 @@ END $$""", dbname=database)
 # that carry an older one.
 PITR_ROLE = "cp_pitr_journal"
 PLATFORM_HARDENING = "cp-platform-functions v3"
+
+# Roles that keep CONNECT on the cluster's `postgres` database once PUBLIC's is revoked
+# (harden_cluster), when they exist: PgBouncer's auth_query user (strata/pipelines/endpoint.py,
+# which grants it too), CloudNativePG's replication user (pg_rewind connects to `postgres`; physical
+# replication itself needs no CONNECT) and its default pooler auth user, and pg_monitor, the
+# predefined role metrics exporters are made members of. The superuser needs no grant.
+CLUSTER_CONNECT = ("cp_pooler_auth", "streaming_replica", "cnpg_pooler_pgbouncer", "pg_monitor")
+
+# TM-DATAPLANE-9: pg_stat_database (and its conflicts view) lists every database on the server with
+# its sessions, commits, rows written and blocks read: another project's activity. The view's
+# privilege is per database, and the pg_stat_get_db_* functions behind it take any database's oid,
+# so both are revoked from PUBLIC in each database; pg_read_all_stats (pg_monitor) keeps them for
+# monitoring. A project still sees its own database's size (pg_database_size) and its own sessions
+# (pg_stat_activity, where other roles' sessions show no query, state or client address).
+STATS_SQL = r"""
+DO $cp_stats$ DECLARE f regprocedure;
+BEGIN
+    REVOKE SELECT ON pg_catalog.pg_stat_database, pg_catalog.pg_stat_database_conflicts FROM PUBLIC;
+    GRANT SELECT ON pg_catalog.pg_stat_database, pg_catalog.pg_stat_database_conflicts TO pg_read_all_stats;
+    FOR f IN SELECT p.oid::regprocedure FROM pg_catalog.pg_proc p
+              WHERE p.pronamespace OPERATOR(pg_catalog.=) 'pg_catalog'::regnamespace
+                AND p.proname OPERATOR(pg_catalog.~) '^pg_stat_get_db_' LOOP
+        EXECUTE pg_catalog.format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', f);
+        EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION %s TO pg_read_all_stats', f);
+    END LOOP;
+END $cp_stats$;
+"""
+# True while PUBLIC can still read another database's counters here.
+STATS_OPEN_SQL = r"""
+SELECT pg_catalog.has_table_privilege('public', 'pg_catalog.pg_stat_database', 'SELECT')
+    OR pg_catalog.has_table_privilege('public', 'pg_catalog.pg_stat_database_conflicts', 'SELECT')
+    OR EXISTS (SELECT 1 FROM pg_catalog.pg_proc p
+                WHERE p.pronamespace OPERATOR(pg_catalog.=) 'pg_catalog'::regnamespace
+                  AND p.proname OPERATOR(pg_catalog.~) '^pg_stat_get_db_'
+                  AND pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE'))
+"""
 
 
 # The database's owner (the tenant) may create schemas, so a `_cp_*` schema that exists but isn't

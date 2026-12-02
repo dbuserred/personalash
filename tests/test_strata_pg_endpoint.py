@@ -294,11 +294,13 @@ def test_the_auth_query_answers_only_for_pooler_logins(ec, eapp, world):
             with pytest.raises(psycopg.Error):
                 c.execute("SELECT passwd FROM pg_shadow")
             c.rollback()
-        # A tenant's own logins can't run the lookup.
+        # A tenant's own logins can't run the lookup: they can't even connect to `postgres`
+        # (TM-DATAPLANE-8), and wouldn't be allowed to execute it there.
         pw = reveal(ec, world)["password"]
-        with psycopg.connect(**{**conn_args(info, pw), "dbname": "postgres"}) as c:
-            with pytest.raises(psycopg.Error):
-                c.execute("SELECT * FROM _cp_pooler.lookup('postgres')")
+        with pytest.raises(psycopg.Error, match="permission denied for database"):
+            psycopg.connect(**{**conn_args(info, pw), "dbname": "postgres"}).close()
+        assert admin("SELECT has_function_privilege(%s, '_cp_pooler.lookup(text)', 'EXECUTE')",
+                     (info["user"],)) == [(False,)]
     finally:
         admin("DROP ROLE IF EXISTS cp_test_repl")
 

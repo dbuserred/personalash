@@ -180,6 +180,7 @@ class Session:
 
     async def api(self, method: str, path: str, *, body=None, params=None, key: str | None = None,
                   raw: bool = False):
+        self._confine(path)
         headers = {"X-Client": "terminal", "X-Request-ID": uuid.uuid4().hex}
         if key is not None:
             headers["apikey"] = key  # the data plane: the project's key only, never the org token
@@ -207,6 +208,37 @@ class Session:
             return r.json()
         except ValueError:
             return r.text
+
+    def _confine(self, path: str) -> None:
+        """Backstop: whatever a command built, the request stays on this terminal's project (its
+        /v1, /strata/v1 and data-plane routes), plus the two person-level reads it makes (whoami, an
+        operation it started). The path is checked as the router will see it: dot segments
+        resolved, percent-encoding decoded."""
+        import posixpath
+        from urllib.parse import unquote, urlsplit
+
+        parts = urlsplit(path)
+        p = parts.path
+        for _ in range(3):  # %252e%252e... decodes a layer at a time
+            p, prev = unquote(p), p
+            if p == prev:
+                break
+
+        def norm_(s: str) -> str:  # one leading slash (normpath keeps "//", as POSIX allows)
+            return "/" + posixpath.normpath("/" + s.replace("\\", "/")).lstrip("/")
+
+        norm = norm_(p) if p else ""
+        roots = [f"/v1/projects/{self.pid}", f"/strata/v1/projects/{self.pid}", f"/p/{self.pid}"]
+        if self.keys and self.keys.get("path"):
+            roots.append(norm_(unquote(self.keys["path"])))
+        ok = (not parts.scheme and not parts.netloc and p.startswith("/")
+              and ".." not in p.split("/") and "." not in p.split("/")
+              and (norm == "/v1/whoami"
+                   or (norm.startswith("/v1/operations/") and norm.count("/") == 3)
+                   or any(norm == r or norm.startswith(r + "/") for r in roots)))
+        if not ok:
+            raise CommandError("that target is outside this terminal's project",
+                               "A terminal acts on the project it was opened on only.", 400)
 
     async def project_info(self) -> dict:
         if self.project is None:
@@ -666,7 +698,7 @@ class Session:
                                   numeric=[False, False, True, True]) if b else "No buckets yet.")
                 return
             bucket, _, prefix = target.partition("/")
-            objs = await self.data("POST", f"/storage/v1/object/list/{bucket}",
+            objs = await self.data("POST", f"/storage/v1/object/list/{_seg(bucket)}",
                                    body={"prefix": prefix, "limit": 1000, "recursive": True})
             await out(T.table(["name", "size", "type", "updated"],
                               [[o["name"], o["size"], o.get("content_type") or "", (o.get("updated_at") or "")[:19]]
@@ -685,14 +717,14 @@ class Session:
         if sub == "get":
             if not path:
                 raise CommandError("usage: storage get <bucket>/<path>")
-            objs = await self.data("POST", f"/storage/v1/object/list/{bucket}", body={"prefix": path, "limit": 2, "recursive": True})
+            objs = await self.data("POST", f"/storage/v1/object/list/{_seg(bucket)}", body={"prefix": path, "limit": 2, "recursive": True})
             meta = next((o for o in objs or [] if o["name"] == path), None)
             if meta is None:
                 raise CommandError(f"no file {bucket}/{path}")
             if int(meta.get("size") or 0) > MAX_FILE:
                 raise CommandError(f"the file is {meta['size']} bytes; the terminal downloads up to "
                                    f"{MAX_FILE // 1024 ** 2} MB", "Use the Storage page or the API for larger files.")
-            r = await self.data("GET", f"/storage/v1/object/{bucket}/{_enc_path(path)}", raw=True)
+            r = await self.data("GET", f"/storage/v1/object/{_seg(bucket)}/{_enc_path(path)}", raw=True)
             await out.event({"type": "download", "name": path.rsplit("/", 1)[-1],
                              "content_type": r.headers.get("content-type") or "application/octet-stream",
                              "b64": base64.b64encode(r.content).decode()})
@@ -703,7 +735,9 @@ class Session:
     async def _put_object(self, bucket: str, dest: str, data: bytes, ctype: str) -> dict:
         for attempt in (0, 1):
             k = await self.service_keys(force=attempt == 1)
-            r = await self.http.request("PUT", k["path"] + f"/storage/v1/object/{bucket}/{_enc_path(dest)}",
+            url = k["path"] + f"/storage/v1/object/{_seg(bucket)}/{_enc_path(dest)}"
+            self._confine(url)
+            r = await self.http.request("PUT", url,
                                         content=data, headers={"apikey": k["service_role"], "Content-Type": ctype,
                                                                "X-Client": "terminal"})
             if r.status_code == 401 and attempt == 0:
@@ -851,7 +885,7 @@ class Session:
         if sub in ("start", "stop"):
             if len(w) < 2:
                 raise CommandError(f"usage: teradata env {sub} <name>")
-            r = await self.api("POST", f"{base}/{_enc_path(w[1])}:{sub}")
+            r = await self.api("POST", f"{base}/{_seg(w[1])}:{sub}")
             op = r.get("operation") or {}
             verb = "Starting" if sub == "start" else "Stopping"
             await out(f"{verb} {w[1]}: operation {op.get('id')} ({op.get('state')})"
@@ -864,7 +898,7 @@ class Session:
                 raise CommandError("usage: teradata env use <name> [--user demo_user] [--database db] [--query-service]")
             body = {"user": f.get("user") or "demo_user", "database": f.get("database"),
                     "method": "query_service" if f.get("query-service") else "native"}
-            r = await self.api("POST", f"{base}/{_enc_path(a[0])}:use", body=body)
+            r = await self.api("POST", f"{base}/{_seg(a[0])}:use", body=body)
             t = r.get("teradata") or {}
             await out(f"Attached {a[0]}: {t.get('user')}@{t.get('host')} ({t.get('method')}). SELECT 1 answered.", "ok")
             return
@@ -922,12 +956,12 @@ class Session:
             if not isinstance(args, dict) or len(w) > 2:
                 raise CommandError(bad_args)
             if sub == "prompt":
-                r = await self.api("POST", f"{base}/prompts/{_enc_path(w[0])}:get", body={"arguments": args})
+                r = await self.api("POST", f"{base}/prompts/{_seg(w[0])}:get", body={"arguments": args})
                 for m in r.get("messages") or []:
                     await out(f"[{m.get('role')}]", "dim")
                     await out((m.get("content") or {}).get("text") or "")
                 return
-            r = await self.api("POST", f"{base}/tools/{_enc_path(w[0])}:call", body={"arguments": args, "write": write})
+            r = await self.api("POST", f"{base}/tools/{_seg(w[0])}:call", body={"arguments": args, "write": write})
             for c in r.get("content") or []:
                 await out(c.get("text") or "", "err" if r.get("isError") else None)
             if r.get("truncated"):
@@ -947,7 +981,7 @@ class Session:
                       if items else "No dashboards.")
             return
         if sub == "refresh" and len(w) > 1:
-            d = await self.api("POST", f"/strata/v1/projects/{self.pid}/dashboards/{w[1]}:refresh")
+            d = await self.api("POST", f"/strata/v1/projects/{self.pid}/dashboards/{_seg(w[1])}:refresh")
             await out(f"Refreshed {d.get('title')}: {d.get('last_status') or 'ok'}.", "ok")
             return
         raise CommandError("usage: dashboards [list] | dashboards refresh <id>")
@@ -977,7 +1011,7 @@ class Session:
         if sub == "logs":
             if len(w) < 2:
                 raise CommandError("usage: dbt logs <run id>")
-            r = await self.api("GET", f"{base}/runs/{_enc_path(w[1])}")
+            r = await self.api("GET", f"{base}/runs/{_seg(w[1])}")
             await out(r.get("log") or "(no log yet)")
             await out(f"{r['status']}: {r.get('summary') or ''}", "ok" if r["status"] == "succeeded" else
                       "err" if r["status"] == "failed" else "dim")
@@ -1004,7 +1038,7 @@ class Session:
                 shown = 0
                 while True:
                     await asyncio.sleep(TAIL_EVERY_S)
-                    cur = await self.api("GET", f"{base}/runs/{r['id']}")
+                    cur = await self.api("GET", f"{base}/runs/{_seg(r['id'])}")
                     lines = (cur.get("log") or "").split("\n") if cur.get("log") else []
                     for line in lines[shown:]:
                         await out(line)
@@ -1061,12 +1095,14 @@ class Session:
                       else "No script variables. Add one: var set NAME value")
             return
         name, value = T.first(after)
+        if sub in ("set", "rm") and name and not VAR_NAME.match(name):
+            raise CommandError("variable names are capital letters, digits and _ (NAME, API_URL)")
         if sub == "set" and name:
-            await self.api("PUT", f"{base}/{name}", body={"value": value})
+            await self.api("PUT", f"{base}/{_seg(name)}", body={"value": value})
             await out(f"{name} set.", "ok")
             return
         if sub == "rm" and name:
-            await self.api("DELETE", f"{base}/{name}")
+            await self.api("DELETE", f"{base}/{_seg(name)}")
             await out(f"{name} removed.", "ok")
             return
         raise CommandError("usage: var ls | var set NAME value | var rm NAME")
@@ -1084,12 +1120,12 @@ class Session:
         if len(w) < 2:
             raise CommandError(f"usage: script {sub} <name>")
         name = w[1]
+        if not SCRIPT_NAME.match(name):
+            raise CommandError("script names are lowercase letters, digits, ., - and _")
         if sub in ("new", "edit"):
-            if not SCRIPT_NAME.match(name):
-                raise CommandError("script names are lowercase letters, digits, ., - and _")
             body = ""
             try:
-                body = (await self.api("GET", f"{base}/{name}"))["body"]
+                body = (await self.api("GET", f"{base}/{_seg(name)}"))["body"]
             except CommandError as exc:
                 if exc.status != 404:
                     raise
@@ -1099,11 +1135,11 @@ class Session:
             await out(f"Editing {name}: save in the editor.", "dim")
             return
         if sub == "show":
-            s = await self.api("GET", f"{base}/{name}")
+            s = await self.api("GET", f"{base}/{_seg(name)}")
             await out(s["body"])
             return
         if sub == "rm":
-            await self.api("DELETE", f"{base}/{name}")
+            await self.api("DELETE", f"{base}/{_seg(name)}")
             await out(f"Script {name} deleted.", "ok")
             return
         raise CommandError("usage: script ls | new | edit | show | rm <name>")
@@ -1119,7 +1155,9 @@ class Session:
                 raise CommandError("pick a file to run", "In the browser, run --file opens a file picker.")
             body, label, args = _file_bytes(file, SCRIPT_MAX_BYTES).decode("utf-8", "replace"), file.get("name") or "file", w[1:]
         else:
-            s = await self.api("GET", f"/strata/v1/projects/{self.pid}/terminal/scripts/{w[0]}")
+            if not SCRIPT_NAME.match(w[0]):
+                raise CommandError("script names are lowercase letters, digits, ., - and _")
+            s = await self.api("GET", f"/strata/v1/projects/{self.pid}/terminal/scripts/{_seg(w[0])}")
             body, label, args = s["body"], w[0], w[1:]
         variables = {i["name"]: i["value"] for i in
                      (await self.api("GET", f"/strata/v1/projects/{self.pid}/terminal/variables"))["items"]}
@@ -1292,10 +1330,26 @@ class Session:
         return {"start": start, "items": [n for n in names if n.lower().startswith(cur.lower())][:100]}
 
 
-def _enc_path(p: str) -> str:
+def _seg(name: str) -> str:
+    """A command's target (a name or an id) as exactly one path segment: "/" and "%" encoded, and
+    "." or ".." (which a URL resolves to this directory or its parent) refused."""
     from urllib.parse import quote
 
-    return "/".join(quote(s, safe="") for s in p.split("/"))
+    name = str(name)
+    if name in ("", ".", ".."):
+        raise CommandError(f"not a valid name: {name[:40]!r}")
+    return quote(name, safe="")
+
+
+def _enc_path(p: str) -> str:
+    """An object path: each segment encoded; "." and ".." segments refused (a URL would resolve
+    them, out of the bucket)."""
+    from urllib.parse import quote
+
+    segs = p.split("/")
+    if any(s in (".", "..") for s in segs):
+        raise CommandError("object paths can't contain . or .. segments")
+    return "/".join(quote(s, safe="") for s in segs)
 
 
 def _file_bytes(file: dict, limit: int = MAX_FILE) -> bytes:

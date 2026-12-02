@@ -93,6 +93,14 @@ dbt role), so the same applies to people querying them.
   (jinja2's `SandboxedEnvironment`) would run as the control plane's OS user, with its network
   and files. Run with `CP_DBT_SANDBOX=namespace` to refuse runs instead, allow user namespaces
   for the pod, or run the controller's dbt work on nodes dedicated to it.
+  **Staging runs in process mode:** the Helm chart's pods have `seccompProfile: RuntimeDefault`
+  (and no capabilities), whose default profile refuses `unshare(CLONE_NEWUSER)`, so
+  `CP_DBT_SANDBOX=auto` falls back. Each run's log starts with the mode in use
+  (`strata: isolation: process`), the run's record carries it (`isolation`), and the
+  Transformations page says so. Recommended before running untrusted repositories there: a
+  separate dbt runner pod (no platform secrets or service account token, egress only to the
+  engine) or nodes whose runtime allows user namespaces, with `CP_DBT_SANDBOX=namespace` so a
+  fallback refuses runs instead of weakening them (docs/threat-model.md, "dbt without namespaces").
 - The dbt role can read every row of the source tables it is granted that RLS doesn't hide, and
   write anything in its target schemas: that is its job. Repository write access is trust.
 - A run's SQL counts against the project's database like any other client's.

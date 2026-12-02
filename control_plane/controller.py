@@ -94,6 +94,7 @@ class Controller:
         # Branch databases whose platform functions this process has brought up to date (see
         # _harden_databases); the pass stops once every live branch is done.
         self._hardened: set[str] = set()
+        self._cluster_hardened = False
         self._harden_pending = True
         # Scheduled dashboard refreshes (strata/dashboards.py): this replica's lease name, and the
         # project databases it has reached (never woken: a sleeping one is skipped).
@@ -219,6 +220,14 @@ class Controller:
         if mercury is None or not getattr(mercury, "real", False):
             self._harden_pending = False
             return
+        if not self._cluster_hardened:
+            # The cluster's own databases closed to tenant logins, and other databases' activity
+            # counters hidden (TM-DATAPLANE-8, -9): on existing clusters, once per process.
+            try:
+                mercury.harden_cluster()
+                self._cluster_hardened = True
+            except Exception:  # noqa: BLE001 - retried next pass; branches are still hardened below
+                log.warning("could not harden the engine's own databases; retrying next pass", exc_info=True)
         with self.p.sessions() as db:
             rows = db.execute(select(Resource.id, Resource.tenant_id).where(
                 Resource.deleted_at.is_(None), Resource.kind == "branch", Resource.service == "mercury")).all()
@@ -232,7 +241,7 @@ class Controller:
             except Exception:  # noqa: BLE001 - one unreachable database must not stop the pass
                 failed = True
                 log.warning("could not harden branch %s; retrying next pass", rid, exc_info=True)
-        if not failed and len(todo) <= self.HARDEN_BATCH:
+        if not failed and len(todo) <= self.HARDEN_BATCH and self._cluster_hardened:
             self._harden_pending = False
 
     def _reconcile_gateway(self) -> None:

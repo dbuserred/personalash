@@ -348,6 +348,15 @@ engine() {
         s3Credentials: {inheritFromIAMRole: true}
         wal: {compression: gzip}"
   fi
+  # An engine made by initdb (not restored from an archive) starts with its own databases closed to
+  # tenant logins and other databases' activity counters hidden (TM-DATAPLANE-8, -9), by the same
+  # SQL the controller runs on every start (control_plane/adapters/mercury.py, harden_cluster),
+  # which covers engines made before this. Bootstrap can't change once a cluster exists, so it is
+  # given only to a new one, or to one made with it.
+  if [ -z "$bootstrap" ] && { ! kubectl get cluster -n "$NS" engine >/dev/null 2>&1 \
+      || kubectl get cluster -n "$NS" engine -o jsonpath='{.spec.bootstrap.initdb.postInitSQL}' 2>/dev/null | grep -q 'FROM PUBLIC'; }; then
+    bootstrap="$(engine_initdb)"
+  fi
   log "engine cluster ($mode)"
   kubectl apply -n "$NS" -f - <<EOF
 apiVersion: postgresql.cnpg.io/v1
@@ -372,6 +381,9 @@ spec:
   $replica
   $external
 EOF
+  # Only the control plane, the poolers, the engine's own pods, the restore drill and the operator
+  # may connect to 5432 (k8s/engine-netpol.yaml).
+  kubectl apply -n "$NS" -f "$HERE/k8s/engine-netpol.yaml"
   if [ "$mode" != rehearsal ] && [ "$mode" = "$WRITER" ]; then
     kubectl apply -n "$NS" -f - <<EOF
 apiVersion: postgresql.cnpg.io/v1
@@ -386,6 +398,35 @@ EOF
   elif [ "$mode" != rehearsal ]; then
     kubectl delete scheduledbackup -n "$NS" engine-daily --ignore-not-found >/dev/null  # backups follow the writer
   fi
+}
+
+# The initdb bootstrap of a new engine (see engine), as a YAML flow mapping. postInitSQL runs in
+# `postgres`, postInitTemplateSQL in template1 (a database created later copies its catalogs, so its
+# statistics privileges), postInitApplicationSQL in CloudNativePG's `app` database. A database's
+# CONNECT is not copied from its template, hence a REVOKE for each. CloudNativePG's replication user
+# keeps CONNECT on `postgres` (pg_rewind connects there), and pg_monitor (metrics exporters); the
+# controller grants it again, and PgBouncer's auth user, if a role didn't exist yet.
+engine_initdb() {
+  python3 - <<'PY'
+import json
+stats = ("DO $cp_stats$ DECLARE f regprocedure; BEGIN "
+         "REVOKE SELECT ON pg_catalog.pg_stat_database, pg_catalog.pg_stat_database_conflicts FROM PUBLIC; "
+         "GRANT SELECT ON pg_catalog.pg_stat_database, pg_catalog.pg_stat_database_conflicts TO pg_read_all_stats; "
+         "FOR f IN SELECT p.oid::regprocedure FROM pg_catalog.pg_proc p "
+         "WHERE p.pronamespace = 'pg_catalog'::regnamespace AND p.proname ~ '^pg_stat_get_db_' LOOP "
+         "EXECUTE pg_catalog.format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', f); "
+         "EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION %s TO pg_read_all_stats', f); "
+         "END LOOP; END $cp_stats$")
+keep = ("DO $cp_keep$ BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'streaming_replica') "
+        "THEN GRANT CONNECT ON DATABASE postgres TO streaming_replica; END IF; END $cp_keep$")
+print("bootstrap: " + json.dumps({"initdb": {
+    "postInitSQL": ["REVOKE CONNECT, TEMPORARY ON DATABASE postgres FROM PUBLIC",
+                    "REVOKE CONNECT, TEMPORARY ON DATABASE template1 FROM PUBLIC",
+                    "GRANT CONNECT ON DATABASE postgres TO pg_monitor", keep, stats],
+    "postInitTemplateSQL": [stats],
+    "postInitApplicationSQL": ["REVOKE CONNECT, TEMPORARY ON DATABASE app FROM PUBLIC", stats],
+}}))
+PY
 }
 
 # Rehearsal only: a Valkey in the cluster standing in for ElastiCache (k8s/valkey.yaml), so the API
