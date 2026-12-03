@@ -37,6 +37,7 @@ PLACEHOLDERS = {
     "ENGINE_IMAGE": "ghcr.io/cloudnative-pg/postgresql:17.12-system-trixie",
     "PULL": "IfNotPresent",
     "SUSPEND": "false",
+    "SKIP_SURFACES": "",  # the isolation canary's skipped controls (empty on staging)
     "API_REPLICAS": "2",
     "WORKERS": "2",
     "CPU": '"2"',
