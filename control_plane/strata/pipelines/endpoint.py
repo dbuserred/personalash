@@ -70,18 +70,26 @@ LOADER_CONN_LIMIT, READER_CONN_LIMIT = 10, 5
 # may hold at most a quarter of the engine's max_connections (400: 100), so no project can take the
 # engine's connections from the others. The person's login gets what the others leave
 # (direct_limit_cap: 73 of 100), whatever its plan says; enforced whenever the limit is set.
+# The Committed plan keeps its 200 (the owner's decision): its project may hold more than a quarter,
+# but always leaves the engine a quarter for everyone else (400: the person's login at most 273).
 PROJECT_CONN_SHARE = 4
 DBT_CONN_LIMIT_MAX = 8 + 4
+PROJECT_LOGINS = LOADER_CONN_LIMIT + READER_CONN_LIMIT + DBT_CONN_LIMIT_MAX  # what the other logins may hold
 
 
-def direct_limit_cap(max_connections: int) -> int:
-    return max(1, max_connections // PROJECT_CONN_SHARE - LOADER_CONN_LIMIT - READER_CONN_LIMIT - DBT_CONN_LIMIT_MAX)
+def direct_limit_cap(max_connections: int, wanted: int | None = None) -> int:
+    """The most the person's login may hold. `wanted` is the plan's limit: the Committed plan's
+    (CONN_LIMITS["committed"]) leaves the engine a quarter rather than taking at most one."""
+    shared = max(1, max_connections // PROJECT_CONN_SHARE - PROJECT_LOGINS)
+    if wanted is not None and wanted >= CONN_LIMITS["committed"]:
+        return max(shared, max_connections - max_connections // PROJECT_CONN_SHARE - PROJECT_LOGINS)
+    return shared
 
 
 def capped_limit(backend, wanted: int) -> int:
     """`wanted` (the plan's limit for the person's login), within the project's ceiling."""
     mx = int(backend._run("SELECT pg_catalog.current_setting('max_connections')", fetch=True)[0][0])
-    return min(int(wanted), direct_limit_cap(mx))
+    return min(int(wanted), direct_limit_cap(mx, int(wanted)))
 
 
 MAX_CIDRS = 50

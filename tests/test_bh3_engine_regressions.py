@@ -474,15 +474,24 @@ def test_bh3_engine_11_a_projects_logins_together_stay_under_a_quarter_of_the_en
 
     assert E.DBT_CONN_LIMIT_MAX == runner.MAX_THREADS + 4
     for mx in (100, 400, 1000):
-        total = E.direct_limit_cap(mx) + E.LOADER_CONN_LIMIT + E.READER_CONN_LIMIT + E.DBT_CONN_LIMIT_MAX
-        assert total <= mx // 4 or E.direct_limit_cap(mx) == 1
+        for plan in ("free", "payg"):
+            cap = E.direct_limit_cap(mx, E.CONN_LIMITS[plan])
+            assert cap + E.PROJECT_LOGINS <= mx // 4 or cap == 1, (mx, plan)
+        # Committed keeps its plan's limit, and still leaves the engine a quarter for the others.
+        cap = E.direct_limit_cap(mx, E.CONN_LIMITS["committed"])
+        assert cap + E.PROJECT_LOGINS <= mx - mx // 4 or cap == E.direct_limit_cap(mx), mx
+    assert min(E.CONN_LIMITS["committed"], E.direct_limit_cap(400, E.CONN_LIMITS["committed"])) == 200  # staging
+    assert min(E.CONN_LIMITS["payg"], E.direct_limit_cap(400, E.CONN_LIMITS["payg"])) == 60
+    assert min(E.CONN_LIMITS["free"], E.direct_limit_cap(400, E.CONN_LIMITS["free"])) == 10
     b = backend()
     a = Tenant(b, "aaaa1111", enable=False)
     try:
         mx = int(admin("show max_connections")[0][0])
         role = E.ensure_direct(b, a.db, a.owner, "pw-" + uuid.uuid4().hex, E.CONN_LIMITS["committed"])
         limit = admin("select rolconnlimit from pg_roles where rolname = %s", (role,))[0][0]
-        assert limit == min(E.CONN_LIMITS["committed"], E.direct_limit_cap(mx)), limit
+        assert limit == min(E.CONN_LIMITS["committed"], E.direct_limit_cap(mx, E.CONN_LIMITS["committed"])), limit
+        if mx >= 400:
+            assert limit == E.CONN_LIMITS["committed"], limit  # the Committed plan keeps its 200
     finally:
         a.cleanup()
 

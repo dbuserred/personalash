@@ -2159,10 +2159,11 @@ can't tie your password exchange to the TLS channel (no SCRAM channel binding), 
 network path could relay your sign-in. Connect from networks you control (your servers, your office,
 a VPN), not shared Wi-Fi. Where the operator has given the poolers a certificate from a public CA,
 the strings say `sslmode=verify-full` and your client checks it. Each login has a connection
-limit set by your plan (Free 10, Pay as you go 60, Committed 73). A project's logins together
-(yours, Fivetran's loader and reader, dbt's during a run) never hold more than a quarter of the
-engine's connections (100 of 400), so no project can take them from the others; on Committed yours
-gets what the others leave. Direct connections count as activity: a project with
+limit set by your plan (Free 10, Pay as you go 60, Committed 200). On Free and Pay as you go, a
+project's logins together (yours, Fivetran's loader and reader, dbt's during a run) never hold more
+than a quarter of the engine's connections (100 of 400), so no project can take them from the
+others. Committed keeps its 200; its project always leaves the engine a quarter (100 of 400) for
+everyone else. Direct connections count as activity: a project with
 connected clients isn't scaled to zero, and a sleeping one wakes when a client connects.
 
 **Turn off** removes the login and closes every direct connection (Fivetran's too). Your data stays.
