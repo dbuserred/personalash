@@ -158,6 +158,11 @@ def cell(v):
     return v
 # read: a dashboard widget's query, on a read-only connection (nothing it runs can change the session).
 con = duckdb.connect(":memory:" if mode == "import" else db, read_only=mode == "read", config=config)
+# DuckDB prints a progress bar to stdout for a statement past progress_bar_time (2 s): stdout is this
+# runner's result channel, so a slow query's answer came back unreadable ("stopped without a result
+# (exit 0)"). Off before any statement runs, and kept off by the configuration lock.
+con.execute("SET enable_progress_bar = false")
+con.execute("SET enable_progress_bar_print = false")
 try:
     if mode == "import":
         spec = json.loads(sys.stdin.read())
