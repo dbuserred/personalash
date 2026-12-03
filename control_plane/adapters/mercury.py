@@ -757,6 +757,25 @@ END $$""", dbname=database)
         if database and self.database_exists(database):
             self._run(f'REVOKE ALL ON DATABASE "{database}" FROM "{role}"')
             self._run(f'DROP OWNED BY "{role}"', dbname=database)
+        # A branch's database is copied from its parent's (CREATE DATABASE ... TEMPLATE), grants
+        # included, so a role can hold privileges in databases other than its own: every database
+        # pg_shdepend names for it, and every database whose ACL names it, is cleared too, or the
+        # DROP ROLE fails ("some objects depend on it") depending on which branch goes first.
+        rows = self._run(
+            "SELECT DISTINCT d.datname FROM pg_catalog.pg_shdepend s "
+            "JOIN pg_catalog.pg_database d ON d.oid OPERATOR(pg_catalog.=) s.dbid "
+            "WHERE s.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_authid'::pg_catalog.regclass "
+            "AND s.refobjid OPERATOR(pg_catalog.=) (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = %s) "
+            "AND d.datallowconn", (role,), fetch=True)
+        for (other,) in rows:
+            if other != database:
+                self._run(f'DROP OWNED BY "{role}"', dbname=other)
+        rows = self._run(
+            "SELECT d.datname FROM pg_catalog.pg_database d, pg_catalog.aclexplode(d.datacl) a "
+            "WHERE a.grantee OPERATOR(pg_catalog.=) (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = %s)",
+            (role,), fetch=True)
+        for other in {r[0] for r in rows}:
+            self._run(f'REVOKE ALL ON DATABASE "{other}" FROM "{role}"')
         self._run(f'DROP ROLE "{role}"')
 
     def set_login(self, role: str, on: bool) -> None:
