@@ -65,6 +65,33 @@ POOLER_AUTH_USER = "cp_pooler_auth"  # PgBouncer's auth_query user: EXECUTE on t
 DIRECT_SUFFIX, LOADER_SUFFIX, READER_SUFFIX = "_direct", "_ft_load", "_ft_read"
 CONN_LIMITS = {"free": 10, "payg": 60, "committed": 200}   # the person's login, per plan
 LOADER_CONN_LIMIT, READER_CONN_LIMIT = 10, 5
+# The per-project connection ceiling (TM-ENGINE-11): every login of one project together (the
+# person's, Fivetran's loader and reader, dbt's: its threads, at most dbt.runner.MAX_THREADS, + 4)
+# may hold at most a quarter of the engine's max_connections (400: 100), so no project can take the
+# engine's connections from the others. The person's login gets what the others leave
+# (direct_limit_cap: 73 of 100), whatever its plan says; enforced whenever the limit is set.
+# The Committed plan keeps its 200 (the owner's decision): its project may hold more than a quarter,
+# but always leaves the engine a quarter for everyone else (400: the person's login at most 273).
+PROJECT_CONN_SHARE = 4
+DBT_CONN_LIMIT_MAX = 8 + 4
+PROJECT_LOGINS = LOADER_CONN_LIMIT + READER_CONN_LIMIT + DBT_CONN_LIMIT_MAX  # what the other logins may hold
+
+
+def direct_limit_cap(max_connections: int, wanted: int | None = None) -> int:
+    """The most the person's login may hold. `wanted` is the plan's limit: the Committed plan's
+    (CONN_LIMITS["committed"]) leaves the engine a quarter rather than taking at most one."""
+    shared = max(1, max_connections // PROJECT_CONN_SHARE - PROJECT_LOGINS)
+    if wanted is not None and wanted >= CONN_LIMITS["committed"]:
+        return max(shared, max_connections - max_connections // PROJECT_CONN_SHARE - PROJECT_LOGINS)
+    return shared
+
+
+def capped_limit(backend, wanted: int) -> int:
+    """`wanted` (the plan's limit for the person's login), within the project's ceiling."""
+    mx = int(backend._run("SELECT pg_catalog.current_setting('max_connections')", fetch=True)[0][0])
+    return min(int(wanted), direct_limit_cap(mx, int(wanted)))
+
+
 MAX_CIDRS = 50
 MIN_PREFIX = {4: 16, 6: 32}           # nothing wider than a /16 (IPv4) or a /32 (IPv6)
 PASSWORD_CHARS = 32
@@ -395,6 +422,7 @@ def ensure_direct(backend, database: str, owner: str, password: str | None, limi
     converge pass), nor makes one that isn't there. Returns the role."""
     role = role_names(owner)["direct"]
     ensure_platform_roles(backend)
+    limit = capped_limit(backend, limit)
     if password is not None:
         _create_login(backend, role, password, limit, "NOBYPASSRLS")
     elif not armed(backend, role):
@@ -823,7 +851,7 @@ def enable(db, platform, proj, by: str | None):
         row = StrataPgEndpoint(project_id=proj.id, tenant_id=proj.tenant_id, login_role=role_names(owner)["direct"],
                                database=database, cidrs=[], presets=[], created_by=by)
         db.add(row)
-    limit = plan_limit(db, proj)
+    limit = capped_limit(backend, plan_limit(db, proj))
     password = new_password()
     db.commit()  # nothing held open on the store while the engine works
     ensure_direct(backend, database, owner, password, limit)
@@ -946,6 +974,7 @@ def converge(platform, row, db, proj) -> None:
     if not armed(backend, row.login_role):
         row.status, row.status_detail = "error", "The login is missing: turn the endpoint off and on again."
         return
+    row.conn_limit = capped_limit(backend, row.conn_limit)
     ensure_direct(backend, database, owner, None, row.conn_limit)
     row.database = database
     if row.status == "error":

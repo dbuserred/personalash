@@ -46,6 +46,14 @@ paths = ['''^tests/test_threat_model_accounts\.py$''']
 regexTarget = "secret"
 regexes = ['''^sk_live_SECRETVALUE123$''']
 
+[[rules.allowlists]]
+description = "Fake Stripe-shaped key in a function-masking test: 'sk_live_' then the hex digits 9 down to 0 and f down to a, written in order; the test checks it never reaches a response."
+condition = "AND"
+paths = ['''^tests/test_bh3_code_regressions\.py$''']
+regexTarget = "secret"
+# nosemgrep: detected-stripe-api-key, detected-picatic-api-key -- the fake key this allowlist names (see its description)
+regexes = ['''^sk_live_9f8e7d6c5b4a39281706f5e4d3c2b1a0$''']
+
 [[rules]]
 id = "generic-api-key"
 [[rules.allowlists]]
@@ -73,3 +81,10 @@ condition = "AND"
 paths = ['''^control_plane/strata/functions/workflow\.py$''']
 regexTarget = "secret"
 regexes = ['''^x-signature-256$''']
+[[rules.allowlists]]
+description = "Made-up values in bug hunt 3 tests: Settings repr sentinels, each naming the setting it stands in for and saying SENTINEL with a number (GHKEY-SENTINEL-12, VALKEY-SENTINEL-19), and the function-masking test key, sk_live_ then hex digits written in order. The tests check neither reaches output."
+condition = "AND"
+paths = ['''^tests/test_bh3_infra_regressions\.py$''', '''^tests/test_bh3_code_regressions\.py$''']
+regexTarget = "secret"
+# nosemgrep: detected-stripe-api-key, detected-picatic-api-key -- the fake key this allowlist names (see its description)
+regexes = ['''^GHKEY-SENTINEL-12$''', '''^VALKEY-SENTINEL-19$''', '''^sk_live_9f8e7d6c5b4a39281706f5e4d3c2b1a0$''']

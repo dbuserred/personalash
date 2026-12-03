@@ -96,6 +96,11 @@ class Controller:
         self._hardened: set[str] = set()
         self._cluster_hardened = False
         self._harden_pending = True
+        # Projects of organizations offboarded before offboarding purged their Strata data
+        # (strata/dataplane.py:sweep_offboarded): swept once per process, until a pass finds none.
+        self._offboard_sweep_pending = True
+        # Branches whose database the tenant kept busy (TM-ENGINE-8): branch -> (failures, not before).
+        self._harden_later: dict[str, tuple[int, float]] = {}
         # Scheduled dashboard refreshes (strata/dashboards.py): this replica's lease name, and the
         # project databases it has reached (never woken: a sleeping one is skipped).
         import uuid
@@ -194,6 +199,8 @@ class Controller:
             n += t("dbt", self.dbt_pass)
             n += t("inactivity", self.inactivity_pass)
             n += t("cache", self.cache_pass)  # Strata Cache (strata/cache)
+            if self._offboard_sweep_pending:
+                n += t("offboarded", self.offboarded_pass)
             t("deliver", self._deliver)
             t("ship", self._ship)
             from .gateway import sync as sync_gateway
@@ -209,12 +216,21 @@ class Controller:
         return n
 
     HARDEN_BATCH = 200  # branch databases per pass, so a large fleet doesn't stall the first passes
+    HARDEN_BUDGET_S = 10.0  # and at most this long per pass; the rest is done on the next ones
+    HARDEN_BACKOFF_S = (30.0, 1800.0)  # a busy or failing database: first retry, longest wait
 
     def _harden_databases(self) -> None:
         """After an upgrade, existing branch databases still carry the platform functions installed
         when they were created. Each controller process brings every live one up to date once
-        (TM-DATAPLANE-1): idempotent, one catalog query per database that is already current, and
-        retried on the next pass if a database couldn't be reached."""
+        (TM-DATAPLANE-1): idempotent, one catalog query per database that is already current.
+
+        Runs inline at the start of the pass, so it never waits on a tenant (TM-ENGINE-8): a
+        database whose tenant holds the platform's lock key (or any lock harden would need) is
+        skipped at once and tried again after a backoff (HARDEN_BACKOFF_S, doubling), as is one that
+        couldn't be reached; each pass does at most HARDEN_BATCH databases and HARDEN_BUDGET_S of
+        work. The pending flag clears once every live branch has been done."""
+        import time
+
         try:
             mercury = self.p.registry.get("mercury")
         except errors.InvalidRequest:
@@ -230,20 +246,38 @@ class Controller:
                 self._cluster_hardened = True
             except Exception:  # noqa: BLE001 - retried next pass; branches are still hardened below
                 log.warning("could not harden the engine's own databases; retrying next pass", exc_info=True)
+        now = time.monotonic()
+        plans: dict = {}
         with self.p.sessions() as db:
-            rows = db.execute(select(Resource.id, Resource.tenant_id).where(
+            rows = db.execute(select(Resource.id, Resource.tenant_id, Resource.project_id).where(
                 Resource.deleted_at.is_(None), Resource.kind == "branch", Resource.service == "mercury")).all()
-            todo = [rid for rid, tid in rows if rid not in self._hardened and self._mine(db, tid)]
-        failed = False
-        for rid in todo[:self.HARDEN_BATCH]:
+            todo = [(rid, pid) for rid, tid, pid in rows if rid not in self._hardened and self._mine(db, tid)]
+            live = {rid for rid, _ in todo}
+            self._harden_later = {k: v for k, v in self._harden_later.items() if k in live}
+            due = [(rid, pid) for rid, pid in todo if self._harden_later.get(rid, (0, 0.0))[1] <= now]
+            for pid in {pid for _, pid in due[:self.HARDEN_BATCH] if pid}:
+                proj = db.get(Project, pid)
+                plans[pid] = project_plan(db, proj).name if proj is not None else None
+        started = time.monotonic()
+        done = 0
+        for rid, pid in due[:self.HARDEN_BATCH]:
+            if time.monotonic() - started > self.HARDEN_BUDGET_S:
+                break
+            done += 1
             try:
-                if mercury.harden(rid):
+                if mercury.harden(rid, plans.get(pid)):
                     log.info("hardened the platform functions in branch %s", rid)
                 self._hardened.add(rid)
-            except Exception:  # noqa: BLE001 - one unreachable database must not stop the pass
-                failed = True
-                log.warning("could not harden branch %s; retrying next pass", rid, exc_info=True)
-        if not failed and len(todo) <= self.HARDEN_BATCH and self._cluster_hardened:
+                self._harden_later.pop(rid, None)
+            except Exception as exc:  # noqa: BLE001 - one busy or unreachable database must not stop the pass
+                n = self._harden_later.get(rid, (0, 0.0))[0] + 1
+                first, longest = self.HARDEN_BACKOFF_S
+                self._harden_later[rid] = (n, time.monotonic() + min(longest, first * 2 ** (n - 1)))
+                if getattr(exc, "sqlstate", None) in ("55P03", "57014"):  # lock_not_available, query_canceled
+                    log.info("branch %s is busy (a session holds a lock harden needs); retrying later", rid)
+                else:
+                    log.warning("could not harden branch %s; retrying later", rid, exc_info=True)
+        if self._cluster_hardened and len(todo) == done and not self._harden_later:
             self._harden_pending = False
 
     def _reconcile_gateway(self) -> None:
@@ -396,6 +430,24 @@ class Controller:
 
         return controller_pass(self.p, None if self.cells is None else self._mine)
 
+    def offboarded_pass(self) -> int:
+        """One-time clean-up: organizations offboarded before offboarding purged each project's
+        Strata data (stored files, API-key secret, connections, alert rules) still have it. Purges
+        a batch per pass, at most every sweep_every_s, until a pass finds nothing left (or can purge
+        none of what it found: logged, retried by the next process). Never fails the pass."""
+        if not self._due("offboarded"):
+            return 0
+        try:
+            from .strata.dataplane import sweep_offboarded
+
+            got = sweep_offboarded(self.p, None if self.cells is None else self._mine)
+        except Exception:  # noqa: BLE001
+            log.exception("offboarded organizations' clean-up failed")
+            return 0
+        if got["found"] == 0 or got["purged"] == 0:
+            self._offboard_sweep_pending = False
+        return got["purged"]
+
     def assistant_pass(self) -> int:
         """Strata's assistant (strata/assistant.py): summaries of conversations that went idle, and
         retention of memories, events and old conversations. Never fails the pass."""
@@ -498,17 +550,27 @@ class Controller:
 
     # -- schedules ----------------------------------------------------------------------------------
     def _ensure_schedules(self) -> None:
-        with self.p.sessions() as db:
-            for adapter in self.p.registry.all():
-                for trig in adapter.manifest.triggers:
-                    if not trig.on.startswith("schedule:"):
+        """Each adapter's scheduled workflows have a row. Every process that builds a Controller (the
+        API's and each controller replica) does this at start, so two can find a row missing at the
+        same moment: the second insert loses on the key, and that schedule is there all the same.
+        Each row is its own transaction, so one lost race never undoes another's insert."""
+        from sqlalchemy.exc import IntegrityError
+
+        for adapter in self.p.registry.all():
+            for trig in adapter.manifest.triggers:
+                if not trig.on.startswith("schedule:"):
+                    continue
+                sid = f"{adapter.manifest.service}:{trig.workflow}"
+                with self.p.sessions() as db:
+                    if db.get(Schedule, sid) is not None:
                         continue
-                    sid = f"{adapter.manifest.service}:{trig.workflow}"
-                    if db.get(Schedule, sid) is None:
-                        interval = int(trig.on.split(":", 1)[1])
-                        db.add(Schedule(id=sid, workflow=trig.workflow, interval_s=interval,
-                                        next_run_at=clock.now() + timedelta(seconds=interval)))
-            db.commit()
+                    interval = int(trig.on.split(":", 1)[1])
+                    db.add(Schedule(id=sid, workflow=trig.workflow, interval_s=interval,
+                                    next_run_at=clock.now() + timedelta(seconds=interval)))
+                    try:
+                        db.commit()
+                    except IntegrityError:
+                        db.rollback()  # another process made it first
 
     def run_schedules(self) -> int:
         if not self.handles_global:

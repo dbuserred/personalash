@@ -242,7 +242,7 @@ AGENTS = ("a_agent", "a_agent_scoped")
 
 # ---- pages, metadata, health ------------------------------------------------------------------------------
 _add(public("the website and the dashboard's pages"), "GET /", "GET /dashboard", "GET /dashboard/{rest:path}",
-     "GET /strata-static/{name}", "GET /console")
+     "GET /strata-static/{name}", "GET /console", "GET /console.js")
 _add(public("API documentation"), "GET /openapi.json", "GET /docs", "GET /docs/oauth2-redirect", "GET /redoc")
 _add(public("probes and server metadata"), "GET /healthz", "GET /v1/meta", "GET /v1/alerting", "GET /v1/iam/actions",
      "GET /strata/v1/iam/actions", "GET /strata/v1/assistant", "GET /strata/v1/github/config",
@@ -295,15 +295,21 @@ _add(tenant("credential", platform=True, plus=("a_publishable",)), "GET /v1/dire
 T = "/v1/tenants/{tenant_id}"
 _add(tenant("member", operator=True, platform=True), f"GET {T}", f"GET {T}/budgets", f"GET {T}/limits",
      f"GET {T}/members")
+# An operator may PATCH the tenant (the matrix's request changes nothing), but never its security settings:
+# enforce_sso and management_access are refused to operators (authz.refuse_operator_lasting, TM-ACCESS-3).
 _add(tenant("admin", operator=True, platform=True), f"PATCH {T}", f"GET {T}/audit", f"GET {T}/offboarding-plan")
 _add(tenant("admin", operator=True), f"GET {T}/audit/export", f"GET {T}/compliance/reports",
      f"GET {T}/compliance/reports/{{report_id}}/download", f"GET {T}/keys", f"POST {T}/limit-requests",
-     f"DELETE {T}/members/{{principal_id}}", f"GET {T}/notification-channels", f"POST {T}/notification-channels",
+     f"DELETE {T}/members/{{principal_id}}", f"GET {T}/notification-channels",
      f"DELETE {T}/notification-channels/{{channel_id}}", f"POST {T}/notification-channels/{{channel_id}}:test",
-     f"GET {T}/placement", f"GET {T}/sso", f"POST {T}/templates", f"GET {T}/transfers", f"POST {T}:upgrade",
-     "POST /v1/projects/{project_id}/transfers", "POST /v1/alerts/{alert_id}/actions")
-# A payg tenant is then refused the feature itself (403, plan entitlement), after authorization.
-_add(tenant("admin", operator=True, refused={401}), f"PUT {T}/keys")
+     f"GET {T}/placement", f"GET {T}/sso", f"POST {T}/templates", f"GET {T}/transfers",
+     "POST /v1/alerts/{alert_id}/actions")
+# What outlives an operator's grant is the tenant's own decision (authz.refuse_operator_lasting,
+# TM-ACCESS-3): giving a project to another tenant, a new destination for its alerts, its plan.
+_add(tenant("admin"), f"POST {T}/notification-channels", f"POST {T}:upgrade", "POST /v1/projects/{project_id}/transfers")
+# Nor swapping its customer-managed key. A payg tenant is then refused the feature itself (403, plan
+# entitlement), after authorization.
+_add(tenant("admin", refused={401}), f"PUT {T}/keys")
 # Creating identities and changing sign-in outlive an operator grant (authz.refuse_operator).
 _add(tenant("admin"), f"POST {T}/agents", f"POST {T}/members", f"PUT {T}/sso", "POST /v1/transfers/{transfer_id}:cancel",
      "POST /v1/templates/{template_id}:deprecate", "DELETE /v1/delegations/{delegation_id}")
@@ -346,11 +352,12 @@ _add(project("viewer"), f"GET {PR}/resources/{{resource_id}}", f"GET {PR}/resour
 # (the matrix's operation doesn't: everyone past the gate gets 409; tests/test_agents_mcp.py).
 _add(project("viewer"), "POST /v1/operations/{op_id}:approve")
 _add(project("viewer", env=True, plus=("platform",)), "GET /v1/alerts/{alert_id}")
-_add(project("editor", env=True), f"POST {PR}/resources", f"GET {PR}/backups/{{backup_id}}/download",
+_add(project("editor", env=True), f"POST {PR}/resources",
      f"POST {PR}/backups/{{backup_id}}:restore", f"PUT {PR}/environments/{{env}}/secrets/{{name}}")
-# Operators never read a tenant's credentials or secrets: a copy outlives the grant (TM-ACCESS-3).
+# Operators never read a tenant's credentials or secrets: a copy outlives the grant (TM-ACCESS-3). A
+# backup's download is the whole database (its users' password hashes and tokens included).
 _add(project("editor", env=True, minus=("operator_granted",)), f"GET {PR}/environments/{{env}}/secrets/{{name}}",
-     f"POST {PR}/resources/{{resource_id}}/credentials:reveal")
+     f"POST {PR}/resources/{{resource_id}}/credentials:reveal", f"GET {PR}/backups/{{backup_id}}/download")
 _add(project("editor"), f"DELETE {PR}/resources/{{resource_id}}", f"PATCH {PR}/resources/{{resource_id}}",
      f"POST {PR}/resources/{{resource_id}}:restore-to-point", f"POST {PR}/resources/{{resource_id}}:resume",
      f"POST {PR}/resources/{{resource_id}}:rotate-credentials", f"POST {PR}/resources/{{resource_id}}:suspend",
@@ -444,11 +451,15 @@ _add(project("editor"), *[f"{m} {SP}/{p}" for m, p in (
     ("POST", "notebooks"), ("DELETE", "notebooks/{notebook_id}"), ("PATCH", "notebooks/{notebook_id}"),
     ("PUT", "notebooks/{notebook_id}"), ("POST", "notebooks/{notebook_id}:clear-outputs"),
     ("POST", "notebooks/{notebook_id}:duplicate"), ("POST", "notebooks:import"), ("PATCH", "oauth"),
-    ("POST", "oauth/clients"), ("DELETE", "oauth/clients/{client_id}"), ("PATCH", "oauth/clients/{client_id}"),
-    ("POST", "oauth/clients/{client_id}/secret"), ("DELETE", "oauth/grants"), ("POST", "oauth/keys/rotate"),
+    ("DELETE", "oauth/clients/{client_id}"), ("PATCH", "oauth/clients/{client_id}"),
+    ("DELETE", "oauth/grants"), ("POST", "oauth/keys/rotate"),
     ("DELETE", "oauth/keys/{kid}"), ("GET", "pipelines/tables"), ("POST", "pipelines/{pipeline_id}:run"),
     ("DELETE", "terminal/scripts/{name}"), ("PUT", "terminal/scripts/{name}"), ("DELETE", "terminal/variables/{name}"),
     ("PUT", "terminal/variables/{name}"))])
+# A new OAuth app, or a new secret for one: a credential that outlives an operator's grant (PATCH
+# keeps operators, but refuses them a change of redirect URIs: oauth_server/console.py).
+_add(project("editor", minus=("operator_granted",)), f"POST {SP}/oauth/clients",
+     f"POST {SP}/oauth/clients/{{client_id}}/secret")
 # The project's API keys (the service_role key reads and writes everything, and doesn't expire).
 _add(project("editor", minus=("operator_granted",)), f"GET {SP}/api", f"POST {SP}/api:rotate")
 # Agent tokens are made by a person (the token acts for them).
@@ -486,6 +497,13 @@ _add(project("owner", minus=("a_admin",)), f"POST {SP}/vercel/links", f"DELETE {
 # close code (4403) whether the project is another tenant's or out of reach, so not 404 there.
 _add(project("viewer", minus=PEOPLE_ONLY), f"POST {SP}/terminal/exec", f"POST {SP}/terminal/complete")
 _add(project("viewer", minus=PEOPLE_ONLY, scoped=False), f"WS {SP}/terminal")
+# ---- the customer's AWS account (bug hunt 3): the editor rules above stand; with IAM policies in force
+# these are their own actions, never strata:GetProject (TM-IAM-12): POST aws/call and aws:verify are
+# strata:CallAws (a call that changes something also takes the editor role), POST aws/storage with
+# "put" strata:WriteAwsStorage, POST functions/{name}:invoke strata:InvokeFunction, GET
+# functions/{name}/logs strata:ReadFunctionLogs, and POST ec/emcp/tools/{name}:call of a tool that
+# isn't read-only also strata:InvokeEnterpriseMcpWriteTool.
+# ---- end the customer's AWS account
 
 # ---- the data plane (/p/{ref}) ---------------------------------------------------------------------------------
 P = "/p/{ref}"
@@ -536,5 +554,9 @@ _add(dataplane("service_role"), f"POST {P}/cache/v1", f"POST {P}/cache/v1/pipeli
 
 
 # ==== operators and secrets =================================================================================
-# Decided: operators never read a tenant's credentials or secrets (authz.refuse_operator_secrets): the
-# rules above already exclude operator_granted for these routes, and the code refuses them (TM-ACCESS-3).
+# Decided: operators never read a tenant's credentials or secrets (authz.refuse_operator_secrets: keys,
+# passwords, secret values, a backup's download), and never do anything that outlives their time-limited
+# grant (authz.refuse_operator for identities and sign-in, authz.refuse_operator_lasting for transfers,
+# the customer-managed key, new alert destinations and telemetry exports, security settings and the
+# plan). The rules above exclude operator_granted for these routes, and the code refuses them
+# (TM-ACCESS-3).

@@ -26,6 +26,7 @@ route answers 503.
 """
 from __future__ import annotations
 
+from starlette.concurrency import run_in_threadpool
 import hashlib
 import json
 import math
@@ -65,6 +66,12 @@ SIGN_IN_FAILURES = 10              # failed passwords for one email ...
 SIGN_IN_WINDOW = "15 minutes"      # ... within this long lock it for as long again
 MAX_OBJECT_BYTES = 50 * 1024 ** 2
 STORAGE_QUOTA = {"free": 1024 ** 3, "payg": 100 * 1024 ** 3, "committed": 1024 ** 4}
+# The storage quota counts the bytes the platform stored for a project (its files under
+# data_dir/strata/<project>), never storage.objects, a table the project's owner can rewrite
+# (TM-STORAGE-1). The count is kept in data_dir/strata-usage/<project>.json, outside the project's
+# own directory, under the project's storage lock; it is recounted from the disk when missing (a
+# project from before it) and at least this often, so a write that died half-way can't drift it.
+STORAGE_RECOUNT_S = 24 * 3600
 IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 WAKE_EVERY_S = 30  # how often a busy project's activity is reported to the control plane
 
@@ -1427,7 +1434,9 @@ def _anon_limiters(request: Request):
 def _anon_keys(request: Request) -> tuple[str, str]:
     """(project and address, address): the project's end users from one address have their own
     bucket, whatever other projects' traffic from that address did."""
-    addr = getattr(request.state, "client_ip", None) or "-"
+    from ..clientip import request_address_key
+
+    addr = request_address_key(request)  # an IPv6 client by its /64
     ref = str(request.path_params.get("ref") or "-")[:64]
     return f"{ref}|{addr}", addr
 
@@ -1475,7 +1484,8 @@ async def auth_signup(ref: str, request: Request, db: DB, apikey: Key = None, au
         opts = body.get("options") if isinstance(body.get("options"), dict) else {}
         redirect_to = check_redirect(st, request.query_params.get("redirect_to") or body.get("redirect_to")
                                      or opts.get("email_redirect_to"))
-        return signup_confirming(request, pdb, st, email, password, meta if isinstance(meta, dict) else {}, redirect_to)
+        # The password hash is slow on purpose (tokens.hash_password): never on the event loop.
+        return await run_in_threadpool(signup_confirming, request, pdb, st, email, password, meta if isinstance(meta, dict) else {}, redirect_to)
 
     def go(conn):
         if _fetch_user(conn, "email = %s", email):
@@ -1488,7 +1498,7 @@ async def auth_signup(ref: str, request: Request, db: DB, apikey: Key = None, au
                      (email, tokens.hash_password(password), json.dumps(meta)))
         return _session(pdb, conn, _fetch_user(conn, "email = %s", email))
 
-    return _run(pdb, _owner(pdb), go)
+    return await run_in_threadpool(_run, pdb, _owner(pdb), go)
 
 
 def _credentials(body) -> tuple[str, str]:
@@ -1536,6 +1546,10 @@ def password_user(conn, email: str, password: str, *, confirm_email: bool = True
                      "AND (locked_until IS NULL OR locked_until < now())")
         return errors.Unauthorized("invalid email or password")
     conn.execute("DELETE FROM auth.sign_in_attempts WHERE email = %s", (email,))
+    if tokens.needs_rehash(user["encrypted_password"]):
+        # Made with an older scrypt cost: the password just matched, so store it at today's.
+        conn.execute("UPDATE auth.users SET encrypted_password = %s WHERE id = %s AND encrypted_password = %s",
+                     (tokens.hash_password(password), user["id"], user["encrypted_password"]))
     if user.get("email_confirmed_at") is None:
         if confirm_email:
             # Said only after the right password, so it tells nothing to someone who lacks it.
@@ -1611,7 +1625,8 @@ async def auth_token(ref: str, request: Request, db: DB, grant_type: str = "pass
               "pkce": lambda conn: pkce_grant(pdb, conn, body)}  # a provider or magic-link sign-in (strata/oauth)
     if grant_type not in grants or not isinstance(body, dict):
         raise errors.InvalidRequest("grant_type must be password, refresh_token or pkce")
-    out = _run(pdb, _owner(pdb), grants[grant_type])
+    # A password grant hashes (slow on purpose): the database work runs off the event loop.
+    out = await run_in_threadpool(_run, pdb, _owner(pdb), grants[grant_type])
     if isinstance(out, errors.ControlPlaneError):
         raise out
     return out
@@ -1768,7 +1783,7 @@ async def admin_create_user(ref: str, request: Request, db: DB, apikey: Key = No
                       body.get("email_confirm") is not False))
         return _user_view(_fetch_user(conn, "email = %s", email))
 
-    return _run(pdb, _owner(pdb), go)
+    return await run_in_threadpool(_run, pdb, _owner(pdb), go)
 
 
 @router.delete("/auth/v1/admin/users/{user_id}", status_code=204)
@@ -1810,6 +1825,72 @@ def _blob(pdb: ProjectDB, bucket: str, name: str) -> Path:
     return f
 
 
+# ---- the storage quota (TM-STORAGE-1) -----------------------------------------------------------------
+
+def _usage_file(pdb: ProjectDB) -> Path:
+    return pdb.files.parent.parent / "strata-usage" / f"{pdb.project.id}.json"
+
+
+def _disk_bytes(root: Path) -> int:
+    total = 0
+    for f in (root.rglob("*") if root.exists() else ()):
+        try:
+            if f.is_file() and not f.is_symlink():
+                total += f.stat().st_size
+        except OSError:  # removed while counting
+            pass
+    return total
+
+
+def _stored_bytes(pdb: ProjectDB) -> int:
+    """The bytes this project has on the platform's disk. Call under _storage_lock."""
+    f = _usage_file(pdb)
+    try:
+        d = json.loads(f.read_text())
+        if time.time() - float(d["at"]) < STORAGE_RECOUNT_S and int(d["bytes"]) >= 0:
+            return int(d["bytes"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    n = _disk_bytes(pdb.files)
+    _set_stored_bytes(pdb, n, recounted=True)
+    return n
+
+
+def _set_stored_bytes(pdb: ProjectDB, n: int, recounted: bool = False) -> None:
+    f = _usage_file(pdb)
+    f.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    at = time.time()
+    if not recounted:  # keep the time of the last count from the disk
+        try:
+            at = float(json.loads(f.read_text())["at"])
+        except (OSError, ValueError, KeyError, TypeError):
+            at = 0.0  # unknown: recounted next time
+    tmp = f.with_name(f"{f.name}.{secrets.token_hex(4)}.part")
+    tmp.write_text(json.dumps({"bytes": max(0, int(n)), "at": at}))
+    tmp.replace(f)
+
+
+def _storage_lock(conn, pdb: ProjectDB, who: "Caller") -> None:
+    """One upload or deletion at a time per project, to commit (TM-DATAPLANE-3): as the owner, then
+    back to the caller's role, whose policies decide what it may read, write and delete."""
+    # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- the project's owner role, a name the platform generated
+    conn.execute(f'SET LOCAL ROLE "{pdb.owner}"')
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext('strata.storage.quota'))")
+    # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- db_role maps the caller's role onto one of the project's four platform-made role names
+    conn.execute(f'SET LOCAL ROLE "{pdb.db_role(who.role)}"')
+
+
+def _remove_blob(pdb: ProjectDB, f: Path) -> int:
+    """Delete a stored file; the bytes it gave back. Call under _storage_lock."""
+    try:
+        size = f.stat().st_size
+        f.unlink()
+    except FileNotFoundError:
+        return 0
+    _set_stored_bytes(pdb, _stored_bytes(pdb) - size)
+    return size
+
+
 @router.get("/storage/v1/bucket")
 def list_buckets(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
     pdb = project_db(request, db, ref)
@@ -1838,8 +1919,18 @@ def delete_bucket(ref: str, bucket: str, request: Request, db: DB, apikey: Key =
     who = caller(pdb, apikey, authorization)
 
     def go(conn):
+        # Empty means no file at all, not none the caller's policies show it: deleting the bucket
+        # would cascade to every file in it and leave their bytes on disk (TM-STORAGE-1). Checked
+        # as the owner (row-level security doesn't hide rows from it), under the lock every upload
+        # holds to commit, so no file arrives between the check and the delete. Then the delete
+        # itself as the caller, under its policies.
+        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- the project's owner role, a name the platform generated
+        conn.execute(f'SET LOCAL ROLE "{pdb.owner}"')
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext('strata.storage.quota'))")
         if conn.execute("SELECT 1 FROM storage.objects WHERE bucket_id = %s LIMIT 1", (bucket,)).fetchone():
             raise errors.Conflict("the bucket isn't empty", next_step="Delete its files first.")
+        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- db_role maps the caller's role onto one of the project's four platform-made role names
+        conn.execute(f'SET LOCAL ROLE "{pdb.db_role(who.role)}"')
         if not conn.execute("DELETE FROM storage.buckets WHERE id = %s", (bucket,)).rowcount:
             raise errors.NotFound("bucket not found")
 
@@ -1976,19 +2067,17 @@ async def put_object(ref: str, bucket: str, path: str, request: Request, db: DB,
     quota = STORAGE_QUOTA.get(pdb.plan, STORAGE_QUOTA["free"])
 
     def go(conn):
-        # The quota counts every file in the project, not only those the caller's policies show
-        # it, and one upload at a time: as the owner, under a per-project lock held to commit
-        # (TM-DATAPLANE-3). Then back to the caller's role for the insert, under its policies.
-        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- the project's owner role, a name the platform generated
-        conn.execute(f'SET LOCAL ROLE "{pdb.owner}"')
-        conn.execute("SELECT pg_advisory_xact_lock(hashtext('strata.storage.quota'))")
-        used = conn.execute("SELECT coalesce(sum(size), 0) FROM storage.objects").fetchone()[0]
-        if upsert:  # a replaced file's bytes stop counting
-            old = conn.execute("SELECT size FROM storage.objects WHERE bucket_id = %s AND name = %s",
-                               (bucket, name)).fetchone()
-            used -= old[0] if old else 0
-        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- db_role maps the caller's role onto one of the project's four platform-made role names
-        conn.execute(f'SET LOCAL ROLE "{pdb.db_role(who.role)}"')
+        # The quota counts every byte the platform stored for the project (TM-STORAGE-1: not
+        # storage.objects, which the owner can rewrite), one upload at a time under the project's
+        # storage lock, held to commit (TM-DATAPLANE-3). The file this upload replaces on disk, if
+        # any, stops counting.
+        _storage_lock(conn, pdb, who)
+        f = _blob(pdb, bucket, name)
+        try:
+            replaced = f.stat().st_size
+        except FileNotFoundError:
+            replaced = 0
+        used = _stored_bytes(pdb) - replaced
         if used + len(data) > quota:
             raise errors.QuotaExceeded(f"this project's storage is full ({quota // 1024 ** 3} GB on its plan)",
                                        next_step="Delete files, or upgrade the organization's plan.")
@@ -1998,11 +2087,13 @@ async def put_object(ref: str, bucket: str, path: str, request: Request, db: DB,
         conn.execute("INSERT INTO storage.objects (bucket_id, name, size, content_type) VALUES (%s, %s, %s, %s)"
                      + conflict, (bucket, name, len(data), ctype))
         # Bytes are written inside the transaction: if the write fails, the row isn't committed.
-        f = _blob(pdb, bucket, name)
+        # The count follows the disk either way (a row rolled back after the write leaves the file).
         f.parent.mkdir(parents=True, exist_ok=True)
         tmp = f.with_suffix(".part")
+        _set_stored_bytes(pdb, used + replaced + len(data))  # until the file is in place: both count
         tmp.write_bytes(data)
         tmp.replace(f)
+        _set_stored_bytes(pdb, used + len(data))
 
     _run(pdb, who, go)
     return {"Key": f"{bucket}/{name}", "size": len(data)}
@@ -2015,11 +2106,20 @@ def delete_object(ref: str, bucket: str, path: str, request: Request, db: DB, ap
     pdb = project_db(request, db, ref)
     who = caller(pdb, apikey, authorization)
     name = _object_name(path)
-    n = _run(pdb, who, lambda conn: conn.execute(
-        "DELETE FROM storage.objects WHERE bucket_id = %s AND name = %s", (bucket, name)).rowcount)
-    if not n:
+
+    def go(conn):
+        _storage_lock(conn, pdb, who)
+        n = conn.execute("DELETE FROM storage.objects WHERE bucket_id = %s AND name = %s", (bucket, name)).rowcount
+        f = _blob(pdb, bucket, name)
+        # The service role may also remove a file whose row is gone (the owner deleted it in SQL):
+        # otherwise its bytes would count against the quota for good (TM-STORAGE-1).
+        if n or (who.role == "service_role" and f.exists()):
+            _remove_blob(pdb, f)
+            return True
+        return False
+
+    if not _run(pdb, who, go):
         raise errors.NotFound("object not found")
-    _blob(pdb, bucket, name).unlink(missing_ok=True)
     return {"message": "deleted"}
 
 
@@ -2039,16 +2139,21 @@ async def delete_objects(ref: str, bucket: str, request: Request, db: DB, apikey
     if len(names) > 1000:
         raise errors.InvalidRequest("at most 1000 files at a time")
     names = list(dict.fromkeys(_object_name(n) for n in names))
-    gone = _run(pdb, who, lambda conn: conn.execute(
-        """WITH d AS (DELETE FROM storage.objects WHERE bucket_id = %s AND name = ANY(%s)
-             RETURNING id, bucket_id, name, owner, size, content_type, created_at, updated_at)
-           SELECT coalesce(json_agg(json_build_object('id', id, 'bucket_id', bucket_id, 'name', name, 'owner', owner,
-             'created_at', created_at, 'updated_at', updated_at,
-             'metadata', json_build_object('size', size, 'mimetype', content_type)) ORDER BY name), '[]'::json)
-           FROM d""", (bucket, names)).fetchone()[0])
-    for o in gone:
-        _blob(pdb, bucket, o["name"]).unlink(missing_ok=True)
-    return gone
+
+    def go(conn):
+        _storage_lock(conn, pdb, who)
+        gone = conn.execute(
+            """WITH d AS (DELETE FROM storage.objects WHERE bucket_id = %s AND name = ANY(%s)
+                 RETURNING id, bucket_id, name, owner, size, content_type, created_at, updated_at)
+               SELECT coalesce(json_agg(json_build_object('id', id, 'bucket_id', bucket_id, 'name', name, 'owner', owner,
+                 'created_at', created_at, 'updated_at', updated_at,
+                 'metadata', json_build_object('size', size, 'mimetype', content_type)) ORDER BY name), '[]'::json)
+               FROM d""", (bucket, names)).fetchone()[0]
+        for o in gone:
+            _remove_blob(pdb, _blob(pdb, bucket, o["name"]))
+        return gone
+
+    return _run(pdb, who, go)
 
 
 @router.api_route("/storage/v1/object/{bucket}", methods=["GET", "HEAD", "POST", "PUT"], include_in_schema=False)
@@ -2059,9 +2164,28 @@ def object_without_path(ref: str, bucket: str):
 
 # ---- for the dashboard: /pg/v1 (service key) ------------------------------------------------------------
 
+def _service_first(request: Request, db, ref: str, apikey, authorization) -> None:
+    """The service_role key, checked before ?branch= is looked up or its compute woken: without it the
+    answer is the same 401/403 whatever the branch's name, so branch names can't be listed by
+    guessing, and no branch is resumed (and billed) for a caller without the key. The project's
+    keys are checked as `caller` checks them, without reaching its database."""
+    from types import SimpleNamespace
+
+    from .inactivity import refuse_data_plane
+
+    refuse_data_plane(db, ref)
+    proj = live_project(db, ref)
+    row, secret = project_secret(db, request.app.state.platform, proj, create=False)
+    if row is None or not secret:  # no keys were ever issued: no key can be valid
+        raise errors.Unauthorized("invalid API key", next_step="Use a current key from the project's API page.")
+    _service(SimpleNamespace(secret=secret, project=proj, generation=row.generation,
+                             platform=request.app.state.platform), apikey, authorization)
+
+
 @router.get("/pg/v1/tables")
 def pg_tables(ref: str, request: Request, db: DB, branch: str | None = None, apikey: Key = None,
               authorization: Auth = None):
+    _service_first(request, db, ref, apikey, authorization)
     pdb = project_db(request, db, ref, branch)
     _service(pdb, apikey, authorization)
     return _run(pdb, _owner(pdb), lambda conn: {"tables": _tables(conn)})
@@ -2072,6 +2196,7 @@ async def pg_query(ref: str, request: Request, db: DB, branch: str | None = None
                    authorization: Auth = None):
     """Run SQL as the project's owner (the SQL editor), on `main` or another branch (?branch=).
     Returns the last statement's rows."""
+    _service_first(request, db, ref, apikey, authorization)
     pdb = project_db(request, db, ref, branch)
     _service(pdb, apikey, authorization)
     body = await _body_json(request)
@@ -2271,6 +2396,73 @@ def purge(db, platform, proj: Project) -> None:
     remove_dbt_cloud(db, proj.id)  # its dbt Cloud account (and the token's secret)
     purge_dbt(db, proj.id)  # its dbt set-up (and stored .zip), jobs and runs
     shutil.rmtree(Path(platform.settings.data_dir) / "strata" / proj.id, ignore_errors=True)
+    (Path(platform.settings.data_dir) / "strata-usage" / f"{proj.id}.json").unlink(missing_ok=True)
+
+
+def offboarded_leftovers(db, platform, limit: int | None = None) -> list[str]:
+    """Projects of offboarded (deleted) organizations that still hold Strata data: offboarding
+    before it called purge() left each project's stored files, API-key secret, connections and
+    alert rules behind. Found set-wise (a few queries, however many projects), from rows purge()
+    deletes outright, the project's directory, and live alert rules; so a purged project is never
+    found again."""
+    from ..models import (AlertRule, StrataAuthSettings, StrataAwsConnection, StrataDashboard, StrataNotebook,
+                          StrataOauthServer, StrataTeradataConnection, Tenant)
+    from ..states import TERMINAL
+
+    gone = (select(Project.id).join(Tenant, Tenant.id == Project.tenant_id)
+            .where(Tenant.state == TERMINAL, Project.deleted_at.is_not(None)))
+    found: set[str] = set()
+    for model in (StrataProjectKey, StrataAuthSettings, StrataDashboard, StrataNotebook, StrataTeradataConnection,
+                  StrataAwsConnection, StrataOauthServer):
+        found.update(db.scalars(select(model.project_id).where(model.project_id.in_(gone)).distinct()))
+    found.update(db.scalars(select(AlertRule.project_id).where(AlertRule.project_id.in_(gone),
+                                                               AlertRule.deleted_at.is_(None)).distinct()))
+    root = Path(platform.settings.data_dir) / "strata"
+    if root.is_dir():
+        names = {p.name for p in root.iterdir() if p.is_dir()}
+        if names:
+            found.update(n for n in db.scalars(gone) if n in names)
+    out = sorted(found)
+    return out if limit is None else out[:limit]
+
+
+def sweep_offboarded(platform, mine=None, limit: int = 200) -> dict:
+    """One-time clean-up (the controller runs it until it finds nothing): purge() and the alert rules
+    of every project an organization's offboarding left Strata data behind for. Each project in its
+    own transaction; idempotent, so replicas racing on one project, or a pass cut short, are
+    harmless. Returns (and logs) the counts."""
+    import logging
+
+    from ..notify import retire_project_rules
+
+    log = logging.getLogger("control_plane.strata")
+    with platform.sessions() as db:
+        pids = offboarded_leftovers(db, platform)
+        if mine is not None and pids:
+            owner = dict(db.execute(select(Project.id, Project.tenant_id).where(Project.id.in_(pids))).all())
+            ours: dict = {}
+            for tid in set(owner.values()):
+                ours[tid] = mine(db, tid)
+            pids = [p for p in pids if ours.get(owner.get(p))]
+        pids = pids[:limit]
+    purged = failed = 0
+    for pid in pids:
+        try:
+            with platform.sessions() as db:
+                proj = db.get(Project, pid)
+                if proj is None:
+                    continue
+                purge(db, platform, proj)
+                retire_project_rules(db, proj.id)
+                db.commit()
+                purged += 1
+        except Exception:  # noqa: BLE001 - one project never stops the rest; the next pass retries it
+            failed += 1
+            log.exception("purging offboarded project %s failed", pid)
+    if pids:
+        log.info("offboarded organizations' leftovers: %d project(s) found, %d purged, %d failed",
+                 len(pids), purged, failed)
+    return {"found": len(pids), "purged": purged, "failed": failed}
 
 
 # ---- management: the project's API (control-plane token) ---------------------------------------------

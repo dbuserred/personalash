@@ -250,10 +250,13 @@ def _code(w: W):
     zipb = F.build_zip(fn.runtime, fn.source)
     sha = F.code_sha256(zipb)
     lam = client(creds, "lambda", fn.region)
-    role = F.execution_role_arn(conn.partition, conn.account_id, fn.project_id)
+    # The role is Strata's choice, by the owner-only service_role setting: only those functions run
+    # as the role that may read the key. A function deployed before there were two roles moves to
+    # its role here, on its next deploy (TM-FN-9).
+    role = F.execution_role_arn(conn.partition, conn.account_id, fn.project_id, fn.service_role)
     handler = RUNTIMES[fn.runtime][1]
     run = _calls("manage Lambda functions named " + F.prefix(fn.project_id) + "* (or pass "
-                 + F.execution_role(fn.project_id) + ")")
+                 + F.execution_role(fn.project_id, fn.service_role) + ")")
 
     def get():
         try:

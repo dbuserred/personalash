@@ -185,15 +185,17 @@ def emcp_tools(request: Request, db, proj: Project, *, write: bool) -> list:
 
 
 def call_tool(request: Request, db, pdb, proj: Project, name: str, args: dict, *, mode: str, actor: str,
-              environment_id: str | None = None) -> dict:
+              environment_id: str | None = None, iam_ctx=None, iam_level: int = 2) -> dict:
     """Run one tool. Shared by the MCP server and the dashboard assistant. `environment_id`: the
-    caller is bound to that environment, and logs are limited to it."""
+    caller is bound to that environment, and logs are limited to it. `iam_ctx`: who calls, for the
+    IAM checks a tool makes once it knows what it does (an Enterprise MCP tool that writes)."""
     if name.startswith("teradata_"):
         return TD.call(request, db, proj, name, args, write=mode == "read_write",
                        role="assistant" if actor == "assistant" else "agent")
     if name.startswith(EM.PREFIX):
         out = EM.call(request, db, proj, name, args, write=mode == "read_write",
-                      role="assistant" if actor == "assistant" else "agent")
+                      role="assistant" if actor == "assistant" else "agent",
+                      iam=(iam_ctx, iam_level, "tool.tdmcp_write") if iam_ctx is not None else None)
         return EM.as_data(out) if actor == "assistant" else out
     if name in NB.TOOL_NAMES:
         return NB.call_tool(db, proj, name, args)
@@ -426,7 +428,8 @@ async def _handle(request: Request, db, t: StrataAgentToken, proj: Project, msg:
             tool_check(db, actor, name, tenant_id=proj.tenant_id, project_id=proj.id, level=getattr(t, "level", 2))
             pdb = None if name.startswith(("teradata_", EM.PREFIX)) or name in NB.TOOL_NAMES \
                 else project_db_waiting(request, db, proj.id)
-            result = call_tool(request, db, pdb, proj, name, args, mode=t.mode, actor=f"agent:{t.name}")
+            result = call_tool(request, db, pdb, proj, name, args, mode=t.mode, actor=f"agent:{t.name}",
+                               iam_ctx=actor, iam_level=getattr(t, "level", 2))
             audit(db, actor, f"mcp.{name}", tenant_id=proj.tenant_id, project_id=proj.id, result="ok",
                   delegation_id=t.delegation_id, person_id=t.person_id, **what)
             db.commit()

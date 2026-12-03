@@ -949,10 +949,13 @@ def _content(items, secrets: tuple[str, ...]) -> tuple[list[dict], bool]:
     return out, cut
 
 
-def call(request, db, proj, name: str, args: dict, *, write: bool, role: str) -> dict:
+def call(request, db, proj, name: str, args: dict, *, write: bool, role: str, iam: tuple | None = None) -> dict:
     """Run one tdmcp_* tool for the project (MCP, the assistant, the dashboard and terminal).
     `write`: the caller may run a tool that isn't read-only. Returns {"tool", "content",
-    "structuredContent"?, "isError", "truncated"}."""
+    "structuredContent"?, "isError", "truncated"}. `iam` (ctx, level, check): a tool that isn't
+    read-only also needs strata:InvokeEnterpriseMcpWriteTool of the organization's IAM policies
+    (check "tool.tdmcp_write", or "ec.emcp.write_tool" from the console), not only the viewer-level
+    strata:InvokeEnterpriseMcpTool every tdmcp_* call needs (TM-IAM-12)."""
     from ..tools import STRUCTURED_LIMIT
 
     platform = request.app.state.platform
@@ -975,6 +978,11 @@ def call(request, db, proj, name: str, args: dict, *, write: bool, role: str) ->
         raise errors.Forbidden(f"{tool.name} isn't marked read-only by Enterprise MCP, so it needs write access",
                                next_step="Use a read-write agent token, or ask for it explicitly (--write); the "
                                          "owner can list it as read-only on the Engines page if it only reads.")
+    if not tool.read_only and iam is not None:
+        from ...iam.enforce import check as iam_check
+
+        ictx, level, check_name = iam
+        iam_check(db, ictx, check_name, tenant_id=proj.tenant_id, project_id=proj.id, level=level)
     row, token = load(db, platform, proj.id)
     cfg = Config.of(row)
     db.commit()

@@ -766,7 +766,7 @@ def test_oauth_app_caps_and_guardrails(c, app, world):
 # ---- every check maps to an action -----------------------------------------------------------------------------
 
 AUTHZ_FUNCS = {"authorize", "require_tenant_admin", "_project_for", "_project", "_op_for", "_proj",
-               "require_production_scope", "_require_owner", "check", "iam_check"}
+               "require_production_scope", "_require_owner", "check", "iam_check", "_iam", "iam_check_member"}
 FSTRING_VALUES = {  # every value the f-string action names take
     "f'{scope_type}.share'": {"workspace.share", "project.share"},
     "f'{scope_type}.unshare'": {"workspace.unshare", "project.unshare"},
@@ -819,7 +819,9 @@ def test_every_mcp_and_assistant_tool_maps_to_an_action():
     from control_plane.strata import agents, assistant
 
     names = {s["name"] for s in agents.tool_specs("read_write", "on", [])} | {"tdmcp_anything", "teradata_query"}
-    names |= {t["name"] for t in assistant._anthropic_tools("on", [])}
+    # Every tool: with Functions (and the dbt tools, always offered) too.
+    names |= {t["name"] for t in assistant._anthropic_tools("on", [], functions=True)}
+    assert {"list_functions", "invoke_function", "deploy_function", "get_function_logs", "dbt_trigger_run"} <= names
     missing = sorted(n for n in names if C.for_tool(n) is None)
     assert not missing, missing
 

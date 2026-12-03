@@ -230,6 +230,9 @@ def create_client(project_id: str, body: ClientIn, request: Request, db: DB, ctx
     from ...limits import check
 
     proj = _project(db, ctx, project_id, True)
+    from ...authz import refuse_operator
+
+    refuse_operator(db, ctx, proj.tenant_id, "project.oauth_client.create")  # a client and its secret outlive a grant
     if not body.name or not body.redirect_uris:
         raise errors.InvalidRequest("name the app and give at least one redirect URI")
     ctype = body.client_type or "confidential"
@@ -268,6 +271,11 @@ def update_client(project_id: str, client_id: str, body: ClientIn, request: Requ
 
     proj = _project(db, ctx, project_id, True)
     c = _client(db, proj, client_id)
+    if body.redirect_uris is not None and list(body.redirect_uris) != list(c.redirect_uris or []):
+        from ...authz import refuse_operator_lasting
+
+        refuse_operator_lasting(db, ctx, proj.tenant_id, "project.oauth_client.redirect_uris",
+                                "it changes where the app's users' sign-ins are sent")
     if body.client_type is not None and body.client_type != c.client_type:
         raise errors.InvalidRequest("an app's type can't change", next_step="Register a new app instead.")
     _apply(db, proj, c, body)
@@ -283,6 +291,9 @@ def rotate_client_secret(project_id: str, client_id: str, db: DB, ctx: CTX):
     from ...authz import audit
 
     proj = _project(db, ctx, project_id, True)
+    from ...authz import refuse_operator_secrets
+
+    refuse_operator_secrets(db, ctx, proj.tenant_id, "project.oauth_client.rotate_secret")
     c = _client(db, proj, client_id)
     if c.client_type != "confidential":
         raise errors.InvalidRequest("a public app has no secret")

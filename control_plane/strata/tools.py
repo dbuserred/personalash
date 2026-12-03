@@ -115,7 +115,8 @@ def apply_migration(pdb: ProjectDB, name: str, query: str, applied_by: str) -> d
     The SQL runs inside a DO block (`EXECUTE` of the whole text), where transaction control
     (COMMIT, ROLLBACK, BEGIN, SAVEPOINT, or a procedure that commits) is refused by Postgres, so a
     migration can't commit part of itself and then fail unrecorded (TM-AI-4). As a second check,
-    the transaction must still be the one it started in (pg_xact_status of its ID) before the
+    the transaction must still be the one it started in (pg_current_xact_id() unchanged: a new
+    transaction has a new ID; pg_xact_status isn't a project's to call, TM-ENGINE-6) before the
     migration is recorded; if it isn't, the migration is recorded as partial and reported."""
     import psycopg
 
@@ -145,8 +146,8 @@ def apply_migration(pdb: ProjectDB, name: str, query: str, applied_by: str) -> d
                     pg_code="0A000") from None
             raise
         if conn.info.transaction_status == TransactionStatus.INTRANS and conn.execute(
-                "SELECT pg_xact_status(%s::xid8) = 'in progress' AND pg_current_xact_id()::text = %s",
-                (xid, xid)).fetchone()[0]:
+                "SELECT pg_current_xact_id()::text = %s",
+                (xid,)).fetchone()[0]:
             record(conn, version, applied_by)
             return {"version": version, "name": name, "applied": True}
         conn.rollback()  # whatever ended the transaction may have committed part of the SQL

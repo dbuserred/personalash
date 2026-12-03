@@ -314,3 +314,27 @@ def test_concurrent_operation_limit_refuses_before_accepting(client, dev, run, a
     r = client.post("/v1/projects", json={"workspace_id": dev.workspace_id, "name": "two"},
                     headers=dev.headers(key="second"))
     assert r.status_code == 202 and r.json()["replayed"] is False
+
+
+def test_two_processes_starting_together_both_keep_the_schedules(platform, monkeypatch):
+    """The API and a controller replica start at once: both find a schedule missing and insert it.
+    The one that loses on the key must start anyway (a load test's controller exited on it)."""
+    from sqlalchemy import select as _select
+    from sqlalchemy.orm import Session
+
+    from control_plane.models import Schedule
+
+    Controller(platform)  # the first process: the rows exist now
+    with platform.sessions() as db:
+        before = sorted(db.scalars(_select(Schedule.id)))
+    assert before
+    real_get = Session.get
+
+    def racing_get(self, entity, ident, *a, **k):  # the second process looked before the first committed
+        return None if entity is Schedule else real_get(self, entity, ident, *a, **k)
+
+    monkeypatch.setattr(Session, "get", racing_get)
+    Controller(platform)  # must not raise
+    monkeypatch.setattr(Session, "get", real_get)
+    with platform.sessions() as db:
+        assert sorted(db.scalars(_select(Schedule.id))) == before

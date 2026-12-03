@@ -19,7 +19,7 @@ spec:
       containers:
         - name: postgres
           image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f  # Postgres 16 with pgvector (Strata vector search)
-          args: ["-c", "max_connections=400"]
+          args: ["-c", "max_connections=400", "-c", "temp_file_limit=512MB"]  # as the engine (deploy/aws/deploy.sh)
           env:
             - {name: POSTGRES_PASSWORD, value: postgres}
             - {name: POSTGRES_DB, value: cp}

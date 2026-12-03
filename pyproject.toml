@@ -54,7 +54,7 @@ include = ["control_plane*"]
 
 [tool.setuptools.package-data]
 "control_plane.migrations" = ["script.py.mako"]
-"control_plane" = ["static/*.html"]
+"control_plane" = ["static/*.html", "static/*.js"]
 "control_plane.strata" = ["static/*.html", "static/*.js", "static/*.css", "static/*.svg"]
 "control_plane.strata.teradata" = ["syntax/*.md", "syntax/NOTICE"]
 "control_plane.strata.pipelines" = ["*.json"]
@@ -63,4 +63,5 @@ include = ["control_plane*"]
 testpaths = ["tests"]
 markers = [
     "local_sandbox: runs with local analytics/dbt processes even when CP_TEST_SANDBOX sends work to a sandbox worker",
+    "production_password_cost: hashes passwords at production's scrypt cost (tests/conftest.py lowers it otherwise)",
 ]

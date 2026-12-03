@@ -50,6 +50,9 @@ services:
 
   mercury:
     <<: *postgres
+    # The engine's settings (deploy/aws/deploy.sh): a project's connection ceiling is a share of
+    # max_connections (strata/pipelines/endpoint.py).
+    command: ["postgres", "-c", "max_connections=400", "-c", "temp_file_limit=512MB"]
     ports:
       - "127.0.0.1:${DEMO_PG_PORT:-15432}:5432"
     volumes:

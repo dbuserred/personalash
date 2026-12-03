@@ -33,6 +33,7 @@ redirect URI and the PKCE challenge.
 """
 from __future__ import annotations
 
+from starlette.concurrency import run_in_threadpool
 import hashlib
 import hmac
 import html
@@ -490,7 +491,7 @@ async def signin(ref: str, request: Request, db: DB):
             return ("mfa", user)
         return ("ok", user)
 
-    out = _run(pdb, go)
+    out = await run_in_threadpool(_run, pdb, go)  # password_user hashes: off the event loop
     if isinstance(out, errors.ControlPlaneError):
         return _signin_page(request, db, ref, aid, ctx, error=out.message, email=email,
                             status=429 if out.status_code == 429 else 401)

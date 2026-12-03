@@ -22,6 +22,7 @@ when the user already has one, and removing a verified factor, need aal2.
 """
 from __future__ import annotations
 
+from starlette.concurrency import run_in_threadpool
 import hashlib
 import html
 import json
@@ -351,7 +352,8 @@ async def verify(ref: str, request: Request, db: DB):
     token = str(body.get("token") or body.get("token_hash") or "")[:200]
     password = body.get("password")
     pdb = project_db(request, db, ref)
-    user_id, info = _run(pdb, _owner(pdb), lambda conn: _confirm(conn, token, None if password is None else str(password)))
+    # Checking a password hashes (slow on purpose): off the event loop.
+    user_id, info = await run_in_threadpool(_run, pdb, _owner(pdb), lambda conn: _confirm(conn, token, None if password is None else str(password)))
     st = settings_for(db, pdb.project)
     if user_id is None:
         if form:

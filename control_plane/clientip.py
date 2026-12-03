@@ -90,3 +90,34 @@ def client_ip(request, trusted_proxies: str = "", origin_secret: str = "") -> st
             except ValueError:
                 return peer  # a malformed entry: don't let it pick the bucket
     return peer
+
+
+IPV6_PREFIX = 64  # one IPv6 host (a home connection, a cloud VM) is normally handed a whole /64
+
+
+@lru_cache(maxsize=4096)
+def address_key(addr: str | None) -> str:
+    """The bucket a per-address limit counts a client in: an IPv4 address as itself (/32), an
+    IPv6 address by its /64. A single IPv6 host usually holds a whole /64 (2^64 addresses), so
+    counting single addresses would give it a fresh bucket per request and let it push every other
+    client's bucket out (max_keys). An IPv4-mapped IPv6 address counts as its IPv4 address. Used
+    by every per-address limiter (limits.AnonymousLimiter's callers: the API's anonymous paths,
+    password reset, the data plane's sign-up and token requests and passkey options, SMS codes,
+    OAuth dynamic client registration). Anything that isn't an address is kept as given."""
+    if not addr:
+        return "-"
+    try:
+        ip = ipaddress.ip_address(addr.strip("[]"))
+    except ValueError:
+        return addr[:64]
+    if ip.version == 6:
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{ip}/{IPV6_PREFIX}", strict=False))
+    return str(ip)
+
+
+def request_address_key(request) -> str:
+    """address_key of the request's trusted client address (request.state.client_ip)."""
+    state = getattr(request, "state", None)
+    return address_key(getattr(state, "client_ip", None))

@@ -14,5 +14,5 @@ permissions on this project's `strata-<short id>-*` functions only.
   ai.py         the assistant's tools: list_functions and get_function_logs (read), invoke_function
                 and deploy_function (only with the person's approval)
 
-Threat model rows TM-FN-1 to TM-FN-8 (docs/threat-model.md); tests in tests/test_strata_functions.py.
+Threat model rows TM-FN-1 to TM-FN-9 (docs/threat-model.md); tests in tests/test_strata_functions.py.
 """

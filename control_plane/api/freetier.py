@@ -350,6 +350,11 @@ def offer_transfer(project_id: str, body: OfferIn, db: DB, ctx: CTX):
 
     proj = get_project(db, project_id)
     require_tenant_admin(db, ctx, proj.tenant_id, "project.transfer.offer")
+    from ..authz import refuse_operator_lasting
+
+    # The project would belong to another tenant for good, after the grant ends (TM-ACCESS-3).
+    refuse_operator_lasting(db, ctx, proj.tenant_id, "project.transfer.offer",
+                            "it gives the project (its data, backups and keys) to another tenant")
     from .projects import _refuse_transfer_if_paused
 
     _refuse_transfer_if_paused(db, proj)
@@ -421,6 +426,10 @@ def accept_transfer(transfer_id: str, body: AcceptIn, request: Request, db: DB, 
     if ctx.tenant_id != x.to_tenant_id and ctx.tenant_id != x.from_tenant_id:
         raise errors.NotFound("transfer not found")
     require_tenant_admin(db, ctx, x.to_tenant_id, "project.transfer.accept")
+    from ..authz import refuse_operator_lasting
+
+    refuse_operator_lasting(db, ctx, x.to_tenant_id, "project.transfer.accept",
+                            "it takes another tenant's project into this one for good")
     request_ = {"transfer_id": x.id, **body.model_dump()}
     r = replay(db, tenant_scope=x.to_tenant_id, scope_id=x.id, key=key, type="project.transfer_tenant",
                request=request_)
@@ -706,6 +715,12 @@ def create_channel(tenant_id: str, body: ChannelIn, request: Request, db: DB, ct
     p = _p(request)
     t = get_tenant(db, tenant_id)
     require_tenant_admin(db, ctx, tenant_id, "notification_channel.create")
+    from ..authz import refuse_operator_lasting
+
+    # A new destination for the tenant's alerts (a webhook, Slack, a ticketing system) keeps
+    # receiving them after the grant ends; so does its signing secret, shown once to its creator.
+    refuse_operator_lasting(db, ctx, tenant_id, "notification_channel.create",
+                            "it adds a destination the tenant's alerts are sent to")
     from ..integrations import PROVIDERS, configure
 
     config = creds = None
@@ -933,6 +948,10 @@ def create_export(project_id: str, body: ExportIn, request: Request, db: DB, ctx
 
     p = _p(request)
     proj = _project_for(db, ctx, project_id, OWNER, "telemetry_export.create")
+    from ..authz import refuse_operator_lasting
+
+    refuse_operator_lasting(db, ctx, proj.tenant_id, "telemetry_export.create",
+                            "it sends the project's logs, metrics and traces to a collector outside")
     validate_target("webhook", body.endpoint, p.settings)
     from ..verification import require_verified
 

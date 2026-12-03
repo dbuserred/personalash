@@ -8,8 +8,8 @@
   POST   .../aws:verify             verify the role again (editors)
   DELETE .../aws                    disconnect (owners)
   POST   .../aws/resources          link a resource by ARN (editors); DELETE .../resources/{id}
-  POST   .../aws/call               one AWS operation (editors; --reveal: owners)
-  POST   .../aws/storage            ls, get, put on a linked S3 bucket (editors)
+  POST   .../aws/call               one AWS operation (editors; --reveal: owners; strata:CallAws)
+  POST   .../aws/storage            ls, get, put on a linked S3 bucket (editors; put: strata:WriteAwsStorage)
   POST   .../aws/import             a CSV or Parquet file from a linked bucket into a table (editors)
   POST   .../aws/console            a 15-minute AWS console sign-in link (owners)
 
@@ -280,7 +280,8 @@ def verify_aws(project_id: str, request: Request, db: DB, ctx: CTX):
     from ...authz import EDITOR
 
     _enabled(request)
-    proj = _project(db, ctx, project_id, EDITOR, "project.read")
+    # It assumes the role and calls AWS with it: strata:CallAws, not a read of the project.
+    proj = _project(db, ctx, project_id, EDITOR, "aws.verify")
     c = _conn(db, proj, verified=False)
     if not c.role_arn:
         raise errors.Conflict("no role ARN yet", next_step="An owner pastes it in Settings, Integrations, AWS.")
@@ -378,11 +379,17 @@ class CallIn(BaseModel):
 def call_aws(project_id: str, body: CallIn, request: Request, db: DB, ctx: CTX):
     """One AWS operation with the project's role. The default allow-list is read-mostly; an owner
     can widen the project to any operation the role allows. Secret-holding output fields are masked
-    unless `reveal` (owners only, audited)."""
-    from ...authz import EDITOR, OWNER, audit, effective_level
+    unless `reveal` (owners only, audited). Lambda and CloudWatch Logs operations reach the
+    project's own functions only (confine.py).
+
+    Organization IAM: every call is strata:CallAws (whatever the operation: a read-only guardrail
+    refuses it, TM-IAM-12); one that changes something also needs the editor role itself, which an
+    IAM Allow alone doesn't give."""
+    from ...authz import EDITOR, OWNER, audit, deny, effective_level
+    from . import confine
 
     _enabled(request)
-    proj = _project(db, ctx, project_id, EDITOR, "project.read")
+    proj = _project(db, ctx, project_id, EDITOR, "aws.call")
     c = _conn(db, proj)
     if body.args and sum(len(a) for a in body.args) > 300_000:
         raise errors.InvalidRequest("the parameters are too long")
@@ -392,13 +399,17 @@ def call_aws(project_id: str, body: CallIn, request: Request, db: DB, ctx: CTX):
                                next_step="An owner can allow any operation the role permits (Settings, "
                                          "Integrations, AWS).", policy="aws-allow-list")
     changes = catalog.mutating(body.service, body.operation)
-    if body.reveal:
-        level, _ = effective_level(db, ctx, proj.tenant_id, proj.workspace_id, proj.id)
-        if level < OWNER:
-            from ...authz import deny
-
-            deny(db, ctx, "aws.reveal", "owner-only", proj.tenant_id, proj.id, None)
-            raise errors.Forbidden("only an owner can reveal secret values", policy="owner-only")
+    level, _ = effective_level(db, ctx, proj.tenant_id, proj.workspace_id, proj.id)
+    if changes and level < EDITOR:
+        deny(db, ctx, "aws.call", "editor-role", proj.tenant_id, proj.id, None)
+        db.commit()
+        raise errors.Forbidden(f"{body.service} {body.operation} changes something in the AWS account: it takes the "
+                               "editor role", policy="editor-role")
+    if body.reveal and level < OWNER:
+        deny(db, ctx, "aws.reveal", "owner-only", proj.tenant_id, proj.id, None)
+        db.commit()
+        raise errors.Forbidden("only an owner can reveal secret values", policy="owner-only")
+    scope = confine.scope_for(db, proj, c, owner=level >= OWNER)
     _limit(f"call:{proj.id}", CALLS_PER_MINUTE, 60, "AWS calls")
     data = None
     if body.body_b64 is not None:
@@ -410,7 +421,8 @@ def call_aws(project_id: str, body: CallIn, request: Request, db: DB, ctx: CTX):
     creds = _creds(request, db, ctx, c)
     try:
         out = core.call(_settings(request), c, creds, body.service, body.operation, args=body.args,
-                        params=body.params, region=body.region, max_items=body.max_items, body=data, reveal=body.reveal)
+                        params=body.params, region=body.region, max_items=body.max_items, body=data, reveal=body.reveal,
+                        scope=scope)
     except errors.ControlPlaneError as exc:
         audit(db, ctx, "aws.call", tenant_id=proj.tenant_id, project_id=proj.id, result="error",
               service=body.service, operation=body.operation, region=body.region or c.default_region,
@@ -443,11 +455,12 @@ class StorageIn(BaseModel):
 
 @router.post("/projects/{project_id}/aws/storage")
 def aws_storage(project_id: str, body: StorageIn, request: Request, db: DB, ctx: CTX):
-    """`storage ls|get|put s3://<linked bucket>/...`: small files, through the role."""
+    """`storage ls|get|put s3://<linked bucket>/...`: small files, through the role. A put writes in
+    the customer's account: strata:WriteAwsStorage (TM-IAM-12)."""
     from ...authz import EDITOR, audit
 
     _enabled(request)
-    proj = _project(db, ctx, project_id, EDITOR, "project.read")
+    proj = _project(db, ctx, project_id, EDITOR, "aws.storage.write" if body.action == "put" else "project.read")
     c = _conn(db, proj)
     bucket, key = _linked_bucket(db, proj, body.uri)
     _limit(f"call:{proj.id}", CALLS_PER_MINUTE, 60, "AWS calls")

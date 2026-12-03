@@ -123,7 +123,7 @@ def fn_row(app, pid, name="hello"):
 
 def test_the_functions_preset_adds_a_least_privilege_execution_role_and_permissions(ac, aapp, world, aws):
     """TM-FN-2 (PassRole) and TM-FN-1 at the IAM level: the StrataAccess role may pass only the
-    Strata execution role, only to Lambda, and manage only this project's strata-<short>-* names."""
+    Strata execution roles, only to Lambda, and manage only this project's strata-<short>-* names."""
     pid, h = world["pid"], world["h"]
     setup(ac, pid, h)
     plain = ac.get(f"/strata/v1/projects/{pid}/aws/template", headers=h).json()
@@ -137,14 +137,22 @@ def test_the_functions_preset_adds_a_least_privilege_execution_role_and_permissi
     assert ex["AssumeRolePolicyDocument"]["Statement"][0]["Principal"] == {"Service": "lambda.amazonaws.com"}
     assert ex["ManagedPolicyArns"] == [{"Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/service-role/"
                                                    "AWSLambdaBasicExecutionRole"}]
-    sec_stmt = ex["Policies"][0]["PolicyDocument"]["Statement"]
+    # The role every function runs as can't read the service_role secret; only the role of the
+    # functions an owner gave the key can (TM-FN-9).
+    assert "Policies" not in ex
+    key = tpl["Resources"]["StrataFunctionsWithKeyRole"]["Properties"]
+    assert key["RoleName"] == f"StrataFunctionsWithKey-{short(pid)}"
+    assert key["ManagedPolicyArns"] == ex["ManagedPolicyArns"]
+    sec_stmt = key["Policies"][0]["PolicyDocument"]["Statement"]
     assert sec_stmt == [{"Effect": "Allow", "Action": "secretsmanager:GetSecretValue", "Resource": {
         "Fn::Sub": "arn:${AWS::Partition}:secretsmanager:*:${AWS::AccountId}:secret:strata/" + pid + "/service_role-*"}}]
     role = tpl["Resources"]["StrataAccessRole"]["Properties"]
-    assert "ReadOnlyAccess" in json.dumps(role["ManagedPolicyArns"])
+    # The Functions preset is scoped to the project: no account-wide ReadOnlyAccess (TM-AWS-11).
+    assert "ManagedPolicyArns" not in role and "ReadOnlyAccess" not in json.dumps(tpl)
     stmts = {s["Sid"]: s for s in role["Policies"][0]["PolicyDocument"]["Statement"]}
     pr = stmts["StrataFunctionsPassRole"]
-    assert pr["Action"] == "iam:PassRole" and pr["Resource"] == {"Fn::GetAtt": ["StrataFunctionsExecutionRole", "Arn"]}
+    assert pr["Action"] == "iam:PassRole" and pr["Resource"] == [
+        {"Fn::GetAtt": ["StrataFunctionsExecutionRole", "Arn"]}, {"Fn::GetAtt": ["StrataFunctionsWithKeyRole", "Arn"]}]
     assert pr["Condition"] == {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}}
     manage = json.dumps(stmts["StrataFunctionsManage"]["Resource"])
     assert f"function:strata-{short(pid)}-*" in manage and "function:*" not in manage

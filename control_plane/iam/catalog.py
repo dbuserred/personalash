@@ -51,7 +51,8 @@ ACTIONS: list[Action] = [
     # ---- organization
     _A("GetOrganization", "admin", "organization", "Read the organization's settings and offboarding plan",
        ("tenant.read", "tenant.offboarding_plan")),
-    _A("UpdateOrganization", "admin", "organization", "Change the organization's name and policy", ("tenant.update",)),
+    _A("UpdateOrganization", "admin", "organization", "Change the organization's name and policy (and its settings: "
+                                                       "Require MFA)", ("tenant.update",)),
     _A("ChangePlan", "admin", "organization", "Upgrade the organization's plan", ("tenant.upgrade",)),
     _A("DeleteOrganization", "admin", "organization", "Offboard (delete) the organization", ("tenant.offboard",)),
     _A("RequestLimitIncrease", "admin", "organization", "Ask for higher limits", ("limits.request",)),
@@ -60,8 +61,11 @@ ACTIONS: list[Action] = [
        ("placement.read", "residency.read")),
     _A("ManageBudgets", "admin", "organization", "Create budgets", ("budget.create",)),
     _A("GetUsage", "viewer", "project", "Read usage and spend", ("usage.read",)),
-    _A("ManageMembers", "admin", "organization", "Add and remove members", ("member.add", "member.remove")),
-    _A("ManageOwners", "owner-only", "organization", "Add and remove owners", ("member.add_owner", "member.remove_owner")),
+    _A("ManageMembers", "admin", "organization", "Add and remove members, invite people and change members' roles "
+                                                  "(API and the Team page)",
+       ("member.add", "member.remove", "member.invite", "member.change_role")),
+    _A("ManageOwners", "owner-only", "organization", "Add and remove owners, or make a member an owner (API and the "
+                                                     "Team page)", ("member.add_owner", "member.remove_owner")),
     _A("ManageAgents", "admin", "organization", "Register AI agents in the organization", ("agent.register",)),
     _A("ManageServiceIdentities", "owner", "project", "Create service identities for a project",
        ("service_identity.create",)),
@@ -179,6 +183,24 @@ ACTIONS: list[Action] = [
        ("tool.dbt_list_jobs", "tool.dbt_last_run", "tool.dbt_model_lineage"), "assistant"),
     _A("ManageVercelLinks", "owner", "project", "Link and unlink Vercel projects (writes the project's keys into Vercel)",
        ("strata.vercel.link", "strata.vercel.unlink"), "console (/strata/v1/projects/{id}/vercel)"),
+    # ---- what Strata does in the customer's own AWS account (the AWS integration, Functions) and on
+    # the project's Enterprise MCP server: never a viewer-level read (TM-IAM-12)
+    _A("CallAws", "editor", "project", "Call an AWS operation with the project's role (/aws/call, the terminal's aws "
+                                       "command; any operation, reads too) and verify the role. Operations that "
+                                       "change something also need the editor role itself",
+       ("aws.call", "aws.verify"), "console; terminal (/strata/v1/projects/{id}/aws)"),
+    _A("WriteAwsStorage", "editor", "project", "Write a file into a linked S3 bucket (storage put)",
+       ("aws.storage.write",), "console; terminal (/strata/v1/projects/{id}/aws/storage)"),
+    _A("ListFunctions", "viewer", "project", "List the project's functions (the list_functions tool)",
+       ("tool.list_functions",), "assistant"),
+    _A("InvokeFunction", "editor", "project", "Invoke a function (runs code in the customer's AWS account)",
+       ("functions.invoke", "tool.invoke_function"), "console; terminal; assistant"),
+    _A("ReadFunctionLogs", "editor", "project", "Read a function's CloudWatch logs",
+       ("functions.logs", "tool.get_function_logs"), "console; terminal; assistant"),
+    _A("InvokeEnterpriseMcpWriteTool", "editor", "project", "Call an Enterprise MCP tool that isn't read-only (also "
+                                                            "needs strata:InvokeEnterpriseMcpTool)",
+       ("tool.tdmcp_write", "ec.emcp.write_tool"), "MCP; assistant; console; terminal"),
+    # ---- end: the customer's AWS account
     # ---- the project's data plane, for OAuth apps (caps attached to an OAuth app)
     _A("CallDataApi", "viewer", "project", "An OAuth app's tokens call the project's REST API and storage",
        ("oauth.api",), "data plane (OAuth access tokens)"),
@@ -224,7 +246,14 @@ def for_tool(tool: str) -> Action | None:
         return BY_CHECK["tool.teradata"]
     if tool.startswith("tdmcp_"):
         return BY_CHECK["tool.tdmcp"]
+    if tool in TOOL_CHECKS:
+        return BY_CHECK[TOOL_CHECKS[tool]]
     return BY_CHECK.get("tool." + tool)
+
+
+# Tools that need the same action as a route does (deploying a function is changing the project, as
+# POST .../functions and :deploy are).
+TOOL_CHECKS = {"deploy_function": "project.update"}
 
 
 # ---- condition keys Strata evaluates ------------------------------------------------------------------

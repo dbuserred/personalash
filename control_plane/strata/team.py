@@ -17,6 +17,9 @@ Roles, and what each is in the control plane's authorization (control_plane/auth
              only for a person who can still edit the project).
 
 Every organization keeps at least one owner: the last owner can't be demoted, removed, or leave.
+The organization's IAM policies bind these changes as they bind /v1's (strata:ManageMembers, and
+strata:ManageOwners for anything that makes or unmakes an owner): an explicit Deny, a guardrail or
+a permissions boundary refuses them here too, after the role checks (`_iam`).
 Changes that could race (two owners demoting each other) lock the organization's memberships first.
 
 Invitations. An owner or administrator invites up to 50 addresses at once, with one role. Each
@@ -158,6 +161,16 @@ def _manager(db, authorization: str | None, tenant_id: str) -> tuple[StrataAccou
     return acc, m
 
 
+def _iam(db, request: Request, authorization: str | None, m: StrataMembership, *checks: str) -> None:
+    """IAM policies and guardrails bind the Team page as they bind /v1's member routes: each change
+    is the control-plane check /v1 makes for it (member.invite, member.change_role and member.remove:
+    strata:ManageMembers; member.add_owner and member.remove_owner: strata:ManageOwners), decided
+    for the session's member (accounts.iam_check_member). An explicit Deny, a guardrail or a
+    permissions boundary refuses it (403, audited), after the role checks below have passed."""
+    for check in checks:
+        A.iam_check_member(db, request, authorization, m, check)
+
+
 def _may_grant(actor_role: str, role: str) -> bool:
     return actor_role == "owner" or (actor_role == "admin" and role != "owner")
 
@@ -225,6 +238,9 @@ def change_role(tenant_id: str, account_id: str, body: RoleIn, request: Request,
         db.commit()
         raise errors.Forbidden("only an owner can make someone an owner, or change an owner's role",
                                next_step="Ask an owner of the organization.")
+    _iam(db, request, authorization, mine, "member.change_role",
+         *(["member.remove_owner"] if target.role == "owner" and body.role != "owner" else []),
+         *(["member.add_owner"] if body.role == "owner" and target.role != "owner" else []))
     if target.role == body.role:
         return {"account_id": account_id, "role": target.role, "changed": False}
     if target.role == "owner" and _owners(members) <= 1:
@@ -263,6 +279,7 @@ def remove_member(tenant_id: str, account_id: str, request: Request, db: DB, aut
         _audit(db, request, acc, "team.member_remove", tenant_id, result="denied", member=account_id)
         db.commit()
         raise errors.Forbidden("only an owner can remove an owner", next_step="Ask an owner of the organization.")
+    _iam(db, request, authorization, mine, "member.remove", *(["member.remove_owner"] if target.role == "owner" else []))
     if target.role == "owner" and _owners(members) <= 1:
         raise _last_owner()
     detach(db, target)
@@ -415,6 +432,7 @@ def invite(tenant_id: str, body: InviteIn, request: Request, db: DB, authorizati
         _audit(db, request, acc, "team.invite", tenant_id, result="denied", role=body.role)
         db.commit()
         raise errors.Forbidden("only an owner can invite owners", next_step="Choose another role, or ask an owner.")
+    _iam(db, request, authorization, mine, "member.invite", *(["member.add_owner"] if body.role == "owner" else []))
     good, bad = parse_emails(body.emails)
     if bad:
         raise errors.InvalidRequest("some addresses aren't valid: " + ", ".join(bad[:5]),
@@ -505,6 +523,7 @@ def resend(tenant_id: str, invitation_id: str, request: Request, db: DB, authori
     inv = _org_invitation(db, tenant_id, invitation_id)
     if not _may_grant(mine.role, inv.role):
         raise errors.Forbidden("only an owner can resend an invitation to be an owner")
+    _iam(db, request, authorization, mine, "member.invite", *(["member.add_owner"] if inv.role == "owner" else []))
     now = clock.now()
     if inv.last_sent_at > now - RESEND_AFTER:
         raise errors.Throttled("this invitation was just sent", next_step="Wait a minute before sending it again.",
@@ -535,6 +554,7 @@ def revoke(tenant_id: str, invitation_id: str, request: Request, db: DB, authori
     inv = _org_invitation(db, tenant_id, invitation_id)
     if not _may_grant(mine.role, inv.role):
         raise errors.Forbidden("only an owner can revoke an invitation to be an owner")
+    _iam(db, request, authorization, mine, "member.invite")
     inv.revoked_at = clock.now()
     _audit(db, request, acc, "team.invite_revoke", tenant_id, invitation=inv.id, email=inv.email)
     db.commit()

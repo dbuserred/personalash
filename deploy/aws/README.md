@@ -337,12 +337,8 @@ gets `capture`.
   `relay` mode, SES's own sending quota applies too.
 
 **Enforce the NetworkPolicies.** EKS stores NetworkPolicies but doesn't enforce them unless the VPC
-CNI's network policy agent is on. Turn it on once, for both regions:
-
-```bash
-terraform apply -var deployer_role_arn=<deployer_role_arn> -var enable_network_policy=true
-```
-
+CNI's network policy agent is on. Turn it on once, for both regions, step by step and checked:
+[Turning on NetworkPolicy enforcement](#turning-on-networkpolicy-enforcement).
 `deploy.sh mail check` reports whether it is on.
 
 **Privacy.** Postfix logs every delivery to its pod's output, **including each recipient's email
@@ -825,11 +821,12 @@ the API's and controller's pods beside every platform secret, is worse (TM-SANDB
 an analytics worker), and the engine must answer a dbt worker (the positive control); it fails
 otherwise. It can't tell a policy's refusal from another one's; with the engine answering and the
 rest not, the dbt workers' egress is filtered as their policy says (`netpol` in its output).
-Independently of the policies, set the nodes' **IMDS hop limit to 1** and require IMDSv2, so that
-no pod (only the node itself) can reach the metadata service and the node role's credentials: in
-the node group's launch template, `metadata_options { http_tokens = "required",
-http_put_response_hop_limit = 1 }` (the API pods use IRSA, not the node's role, so nothing of
-ours needs it).
+Turning enforcement on, and checking every staging flow with it: [Turning on NetworkPolicy
+enforcement](#turning-on-networkpolicy-enforcement). Independently of the policies, set the nodes'
+**IMDS hop limit to 1** (IMDSv2 is already required), so that no pod (only the node itself) can
+reach the metadata service and the node role's credentials: see
+[The metadata service: hop limit 1](#the-metadata-service-hop-limit-1-proposed-not-applied) there
+(Kyverno needs its own role first).
 
 ```sh
 deploy/aws/deploy.sh sandbox-check primary   # health, the token, a session's query, import and read on a worker,
@@ -852,6 +849,182 @@ restart containerd once no pod there uses `runsc`.
 `k8s/rehearsal-shared-volume.yaml` makes the control plane's ReadWriteMany data volume in place of
 EFS; `deploy.sh rehearsal` installs gVisor on kind's workers as above, and the workflow runs
 `deploy.sh sandbox-check rehearsal`.
+
+## Turning on NetworkPolicy enforcement
+
+EKS stores NetworkPolicies but doesn't enforce them until the VPC CNI's network policy agent is on
+(Terraform `enable_network_policy`, off by default). Until then the policies deploy.sh and the
+chart make are only paper, and staging's isolation depends on them: the sandbox workers (customer
+code) reaching nothing, or only DNS and the engine; the engine's Postgres port admitting only the
+platform's pods; the mail relay, the monitoring stack and Strata Cache admitting only their
+clients; no control plane pod reaching the node's metadata service. Every deploy prints
+`WARNING: NetworkPolicies are NOT enforced` until it is on.
+
+**What was checked before this was written.** Every staging flow (the ALB and the NLBs, RDS and
+the peered region's store, ElastiCache, S3, STS, Secrets Manager, SES, the engine's replication
+and archive, the operators, Prometheus, the canaries, kubelet probes) is in a table,
+`tests/test_netpol_staging_flows.py`, evaluated against every policy as the VPC CNI enforces them
+and as kind does; CI fails if a policy change would break one, or open an isolation path. Notes
+on how the VPC CNI differs from kind, and what that means here:
+
+- **Load balancers.** The ALB (IP targets) reaches the API pods from its own VPC addresses, and so
+  do its health checks; the API's policy admits port 8080 from anywhere. The NLBs keep the client's
+  public address (client IP preservation): the poolers' and the cache proxy's policies admit their
+  port from anywhere, and who may connect is the NLB's security group (`pg_endpoint_source_cidrs`,
+  `strata_cache_source_cidrs`) plus each project's own allow-list. No VPC CIDR is needed in a
+  policy, so none is configured.
+- **Services.** The agent checks a pod's egress against a Service's ClusterIP, matched by the
+  rule's selector against the Service's selector, through a numeric `targetPort`. The restricted
+  pods' Services (engine-rw for the dbt workers, kube-dns, strata-cache for the cache proxy) all
+  qualify; the test keeps it that way.
+- **Across regions** only the API's own connections cross (the peered region's store, over VPC
+  peering, allowed by its `0.0.0.0/0` egress). The recovery region's engine follows the writer's
+  archive in S3 (CloudNativePG `externalClusters` with `barmanObjectStore`), not a streaming
+  connection: no cross-region rule is needed.
+- **Kubelet probes** come from the node's own address, which the agent always admits (as
+  Kubernetes says a policy can't block a pod's own node).
+- **Left alone:** kube-system (CoreDNS, the load balancer controller and its webhook,
+  metrics-server, gVisor's installer and its download from storage.googleapis.com), kyverno (its
+  fetches from Sigstore's TUF and Rekor, and ECR), external-secrets, cnpg-system. No policy of
+  ours selects their pods; EFS is mounted by the node, not the pods.
+
+**What changes.** Only the `vpc-cni` add-on's configuration, in both regions:
+`{"enableNetworkPolicy":"true"}`. EKS then restarts the `aws-node` DaemonSet, one node at a time
+(running pods keep their network; a pod starting during that minute waits a few seconds). The
+network policy controller runs in EKS's control plane; nothing else is installed. (The add-on's
+setting is now always sent: a plan with `enable_network_policy = false` shows it set to
+`{"enableNetworkPolicy":"false"}` once, the add-on's default, which changes nothing in the cluster.)
+
+### Before you start
+
+- An operator's AWS credentials (administrator: this is a Terraform change), kubectl, Helm, the
+  AWS CLI, and Terraform as in [Set it up](#set-it-up).
+- No switchover in progress (`deploy/aws/deploy.sh topology`), and no `staging` workflow run.
+- Do it from `main` as it is, without other Terraform changes pending (provider or module
+  upgrades): step 3 must show only the add-on change.
+
+### Steps
+
+1. **Baseline**, before changing anything. Every check must say PASS or SKIP; the isolation checks
+   say OPEN (expected: nothing is enforced yet). A FAIL here is a problem of its own: fix it first.
+
+   ```bash
+   bash deploy/aws/deploy.sh netpol-check primary
+   bash deploy/aws/deploy.sh netpol-check recovery
+   ```
+
+2. **Turn it on** in your variables file, `deploy/aws/terraform/staging/terraform.tfvars` (create
+   it if you pass everything with `-var`; Terraform reads it by itself, and it isn't committed):
+
+   ```hcl
+   enable_network_policy = true
+   ```
+
+   (or add `-var enable_network_policy=true` to both commands below, next to your other `-var`s).
+
+3. **Review the plan.** It must change exactly two resources, in place: the `vpc-cni` add-on of
+   each region (`module.primary.module.eks.aws_eks_addon.before_compute["vpc-cni"]` and the same
+   under `module.recovery`), and in each only `configuration_values`, to
+   `{"enableNetworkPolicy":"true"}`. Anything else (a node group, a version, a replacement): stop,
+   don't apply, and find out why first.
+
+   ```bash
+   cd deploy/aws/terraform/staging
+   terraform plan -var deployer_role_arn=<deployer_role_arn> -out netpol.plan
+   ```
+
+4. **Apply** (a few minutes; the add-on updates one region after the other):
+
+   ```bash
+   terraform apply netpol.plan
+   cd -
+   ```
+
+5. **Check both regions** with enforcement on. Every check must PASS (or SKIP for something not
+   deployed there); OPEN must be gone. It takes a few minutes per region (the canaries run once, the
+   sandbox workers are probed from inside, ESO syncs once).
+
+   ```bash
+   bash deploy/aws/deploy.sh netpol-check primary
+   bash deploy/aws/deploy.sh netpol-check recovery
+   ```
+
+   It checks: the agent is on and has every policy (PolicyEndpoints); every pod is ready (kubelet
+   probes); each load balancer's targets are healthy (the ALB to the API pods, the NLBs to the
+   poolers and the cache proxy) and the NLBs admit only the configured CIDRs; the public address
+   answers through CloudFront (the writer); the engine is healthy, its replicas stream from its
+   primary (in the standby region, from a primary that follows the writer's archive) and the
+   writer archives to S3; admission webhooks answer; Prometheus has every target up; the External
+   Secrets Operator syncs from Secrets Manager; the API and controller reach RDS, the peered
+   store, Valkey, STS, S3, the engine and the Kubernetes API but not the metadata service; the
+   cache proxy reaches the cache only; a pod no policy admits can't reach the engine, the workers,
+   the mail relay or the cache; the sandbox workers reach nothing (analytics) or only DNS and the
+   engine (dbt) (`deploy.sh sandbox-check` and more); the canaries pass. The output is names,
+   addresses and outcomes, never a credential.
+
+6. **A day later**, run step 5 again (after the nightly backups and a few idle hours: long-lived
+   connections, such as the replicas' streams and the control plane's pools, are then proved to
+   survive the agent's connection tracking), and once `deploy.sh restore-drill primary` (the
+   drill's own pods to S3). The deploy's warning is gone, and `deploy.sh mail check` reports
+   enforcement on.
+
+### Rollback
+
+If a check fails and staging is broken (pods not ready, the console unreachable, replication
+stopped), turn enforcement off again, then find the cause at leisure (the failing check names the
+flow; `tests/test_netpol_staging_flows.py` is where to add it):
+
+```bash
+cd deploy/aws/terraform/staging
+# terraform.tfvars: enable_network_policy = false   (or -var enable_network_policy=false)
+terraform plan -var deployer_role_arn=<deployer_role_arn> -out netpol-off.plan   # the same two add-ons, to "false"
+terraform apply netpol-off.plan
+cd -
+bash deploy/aws/deploy.sh netpol-check primary    # the baseline again: PASS, isolation OPEN
+bash deploy/aws/deploy.sh netpol-check recovery
+```
+
+Terraform sends `{"enableNetworkPolicy":"false"}` explicitly: an empty configuration (what it sent
+before for false) isn't certain to undo a configuration the add-on already has. Faster, from any machine with the AWS CLI, region by region
+(Terraform then shows no change once its variable is false):
+
+```bash
+aws eks update-addon --region us-east-1 --cluster-name <primary cluster> --addon-name vpc-cni \
+  --configuration-values '{"enableNetworkPolicy":"false"}' --resolve-conflicts OVERWRITE
+```
+
+If a pod still can't connect after the add-on is back to false (`kubectl -n kube-system rollout
+status ds/aws-node` done), restart it (`kubectl -n cp rollout restart deploy/<name>`): its new
+network has no policy attached.
+
+### The metadata service: hop limit 1 (proposed, not applied)
+
+The nodes' launch template comes from the EKS module's defaults: IMDSv2 required
+(`http_tokens = "required"`) but `http_put_response_hop_limit = 2`, so any pod can fetch the node
+role's credentials (ECR pulls, the VPC CNI's network-interface rights) from 169.254.169.254. With
+enforcement on, the API, controller and capacity pods can't (their egress excepts that address)
+and the sandbox workers can't reach anything; every pod without an egress policy (the engine, the
+poolers, the operators, Prometheus, the jobs) still can. Hop limit 1 closes it for every pod. The
+change, in `terraform/modules/region/main.tf`, `eks_managed_node_groups.default`:
+
+```hcl
+metadata_options = {
+  http_endpoint               = "enabled"
+  http_tokens                 = "required"
+  http_put_response_hop_limit = 1
+}
+```
+
+Not applied here, because it replaces every node (a new launch template version, a rolling
+replacement of the node group: plan for it like a node upgrade) and because one thing of ours
+needs the node role through the metadata service today: **Kyverno** reads our images' signatures
+from ECR with the default AWS credentials, which on a pod without its own role are the node's (two
+hops). Before hop limit 1, give Kyverno's admission controller an IRSA role with ECR read access
+(or its signature checks fail; in Enforce, our pods would be refused). Everything else of ours uses
+IRSA (the API and controller, the engine, the External Secrets Operator, the restore drill, the
+datasets jobs) or runs on the host network (the VPC CNI, kube-proxy, the EFS node driver); the load
+balancer controller is given its region and VPC. After the change, check `deploy.sh netpol-check`
+in both regions, a new volume (EBS) and a Kyverno policy report (`deploy.sh policies report`).
 
 ## Secrets
 
@@ -1429,7 +1602,8 @@ images are deleted along with everything else.
 | `terraform/bootstrap` | State bucket, GitHub OIDC provider, deploy role |
 | `terraform/modules/region` | One region: VPC, EKS, EFS, KMS, engine backup bucket and role, RDS store, the Valkey for shared limits (`valkey.tf`), the External Secrets Operator's role (`external_secrets.tf`) and the restore drill's (`restore_drill.tf`) |
 | `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, the sample datasets bucket and its roles (`datasets.tf`), the API pods' role for Strata's AWS integration (`aws_integration.tf`), CloudFront, WAF and your own domain's certificate and DNS (`cloudfront.tf`), Amazon SES and email DNS (`mail.tf`), whether the Postgres endpoint is on (`pg_endpoint.tf`), whether Strata Cache is on (`strata_cache.tf`), whether each region has a Valkey (`valkey.tf`), the External Secrets Operator (`external_secrets.tf`), restore drills (`restore_drill.tf`), and the uptime check with its alarm and email (`uptime.tf`) |
-| `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project, rotate secrets, run a restore drill, set up and run the isolation canary, check the sandbox workers |
+| `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project, rotate secrets, run a restore drill, set up and run the isolation canary, check the sandbox workers, check every staging flow with NetworkPolicies enforced (`netpol-check`) |
+| `netpol_check.py`, `k8s/netpol_probe.py` | `deploy.sh netpol-check`: its judgements over kubectl's and the AWS CLI's output, and the probes it runs in pods ([Turning on NetworkPolicy enforcement](#turning-on-networkpolicy-enforcement)) |
 | `external_secrets.py` | The External Secrets Operator's `SecretStore` and `ExternalSecret` for each region and role (`deploy.sh` renders them) |
 | `mail.py` | Outbound email: the mail server for each mode (Mailpit, or Postfix to SES or direct), its Service and NetworkPolicy, the control plane's SMTP settings, and `mail check`'s DNS checks (`deploy.sh mail` renders them) |
 | `cache.py` | Strata Cache: `valkey.conf` with the platform users' password hashes, the TLS proxy's Service (a Network Load Balancer on staging) and its address (`deploy.sh strata_cache` renders them; off on staging unless `enable_strata_cache`) |

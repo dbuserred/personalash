@@ -190,6 +190,9 @@ ENV_ACTIONS = frozenset({
     "backup.list", "backup.create", "backup.restore", "backup.download", "backup.coverage", "backup.pitr",
     "environment.read", "environment.secret.read", "environment.secret.write", "operation.read",
     "operation.cancel", "operation.retry", "operation.list", "service.list",
+    # The customer's AWS account and functions (TM-IAM-12 gave them their own actions; they were
+    # project.read). strata/dataplane.require_production_scope keeps them to production's identities.
+    "aws.verify", "aws.call", "aws.storage.write", "functions.invoke", "functions.logs",
 })
 
 def tenant_role(db: Session, principal_id: str, tenant_id: str) -> str | None:
@@ -362,6 +365,19 @@ def refuse_operator(db: Session, ctx: Ctx, tenant_id: str, action: str) -> None:
     raise errors.Forbidden(f"operators can't perform '{action}': it creates identities or credentials that "
                            f"outlive an operator grant", scope=tenant_id,
                            next_step="Ask a tenant administrator to do it.", policy="operator-scope")
+
+
+def refuse_operator_lasting(db: Session, ctx: Ctx, tenant_id: str, action: str, what: str) -> None:
+    """Nor anything else whose effect outlives the grant (TM-ACCESS-3, TM-MGMT-5): giving a project to
+    another tenant (an offer, or accepting one), swapping the tenant's customer-managed key, a new
+    destination for the tenant's data (a notification channel, a webhook, a telemetry export), the
+    tenant's security settings (enforce_sso, management_access) or its plan. Those are the tenant's
+    own decisions; an operator reads, diagnoses and repairs. `what` says why, for the refusal."""
+    if ctx.kind != "operator":
+        return
+    deny(db, ctx, action, "operator-cannot-make-lasting-changes", tenant_id, None, None)
+    raise errors.Forbidden(f"operators can't perform '{action}': {what}, which outlives an operator grant",
+                           scope=tenant_id, next_step="Ask a tenant administrator to do it.", policy="operator-scope")
 
 
 def require_platform(ctx: Ctx) -> None:

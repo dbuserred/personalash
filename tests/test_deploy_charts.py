@@ -151,7 +151,8 @@ def test_the_cnpg_chart_operator_and_pgbouncer_pins_agree():
 
 
 def test_the_upgrade_rehearsal_starts_from_an_older_consistent_set():
-    """deploy/ci/cnpg-upgrade-from.env: what staging ran before; a known release, older than deploy.sh's."""
+    """deploy/ci/cnpg-upgrade-from.env: what staging runs; a known release, never newer than deploy.sh's
+    (the same once an upgrade has reached staging, older while the next one is in review)."""
     text = (ROOT / "deploy/ci/cnpg-upgrade-from.env").read_text()
     pins = dict(line.split("=", 1) for line in text.splitlines() if line and not line.startswith("#"))
     assert set(pins) == {"CNPG_CHART_VERSION", "CNPG_CHART_SHA256", "CNPG_OPERATOR_IMAGE", "PGBOUNCER_IMAGE"}
@@ -162,7 +163,7 @@ def test_the_upgrade_rehearsal_starts_from_an_older_consistent_set():
     assert _pg_endpoint({"PGBOUNCER_IMAGE": pins["PGBOUNCER_IMAGE"]}).PGBOUNCER_IMAGE == pins["PGBOUNCER_IMAGE"]
     assert pins["PGBOUNCER_IMAGE"].startswith(f"ghcr.io/cloudnative-pg/pgbouncer:{pgb}@sha256:")
     older = tuple(int(x) for x in pins["CNPG_CHART_VERSION"].split("."))
-    assert older < tuple(int(x) for x in CNPG_VERSION.split(".")), "the rehearsal must start from an older chart"
+    assert older <= tuple(int(x) for x in CNPG_VERSION.split(".")), "the rehearsal can't start from a newer chart"
 
 
 def test_an_unpinned_pgbouncer_override_is_refused():

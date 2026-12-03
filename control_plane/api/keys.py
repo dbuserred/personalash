@@ -39,6 +39,12 @@ def connect_key(tenant_id: str, body: KeyIn, request: Request, db: DB, ctx: CTX,
     p = request.app.state.platform
     t = get_tenant(db, tenant_id)
     require_tenant_admin(db, ctx, tenant_id, "key.connect")
+    from ..authz import refuse_operator_lasting
+
+    # The tenant's data at rest would be wrapped by a key of the operator's choosing (and its token
+    # kept in the vault): that outlives the grant (TM-ACCESS-3).
+    refuse_operator_lasting(db, ctx, tenant_id, "key.connect",
+                            "it changes the key the tenant's data at rest is encrypted with")
     plan = tenant_plan(t)
     if not plan.customer_managed_keys:
         raise errors.Forbidden(f"customer-managed keys are not part of the {plan.name} plan", scope=t.id,

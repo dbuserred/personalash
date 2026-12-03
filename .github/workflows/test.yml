@@ -98,6 +98,18 @@ jobs:
           # handling of a newer pg_dump/pg_restore against an older server.
           sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
           pip install -e '.[dev,postgres,datasets,valkey]'  # datasets: pyarrow, for Parquet import tests
+      - name: Engine settings as deployed
+        # The engine's own max_connections and temp_file_limit (deploy/aws/deploy.sh): a project's
+        # connection ceiling is a share of max_connections (strata/pipelines/endpoint.py), so the
+        # tests see the plans' limits as staging does. The service container takes no server
+        # arguments: the settings go in with ALTER SYSTEM, and max_connections needs a restart.
+        run: |
+          psql postgresql://postgres:postgres@localhost:5432/postgres -c "ALTER SYSTEM SET max_connections = 400" \
+            -c "ALTER SYSTEM SET temp_file_limit = '5GB'"
+          docker restart "${{ job.services.postgres.id }}"
+          for _ in $(seq 60); do pg_isready -q -h localhost -p 5432 && break; sleep 1; done
+          test "$(psql -At postgresql://postgres:postgres@localhost:5432/postgres -c 'SHOW max_connections')" = 400
+          test "$(psql -At postgresql://postgres:postgres@localhost:5432/postgres -c 'SHOW temp_file_limit')" = 5GB
       - name: Check migrations match models
         run: alembic upgrade head && alembic check
         env:
@@ -570,9 +582,16 @@ jobs:
             deploy/monitoring/cnpg-queries.yaml
           python3 -m py_compile deploy/aws/k8s/canary.py deploy/aws/mail.py deploy/aws/k8s/restore_drill.py \
             deploy/aws/external_secrets.py deploy/aws/policies.py deploy/ci/provenance.py \
-            deploy/aws/pg_endpoint.py deploy/aws/pg_read_check.py deploy/aws/cache.py deploy/ci/cnpg_upgrade_probe.py
+            deploy/aws/pg_endpoint.py deploy/aws/pg_read_check.py deploy/aws/cache.py deploy/ci/cnpg_upgrade_probe.py \
+            deploy/aws/netpol_check.py deploy/aws/k8s/netpol_probe.py
           bash -n deploy/aws/shutdown.sh deploy/ci/sign_image.sh deploy/ci/kind_publish.sh
           python3 -c "import json; json.load(open('renovate.json'))"
+      - name: Staging's flows against every NetworkPolicy (the VPC CNI's enforcement)
+        run: |
+          # Here helm is certain (setup-helm above): the chart's policies are rendered, never skipped.
+          # --noconftest: this test needs only PyYAML, not the control plane's test fixtures.
+          pip install -q pytest pyyaml
+          CP_NETPOL_REQUIRE_HELM=1 python3 -m pytest -q --noconftest -p no:cacheprovider tests/test_netpol_staging_flows.py
       - name: Alert rules (promtool) and Alertmanager config (amtool)
         run: |
           python3 deploy/monitoring/tests/generate.py /w/deploy/monitoring/rules > /tmp/rules_test.yaml

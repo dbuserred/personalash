@@ -33,13 +33,13 @@ def _read_optional(path: str) -> str:
 
 @dataclass(frozen=True)
 class Settings:
-    database_url: str = "sqlite:///./control_plane.db"
+    database_url: str = field(default="sqlite:///./control_plane.db", repr=False)
     # Which deployment this is: "staging", "rehearsal", "development"... or "production". Only
     # destructive operator tools read it (python -m control_plane wipe-projects refuses unless it
     # names a non-production environment). Unset: unknown, treated as possibly production.
     environment: str = ""
     # Bootstrap credential for platform operators (creates tenants, grants operator access).
-    admin_token: str = ""
+    admin_token: str = field(default="", repr=False)
     # The region this regional control plane serves, and the regions it knows about.
     region: str = "us-east-1"
     regions: tuple[str, ...] = ("us-east-1", "us-west-2")
@@ -55,7 +55,7 @@ class Settings:
     data_dir: str = "./data"
     # Real Postgres for the Mercury engine, e.g. postgresql://postgres@localhost:5432/postgres.
     # Unset: Mercury runs against an in-memory simulation.
-    mercury_admin_url: str = ""
+    mercury_admin_url: str = field(default="", repr=False)
     # The host:port customers connect to, when it differs from the admin URL's (a load balancer or
     # proxy in front of Postgres, or a port published from a container). Unset: the admin URL's.
     mercury_public_address: str = ""
@@ -69,7 +69,7 @@ class Settings:
     # CloudFront-Viewer-Address header is the client's address; see clientip.py.
     origin_secret: str = field(default="", repr=False)
     # Key for encryption at rest (secrets, signing keys, backups). Fernet key, urlsafe base64.
-    master_key: str = ""
+    master_key: str = field(default="", repr=False)
     idempotency_ttl_hours: float = 24.0
     # Shared capacity in compute units per region, and the share held back for recovery.
     capacity_units: int = 1000
@@ -86,14 +86,14 @@ class Settings:
     # ---- Phase 1: regional recovery (HA-05, REC-01) ----
     # The recovery region's store for this region's Tier 0 records (synchronous) and Tier 1/2
     # records (shipped). Unset: no recovery pair, and the published availability says so.
-    replica_url: str = ""
+    replica_url: str = field(default="", repr=False)
     recovery_region: str = ""
     # A standby control plane runs in the recovery region against the replica store. It serves
     # nothing until promoted.
     standby: bool = False
     # Which region's control plane is the writer (defaults to this region).
     writer_region: str = ""
-    directory_url: str = ""
+    directory_url: str = field(default="", repr=False)
     # Cells in this region (HA-07): tenants are assigned to one; a controller serves its cells.
     cells: tuple[str, ...] = ("cell-1",)
     max_tenants_per_cell: int = 1000
@@ -261,10 +261,10 @@ class Settings:
     # is part of the published cutoff bound (10 minutes), so this must stay well under it.
     key_check_interval_s: float = 60.0
     # Operator metrics (GET /metrics, Prometheus format) need this bearer token; unset, there are none.
-    metrics_token: str = ""
+    metrics_token: str = field(default="", repr=False)
     # Data-plane callers (log shippers, the connection layer's activity and egress reports) use this
     # token, which grants nothing else. Unset: the admin token is accepted there (development only).
-    dataplane_token: str = ""
+    dataplane_token: str = field(default="", repr=False)
     # Anonymous endpoints (sign-up, token exchange, sign-in, verification): requests per client
     # address, per API process (or per region, with valkey_url below).
     anon_burst: int = 30

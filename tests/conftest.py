@@ -22,6 +22,19 @@ def auth(token, client="api", **extra):
 
 
 @pytest.fixture(autouse=True)
+def _password_cost(request, monkeypatch):
+    """Production's scrypt cost (control_plane/strata/tokens.py: N=2^17, 128 MiB and about 0.4 s a
+    hash) would make the suite's many sign-ups several times slower, so tests hash at N=2^12 unless
+    marked `production_password_cost` (the tests of the cost itself and of rehashing). A stored hash
+    names its parameters, so both verify the same way."""
+    if not request.node.get_closest_marker("production_password_cost"):
+        from control_plane.strata import tokens
+
+        monkeypatch.setattr(tokens, "_N", 2 ** 12)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _clock():
     clock.reset()
     yield

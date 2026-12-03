@@ -361,9 +361,21 @@ def roles(conn, names: Names) -> list[dict]:
     return out
 
 
+def _monitor(conn, view: str) -> str:
+    """Where this database's own sessions and settings are read: the platform's `_cp_monitor` view
+    (mercury.MONITOR_SQL) once the engine's shared catalogs are closed to projects (TM-ENGINE-6,
+    -7); pg_catalog's in a database made before that, until the controller's next pass."""
+    ours = conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+        "JOIN pg_catalog.pg_roles r ON r.oid = c.relowner WHERE n.nspname = '_cp_monitor' AND c.relname = %s "
+        "AND r.rolsuper)", (view,)).fetchone()[0]
+    return f"_cp_monitor.{view}" if ours else f"pg_catalog.{view}"
+
+
 def role_settings(conn, roles_: list[str]) -> dict[str, dict[str, str]]:
     out: dict[str, dict[str, str]] = {r: {} for r in roles_}
-    for rol, config in conn.execute("""SELECT r.rolname, s.setconfig FROM pg_catalog.pg_db_role_setting s
+    # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- _monitor returns one of two constant relation names
+    for rol, config in conn.execute(f"""SELECT r.rolname, s.setconfig FROM {_monitor(conn, "pg_db_role_setting")} s
         JOIN pg_catalog.pg_roles r ON r.oid = s.setrole
         WHERE s.setdatabase = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
           AND r.rolname = ANY(%s)""", (roles_,)).fetchall():
@@ -374,16 +386,18 @@ def role_settings(conn, roles_: list[str]) -> dict[str, dict[str, str]]:
 
 
 def database_settings(conn) -> dict[str, str]:
-    row = conn.execute("""SELECT s.setconfig FROM pg_catalog.pg_db_role_setting s
+    # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- _monitor returns one of two constant relation names
+    row = conn.execute(f"""SELECT s.setconfig FROM {_monitor(conn, "pg_db_role_setting")} s
         WHERE s.setrole = 0 AND s.setdatabase = (SELECT oid FROM pg_catalog.pg_database
                                                  WHERE datname = current_database())""").fetchone()
     return dict(c.partition("=")[::2] for c in (row[0] if row else None) or [])
 
 
 def database_facts(conn) -> dict:
-    v, size, conns, maxc, wal, name = conn.execute("""SELECT current_setting('server_version'),
+    # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- _monitor returns one of two constant relation names
+    v, size, conns, maxc, wal, name = conn.execute(f"""SELECT current_setting('server_version'),
           pg_catalog.pg_database_size(current_database()),
-          (SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE datname = current_database()),
+          (SELECT count(*) FROM {_monitor(conn, "pg_stat_activity")} WHERE datname = current_database()),
           current_setting('max_connections')::int, current_setting('wal_level'), current_database()""").fetchone()
     return {"version": v, "size_bytes": int(size), "connections": int(conns), "max_connections": maxc,
             "wal_level": wal, "database": name}

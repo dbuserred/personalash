@@ -573,3 +573,22 @@ def test_parquet_import_without_pyarrow_says_so(monkeypatch):
 
     with pytest.raises(errors.Unavailable, match="pyarrow"):
         parse_parquet(b"PAR1")
+
+
+def test_a_production_bound_identity_keeps_the_aws_and_function_routes(ac, aapp, world, aws):
+    """TM-IAM-12 gave the AWS and function routes their own actions (strata:CallAws, ...). An
+    identity bound to the production environment had them before, through project.read, and keeps
+    them: authz.ENV_ACTIONS lists them; require_production_scope still refuses other environments."""
+    from control_plane import authz
+
+    for action in ("aws.verify", "aws.call", "aws.storage.write", "functions.invoke", "functions.logs"):
+        assert action in authz.ENV_ACTIONS, action
+    pid, h = world["pid"], world["h"]
+    connect(ac, aws, pid, h)
+    aws.who(f"arn:aws:iam::{ACCOUNT}:role/StrataAccess-shop")
+    si = ac.post(f"/v1/projects/{pid}/service-identities", headers=h,
+                 json={"name": "ci-prod", "role": "editor", "environment": "production"}).json()
+    prod = {"Authorization": f"Bearer {si['token']}"}
+    r = ac.post(f"/strata/v1/projects/{pid}/aws/call", json={"service": "sts", "operation": "get-caller-identity"},
+                headers=prod)
+    assert r.status_code == 200, r.text

@@ -144,6 +144,37 @@ def token_context(db, credential_id: str | None) -> dict | None:
     return out
 
 
+def aws_session_owner(db, ctx) -> str | None:
+    """Whose private data (assistant conversations, memories, events, approvals; terminal history)
+    a request made with an AWS IAM sign-in's token is: the individual AWS session identity the
+    token was issued to (its trust binding and aws:userid, the role's unique ID and session name or
+    the IAM user's ID), never the binding's principal, which everyone signing in through the binding
+    shares (TM-AI-6). A key of 32 characters that starts with the binding's (aws_session_prefix);
+    None for every other caller."""
+    import hashlib
+
+    if ctx.kind != "service":
+        return None
+    tc = token_context(db, getattr(ctx, "credential_id", None))
+    if tc is not None and tc.get("source") == "iam":
+        who = f"{tc.get('binding_id')}\x00{tc.get('userid') or tc.get('arn')}"
+        return aws_session_prefix(tc.get("binding_id")) + hashlib.sha256(who.encode()).hexdigest()[:20]
+    from ..models import Principal
+
+    p = db.get(Principal, ctx.principal_id) if ctx.principal_id else None
+    if p is not None and p.auth_source == "aws":
+        # A binding's identity whose sign-in record is gone: that one token's, nobody else's.
+        return "aws_" + hashlib.sha256(f"credential\x00{ctx.credential_id}".encode()).hexdigest()[:28]
+    return None
+
+
+def aws_session_prefix(binding_id: str | None) -> str:
+    """What every aws_session_owner key of one trust binding starts with (to purge them with it)."""
+    import hashlib
+
+    return "aws_" + hashlib.sha256(str(binding_id).encode()).hexdigest()[:8]
+
+
 # ---- who, what, where ---------------------------------------------------------------------------------
 
 @dataclass
@@ -283,15 +314,18 @@ def _evaluate(db, ctx, check: str, *, allowed: bool, level: int, tenant_id: str,
 
 
 def decide(db, ctx, check: str, *, allowed: bool, level: int = 0, tenant_id: str | None,
-           workspace_id: str | None = None, project_id: str | None = None) -> Decision | None:
+           workspace_id: str | None = None, project_id: str | None = None,
+           token_ctx: dict | None = None) -> Decision | None:
     """None: IAM isn't in force for this request, the role-binding verdict stands. Else the IAM
-    decision (which already counts the role binding as the identity's managed policy)."""
+    decision (which already counts the role binding as the identity's managed policy).
+    `token_ctx`: the credential's token context when the caller has no stored one (a dashboard
+    session acting as its member, strata/accounts.member_ctx), else read from ctx.credential_id."""
     if ctx.kind in ("operator", "platform", "system", "publishable") or not tenant_id or ctx.tenant_id != tenant_id:
         return None
     st = state(db, tenant_id)
     if st is None or not st[1]:
         return None
-    tc = token_context(db, getattr(ctx, "credential_id", None))
+    tc = token_ctx if token_ctx is not None else token_context(db, getattr(ctx, "credential_id", None))
     return _evaluate(db, ctx, check, allowed=allowed, level=level, tenant_id=tenant_id, workspace_id=workspace_id,
                      project_id=project_id, st=st, tc=tc)
 
@@ -318,11 +352,12 @@ def refuse(db, ctx, check: str, d: Decision, *, tenant_id, project_id=None, reso
 
 
 def check(db, ctx, check_name: str, *, tenant_id: str, project_id: str | None = None, workspace_id: str | None = None,
-          allowed: bool = True, level: int = EDITOR) -> None:
-    """For callers that already decided by role (MCP tools, the assistant, the terminal): raise if
-    IAM denies `check_name` (e.g. tool.execute_sql)."""
+          allowed: bool = True, level: int = EDITOR, token_ctx: dict | None = None) -> None:
+    """For callers that already decided by role (MCP tools, the assistant, the terminal, the
+    dashboard's Team page and organization settings): raise if IAM denies `check_name` (e.g.
+    tool.execute_sql)."""
     d = decide(db, ctx, check_name, allowed=allowed, level=level, tenant_id=tenant_id, workspace_id=workspace_id,
-               project_id=project_id)
+               project_id=project_id, token_ctx=token_ctx)
     if d is not None and not d.allowed:
         refuse(db, ctx, check_name, d, tenant_id=tenant_id, project_id=project_id)
 

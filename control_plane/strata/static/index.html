@@ -340,18 +340,6 @@
     </div>
   </div>
 </footer>
-<script>
-  (function () {
-    var t = document.getElementById('menu-toggle');
-    t.addEventListener('click', function () {
-      var open = document.body.classList.toggle('nav-open');
-      t.setAttribute('aria-expanded', open ? 'true' : 'false');
-    });
-    document.querySelectorAll('.mobile-nav a').forEach(function (a) {
-      a.addEventListener('click', function () { document.body.classList.remove('nav-open'); t.setAttribute('aria-expanded', 'false'); });
-    });
-    document.getElementById('year').textContent = String(new Date().getFullYear());
-  })();
-</script>
+<script src="/strata-static/site.js"></script>
 </body>
 </html>

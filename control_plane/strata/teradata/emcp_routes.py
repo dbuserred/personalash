@@ -282,7 +282,9 @@ def call_tool(project_id: str, name: str, body: CallIn, request: Request, db: DB
               tool=name[:80], args_sha256=args_sha)
         db.commit()
     try:
-        out = E.call(request, db, proj, name, body.arguments, write=body.write, role="dashboard")
+        # A tool that isn't read-only also needs strata:InvokeEnterpriseMcpWriteTool (TM-IAM-12).
+        out = E.call(request, db, proj, name, body.arguments, write=body.write, role="dashboard",
+                     iam=(ctx, EDITOR, "ec.emcp.write_tool"))
     except errors.ControlPlaneError as exc:
         if body.write:
             audit(db, ctx, "ec.emcp.call", tenant_id=proj.tenant_id, project_id=proj.id, result="error",

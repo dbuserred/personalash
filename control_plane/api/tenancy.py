@@ -305,6 +305,12 @@ def patch_tenant(tenant_id: str, body: TenantPatch, request: Request, db: DB, ct
     # platform). A stranger gets 404 before learning which fields are the platform's.
     if not ctx.is_platform:
         require_tenant_admin(db, ctx, tenant_id, "tenant.update")
+    if {"enforce_sso", "management_access"} & set(changes):
+        from ..authz import refuse_operator_lasting
+
+        # The tenant's sign-in and network policy are its own security decisions (TM-ACCESS-3).
+        refuse_operator_lasting(db, ctx, tenant_id, "tenant.update",
+                                "it changes the tenant's security settings (enforce_sso, management_access)")
     platform_fields = {"state", "state_reason", "plan", "limit_overrides"} & set(changes)
     if platform_fields:
         require_platform(ctx)
@@ -357,6 +363,9 @@ def upgrade(tenant_id: str, body: Upgrade, request: Request, db: DB, ctx: CTX):
 
     t = get_tenant(db, tenant_id)
     require_tenant_admin(db, ctx, tenant_id, "tenant.upgrade")
+    from ..authz import refuse_operator_lasting
+
+    refuse_operator_lasting(db, ctx, tenant_id, "tenant.upgrade", "it changes the tenant's plan and what it pays")
     if not body.accept_charges:
         raise errors.InvalidRequest("paid use needs explicit opt-in", scope=tenant_id,
                                     next_step="Resend with accept_charges=true.")

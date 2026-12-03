@@ -187,6 +187,8 @@ class MercuryAdapter(Adapter):
 
             src = req.resource.spec.get("from_branch")
             self.backend.ensure_database(name, owner_role(database_id), template=db_name(src) if src else None)
+            if self.real:  # the plan's limit on temporary files (TM-ENGINE-4)
+                self.backend.set_temp_file_limit(name, temp_file_limit(req.plan))
             plan = PLANS.get(req.plan)
             pitr = bool(plan and plan.pitr_window_s)
             self.backend.install_pitr(name, enabled=pitr, fresh=bool(src))
@@ -332,14 +334,16 @@ class MercuryAdapter(Adapter):
             return []
         return self.backend.harden_cluster()
 
-    def harden(self, branch_id: str) -> bool:
+    def harden(self, branch_id: str, plan: str | None = None) -> bool:
         """Re-apply the platform's safe function definitions to one existing branch database
-        (TM-DATAPLANE-1) and its statistics privileges (TM-DATAPLANE-9); a no-op once done, and
-        for a database that isn't there."""
+        (TM-DATAPLANE-1), its statistics and activity privileges (TM-DATAPLANE-9, TM-ENGINE-6, -7),
+        and, given the project's `plan`, its temp_file_limit (TM-ENGINE-4); a no-op once done, and
+        for a database that isn't there. Raises psycopg.errors.LockNotAvailable when the tenant keeps
+        the database busy: never waits for it (TM-ENGINE-8)."""
         name = db_name(branch_id)
         if not self.backend.database_exists(name):
             return False
-        return self.backend.harden(name)
+        return self.backend.harden(name, temp_file_limit(plan) if plan else None)
 
     def enable_pitr(self, res: Snapshot, on: bool = True) -> dict:
         name = db_name(res.id)
@@ -363,6 +367,11 @@ class MercuryAdapter(Adapter):
         if name == "verify_storage_after_host_loss":
             return {"verified": True}
         return {}
+
+
+def temp_file_limit(plan: str | None) -> str:
+    """A plan's per-session limit on temporary files (TEMP_FILE_LIMITS; the strictest when unknown)."""
+    return TEMP_FILE_LIMITS.get(plan or "", TEMP_FILE_LIMITS["free"])
 
 
 def _database_of(req: ActionRequest) -> str:
@@ -411,7 +420,7 @@ class SimulatedPostgres:
     def remove_vector(self, name: str) -> None:
         getattr(self, "vector", {}).pop(name, None)
 
-    def harden(self, name: str) -> bool:
+    def harden(self, name: str, temp_file_limit: str | None = None) -> bool:
         return False  # no platform SQL runs in a simulated database
 
     def drop_database(self, name: str) -> None:
@@ -542,6 +551,58 @@ PLATFORM_TIMEOUTS = ("30s", "1h", "10min")
 # locks and a minute to finish; the sessions holding locks on the objects it must change are then
 # ended and the statement is tried once more (_clear_role_in).
 TEARDOWN_TIMEOUTS = ("5s", "60s", "1min")
+# Bringing a database's platform functions up to date (harden) runs inline in the controller's pass:
+# it never waits on a tenant. Its advisory lock is only tried (pg_try_advisory_xact_lock, a tenant can
+# take the same key in its own database), and any other lock gets 2 s; a busy database is skipped and
+# tried again on a later pass (Controller._harden_databases).
+HARDEN_TIMEOUTS = ("2s", "10min", "1min")
+
+# Platform steps that read or re-run a tenant's data (TM-ENGINE-9, -10): every one is bounded. A step
+# gets max(its minimum, the database's size at DATA_RATE): a fixed limit would fail large databases,
+# none at all lets a tenant's lock or a replayed statement hold the controller's pass for ever. On
+# expiry the step's sessions are ended and it fails, class "timeout" (_timed_out: a backup is
+# retried, a restore or replay isn't).
+DATA_RATE = 2 * 1024 ** 2         # bytes per second: pg_dump/pg_restore are much faster, this is the floor
+DUMP_MIN_S = 600                  # pg_dump of one branch (backups, the pause backup, sealing)
+RESTORE_MIN_S = 600               # pg_restore into a branch (restores, unsealing, restore to a point)
+REPLAY_MIN_S = 60                 # re-running the journal (restore to a point)
+DUMP_LOCK_WAIT = "30s"            # pg_dump --lock-wait-timeout: a tenant's lock fails the dump, never stalls it
+# temp_file_limit is superuser-only (PGC_SUSET): a value the platform sets on a branch database
+# (ALTER DATABASE ... SET) holds for every tenant session there, which can neither SET it higher
+# nor RESET it (TM-ENGINE-4). Per session, by plan; the engine's own default (deploy/aws/deploy.sh,
+# postgresql.parameters) covers every other session. Chosen against the staging engine's 50 Gi
+# volume (data, WAL and temporary files share it): no single session can take more than a fifth.
+TEMP_FILE_LIMITS = {"free": "1GB", "payg": "5GB", "committed": "10GB"}
+# The platform's own restore sessions (pg_restore, replay) rebuild indexes and constraints.
+RESTORE_TEMP_FILE_LIMIT = "10GB"
+# Database- and role-in-database settings a restored branch never keeps (reset_settings): superuser
+# parameters a tenant could only have set through a platform session (session_replication_role
+# above all: replica mode turns off every trigger, the journal's and the platform's event triggers
+# included, and foreign keys), and the journal's own switch.
+RESET_SETTINGS = ("session_replication_role", "cp_pitr.busy")
+
+
+def step_seconds(size_bytes: int, minimum: int) -> int:
+    """How long a platform step on a database of `size_bytes` may take (DATA_RATE)."""
+    return int(max(minimum, (size_bytes or 0) / DATA_RATE))
+
+
+def _timed_out(what: str, seconds: int, retryable: bool = True):
+    """The error of a platform step that ran out of time (step_seconds). A backup is retried (a
+    tenant's lock passes); a restore or replay is not: it runs the same SQL on a database nobody
+    else can reach yet, and would time out the same way again."""
+    from .. import errors
+
+    if retryable:
+        return errors.StepError(f"{what} did not finish within {seconds} s and was stopped; it will be retried",
+                                failure_class="timeout",
+                                next_step="If a session in the database holds locks for a long time, end it; "
+                                          "the step is retried automatically.")
+    return errors.PermanentStepError(
+        f"{what} did not finish within {seconds} s and was stopped",
+        failure_class="timeout",
+        next_step="A statement in the database's history or a constraint's function ran too long when replayed "
+                  "or restored; restore to another point in time, or from another backup.")
 
 
 def _option_value(v: str) -> str:
@@ -645,36 +706,108 @@ class RealPostgres:
             self._run("CREATE EVENT TRIGGER _cp_pitr_ddl ON ddl_command_end EXECUTE FUNCTION _cp_pitr.on_ddl()",
                       dbname=name)
 
-    def harden(self, name: str) -> bool:
-        """Bring the platform's functions in an existing branch database up to the current, safe
-        definitions (PLATFORM_HARDENING): re-creates the _cp_pitr and _cp_vector functions and their
-        privileges only. The journal, the PITR settings and the vector limit are left as they are.
-        Idempotent and cheap once done (one catalog query); True when something was changed."""
+    def harden(self, name: str, temp_file_limit: str | None = None) -> bool:
+        """Bring an existing branch database up to the platform's current, safe state: the _cp_pitr
+        and _cp_vector functions and their privileges (PLATFORM_HARDENING; the journal, the PITR
+        settings and the vector limit are left as they are), the statistics and activity privileges
+        and the _cp_monitor views (STATS_SQL, MONITOR_SQL), no superuser setting the tenant could not
+        have made (reset_settings), the plan's temp_file_limit, and read-only endpoints kept off
+        the project's secrets (_exclude_secrets). Idempotent and cheap once done (a few catalog
+        queries); True when something was changed.
+
+        Never waits on the tenant (it runs inline in the controller's pass): the advisory lock that
+        serialises concurrent passes is only tried, and other locks get HARDEN_TIMEOUTS; a database
+        the tenant keeps busy raises psycopg.errors.LockNotAvailable and is tried again later."""
+        t = HARDEN_TIMEOUTS
         # Current means: the marker, on a schema the superuser owns (a tenant can comment on a
         # schema of its own making).
         rows = self._run("SELECT n.nspname, pg_catalog.obj_description(n.oid, 'pg_namespace'), r.rolsuper, "
                          "EXISTS (SELECT 1 FROM pg_catalog.pg_extension e WHERE e.extname = 'vector') "
                          "FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner "
-                         "WHERE n.nspname IN ('_cp_pitr', '_cp_vector')", dbname=name, fetch=True)
+                         "WHERE n.nspname IN ('_cp_pitr', '_cp_vector')", dbname=name, fetch=True, timeouts=t)
         stale = {nsp: has_vector for nsp, note, su, has_vector in rows if note != PLATFORM_HARDENING or not su}
-        # One implicit transaction per script; concurrent passes on the same database wait their turn.
-        lock = "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('cp-platform-harden'));\n"
-        stats_open = self._run(STATS_OPEN_SQL, dbname=name, fetch=True)[0][0]
+        # One implicit transaction per script; concurrent passes on the same database: the second
+        # finds the lock taken and comes back later, as it does when the tenant holds the key.
+        stats_open = self._run(STATS_OPEN_SQL, dbname=name, fetch=True, timeouts=t)[0][0]
+        changed = bool(stats_open)
         if stats_open:
-            self._run(lock + STATS_SQL, dbname=name)
+            self._run(HARDEN_TRY_LOCK + STATS_SQL + MONITOR_SQL, dbname=name, timeouts=t)
+        changed |= self.reset_settings(name)
+        if temp_file_limit:
+            changed |= self.set_temp_file_limit(name, temp_file_limit)
+        changed |= self._regrant_read_only(name)
         if not stale:
-            return bool(stats_open)
+            return changed
         if "_cp_pitr" in stale:
-            self._run(lock + PITR_SQL, dbname=name)
-            self._ensure_pitr_trigger(name)
-            self._run("SELECT _cp_pitr.attach_all()", dbname=name)  # e.g. partitions (v3)
+            self._run(HARDEN_TRY_LOCK + PITR_SQL, dbname=name, timeouts=t)
+            if not self._run("SELECT 1 FROM pg_event_trigger WHERE evtname = '_cp_pitr_ddl'", dbname=name,
+                             fetch=True, timeouts=t):
+                self._run("CREATE EVENT TRIGGER _cp_pitr_ddl ON ddl_command_end EXECUTE FUNCTION _cp_pitr.on_ddl()",
+                          dbname=name, timeouts=t)
+            self._run("SELECT _cp_pitr.attach_all()", dbname=name, timeouts=t)  # e.g. partitions (v3)
         if "_cp_vector" in stale:
-            self._run(lock + VECTOR_SQL, dbname=name)
+            # A `_cp_vector` the tenant made (it may create schemas) is moved aside here, so the
+            # database is current afterwards and stops counting as pending (TM-ENGINE-8).
+            self._run(HARDEN_TRY_LOCK + VECTOR_SQL, dbname=name, timeouts=t)
             if stale["_cp_vector"]:
                 self._ensure_vector_trigger(name)
         return True
 
-    def ensure_database(self, name: str, owner: str, template: str | None) -> None:
+    def set_temp_file_limit(self, name: str, value: str) -> bool:
+        """The plan's temp_file_limit on a branch database (TEMP_FILE_LIMITS); True when changed."""
+        from psycopg import sql
+
+        if self._db_setting(name, "temp_file_limit") == value:
+            return False
+        self._run(sql.SQL("ALTER DATABASE {} SET temp_file_limit = {}").format(sql.Identifier(name), sql.Literal(value)),
+                  timeouts=HARDEN_TIMEOUTS)
+        return True
+
+    def _db_setting(self, name: str, key: str, role_oid: int = 0) -> str | None:
+        rows = self._run(
+            "SELECT c FROM pg_catalog.pg_db_role_setting s JOIN pg_catalog.pg_database d "
+            "ON d.oid OPERATOR(pg_catalog.=) s.setdatabase, pg_catalog.unnest(s.setconfig) c "
+            "WHERE d.datname = %s AND s.setrole OPERATOR(pg_catalog.=) %s", (name, role_oid), fetch=True)
+        for (c,) in rows or []:
+            k, _, v = c.partition("=")
+            if k.lower() == key.lower():
+                return v
+        return None
+
+    def reset_settings(self, name: str) -> bool:
+        """Remove, from `name`'s database and role-in-database settings, every superuser-only
+        parameter and the RESET_SETTINGS (TM-PITR-1). A database's owner can set only user-settable
+        parameters itself; a superuser one there came from code of the tenant's that ran in a
+        session the platform made for it (a replay, a restore), so it is never kept. The platform's
+        own temp_file_limit is put back by its caller. True when something was removed."""
+        from psycopg import sql
+
+        rows = self._run(
+            "SELECT s.setrole, r.rolname, pg_catalog.split_part(c, '=', 1) AS k "
+            "FROM pg_catalog.pg_db_role_setting s JOIN pg_catalog.pg_database d ON d.oid OPERATOR(pg_catalog.=) s.setdatabase "
+            "LEFT JOIN pg_catalog.pg_roles r ON r.oid OPERATOR(pg_catalog.=) s.setrole, pg_catalog.unnest(s.setconfig) c "
+            "WHERE d.datname = %s", (name,), fetch=True)
+        if not rows:
+            return False
+        superuser = {k for (k,) in self._run(
+            "SELECT pg_catalog.lower(name) FROM pg_catalog.pg_settings WHERE context IN "
+            "('superuser', 'superuser-backend', 'backend', 'postmaster', 'sighup', 'internal')", fetch=True)}
+        keep_ours = {"temp_file_limit"}  # the platform's own (set_temp_file_limit), only on the database itself
+        changed = False
+        for setrole, rolname, k in rows:
+            key = k.lower()
+            if key not in superuser and key not in RESET_SETTINGS:
+                continue
+            if setrole == 0 and key in keep_ours:
+                continue
+            target = sql.SQL("ALTER DATABASE {}").format(sql.Identifier(name)) if setrole == 0 else \
+                sql.SQL("ALTER ROLE {} IN DATABASE {}").format(sql.Identifier(rolname), sql.Identifier(name))
+            self._run(target + sql.SQL(" RESET {}").format(sql.Identifier(k)), timeouts=HARDEN_TIMEOUTS)
+            changed = True
+        return changed
+
+    def ensure_database(self, name: str, owner: str, template: str | None,
+                        temp_file_limit: str = TEMP_FILE_LIMITS["free"]) -> None:
         if self.database_exists(name):
             return
         if template:
@@ -685,9 +818,12 @@ class RealPostgres:
             self._run(f'CREATE DATABASE "{name}" OWNER "{owner}"')
             self._run(f'ALTER SCHEMA public OWNER TO "{owner}"', dbname=name)
         self._run(f'REVOKE ALL ON DATABASE "{name}" FROM PUBLIC')
-        # template1 carries this once harden_cluster has run; a copy of a branch from before it
-        # doesn't, nor does a database made before this controller's first pass.
-        self._run(STATS_SQL, dbname=name)
+        # Database settings don't come with a template: the plan's limit, set by the caller, or the
+        # strictest until it is (TM-ENGINE-4).
+        self.set_temp_file_limit(name, temp_file_limit)
+        # template1 carries the statistics privileges once harden_cluster has run; a copy of a
+        # branch from before it doesn't, nor does a database made before this controller's first pass.
+        self._run(STATS_SQL + MONITOR_SQL, dbname=name)
 
     def harden_cluster(self) -> list[str]:
         """Every database on the server that isn't a branch: no CONNECT or TEMPORARY for PUBLIC
@@ -747,8 +883,19 @@ class RealPostgres:
         self._run("DROP EXTENSION IF EXISTS vector CASCADE", dbname=name)
 
     def drop_database(self, name: str) -> None:
-        if self.database_exists(name):
-            self._run(f'DROP DATABASE "{name}" WITH (FORCE)')
+        """DROP DATABASE ... WITH (FORCE). Its owner (the tenant) may have marked it a template,
+        which DROP refuses even forced, or closed it to connections (TM-ENGINE-5): both are put back
+        first, by the superuser."""
+        from psycopg import sql
+
+        found = self._run("SELECT datistemplate OR NOT datallowconn, datconnlimit = -2 FROM pg_catalog.pg_database "
+                          "WHERE datname = %s", (name,), fetch=True)
+        if found:
+            d = sql.Identifier(name)
+            flagged, invalid = found[0]
+            if flagged and not invalid:  # an invalid database (a DROP that died half-way) can only be dropped
+                self._run(sql.SQL("ALTER DATABASE {} WITH IS_TEMPLATE false ALLOW_CONNECTIONS true").format(d))
+            self._run(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(d))
 
     def ensure_endpoint_role(self, role, password, database, owner, read_only) -> None:
         from psycopg import sql
@@ -803,6 +950,29 @@ END $$""", dbname=database)
         # set_config isn't PUBLIC's in a Strata project's database (strata/auth_schema.py CLAIMS_SQL);
         # a read-only login keeps it (pg_dump and drivers call it).
         self._run(f'GRANT EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) TO "{role}"', dbname=database)
+        self._exclude_secrets(role, database, owner)
+
+    def _exclude_secrets(self, role: str, database: str, owner: str) -> None:
+        """A read-only endpoint reads the auth and storage schemas exactly as the project's read-only
+        tools' role (`<owner>_readonly`, strata/dataplane.py BOOTSTRAP_SQL and the auth modules'
+        REVOKEs) does: not password hashes, refresh tokens, one-time codes, SAML or OAuth secrets.
+        That role's privileges are the list: a table it can't read is revoked here too, with the
+        columns it may read granted back. A database without that role (no Strata project) has no
+        such tables. Re-applied on every harden pass, so tables added later are covered too."""
+        self._run(EXCLUDE_SECRETS_SQL.format(role=role, ro=f"{owner}_readonly"), dbname=database,
+                  timeouts=HARDEN_TIMEOUTS)
+
+    def _regrant_read_only(self, database: str) -> bool:
+        """_exclude_secrets for every read-only endpoint of this database (TM-DATAPLANE-15): an endpoint
+        login (e_*) with CONNECT here and read-only transactions by default. True when there was one."""
+        found = self._run(
+            "SELECT r.rolname, pg_catalog.pg_get_userbyid(d.datdba) FROM pg_catalog.pg_database d, "
+            "pg_catalog.aclexplode(d.datacl) a JOIN pg_catalog.pg_roles r ON r.oid OPERATOR(pg_catalog.=) a.grantee "
+            "WHERE d.datname = %s AND a.privilege_type = 'CONNECT' AND r.rolname LIKE 'e\\_%%' "
+            "AND 'default_transaction_read_only=on' = ANY(coalesce(r.rolconfig, '{}'))", (database,), fetch=True)
+        for role, owner in found or []:
+            self._exclude_secrets(role, database, owner)
+        return False  # idempotent: nothing to report as a change
 
     def roles_with_prefix(self, prefix: str) -> list[str]:
         like = prefix.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%") + "%"
@@ -851,17 +1021,33 @@ END $$""", dbname=database)
         names. A branch's database is copied from its parent's (CREATE DATABASE ... TEMPLATE),
         grants included, and any tenant may name any role in a grant, a default privilege or a
         policy in its own database: either way the DROP ROLE fails ("some objects depend on it")
-        until each of those databases is cleared."""
+        until each of those databases is cleared. A database its owner closed to connections
+        (ALLOW_CONNECTIONS false) is included: _clear_role_in opens it for the time it takes
+        (TM-ENGINE-5). template0 never holds a tenant's grant."""
         rows = self._run(
             "SELECT DISTINCT d.datname FROM pg_catalog.pg_shdepend s "
             "JOIN pg_catalog.pg_database d ON d.oid OPERATOR(pg_catalog.=) s.dbid "
             "WHERE s.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_authid'::pg_catalog.regclass "
             "AND s.refobjid OPERATOR(pg_catalog.=) (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = %s) "
-            "AND d.datallowconn ORDER BY 1", (role,), fetch=True)
+            "AND d.datname <> 'template0' ORDER BY 1", (role,), fetch=True)
         out = [own] if own and self.database_exists(own) else []
         return out + [d for (d,) in rows if d not in out]
 
     def _clear_role_in(self, database: str, role: str, reassign_to: str | None) -> None:
+        from psycopg import sql
+
+        closed = self._run("SELECT NOT datallowconn FROM pg_catalog.pg_database WHERE datname = %s",
+                           (database,), fetch=True) == [(True,)]
+        if not closed:
+            return self._clear_role(database, role, reassign_to)
+        d = sql.Identifier(database)
+        self._run(sql.SQL("ALTER DATABASE {} WITH ALLOW_CONNECTIONS true").format(d))
+        try:
+            self._clear_role(database, role, reassign_to)
+        finally:
+            self._run(sql.SQL("ALTER DATABASE {} WITH ALLOW_CONNECTIONS false").format(d))
+
+    def _clear_role(self, database: str, role: str, reassign_to: str | None) -> None:
         """REASSIGN (in a database `reassign_to` owns) and DROP OWNED, in bounded time: each try has
         TEARDOWN_TIMEOUTS; when it can't get its locks, the sessions holding locks on the objects it
         must change (tables granted to the role, with a policy naming it, or owned by it) are ended
@@ -911,6 +1097,18 @@ END $$""", dbname=database)
                 except psycopg.errors.DependentObjectsStillExist:
                     if attempt == 2:  # someone keeps granting it things: the next pass tries again
                         raise
+                except (psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled):
+                    # A session anywhere on the engine holds a lock on the role itself: an
+                    # uncommitted GRANT ... TO it, ALTER DEFAULT PRIVILEGES or CREATE POLICY naming
+                    # it (TM-ENGINE-3). Not in pg_shdepend until it commits; ended here, then the
+                    # next attempt drops the role.
+                    ended = self._run(END_ROLE_LOCKERS_SQL, (role,), fetch=True, timeouts=TEARDOWN_TIMEOUTS)
+                    import logging
+
+                    logging.getLogger("control_plane.mercury").warning(
+                        "removing role %s: ended %d session(s) holding a lock on it", role, len(ended or []))
+                    if attempt == 2:
+                        raise
         except Exception as exc:
             why = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
             raise RoleNotDropped(f"role {role} can no longer sign in, but dropping it failed: {why}") from exc
@@ -951,31 +1149,108 @@ END $$""", dbname=database)
     def dump_point(self, name: str) -> tuple[bytes, dict | None]:
         """pg_dump from an exported snapshot, recording that snapshot, so a restore knows exactly
         which journal entries the dump already contains. The journal itself is not dumped."""
+        import secrets as _secrets
+
         import psycopg
 
         # Both sessions (this one, which holds the snapshot while pg_dump runs, and pg_dump's) are the
-        # platform's in the tenant's database: its settings pinned (PLATFORM_SESSION), no time limit.
-        unbounded = (PLATFORM_TIMEOUTS[0], "0", "0")
-        env = {**os.environ, **_pg_env(self.url), "PGOPTIONS": self.options(True, unbounded)}
-        with psycopg.connect(_with_db(self.url, name), options=self.options(True, unbounded)) as conn:
+        # platform's in the tenant's database: its settings pinned (PLATFORM_SESSION). The dump runs
+        # inline in the controller's pass, so it is bounded (TM-ENGINE-9): pg_dump waits at most
+        # DUMP_LOCK_WAIT for each table's lock (it resets lock_timeout itself, so PGOPTIONS alone
+        # would not do), and the whole dump step_seconds(size, DUMP_MIN_S); then its sessions are
+        # ended and the step fails, retryable.
+        limit = step_seconds(self.size(name), DUMP_MIN_S)
+        bounded = (PLATFORM_TIMEOUTS[0], f"{limit}s", f"{limit}s")
+        app = f"cp-dump-{_secrets.token_hex(6)}"
+        env = {**os.environ, **_pg_env(self.url), "PGOPTIONS": self.options(True, bounded), "PGAPPNAME": app}
+        with psycopg.connect(_with_db(self.url, name), options=self.options(True, bounded),
+                             application_name=app) as conn:
             conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
             snap = conn.execute("SELECT pg_export_snapshot()").fetchone()[0]
             current, at = conn.execute("SELECT pg_current_snapshot()::text, clock_timestamp()").fetchone()
             has = conn.execute("SELECT to_regclass('_cp_pitr.journal') IS NOT NULL").fetchone()[0]
             journaling = bool(has and conn.execute(
                 "SELECT coalesce((SELECT enabled FROM _cp_pitr.settings LIMIT 1), false)").fetchone()[0])
-            # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: the platform's pg_dump on a database and snapshot the platform named
-            out = subprocess.run([str(self.bin / "pg_dump"), "-Fc", "--no-owner", "--no-privileges",
-                                  f"--snapshot={snap}", "--exclude-schema=_cp_pitr", "-d", name],
-                                 env=env, capture_output=True, check=True)
+            try:
+                # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: the platform's pg_dump on a database and snapshot the platform named
+                out = subprocess.run([str(self.bin / "pg_dump"), "-Fc", "--no-owner", "--no-privileges",
+                                      f"--lock-wait-timeout={DUMP_LOCK_WAIT}", f"--snapshot={snap}",
+                                      "--exclude-schema=_cp_pitr", "--exclude-schema=_cp_monitor", "-d", name],
+                                     env=env, capture_output=True, timeout=limit)
+            except subprocess.TimeoutExpired:
+                self._end_sessions("application_name", app)
+                raise _timed_out("the database's backup", limit) from None
             conn.rollback()
+        if out.returncode != 0:
+            err = out.stderr.decode("utf-8", "replace")
+            if "lock" in err.lower():
+                from .. import errors
+
+                raise errors.StepError(
+                    f"a session in the database held a lock on a table for more than {DUMP_LOCK_WAIT}, so the "
+                    "backup could not start; it will be retried", failure_class="timeout",
+                    next_step="End long transactions that lock tables (LOCK TABLE, ALTER TABLE); the backup "
+                              "is retried automatically.")
+            raise RuntimeError(f"pg_dump failed: {err.strip()[-500:]}")
         return out.stdout, {"journaling": journaling, "snapshot": current, "at": at.isoformat()}
 
+    def _end_sessions(self, column: str, value: str) -> None:
+        """End every session whose `column` (usename or application_name) is `value`: a platform
+        step that ran out of time (step_seconds) or a temporary login being removed."""
+        if column not in ("usename", "application_name"):
+            raise ValueError(column)
+        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- `column` is one of two constant names; the value is bound
+        self._run(f"SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity "
+                  f"WHERE {column} OPERATOR(pg_catalog.=) %s AND pid OPERATOR(pg_catalog.<>) pg_catalog.pg_backend_pid()",
+                  (value,))
+
     @contextlib.contextmanager
-    def _owner_login(self, owner: str, database: str, replica: bool = False):
+    def _deadline(self, user: str, seconds: int):
+        """Bound everything `user` (a temporary login, _owner_login) runs to `seconds` in all: its
+        sessions are ended when the time is up, whatever the tenant's SQL did to its own timeouts
+        (statement_timeout is a user setting: replayed code can SET it to 0). Yields a dict whose
+        "expired" says whether that happened."""
+        state = {"expired": False}
+
+        def expire():
+            state["expired"] = True
+            try:
+                self._end_sessions("usename", user)
+            except Exception:  # noqa: BLE001 - the subprocess timeout still bounds pg_restore
+                import logging
+
+                logging.getLogger("control_plane.mercury").warning("could not end %s's sessions", user, exc_info=True)
+
+        timer = threading.Timer(seconds, expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            yield state
+        finally:
+            timer.cancel()
+
+    def _login_options(self, seconds: int, replica: bool = False) -> str:
+        """libpq `options` for a temporary login's session: its own statements bounded (the tenant's
+        code can lift these; _deadline can't be lifted), and, for replica mode, the one superuser
+        setting the platform needs, which the login may set only while it connects (_owner_login)."""
+        pins = {"statement_timeout": f"{seconds}s", "lock_timeout": PLATFORM_TIMEOUTS[0],
+                "idle_in_transaction_session_timeout": f"{seconds}s"}
+        if replica:
+            pins["session_replication_role"] = "replica"
+        return " ".join(f"-c {k}={_option_value(v)}" for k, v in pins.items())
+
+    @contextlib.contextmanager
+    def _owner_login(self, owner: str, database: str):
         """A temporary login role that is only a member of `owner`, for running customer-controlled
         SQL (a dump, journaled statements) in `database`. A superuser session with SET ROLE would
-        not do: the customer's code could RESET ROLE back to the superuser. Yields (user, password)."""
+        not do: the customer's code could RESET ROLE back to the superuser. Yields (user, password).
+
+        The customer's code runs as this login and may change it: its own password (ALTER ROLE
+        CURRENT_USER), CONNECT on another of the owner's databases, grants to it anywhere. It is
+        therefore removed by drop_role, which makes it unusable first (no LOGIN, no password, no
+        memberships, no CONNECT anywhere, its sessions ended) and then clears every database
+        (TM-PITR-2). It holds no privilege on any superuser parameter (TM-PITR-1)."""
+        import logging
         import secrets as _secrets
 
         from psycopg import sql
@@ -984,57 +1259,73 @@ END $$""", dbname=database)
         self._run(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {} IN ROLE {}").format(
             sql.Identifier(tmp), sql.Literal(pw), sql.Identifier(owner)))
         try:
+            # Rebuilding indexes and constraints needs room the tenant's own sessions don't get
+            # (TEMP_FILE_LIMITS); still bounded, and not a value the login can change.
+            self._run(sql.SQL("ALTER ROLE {} SET temp_file_limit = {}").format(
+                sql.Identifier(tmp), sql.Literal(RESTORE_TEMP_FILE_LIMIT)))
             self._run(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(sql.Identifier(database),
                                                                             sql.Identifier(tmp)))
-            if replica:
-                self._run(sql.SQL("GRANT SET ON PARAMETER session_replication_role TO {}").format(
-                    sql.Identifier(tmp)))
             yield tmp, pw
         finally:
-            self._run("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s", (tmp,))
-            if replica:
-                self._run(sql.SQL("REVOKE SET ON PARAMETER session_replication_role FROM {}").format(
-                    sql.Identifier(tmp)))
-            self._run(sql.SQL("REVOKE ALL ON DATABASE {} FROM {}").format(sql.Identifier(database),
-                                                                           sql.Identifier(tmp)))
-            if self.database_exists(database):  # anything the customer's code made after RESET ROLE
-                self._run(sql.SQL("REASSIGN OWNED BY {} TO {}; DROP OWNED BY {}").format(
-                    sql.Identifier(tmp), sql.Identifier(owner), sql.Identifier(tmp)), dbname=database)
-            self._run(sql.SQL("DROP ROLE {}").format(sql.Identifier(tmp)))
+            try:
+                self.drop_role(tmp, database if self.database_exists(database) else None, reassign_to=owner)
+            except RoleNotDropped:  # unusable already (disarm_role); the role stays, harmless
+                logging.getLogger("control_plane.mercury").warning("temporary login %s could not be dropped", tmp,
+                                                                   exc_info=True)
 
     def restore(self, name: str, owner: str, data: bytes) -> None:
-        if self.database_exists(name):
-            self._run(f'DROP DATABASE "{name}" WITH (FORCE)')
+        """`data` (a pg_dump of a branch) into a new database `name`, replacing one that is there.
+        Bounded (TM-ENGINE-10): pg_restore and its session get step_seconds of the dump's size."""
+        keep = self._db_setting(name, "temp_file_limit") if self.database_exists(name) else None
+        self.drop_database(name)
         self._run(f'CREATE DATABASE "{name}" OWNER "{owner}"')
         self._run(f'ALTER SCHEMA public OWNER TO "{owner}"', dbname=name)
         self._run(f'REVOKE ALL ON DATABASE "{name}" FROM PUBLIC')
-        self._run(STATS_SQL, dbname=name)
+        self.set_temp_file_limit(name, keep or TEMP_FILE_LIMITS["free"])
+        self._run(STATS_SQL + MONITOR_SQL, dbname=name)
         # The dump's tables carry journal triggers; their function must exist before they do.
         # Journaling stays off until the control plane turns it on for this branch.
         self.install_pitr(name, enabled=False, fresh=True)
         env = {**os.environ, **_pg_env(self.url)}
-        with tempfile.TemporaryDirectory() as tmp, self._owner_login(owner, name) as (user, pw):
+        # A custom-format dump is compressed: the database it makes is several times its size.
+        limit = step_seconds(len(data) * 4, RESTORE_MIN_S)
+        with tempfile.TemporaryDirectory() as tmp, self._owner_login(owner, name) as (user, pw), \
+                self._deadline(user, limit) as deadline:
             dump, listing = Path(tmp) / "data.dump", Path(tmp) / "list.txt"
             dump.write_bytes(data)
             # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: pg_restore -l on a dump file in a private temporary directory
             toc = subprocess.run([str(self.bin / "pg_restore"), "-l", str(dump)], env=env, capture_output=True,
-                                 text=True, check=True).stdout
+                                 text=True, check=True, timeout=limit).stdout
             # Event triggers are the platform's, created by install_pitr; never from a dump. Nor are
             # the journal's row triggers: the owner restoring the dump may not execute
-            # _cp_pitr.capture(), and attach_all() below puts them back on every table.
+            # _cp_pitr.capture(), and attach_all() below puts them back on every table. Nor is the
+            # platform's _cp_monitor (made above; dumps from before it was excluded carry it).
             listing.write_text("\n".join(line for line in toc.splitlines()
                                          if "EVENT TRIGGER" not in line
-                                         and not (" TRIGGER " in line and " _cp_pitr_" in line)))
+                                         and not (" TRIGGER " in line and " _cp_pitr_" in line)
+                                         and " _cp_monitor " not in line))
             # The dump is the customer's: its CHECK constraints, defaults and the like run their
             # functions while rows load. pg_restore therefore logs in as a role that can never be
             # more than the owner; a superuser session with --role could be RESET by that code.
-            # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: pg_restore logs in as a role that can be no more than the owner
-            out = subprocess.run([str(self.bin / "pg_restore"), "--no-owner", "--no-privileges",
-                                  f"--role={owner}", "-L", str(listing), "-d", name, str(dump)],
-                                 env={**env, "PGUSER": user, "PGPASSWORD": pw}, capture_output=True, text=True)
+            # pg_restore resets statement_timeout itself, and the customer's code may too: the
+            # deadline ends the login's sessions, the subprocess timeout ends pg_restore.
+            try:
+                # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: pg_restore logs in as a role that can be no more than the owner
+                out = subprocess.run([str(self.bin / "pg_restore"), "--no-owner", "--no-privileges",
+                                      f"--role={owner}", "-L", str(listing), "-d", name, str(dump)],
+                                     env={**env, "PGUSER": user, "PGPASSWORD": pw,
+                                          "PGOPTIONS": self._login_options(limit)},
+                                     capture_output=True, text=True, timeout=limit)
+            except subprocess.TimeoutExpired:
+                deadline["expired"] = True
+                self._end_sessions("usename", user)
+                raise _timed_out("restoring the database", limit, retryable=False) from None
+        if deadline["expired"]:
+            raise _timed_out("restoring the database", limit, retryable=False)
         if not restore_succeeded(out.returncode, out.stderr):
             raise RuntimeError(f"pg_restore failed: {out.stderr.strip()[-500:]}")
         self._run("SELECT _cp_pitr.attach_all()", dbname=name)
+        self.reset_settings(name)
 
     def replay(self, source: str, target: str, owner: str, point: dict, until: datetime) -> int:
         """Apply, in order, the journal entries of every transaction the base dump did not see and
@@ -1045,7 +1336,16 @@ END $$""", dbname=database)
         re-execution makes the row changes that statement made, so the row entries recorded by the
         same client statement (same backend and statement_timestamp(), see journal.stmt_at) are not
         applied again; the statement runs at the place of its first entry. Row entries of other
-        statements, in the same transaction or not, are applied as usual."""
+        statements, in the same transaction or not, are applied as usual.
+
+        Two sessions of the temporary login (_owner_login): row entries are applied in replica mode
+        (the target's triggers and foreign-key actions stay quiet: their effects are journaled
+        already), set while that session connects, the one moment the login may set it; schema
+        changes run in a second session, in origin mode. The login can't set the parameter at any
+        moment the customer's code runs (TM-PITR-1). Each schema change commits the row entries
+        before it, and is committed itself: a failed replay leaves a partly replayed branch, which
+        the operation's retry restores again from the backup. Bounded (TM-ENGINE-10):
+        step_seconds(the source's size, REPLAY_MIN_S) for everything the login runs."""
         import psycopg
         from psycopg import sql
 
@@ -1056,91 +1356,117 @@ END $$""", dbname=database)
                         WHERE NOT pg_visible_in_snapshot(xid, %s::pg_snapshot)
                         GROUP BY xid HAVING max(at) <= %s) t USING (xid)
                 ORDER BY j.seq""", (point["snapshot"], until), dbname=source, fetch=True)
+        kept = self._db_setting(source, "temp_file_limit")
+        if kept:
+            self.set_temp_file_limit(target, kept)  # the source's plan limit, on its restored copy
         if not rows:
             return 0
         # Where each sequence stands in the source now: at least where it stood at `until`.
         sequences = self._run(
             "SELECT pg_catalog.format('%I.%I', s.schemaname, s.sequencename), s.last_value "
             "FROM pg_catalog.pg_sequences s WHERE s.last_value IS NOT NULL AND NOT s.cycle "
-            "AND s.schemaname NOT IN ('pg_catalog', 'information_schema', '_cp_pitr', '_cp_vector')",
+            "AND s.schemaname NOT IN ('pg_catalog', 'information_schema', '_cp_pitr', '_cp_vector', '_cp_monitor')",
             dbname=source, fetch=True)
         # The client statements that changed the schema: statement key -> the statement.
         ddl: dict = {}
         for _seq, _tbl, op, _old, _new, stmt, pid, stmt_at in rows:
             if op == "X" and pid is not None and stmt_at is not None:
                 ddl.setdefault((pid, stmt_at), stmt)
-        # Customer statements are replayed in a session that can never be more than the branch's
-        # owner (see _owner_login).
         major = int(self._run("SHOW server_version_num", fetch=True)[0][0]) // 10000
-        replica = major >= 15
-        with self._owner_login(owner, target, replica=replica) as (tmp, pw):
-            with psycopg.connect(host=self.host, port=self.port, dbname=target, user=tmp, password=pw,
-                                 **self._tls()) as conn:
-                if replica:
-                    # The target's own triggers stay quiet: their effects are in the journal already.
-                    conn.execute("SET session_replication_role = replica")
-                set_role = sql.SQL("SET ROLE {}").format(sql.Identifier(owner))
-                # nosemgrep: sqlalchemy-execute-raw-query -- psycopg sql.SQL with sql.Identifier: the owner's role, quoted by psycopg
-                conn.execute(set_role)
-                done: set = set()
-                columns: dict = {}
-                for _seq, tbl, op, old, new, stmt, pid, stmt_at in rows:
-                    key = (pid, stmt_at)
-                    if key in ddl:
-                        # A statement that changed the schema: run once, where it first shows; the
-                        # row changes it made come from running it, with the triggers and foreign-key
-                        # actions it fired then (so not in replica mode), and are not applied again.
-                        if key not in done:
-                            if replica:
-                                conn.execute("RESET ROLE; SET session_replication_role = origin")
-                                # nosemgrep: sqlalchemy-execute-raw-query -- psycopg sql.SQL with sql.Identifier: the owner's role, quoted by psycopg
-                                conn.execute(set_role)
-                            conn.execute(ddl[key])
-                            if replica:
-                                conn.execute("RESET ROLE; SET session_replication_role = replica")
-                                # nosemgrep: sqlalchemy-execute-raw-query -- psycopg sql.SQL with sql.Identifier: the owner's role, quoted by psycopg
-                                conn.execute(set_role)
-                            done.add(key)
-                            columns.clear()
-                        continue
-                    if op == "X":  # journaled before entries named their statement
-                        conn.execute(stmt)
-                        columns.clear()
-                        continue
-                    rel = sql.SQL(tbl)  # quoted by format('%I.%I') in the platform-owned trigger
-                    if op in ("U", "D"):
-                        # x.*, the whole row: a bare x would be a column of that name, if the table has one.
-                        # nosemgrep: sqlalchemy-execute-raw-query -- table name as the platform's journal trigger quoted it (format('%I.%I')), in a session that can be no more than the owner; the row is a bound parameter
-                        conn.execute(sql.SQL("DELETE FROM {t} WHERE ctid = (SELECT ctid FROM {t} x "
-                                             "WHERE to_jsonb(x.*) = %s::jsonb LIMIT 1)").format(t=rel), (old,))
-                    if op in ("I", "U"):
-                        if tbl not in columns:
-                            # Generated columns are computed again, never inserted.
-                            columns[tbl] = [sql.Identifier(a) for (a,) in conn.execute(
-                                "SELECT a.attname FROM pg_catalog.pg_attribute a "
-                                "WHERE a.attrelid = pg_catalog.to_regclass(%s) AND a.attnum > 0 "
-                                "AND NOT a.attisdropped AND a.attgenerated = '' ORDER BY a.attnum",
-                                (tbl,)).fetchall()]
-                        if columns[tbl]:
-                            # nosemgrep: sqlalchemy-execute-raw-query -- table name as the platform's journal trigger quoted it, columns as sql.Identifier, the row a bound parameter; the session can be no more than the owner
-                            conn.execute(sql.SQL("INSERT INTO {t} ({c}) OVERRIDING SYSTEM VALUE SELECT {c} FROM "
-                                                 "jsonb_populate_record(NULL::{t}, %s::jsonb)").format(
-                                                     t=rel, c=sql.SQL(", ").join(columns[tbl])), (new,))
-                        else:  # a table without columns
-                            # nosemgrep: sqlalchemy-execute-raw-query -- table name as the platform's journal trigger quoted it (format('%I.%I')), in a session that can be no more than the owner
-                            conn.execute(sql.SQL("INSERT INTO {t} DEFAULT VALUES").format(t=rel))
-                    if op == "T":
-                        # nosemgrep: sqlalchemy-execute-raw-query -- table name as the platform's journal trigger quoted it (format('%I.%I')), in a session that can be no more than the owner
-                        conn.execute(sql.SQL("DELETE FROM {t}").format(t=rel))
-                # Sequences never go back: each continues after the furthest of where it stands in
-                # the restored base, where it stands in the source now (at least where it stood at
-                # `until`), and the highest value its column holds.
-                for name, value in sequences:
-                    conn.execute(ADVANCE_SEQUENCE_SQL, {"name": name, "value": value})
-                conn.execute(SYNC_SEQUENCES_SQL)
-                conn.commit()
+        replica = major >= 15  # GRANT SET ON PARAMETER
+        limit = step_seconds(self.size(source), REPLAY_MIN_S)
+        # Customer statements are replayed in sessions that can never be more than the branch's
+        # owner (see _owner_login).
+        with self._owner_login(owner, target) as (tmp, pw), self._deadline(tmp, limit) as deadline:
+            def connect(rep: bool):
+                return psycopg.connect(host=self.host, port=self.port, dbname=target, user=tmp, password=pw,
+                                       options=self._login_options(limit, replica=rep), **self._tls())
+
+            p = sql.Identifier(tmp)
+            try:
+                with contextlib.ExitStack() as stack:
+                    if replica:
+                        self._run(sql.SQL("GRANT SET ON PARAMETER session_replication_role TO {}").format(p))
+                        try:
+                            rows_conn = stack.enter_context(connect(True))
+                        finally:
+                            self._run(sql.SQL("REVOKE SET ON PARAMETER session_replication_role FROM {}").format(p))
+                        ddl_conn = stack.enter_context(connect(False))
+                    else:
+                        rows_conn = ddl_conn = stack.enter_context(connect(False))
+                    self._replay_rows(rows, ddl, sequences, rows_conn, ddl_conn, owner)
+            except (psycopg.Error, OSError):
+                if deadline["expired"]:
+                    raise _timed_out("replaying the database's changes", limit, retryable=False) from None
+                raise
+            if deadline["expired"]:
+                raise _timed_out("replaying the database's changes", limit, retryable=False)
         self._run("SELECT _cp_pitr.attach_all()", dbname=target)
+        self.reset_settings(target)
         return len(rows)
+
+    @staticmethod
+    def _replay_rows(rows, ddl, sequences, rows_conn, ddl_conn, owner) -> None:
+        from psycopg import sql
+
+        set_role = sql.SQL("SET ROLE {}").format(sql.Identifier(owner))
+        for c in {id(rows_conn): rows_conn, id(ddl_conn): ddl_conn}.values():
+            # nosemgrep: sqlalchemy-execute-raw-query -- psycopg sql.SQL with sql.Identifier: the owner's role, quoted by psycopg
+            c.execute(set_role)
+        done: set = set()
+        columns: dict = {}
+        for _seq, tbl, op, old, new, stmt, pid, stmt_at in rows:
+            key = (pid, stmt_at)
+            if key in ddl:
+                # A statement that changed the schema: run once, where it first shows; the row
+                # changes it made come from running it, with the triggers and foreign-key actions it
+                # fired then (so in the origin-mode session), and are not applied again.
+                if key not in done:
+                    if ddl_conn is not rows_conn:
+                        rows_conn.commit()  # the rows before it, visible to it
+                    ddl_conn.execute(ddl[key])
+                    ddl_conn.commit()
+                    done.add(key)
+                    columns.clear()
+                continue
+            if op == "X":  # journaled before entries named their statement
+                rows_conn.execute(stmt)
+                columns.clear()
+                continue
+            rel = sql.SQL(tbl)  # quoted by format('%I.%I') in the platform-owned trigger
+            if op in ("U", "D"):
+                # x.*, the whole row: a bare x would be a column of that name, if the table has one.
+                # nosemgrep: sqlalchemy-execute-raw-query -- table name as the platform's journal trigger quoted it (format('%I.%I')), in a session that can be no more than the owner; the row is a bound parameter
+                rows_conn.execute(sql.SQL("DELETE FROM {t} WHERE ctid = (SELECT ctid FROM {t} x "
+                                          "WHERE to_jsonb(x.*) = %s::jsonb LIMIT 1)").format(t=rel), (old,))
+            if op in ("I", "U"):
+                if tbl not in columns:
+                    # Generated columns are computed again, never inserted.
+                    columns[tbl] = [sql.Identifier(a) for (a,) in rows_conn.execute(
+                        "SELECT a.attname FROM pg_catalog.pg_attribute a "
+                        "WHERE a.attrelid = pg_catalog.to_regclass(%s) AND a.attnum > 0 "
+                        "AND NOT a.attisdropped AND a.attgenerated = '' ORDER BY a.attnum",
+                        (tbl,)).fetchall()]
+                if columns[tbl]:
+                    # nosemgrep: sqlalchemy-execute-raw-query -- table name as the platform's journal trigger quoted it, columns as sql.Identifier, the row a bound parameter; the session can be no more than the owner
+                    rows_conn.execute(sql.SQL("INSERT INTO {t} ({c}) OVERRIDING SYSTEM VALUE SELECT {c} FROM "
+                                              "jsonb_populate_record(NULL::{t}, %s::jsonb)").format(
+                                                  t=rel, c=sql.SQL(", ").join(columns[tbl])), (new,))
+                else:  # a table without columns
+                    # nosemgrep: sqlalchemy-execute-raw-query -- table name as the platform's journal trigger quoted it (format('%I.%I')), in a session that can be no more than the owner
+                    rows_conn.execute(sql.SQL("INSERT INTO {t} DEFAULT VALUES").format(t=rel))
+            if op == "T":
+                # nosemgrep: sqlalchemy-execute-raw-query -- table name as the platform's journal trigger quoted it (format('%I.%I')), in a session that can be no more than the owner
+                rows_conn.execute(sql.SQL("DELETE FROM {t}").format(t=rel))
+        # Sequences never go back: each continues after the furthest of where it stands in the
+        # restored base, where it stands in the source now (at least where it stood at `until`), and
+        # the highest value its column holds.
+        for name, value in sequences:
+            rows_conn.execute(ADVANCE_SEQUENCE_SQL, {"name": name, "value": value})
+        rows_conn.execute(SYNC_SEQUENCES_SQL)
+        rows_conn.commit()
+        if ddl_conn is not rows_conn:
+            ddl_conn.commit()
 
 
 # The change journal (DAT-02). Installed by the admin role.
@@ -1178,31 +1504,69 @@ APP_DATABASE, APP_CONNECT = "app", ("pg_monitor",)
 # its sessions, commits, rows written and blocks read: another project's activity. The view's
 # privilege is per database, and the pg_stat_get_db_* functions behind it take any database's oid,
 # so both are revoked from PUBLIC in each database; pg_read_all_stats (pg_monitor) keeps them for
-# monitoring. A project still sees its own database's size (pg_database_size) and its own sessions
-# (pg_stat_activity, where other roles' sessions show no query, state or client address).
+# monitoring. A project still sees its own database's size (pg_database_size).
+# TM-ENGINE-6: the same for every backend on the engine: pg_stat_activity (another project's
+# database, login, application name and whether it is writing), pg_locks (its relations and lock
+# modes), the views and functions under them, and txid_status()/pg_xact_status() (the commit status
+# of any transaction). A project sees its own database's sessions and locks in _cp_monitor
+# (MONITOR_SQL).
+# TM-ENGINE-7: pg_shdescription (COMMENT ON DATABASE) and pg_db_role_setting (ALTER DATABASE /
+# ALTER ROLE ... IN DATABASE ... SET), shared catalogs a database's owner writes and every login
+# read: an exfiltration channel between projects. Their own database's settings are in _cp_monitor.
+# Privileges on a catalog are per database (each database has its own pg_class), so this runs in
+# every database: branches (ensure_database, restore, harden) and the cluster's own (harden_cluster).
+STATS_VIEWS = ("pg_stat_database", "pg_stat_database_conflicts", "pg_stat_activity", "pg_locks", "pg_stat_ssl",
+               "pg_stat_gssapi", "pg_prepared_xacts", "pg_shdescription")
+STATS_VIEWS_RE = "^pg_stat_progress_"
+STATS_FUNCS_RE = ("^(pg_stat_get_db_|pg_stat_get_backend_|pg_stat_get_activity$|pg_stat_get_progress_info$"
+                  "|pg_lock_status$|pg_blocking_pids$|pg_safe_snapshot_blocking_pids$|txid_status$|pg_xact_status$"
+                  "|pg_prepared_xact$)")
+_STATS_RELS = ("(c.relname OPERATOR(pg_catalog.=) ANY (ARRAY['" + "', '".join(STATS_VIEWS) + "']) "
+               "OR c.relname OPERATOR(pg_catalog.~) '" + STATS_VIEWS_RE + "')")
 STATS_SQL = r"""
-DO $cp_stats$ DECLARE f regprocedure;
+DO $cp_stats$ DECLARE f regprocedure; v regclass;
 BEGIN
-    REVOKE SELECT ON pg_catalog.pg_stat_database, pg_catalog.pg_stat_database_conflicts FROM PUBLIC;
-    GRANT SELECT ON pg_catalog.pg_stat_database, pg_catalog.pg_stat_database_conflicts TO pg_read_all_stats;
+    FOR v IN SELECT c.oid::regclass FROM pg_catalog.pg_class c
+              WHERE c.relnamespace OPERATOR(pg_catalog.=) 'pg_catalog'::regnamespace AND """ + _STATS_RELS + r""" LOOP
+        EXECUTE pg_catalog.format('REVOKE SELECT ON %s FROM PUBLIC', v);
+        EXECUTE pg_catalog.format('GRANT SELECT ON %s TO pg_read_all_stats', v);
+    END LOOP;
+    REVOKE SELECT ON pg_catalog.pg_db_role_setting FROM PUBLIC;
+    GRANT SELECT ON pg_catalog.pg_db_role_setting TO pg_read_all_settings;
     FOR f IN SELECT p.oid::regprocedure FROM pg_catalog.pg_proc p
               WHERE p.pronamespace OPERATOR(pg_catalog.=) 'pg_catalog'::regnamespace
-                AND p.proname OPERATOR(pg_catalog.~) '^pg_stat_get_db_' LOOP
+                AND p.proname OPERATOR(pg_catalog.~) '""" + STATS_FUNCS_RE + r"""' LOOP
         EXECUTE pg_catalog.format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', f);
         EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION %s TO pg_read_all_stats', f);
     END LOOP;
 END $cp_stats$;
 """
-# True while PUBLIC can still read another database's counters here.
+MONITOR_VERSION = "cp-monitor v1"
+# True while PUBLIC can still read another database's counters, sessions, locks or shared settings
+# here, or the platform's _cp_monitor (MONITOR_SQL) is missing or not current.
 STATS_OPEN_SQL = r"""
-SELECT pg_catalog.has_table_privilege('public', 'pg_catalog.pg_stat_database', 'SELECT')
-    OR pg_catalog.has_table_privilege('public', 'pg_catalog.pg_stat_database_conflicts', 'SELECT')
+SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c
+                WHERE c.relnamespace OPERATOR(pg_catalog.=) 'pg_catalog'::regnamespace AND """ + _STATS_RELS + r"""
+                  AND pg_catalog.has_table_privilege('public', c.oid, 'SELECT'))
+    OR pg_catalog.has_table_privilege('public', 'pg_catalog.pg_db_role_setting', 'SELECT')
     OR EXISTS (SELECT 1 FROM pg_catalog.pg_proc p
                 WHERE p.pronamespace OPERATOR(pg_catalog.=) 'pg_catalog'::regnamespace
-                  AND p.proname OPERATOR(pg_catalog.~) '^pg_stat_get_db_'
+                  AND p.proname OPERATOR(pg_catalog.~) '""" + STATS_FUNCS_RE + r"""'
                   AND pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE'))
+    OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles r ON r.oid OPERATOR(pg_catalog.=) n.nspowner
+                    WHERE n.nspname = '_cp_monitor' AND r.rolsuper
+                      AND pg_catalog.obj_description(n.oid, 'pg_namespace') = '""" + MONITOR_VERSION + r"""')
 """
-
+# harden() and the controller's pass never wait for the platform's advisory lock: in a tenant's
+# database the tenant can take the same key (TM-ENGINE-8). Not free: the script stops here, with
+# lock_not_available, and the database is tried again later.
+HARDEN_TRY_LOCK = r"""
+DO $cp_try$ BEGIN
+    IF NOT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtext('cp-platform-harden')) THEN
+        RAISE EXCEPTION 'cp-platform-harden is busy in this database' USING ERRCODE = '55P03';
+    END IF;
+END $cp_try$;
+"""
 
 # drop_role, when DROP OWNED couldn't take its locks in time (_clear_role_in): the sessions in this
 # database holding (or queued for) locks on the relations that name the role being removed: granted
@@ -1220,6 +1584,19 @@ WITH me AS (SELECT oid FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalo
 SELECT x.pid, pg_catalog.pg_terminate_backend(x.pid)
   FROM (SELECT DISTINCT l.pid FROM pg_catalog.pg_locks l, here
          WHERE l.database OPERATOR(pg_catalog.=) here.oid AND l.relation IN (SELECT rel FROM rels)
+           AND l.pid OPERATOR(pg_catalog.<>) pg_catalog.pg_backend_pid()) x
+"""
+
+# drop_role, when DROP ROLE couldn't take its lock on the role in time: the sessions, in any database,
+# holding (or queued for) a lock on the role object itself (TM-ENGINE-3). GRANT ... TO, ALTER DEFAULT
+# PRIVILEGES and CREATE POLICY naming a role lock it until their transaction ends, and an
+# uncommitted grant is in no catalog yet. Ended, so the next try gets its lock.
+END_ROLE_LOCKERS_SQL = r"""
+SELECT x.pid, pg_catalog.pg_terminate_backend(x.pid)
+  FROM (SELECT DISTINCT l.pid FROM pg_catalog.pg_locks l
+         WHERE l.locktype = 'object'
+           AND l.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_authid'::pg_catalog.regclass
+           AND l.objid OPERATOR(pg_catalog.=) (SELECT oid FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) %s)
            AND l.pid OPERATOR(pg_catalog.<>) pg_catalog.pg_backend_pid()) x
 """
 
@@ -1241,11 +1618,87 @@ BEGIN
     END LOOP;
     FOR g IN SELECT n.nspname
                FROM pg_catalog.pg_namespace n LEFT JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
-              WHERE n.nspname IN ('_cp_pitr', '_cp_vector', '_cp_pooler', '_cp_fivetran') AND NOT coalesce(r.rolsuper, false) LOOP
+              WHERE n.nspname IN ('_cp_pitr', '_cp_vector', '_cp_pooler', '_cp_fivetran', '_cp_monitor')
+                AND NOT coalesce(r.rolsuper, false) LOOP
         EXECUTE pg_catalog.format('ALTER SCHEMA %I RENAME TO %I', g.nspname,
             g.nspname || '_moved_' || pg_catalog.to_char(pg_catalog.clock_timestamp(), 'YYYYMMDDHH24MISSUS'));
     END LOOP;
 END $guard$;
+"""
+
+# A project's own view of its database (TM-ENGINE-6, -7), now that the catalogs above are closed:
+# _cp_monitor.pg_stat_activity and _cp_monitor.pg_locks (this database's sessions and their locks;
+# the query, state, client and timings only of sessions of roles the caller's login has the
+# privileges of, as pg_stat_activity shows them) and _cp_monitor.pg_db_role_setting (this
+# database's settings). SECURITY DEFINER functions owned by the superuser, which evaluate nothing
+# the tenant defines: catalog functions over oids, search_path fixed with pg_temp last. The caller
+# is session_user (the login): inside them current_user is the definer.
+MONITOR_SQL = RESERVED_SCHEMAS_SQL + r"""
+CREATE SCHEMA IF NOT EXISTS _cp_monitor;
+REVOKE ALL ON SCHEMA _cp_monitor FROM PUBLIC;
+GRANT USAGE ON SCHEMA _cp_monitor TO PUBLIC;
+CREATE OR REPLACE FUNCTION _cp_monitor.activity() RETURNS SETOF pg_catalog.pg_stat_activity
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
+DECLARE r pg_catalog.pg_stat_activity; here oid; everything boolean;
+BEGIN
+    SELECT d.oid INTO here FROM pg_catalog.pg_database d WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database();
+    everything := pg_catalog.pg_has_role(session_user, 'pg_read_all_stats', 'USAGE');
+    FOR r IN SELECT a.* FROM pg_catalog.pg_stat_activity a WHERE a.datid OPERATOR(pg_catalog.=) here LOOP
+        IF NOT (everything OR (r.usesysid IS NOT NULL AND pg_catalog.pg_has_role(session_user, r.usesysid, 'USAGE'))) THEN
+            r := pg_catalog.jsonb_populate_record(r, '{"query": "<insufficient privilege>", "state": null,
+                "query_id": null, "backend_xid": null, "backend_xmin": null, "xact_start": null,
+                "query_start": null, "state_change": null, "backend_start": null, "wait_event_type": null,
+                "wait_event": null, "client_addr": null, "client_hostname": null, "client_port": null}'::jsonb);
+        END IF;
+        RETURN NEXT r;
+    END LOOP;
+END $f$;
+CREATE OR REPLACE FUNCTION _cp_monitor.locks() RETURNS SETOF pg_catalog.pg_locks
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
+    SELECT l.* FROM pg_catalog.pg_locks l
+     WHERE l.pid IN (SELECT a.pid FROM pg_catalog.pg_stat_activity a
+                      WHERE a.datid OPERATOR(pg_catalog.=) (SELECT d.oid FROM pg_catalog.pg_database d
+                                                            WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()))
+$f$;
+CREATE OR REPLACE FUNCTION _cp_monitor.db_role_setting() RETURNS SETOF pg_catalog.pg_db_role_setting
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $f$
+    SELECT s.* FROM pg_catalog.pg_db_role_setting s
+     WHERE s.setdatabase OPERATOR(pg_catalog.=) (SELECT d.oid FROM pg_catalog.pg_database d
+                                                 WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database())
+$f$;
+CREATE OR REPLACE VIEW _cp_monitor.pg_stat_activity AS SELECT * FROM _cp_monitor.activity();
+CREATE OR REPLACE VIEW _cp_monitor.pg_locks AS SELECT * FROM _cp_monitor.locks();
+CREATE OR REPLACE VIEW _cp_monitor.pg_db_role_setting AS SELECT * FROM _cp_monitor.db_role_setting();
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA _cp_monitor FROM PUBLIC;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA _cp_monitor TO PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA _cp_monitor FROM PUBLIC;
+GRANT SELECT ON ALL TABLES IN SCHEMA _cp_monitor TO PUBLIC;
+""" + f"COMMENT ON SCHEMA _cp_monitor IS '{MONITOR_VERSION}';\n"
+
+# A read-only endpoint (formatted with {role}) reads the auth and storage tables only as the
+# project's read-only tools' role ({ro}) does (RealPostgres._exclude_secrets, TM-DATAPLANE-15).
+EXCLUDE_SECRETS_SQL = r"""
+DO $cp_ro$ DECLARE t record; cols text;
+BEGIN
+    IF pg_catalog.to_regrole('{ro}') IS NULL OR pg_catalog.to_regrole('{role}') IS NULL THEN
+        RETURN;
+    END IF;
+    FOR t IN SELECT c.oid, c.oid::pg_catalog.regclass AS rel, c.relkind
+               FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+              WHERE n.nspname IN ('auth', 'storage') AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+                AND NOT pg_catalog.has_table_privilege('{ro}', c.oid, 'SELECT') LOOP
+        EXECUTE pg_catalog.format('REVOKE ALL ON %s FROM %I', t.rel, '{role}');
+        IF t.relkind <> 'S' THEN
+            SELECT pg_catalog.string_agg(pg_catalog.quote_ident(a.attname), ', ' ORDER BY a.attnum) INTO cols
+              FROM pg_catalog.pg_attribute a
+             WHERE a.attrelid OPERATOR(pg_catalog.=) t.oid AND a.attnum > 0 AND NOT a.attisdropped
+               AND pg_catalog.has_column_privilege('{ro}', t.oid, a.attnum, 'SELECT');
+            IF cols IS NOT NULL THEN
+                EXECUTE pg_catalog.format('GRANT SELECT (%s) ON %s TO %I', cols, t.rel, '{role}');
+            END IF;
+        END IF;
+    END LOOP;
+END $cp_ro$;
 """
 
 PITR_SQL = RESERVED_SCHEMAS_SQL + r"""

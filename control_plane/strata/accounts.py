@@ -39,7 +39,7 @@ from ..models import (Credential, Principal, StrataAccount, StrataEmailToken, St
 from ..api.deps import DB
 from ..api.tenancy import EmailStr
 from . import mfa
-from .tokens import check_password, hash_password
+from .tokens import check_password, hash_password, needs_rehash
 
 router = APIRouter(prefix="/strata/v1", tags=["strata"])
 log = logging.getLogger("control_plane.strata")
@@ -71,10 +71,21 @@ def _link_base(request: Request, *, mailed: bool) -> str | None:
 
 # ---- console social sign-in: bound to the browser that started it -------------------------------
 
+def _https(request: Request) -> bool:
+    """Whether the browser reaches us over https. Decided from the public URL (CP_PUBLIC_URL), as the
+    OAuth server's and SAML's cookies are: behind the ALB / CloudFront the pod itself is reached over
+    plain http, so request.url.scheme would say "http" for an https site. Without a public URL
+    (local development, tests) the request's own scheme decides."""
+    public = _p(request).settings.public_url.strip()
+    if public:
+        return public.lower().startswith("https://")
+    return request.url.scheme == "https"
+
+
 def _binding_cookie(request: Request, kind: str) -> str:
     # __Host-: only this host sets it, over https, for the whole site (no cookie tossing from a
     # sibling subdomain). Plain http (local development, tests) can't carry the prefix.
-    return ("__Host-" if request.url.scheme == "https" else "") + f"strata-signin-{kind}"
+    return ("__Host-" if _https(request) else "") + f"strata-signin-{kind}"
 
 
 def _binding_value(request: Request, kind: str, state: str) -> str:
@@ -90,7 +101,7 @@ def bind_signin(request: Request, response, kind: str, state: str, max_age: int)
     their own account, opened in another browser (login CSRF), find no cookie for that state and
     sign no one in."""
     response.set_cookie(_binding_cookie(request, kind), _binding_value(request, kind, state), max_age=max_age,
-                        httponly=True, secure=request.url.scheme == "https", samesite="lax", path="/")
+                        httponly=True, secure=_https(request), samesite="lax", path="/")
 
 
 def check_signin_binding(request: Request, response, kind: str, state: str) -> None:
@@ -98,7 +109,7 @@ def check_signin_binding(request: Request, response, kind: str, state: str) -> N
     if not got or not secrets.compare_digest(got, _binding_value(request, kind, state)):
         raise errors.Unauthorized("this sign-in was started in another browser",
                                   next_step="Start signing in again from this browser.")
-    response.delete_cookie(_binding_cookie(request, kind), path="/", secure=request.url.scheme == "https",
+    response.delete_cookie(_binding_cookie(request, kind), path="/", secure=_https(request),
                            httponly=True, samesite="lax")
 
 
@@ -231,6 +242,39 @@ def require_member_mfa(db, tenant_id: str, principal_id: str | None) -> None:
         raise errors.Forbidden("this organization requires two-factor authentication",
                                next_step="Turn it on in Settings, Security, then try again.",
                                mfa_enrollment_required=True)
+
+
+def member_ctx(request: Request | None, m: StrataMembership):
+    """A dashboard session acting as its member: the same identity an org token of the member's
+    principal authenticates as on /v1 (authz.authenticate), so the routes that take the session
+    itself (the Team page, the organization's settings) are decided as /v1 decides."""
+    from ..api.deps import _where
+    from ..authz import Ctx
+
+    state = getattr(request, "state", None)
+    where = _where(request) if request is not None and state is not None else {}
+    return Ctx(principal_id=m.principal_id, kind="user", tenant_id=m.tenant_id, person_id=m.principal_id,
+               client="console", request_id=getattr(state, "request_id", None) or secrets.token_hex(8),
+               network=getattr(state, "network", None) or "public", **where)
+
+
+def iam_check_member(db, request: Request | None, authorization: str | None, m: StrataMembership, check: str) -> None:
+    """IAM (control_plane/iam) for a manager's change made with a dashboard session: the member's
+    identity policies, permissions boundary and the organization's guardrails bind it exactly as
+    they bind the same change through /v1 (an explicit Deny or a guardrail: 403, audited). The
+    caller has already decided by role (an owner or administrator), as require_tenant_admin does
+    before asking IAM. The session's two-factor state is the token context, as for its org tokens
+    (aws:MultiFactorAuthPresent, strata:MfaAge)."""
+    from ..authz import OWNER
+    from ..iam import enforce as E
+
+    sess = None
+    try:
+        sess = db.get(StrataSession, sha256(_bearer(authorization)))
+    except errors.ControlPlaneError:
+        pass
+    tc = {"source": "member", "mfa_at": sess.created_at if sess is not None and mfa_enabled(db, m.account_id) else None}
+    E.check(db, member_ctx(request, m), check, tenant_id=m.tenant_id, level=OWNER, token_ctx=tc)
 
 
 def _recovery_key(request: Request) -> str:
@@ -709,6 +753,10 @@ def signin(body: SignInIn, request: Request, db: DB):
     if not ok:
         _record_failure(db, acc.id)
         raise _wrong()
+    if needs_rehash(acc.password_hash):
+        # Made with an older scrypt cost: the password just matched, so store it at today's
+        # (tokens.py). Saved with this sign-in's commit.
+        acc.password_hash = hash_password(body.password)
     if acc.verified_at is None:
         delivery = _send_link(db, request, acc)
         db.commit()
@@ -1030,7 +1078,9 @@ def _forgot_ip_ok(request: Request) -> bool:
     if lim is None:
         lim = st.strata_forgot_ip = AnonymousLimiter(FORGOT_PER_IP_HOUR, FORGOT_PER_IP_HOUR / 3600,
                                                      name="strata.forgot.ip")
-    return lim.allow((getattr(request.state, "client_ip", None) or "-")[:64])
+    from ..clientip import request_address_key
+
+    return lim.allow(request_address_key(request))  # an IPv6 client by its /64
 
 
 def _recent_links(db, account_id: str) -> int:
@@ -1336,7 +1386,8 @@ class OrgSettingsIn(BaseModel):
 
 @router.patch("/orgs/{tenant_id}/settings")
 def update_org_settings(tenant_id: str, body: OrgSettingsIn, request: Request, db: DB, authorization: Auth = None):
-    """The organization's settings (owners only, with an active principal). Requiring two-factor
+    """The organization's settings (owners only, with an active principal, under the organization's
+    own "Require MFA" and its IAM policies: strata:UpdateOrganization). Requiring two-factor
     sign-in needs it on the owner's own account first; turning it on ends the org tokens of members
     without it, and every other credential of theirs stops working while they're without it
     (authz.member_mfa, checked on every request)."""
@@ -1344,6 +1395,13 @@ def update_org_settings(tenant_id: str, body: OrgSettingsIn, request: Request, d
     m = _membership(db, acc, tenant_id)
     if m.role != "owner":
         raise errors.Forbidden("only an owner can change the organization's settings")
+    # "Require MFA for members" binds the route that controls it: an owner without two-factor sign-in
+    # (or whoever holds only their password) is refused here as for an org token (403,
+    # mfa_enrollment_required), so the policy can't be switched off to get round it.
+    require_member_mfa(db, tenant_id, m.principal_id)
+    # And IAM, as PATCH /v1/tenants/{id} (tenant.update: strata:UpdateOrganization): an explicit Deny
+    # or a guardrail refuses it here too.
+    iam_check_member(db, request, authorization, m, "tenant.update")
     if body.require_mfa and not mfa_enabled(db, acc.id):
         raise errors.Conflict("turn on two-factor authentication for your own account first",
                               next_step="Settings, Security: add an authenticator app.")
