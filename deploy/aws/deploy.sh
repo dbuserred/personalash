@@ -1109,7 +1109,8 @@ control_plane() {
       local read rd_host="" names
       read="$(pg_read_pooler "$mode")"
       names="$(python3 "$HERE/pg_endpoint.py" poolers "$read")"
-      sets+=(--set-string "config.CP_PG_ENDPOINT_POOLERS=$names" --set "pgEndpoint.poolers={$names}")
+      # Helm splits --set values at commas: the list as one string needs them escaped.
+      sets+=(--set-string "config.CP_PG_ENDPOINT_POOLERS=${names//,/\\,}" --set "pgEndpoint.poolers={$names}")
       if [ "$read" = on ]; then
         if [ "$mode" = rehearsal ]; then rd_host="engine-pooler-read.$NS.svc"; else
           for _ in $(seq 60); do rd_host="$(pg_read_host)"; [ -n "$rd_host" ] && break; sleep 5; done; fi

@@ -222,7 +222,7 @@ def test_deploy_wires_the_read_pooler_into_the_poolers_the_controller_and_the_ch
     assert 'manifests "$kind" "$dir/hba.json" "$cidrs" "$read"' in pe
     cp = _fn(sh, "control_plane")
     assert 'names="$(python3 "$HERE/pg_endpoint.py" poolers "$read")"' in cp
-    assert '--set-string "config.CP_PG_ENDPOINT_POOLERS=$names" --set "pgEndpoint.poolers={$names}"' in cp
+    assert '--set-string "config.CP_PG_ENDPOINT_POOLERS=${names//,/\\\\,}" --set "pgEndpoint.poolers={$names}"' in cp
     assert 'rd_host="engine-pooler-read.$NS.svc"' in cp and "config.CP_PG_ENDPOINT_READ_HOST=$rd_host" in cp
     # The existing two strings' settings are untouched.
     assert '--set-string "config.CP_PG_ENDPOINT_HOST=$tx_host" --set-string "config.CP_PG_ENDPOINT_SESSION_HOST=$se_host"' in cp
@@ -842,3 +842,11 @@ def test_no_secret_reaches_a_command_line_or_a_log_in_the_new_code():
     src = (ROOT / "control_plane/strata/pipelines/endpoint.py").read_text()
     on = src[src.index("def on_replicas("):src.index("def replica_sessions(")]
     assert not re.search(r"log\.\w+\([^)]*(password|url)", on)
+
+
+def test_the_pooler_list_reaches_helm_as_one_value():
+    # Helm splits --set values at commas: CI's rehearsal failed with "key engine-pooler-session has
+    # no value" until the list passed as one string escaped them.
+    src = (ROOT / "deploy/aws/deploy.sh").read_text()
+    line = next(x for x in src.splitlines() if "config.CP_PG_ENDPOINT_POOLERS=" in x)
+    assert "config.CP_PG_ENDPOINT_POOLERS=${names//,/\\\\,}" in line, line
