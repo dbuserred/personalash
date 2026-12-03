@@ -62,6 +62,9 @@ Every optional piece is a Terraform variable. What each one adds a month:
 | `enable_external_secrets` | on | the External Secrets Operator's IAM role per region ([Secrets](#secrets)) | $0 (IAM); its reads are about $0.01 |
 | `enable_restore_drills` | on | a read-only IAM role per region for the weekly [restore drill](#restore-drills) | $0 (IAM); the drills themselves a few cents |
 | `alert_email` / `enable_uptime_checks` | off / on with `alert_email` | a Route 53 health check of the public `/healthz`, a CloudWatch alarm, an SNS email ([Uptime checks](#uptime-checks)) | $2.60–4.85 |
+| `enable_cloudtrail` (bootstrap) | on | the account's CloudTrail trail, its bucket and key ([Security logging](#security-logging)) | $1–3 |
+| `flow_log_retention_days` | 90 days | VPC flow logs to an S3 bucket per region, each with its own key ([Security logging](#security-logging)) | $3–6 for both regions |
+| `enable_guardduty` | off | GuardDuty in both regions, findings by email ([Security logging](#security-logging)) | roughly $40–80 for both regions; 30-day free trial |
 
 ## Set it up
 
@@ -83,10 +86,12 @@ replication.
    with "Not authorized to perform sts:AssumeRoleWithWebIdentity", CloudTrail's
    AssumeRoleWithWebIdentity event shows the subject GitHub sent (`userIdentity.userName`).
 
-   It prints two outputs:
+   It prints three outputs:
    - `state_bucket`, where the staging state lives.
    - `deployer_role_arn`, the role GitHub Actions assumes. It can push images and deploy to the
      clusters, but it cannot change infrastructure.
+   - `cloudtrail`, the account's audit trail and its bucket ([Security logging](#security-logging)).
+     If an AWS Organization trail already records this account, add `-var enable_cloudtrail=false`.
 
 2. **Staging infrastructure** (as an administrator; about 25 minutes):
 
@@ -1102,6 +1107,115 @@ also checked from outside, two ways:
    workflow skips. It needs no secrets: the job's own token may only write issues. GitHub can run
    scheduled workflows late and pauses them after 60 days without repository activity.
 
+## Security logging
+
+A durable record of who did what in the account, and of the network's traffic (BH3-INFRA-3,
+[docs/threat-model.md](../../docs/threat-model.md)). CloudTrail and VPC flow logs are on.
+GuardDuty is written but off until you choose to pay for it.
+
+- **CloudTrail** (`terraform/bootstrap/cloudtrail.tf`): one trail, `cp-staging-account`, for every
+  region. It records management events only: every AWS API call (the deploy role's, an operator's,
+  a pod's IRSA role, Secrets Manager reads, KMS decrypts), read and write. No data events (S3
+  object reads, Lambda calls): those cost per event. Log file validation is on: CloudTrail signs an
+  hourly digest, so a file removed or changed afterwards shows. Logs go to
+  `cp-staging-cloudtrail-<account>`, encrypted under their own KMS key (`alias/cp-staging-cloudtrail`),
+  and move to Glacier Instant Retrieval after 90 days (`cloudtrail_transition_days`) and are
+  deleted after a year (`cloudtrail_retention_days`).
+  - **Why bootstrap:** a trail is per account, like the rest of that stack, and it must outlive
+    what it records. In `staging`, `shutdown.sh destroy` would delete the trail, and the record of
+    the destroy with it.
+  - **Nobody deletes a log file.** The bucket policy denies `s3:DeleteObject` and
+    `s3:DeleteObjectVersion` to everyone, administrators included; only the lifecycle rule removes
+    files. The deploy role is also denied any change to the bucket, its key and the trail. An
+    administrator could still rewrite the bucket policy, but that call is in the trail itself.
+    (Object lock was the other choice: governance mode is bypassed by the same administrators, and
+    compliance mode can't be undone even by the root user, so a mistake would stay for a year.)
+  - **Read it:** `aws cloudtrail lookup-events --region us-east-1` for the last 90 days (free; per
+    region), or the bucket with Athena for older ones. Check nothing was touched:
+    `aws cloudtrail validate-logs --trail-arn <cloudtrail.trail output> --start-time 2026-12-01T00:00:00Z`.
+  - **An AWS Organization trail already records this account:** `-var enable_cloudtrail=false` in
+    bootstrap. Ours would only duplicate it, and a second copy of management events isn't free.
+- **VPC flow logs** (`terraform/modules/region/flow_logs.tf`): every accepted and rejected
+  connection in each region's VPC (addresses, ports, bytes; no contents), aggregated per 10
+  minutes. They go to S3, not CloudWatch Logs (half the price per GB), as Parquet with Hive-style
+  partitions, to `cp-staging-<use1|use2>-flow-logs-<account>`, encrypted under the region's logs
+  key (`alias/cp-staging-<use1|use2>-logs`). Deleted after `flow_log_retention_days` (90). Query
+  them with Athena (a Glue table over `s3://<bucket>/AWSLogs/`). `terraform output security_logging`
+  names the buckets.
+- **GuardDuty** (`terraform/modules/region/guardduty.tf`, off): a detector in both regions that
+  reads the trail, the flow logs and DNS queries, with these protections on: EKS audit logs, EKS
+  runtime monitoring (GuardDuty installs its agent as an EKS add-on, in namespace
+  `amazon-guardduty`), S3 and RDS (logins to the stores). Findings of medium severity and above
+  are emailed to `alert_email`, through an SNS topic per region, as the uptime alarm is. Off, the
+  plan creates nothing GuardDuty-related.
+
+### Apply it
+
+1. **Bootstrap** (as an administrator, from the same machine and local state as before):
+
+   ```bash
+   cd deploy/aws/terraform/bootstrap
+   terraform plan -var github_repository=dbuserred/personalash \
+     -var github_owner_id=135758235 -var github_repository_id=1467321240 -out bootstrap.plan
+   ```
+
+   It should show **10 to add, 1 to change, 0 to destroy**: `aws_kms_key.cloudtrail[0]`,
+   `aws_kms_alias.cloudtrail[0]`, `aws_s3_bucket.cloudtrail[0]` with its `_versioning`,
+   `_server_side_encryption_configuration`, `_public_access_block`, `_ownership_controls`,
+   `_lifecycle_configuration` and `_policy`, and `aws_cloudtrail.account[0]`; the change is the
+   deploy role's policy (`aws_iam_role_policy.deployer`, a new Deny on stopping or changing the
+   trail). Anything else, stop and look. Then `terraform apply bootstrap.plan`.
+
+2. **Staging:**
+
+   ```bash
+   cd ../staging
+   terraform plan -var deployer_role_arn=<deployer_role_arn> -out staging.plan
+   ```
+
+   It should show **20 to add, 1 to change, 0 to destroy**. In each region (`module.primary` and
+   `module.recovery`): `aws_kms_key.logs`, `aws_kms_alias.logs`, `aws_s3_bucket.flow_logs` with its
+   `_versioning`, `_server_side_encryption_configuration`, `_public_access_block`,
+   `_ownership_controls`, `_lifecycle_configuration` and `_policy`, and
+   `module.vpc.aws_flow_log.this[0]`. The change is `aws_secretsmanager_secret.control_plane`
+   (`recovery_window_in_days` 0 → 7; Terraform-only, no call to AWS). Nothing is replaced: the VPCs,
+   clusters and stores are untouched. Then `terraform apply staging.plan`.
+
+### Turn GuardDuty on
+
+Each region can have only one detector. If the account already has one (`aws guardduty
+list-detectors --region us-east-1`, and `us-east-2`), or an AWS Organization's delegated
+administrator runs GuardDuty, adopt it first:
+`terraform import -var deployer_role_arn=<deployer_role_arn> -var enable_guardduty=true 'module.primary.aws_guardduty_detector.this[0]' <detector id>`
+(and `module.recovery` with the us-east-2 id), or leave it to the organization.
+
+```bash
+terraform plan -var deployer_role_arn=<deployer_role_arn> -var enable_guardduty=true \
+  -var alert_email=you@example.com -out staging.plan
+```
+
+Or put `enable_guardduty = true` in `terraform.tfvars` (never committed). The plan shows **20 to
+add, 2 to change** with `alert_email` set: per region the detector, its four
+`aws_guardduty_detector_feature`s (`EKS_AUDIT_LOGS`, `RUNTIME_MONITORING`, `S3_DATA_EVENTS`,
+`RDS_LOGIN_EVENTS`), the SNS topic, its policy and email subscription, the EventBridge rule and its
+target; the changes are the two logs keys' policies (EventBridge may now publish to the encrypted
+topic). Without `alert_email`: 10 to add, and findings stay in the GuardDuty console. Confirm the
+two emails AWS sends ("AWS Notification - Subscription Confirmation"), one per region.
+
+- **Cost:** GuardDuty bills per million CloudTrail events, per GB of flow logs and DNS queries
+  analysed, per million EKS audit log events, per vCPU of nodes watched, and per S3 and RDS event.
+  At staging's size that is roughly $40–80 a month for both regions, from list prices. The first
+  30 days are free, and the console's Usage page shows the real monthly figure before it bills.
+- **Runtime monitoring makes things Terraform doesn't own:** in each cluster the EKS add-on
+  `aws-guardduty-agent`, and in each VPC a VPC endpoint for GuardDuty with its security group.
+  They can stay after GuardDuty is turned off, and the endpoint stops `terraform destroy` from
+  deleting the VPC.
+- **Turn it off:** `-var enable_guardduty=false`. The detectors and their findings are deleted.
+  Then check each region for what GuardDuty made, and remove it:
+  `aws eks delete-addon --region <region> --cluster-name <cluster> --addon-name aws-guardduty-agent`,
+  and the endpoint `aws ec2 describe-vpc-endpoints --region <region> --filters Name=service-name,Values=com.amazonaws.<region>.guardduty-data`
+  (then `aws ec2 delete-vpc-endpoints`). Do this before a destroy too.
+
 ## Restore drills
 
 Backups count only if they restore. Every week (Sundays 04:17 UTC) a CronJob in the region that
@@ -1357,7 +1471,7 @@ confirmation before changing anything.
 |---|---|---|
 | `deploy/aws/shutdown.sh status` | Lists what's running in each region (nodes, NAT gateways, load balancers, disks, RDS, Valkey), CloudFront and WAF, and a rough monthly cost. Changes nothing. After a destroy it says `staging is not deployed (destroyed or never applied)` and lists anything still left behind. | – |
 | `deploy/aws/shutdown.sh pause` | <ul><li>Deletes the load balancers.</li><li>Scales the node groups to 0.</li><li>Stops the RDS stores.</li></ul> Bring it back with `shutdown.sh resume`, then the staging workflow (about 10 minutes). | **About $225/month** (plus about $19 for the Valkey caches). AWS can't stop EKS control planes, NAT gateways or ElastiCache. RDS **starts itself again after 7 days**: pause again then, or destroy. CloudFront stays (about $0 idle; it answers `502` until the next deploy) and so does WAF (about $10). |
-| `deploy/aws/shutdown.sh destroy [--keep-backups]` | <ol><li>Deletes what Kubernetes created in AWS: load balancers, database disks.</li><li>Runs `terraform destroy` on both regions. It disables the CloudFront distribution, waits, then deletes it and its WAF: about 15 minutes of the run.</li><li>Checks for anything left behind that still bills: running EC2 instances of either cluster (by `eks:cluster-name`, `kubernetes.io/cluster/<name>` or the `cp-staging-*` node security group), the node groups' `eks-*` Auto Scaling groups, EKS clusters and node groups, NAT gateways not yet deleted, load balancers, unattached cluster disks, Elastic IPs, RDS instances and CloudFront. Each is printed with the command that removes it, and the destroy fails until none is left.</li></ol> Recreate with `terraform apply` and the staging workflow (about 30 minutes). After `--keep-backups`, first adopt the kept buckets: `terraform import module.primary.aws_s3_bucket.engine_backups cp-staging-use1-engine-backups-<account>` and the same for `module.recovery` with `use2`; otherwise the apply stops with BucketAlreadyExists. | **About $0–2/month:** the Terraform state bucket, its lock table and the CI role (`terraform/bootstrap`). With `--keep-backups`, also the engine backup buckets. |
+| `deploy/aws/shutdown.sh destroy [--keep-backups]` | <ol><li>Deletes what Kubernetes created in AWS: load balancers, database disks.</li><li>Runs `terraform destroy` on both regions. It disables the CloudFront distribution, waits, then deletes it and its WAF: about 15 minutes of the run.</li><li>Checks for anything left behind that still bills: running EC2 instances of either cluster (by `eks:cluster-name`, `kubernetes.io/cluster/<name>` or the `cp-staging-*` node security group), the node groups' `eks-*` Auto Scaling groups, EKS clusters and node groups, NAT gateways not yet deleted, load balancers, unattached cluster disks, Elastic IPs, RDS instances and CloudFront. Each is printed with the command that removes it, and the destroy fails until none is left.</li></ol> Recreate with `terraform apply` and the staging workflow (about 30 minutes). After `--keep-backups`, first adopt the kept buckets: `terraform import module.primary.aws_s3_bucket.engine_backups cp-staging-use1-engine-backups-<account>` and the same for `module.recovery` with `use2`; otherwise the apply stops with BucketAlreadyExists. Within 7 days of the destroy, the credentials secret must be restored or deleted for good first ([Tear down](#tear-down)). | **About $0–5/month:** the Terraform state bucket, its lock table, the CI role and the account's CloudTrail trail with its logs (`terraform/bootstrap`). With `--keep-backups`, also the engine backup buckets. |
 
 - **Order:** run `destroy` from the same machine and Terraform setup you ran `apply` with. Set
   `TF_VAR_FILE` if you used a var file.
@@ -1591,16 +1705,48 @@ has restarted. Get the new one with
 
 ### Tear down
 
-Run `terraform destroy` in `staging`, then in `bootstrap` if you're done with the account.
-`deletion_protection = false` by default (staging is disposable), so the stores, buckets and
-images are deleted along with everything else.
+Run `terraform destroy` in `staging` (or `shutdown.sh destroy`), then in `bootstrap` if you're done
+with the account. `deletion_protection = false` by default (staging is disposable), so the stores,
+buckets and images are deleted along with everything else. With GuardDuty on, first remove what it
+made outside Terraform ([Turn GuardDuty on](#turn-guardduty-on)), or the VPCs can't be deleted.
+
+**The credentials secret waits 7 days.** `cp-staging/control-plane` (and `cp-staging/mail-ses-smtp`
+and `cp-staging/mail-dkim`, when mail was on) is deleted with a 7-day recovery window, so a destroy
+can't lose every credential at once. Until the window ends its name is taken, and an apply fails
+with "You can't create this secret because a secret with this name is already scheduled for
+deletion". To create staging again within 7 days, choose one, on purpose:
+
+- **Keep the old values** (a destroy by mistake, or you need the old platform key): restore the
+  secret and let Terraform adopt it. The apply then writes the new credentials as a new version;
+  the old ones stay readable as `AWSPREVIOUS` (`aws secretsmanager get-secret-value --version-stage AWSPREVIOUS`).
+
+  ```bash
+  aws secretsmanager restore-secret --region us-east-1 --secret-id cp-staging/control-plane
+  terraform import -var deployer_role_arn=<deployer_role_arn> aws_secretsmanager_secret.control_plane \
+    "$(aws secretsmanager describe-secret --region us-east-1 --secret-id cp-staging/control-plane --query ARN --output text)"
+  ```
+
+- **Start fresh:** delete it for good. Nothing can bring it back afterwards.
+
+  ```bash
+  aws secretsmanager delete-secret --region us-east-1 --secret-id cp-staging/control-plane --force-delete-without-recovery
+  ```
+
+Do the same for `cp-staging/mail-ses-smtp` and `cp-staging/mail-dkim` if mail was on (they import
+as `'aws_secretsmanager_secret.mail_ses_smtp[0]'` and `'aws_secretsmanager_secret.mail_dkim[0]'`).
+`shutdown.sh destroy` prints both choices at the end. After 7 days the names are free and a plain
+apply works.
+
+`terraform destroy` in `bootstrap` deletes the trail and the CloudTrail bucket's policy, then stops
+at the bucket while it holds logs (it has no `force_destroy`). Empty it yourself, or let the
+lifecycle rule do it, then destroy again.
 
 ## Files
 
 | | |
 |---|---|
-| `terraform/bootstrap` | State bucket, GitHub OIDC provider, deploy role |
-| `terraform/modules/region` | One region: VPC, EKS, EFS, KMS, engine backup bucket and role, RDS store, the Valkey for shared limits (`valkey.tf`), the External Secrets Operator's role (`external_secrets.tf`) and the restore drill's (`restore_drill.tf`) |
+| `terraform/bootstrap` | State bucket, GitHub OIDC provider, deploy role, the account's CloudTrail trail with its bucket and key (`cloudtrail.tf`) |
+| `terraform/modules/region` | One region: VPC, EKS, EFS, KMS, engine backup bucket and role, RDS store, the Valkey for shared limits (`valkey.tf`), the External Secrets Operator's role (`external_secrets.tf`) and the restore drill's (`restore_drill.tf`), VPC flow logs with their bucket and the logs key (`flow_logs.tf`), GuardDuty, off by default (`guardduty.tf`) |
 | `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, the sample datasets bucket and its roles (`datasets.tf`), the API pods' role for Strata's AWS integration (`aws_integration.tf`), CloudFront, WAF and your own domain's certificate and DNS (`cloudfront.tf`), Amazon SES and email DNS (`mail.tf`), whether the Postgres endpoint is on (`pg_endpoint.tf`), whether Strata Cache is on (`strata_cache.tf`), whether each region has a Valkey (`valkey.tf`), the External Secrets Operator (`external_secrets.tf`), restore drills (`restore_drill.tf`), and the uptime check with its alarm and email (`uptime.tf`) |
 | `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project, rotate secrets, run a restore drill, set up and run the isolation canary, check the sandbox workers, check every staging flow with NetworkPolicies enforced (`netpol-check`) |
 | `netpol_check.py`, `k8s/netpol_probe.py` | `deploy.sh netpol-check`: its judgements over kubectl's and the AWS CLI's output, and the probes it runs in pods ([Turning on NetworkPolicy enforcement](#turning-on-networkpolicy-enforcement)) |

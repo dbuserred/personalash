@@ -93,3 +93,13 @@ output "restore_drill_role_arn" {
 output "external_secrets_role_arn" {
   value = one(module.external_secrets_irsa[*].iam_role_arn)
 }
+
+# Security logging (flow_logs.tf, guardduty.tf).
+output "flow_logs_bucket" {
+  value = aws_s3_bucket.flow_logs.bucket
+}
+
+# null without enable_guardduty.
+output "guardduty_detector_id" {
+  value = one(aws_guardduty_detector.this[*].id)
+}

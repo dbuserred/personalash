@@ -743,16 +743,20 @@ checks. Rows marked *apply* need `terraform apply` (and the chart a deploy) to t
 Findings of the third bug hunt's infrastructure pass. Each row's tests are in
 `tests/test_bh3_infra_regressions.py` (Terraform read as text) and failed against the code before
 the fix. Rows marked *apply* need `terraform apply`. The findings that need an owner's decision
-(BH3-INFRA-3, -4 and -9) are under "Open, needs decision" below.
+(BH3-INFRA-4 and -9) are under "Open, needs decision" below. BH3-INFRA-3 and the credentials
+secret's recovery window (BH3-INFRA-10, unnumbered when it was open) were decided by the owner on
+2026-12-03 and are rows here.
 
 | ID | Severity | Finding | Fix |
 |---|---|---|---|
 | BH3-INFRA-1 | Medium | **The console's social sign-in cookie lost `Secure` and `__Host-` behind the load balancer.** The binding cookie of a Google or GitHub sign-in (TM-IDENTITY-2) was named and flagged from `request.url.scheme`; in EKS the pod is reached over plain http (the ALB, or CloudFront then the ALB, ends TLS), so on the https site it was set without `Secure` and without the prefix that stops a sibling subdomain from tossing one in. | Decided from the public URL (`CP_PUBLIC_URL`), as the OAuth server's and SAML's cookies are; the request's own scheme only without one (local development). Setting, checking and clearing agree on the name. `test_bh3_infra_1_signin_binding_cookie_is_secure_and_host_prefixed_behind_the_load_balancer`, `test_bh3_infra_1_local_http_without_a_public_url_keeps_a_plain_cookie`, `test_bh3_infra_1_set_and_check_agree_on_the_cookie_name`, `test_bh3_infra_1_no_cookie_is_decided_from_the_pods_own_scheme`. |
 | BH3-INFRA-2 | High | **Deleting an organization left every project's Strata data behind.** `tenant.offboard` tore down each project's resources but never called `strata/dataplane.py:purge` nor retired its alert rules, unlike deleting one project: stored files (Storage uploads, on EFS in staging), the API-key secret, notebooks, dashboards, terminal history, sign-in provider secrets, OAuth signing keys, and the connections and secrets of Teradata, GitHub, Vercel, AWS, Fivetran, dbt Cloud and functions stayed, with nothing to remove them later. | The `delete_projects` step purges each project and retires its rules (both idempotent, so a retried step is harmless). Organizations offboarded before the fix: the controller sweeps once per process (`offboarded_pass`, `dataplane.sweep_offboarded`): deleted projects of deleted tenants that still hold any of the rows purge removes, a stored-files directory or a live alert rule are purged, each in its own transaction, a batch per pass, and the counts logged ("offboarded organizations' leftovers: N project(s) found, ..."); it stops once a pass finds nothing. `test_bh3_infra_2_offboarding_the_organization_purges_every_projects_strata_data`, `test_bh3_infra_2_the_offboarding_step_is_safe_to_run_again`, `test_bh3_infra_2_organizations_offboarded_before_the_fix_are_swept_once`, `test_bh3_infra_2_one_failing_project_does_not_stop_the_sweep`. |
+| BH3-INFRA-3 | Medium | **No account-level security logging or threat detection** (*apply*). Nothing created a CloudTrail trail, a GuardDuty detector or VPC flow logs (the region module's `vpc` left `enable_flow_log` false): the deploy role's sessions, a leaked IRSA credential (the API's role assumes customers' roles), reads of the credentials secret and KMS decrypts left no durable, tamper-evident record, and nothing alerted. | Decided: CloudTrail and flow logs on, GuardDuty coded and off until the owner chooses to pay for it. **CloudTrail** (`bootstrap/cloudtrail.tf`, so a staging destroy can't remove it or the record of the destroy): one multi-region trail, management events only (no data events), log file validation on, encrypted under its own KMS key whose policy lets CloudTrail use it only for this trail (`aws:SourceArn`, `kms:EncryptionContext:aws:cloudtrail:arn`). Its bucket is TLS-only, owner-enforced, versioned, private, moves files to Glacier Instant Retrieval after 90 days and deletes them after 365 (`cloudtrail_transition_days`, `cloudtrail_retention_days`). Its policy denies `s3:DeleteObject` and `s3:DeleteObjectVersion` to everyone (only the lifecycle rule removes files), and the deploy role any change to the bucket, its key or the trail (also a Deny in the role's own policy). An administrator can still rewrite the bucket policy; that call is in the trail, and the digests show a removed file. Object lock was not used: governance mode is bypassed by the same administrators, compliance mode can't be undone. `enable_cloudtrail = false` where an AWS Organization trail already records the account. **VPC flow logs** (`modules/region/flow_logs.tf`): all traffic, to an S3 bucket per region (Parquet, Hive-style partitions), with the same bucket rules, a per-region logs key, and deletion after `flow_log_retention_days` (90). **GuardDuty** (`modules/region/guardduty.tf`): with `enable_guardduty` (default false; nothing is created while off) a detector in both regions with EKS audit logs, runtime monitoring (the EKS add-on), S3 and RDS protection, and findings of medium severity and up emailed to `alert_email` through an encrypted SNS topic per region. To turn it on: `terraform apply -var enable_guardduty=true` (or `enable_guardduty = true` in `terraform.tfvars`); deploy/aws/README.md, "Security logging". `test_bh3_infra_3_a_multi_region_trail_with_log_file_validation_and_its_own_key`, `test_bh3_infra_3_the_trail_bucket_keeps_every_log_until_the_lifecycle_rule_ages_it_out`, `test_bh3_infra_3_vpc_flow_logs_go_to_an_s3_bucket_in_each_region`, `test_bh3_infra_3_guardduty_is_coded_for_both_regions_and_off_by_default`, `test_tm_infra_2_every_bucket_is_private_encrypted_tls_only_and_owner_enforced`. |
 | BH3-INFRA-5 | Low | **The AWS-integration role could assume `StrataAccess-*` roles in Strata's own account** (*apply*). `arn:aws:iam::*:role/StrataAccess-*` includes it; the rule against such roles was documentation only. | A Deny on `sts:AssumeRole`/`sts:TagSession` where `aws:ResourceAccount` is this account (`staging/aws_integration.tf`). `test_bh3_infra_5_the_api_role_can_not_assume_roles_in_the_platform_account`. |
 | BH3-INFRA-6 | Low | **The store recorded no connections** (*apply*). The RDS parameter group set only `rds.force_ssl` and nothing was exported, so a login with stolen credentials left no record outside the instance's rotating local log. | `log_connections` and `log_disconnections` on; the `postgresql` log exported to a CloudWatch log group made first with a retention (`db_log_retention_days`, 90 days). `test_bh3_infra_6_connections_are_logged_and_the_postgres_log_is_exported`. |
 | BH3-INFRA-7 | Low | **Password hashes below current guidance, with no upgrade.** scrypt N=2^14 (16 MiB), against OWASP's minimum of N=2^17, r=8, p=1; nothing rehashed older hashes. | N=2^17, r=8, p=1 (128 MiB, about 0.37 s of a 2.3 GHz core). hashlib.scrypt releases the GIL, so a process's 40 threadpool threads could have hashed at once (5 GiB on a 2 GiB pod): one hash at a time per process (128 MiB at worst, below the old cost's 640 MiB uncapped), a waiter giving up with 429 after 10 s. A stored hash asking for more than 256 MiB is refused (an end user's hash is in the project's own database). `needs_rehash()`; the console's and the projects' password sign-ins store a new hash after a match. `test_bh3_infra_7_*`. |
 | BH3-INFRA-8 | Low | **`repr(Settings)` printed the platform's strongest secrets**: the admin token, the master key, and the store, engine, replica and directory URLs with their passwords, the metrics and data-plane tokens. | Every credential and credential-bearing URL field is `repr=False`; a test fails on a new field named like one. `test_bh3_infra_8_settings_repr_shows_no_secret`, `test_bh3_infra_8_every_credential_or_url_field_is_hidden`. |
+| BH3-INFRA-10 | Low | **The credentials secret had `recovery_window_in_days = 0`** (*apply*). `staging/main.tf`, `aws_secretsmanager_secret.control_plane`: a `terraform destroy`, or anyone with `secretsmanager:DeleteSecret`, removed every generated credential (store passwords, the admin token, the master key that encrypts every stored tenant secret) at once, with no way back. | Decided: 7 days, as the mail secrets already have. A destroy-and-recreate within the window first restores the secret and imports it (`aws secretsmanager restore-secret`, then `terraform import`) or deletes it for good on purpose (`aws secretsmanager delete-secret --force-delete-without-recovery`); deploy/aws/README.md, "Tear down", and `shutdown.sh destroy` prints both. `test_the_credentials_secret_has_a_7_day_recovery_window_and_the_docs_say_how_to_recreate`. |
 
 ### Access-rule matrix
 
@@ -1025,28 +1029,6 @@ Found by the third bug hunt's infrastructure pass and not changed: each needs th
 (cost, or a change to how operators and jobs work). Costs are approximate AWS list prices for
 us-east-1 and us-west-2; check the pricing pages before deciding.
 
-- **BH3-INFRA-3 (Medium, *apply*): no account-level security logging or threat detection.**
-  - What: nothing in `deploy/aws/terraform` creates a CloudTrail trail, a GuardDuty detector or
-    VPC flow logs (the region module's `vpc` leaves `enable_flow_log` false). The deploy role's
-    sessions, a leaked IRSA credential (the API's role assumes customers' roles), reads of the
-    credentials secret and KMS decrypts leave no durable, tamper-evident record, and nothing alerts.
-  - Cost: the first copy of management events in one trail is free; S3 storage and KMS requests
-    for the log files are cents to a few dollars a month at staging's volume. Data events (S3
-    object reads, Lambda) are extra, per 100,000 events, and should stay off at first. GuardDuty
-    bills per CloudTrail, VPC flow and DNS events analysed, plus per vCPU for EKS runtime
-    monitoring and per volume of S3 and RDS activity; it has a 30-day free trial that shows the
-    real figure. VPC flow logs cost per GB ingested (to S3, cheaper than to CloudWatch Logs).
-  - Risk of doing it: low. Nothing in the data path changes; a misconfigured trail bucket policy
-    fails the apply, not the service. If the AWS Organization already runs an organization trail
-    and a delegated GuardDuty administrator, record that here instead and add nothing.
-  - Steps: (1) a log bucket in the bootstrap stack (TLS-only, owner-enforced, versioned, object
-    lock or at least no delete for the deploy role); (2) `aws_cloudtrail` multi-region, log file
-    validation on, encrypted with a KMS key whose policy lets CloudTrail use it; (3)
-    `aws_guardduty_detector` in both regions with EKS audit logs, runtime monitoring, S3 and RDS
-    protection, findings to SNS email like the uptime alarm; (4) `enable_flow_log = true` on the
-    region module's `vpc`, to S3, with a lifecycle rule; (5) `terraform apply` in bootstrap, then
-    staging.
-
 - **BH3-INFRA-4 (Medium, *apply*): the shared EFS accepts any NFS client in the VPC, without IAM
   or TLS.**
   - What: the mount targets' security group admits 2049 from the whole VPC CIDR and there is no
@@ -1097,14 +1079,6 @@ us-east-1 and us-west-2; check the pricing pages before deciding.
   Terraform; the load balancer controller then needs `region` and `vpcId` set in its chart values,
   as it can no longer look them up); cost none; risk: a component that still reads IMDS from a pod
   fails at start, so roll one node group first.
-
-- **The credentials secret has `recovery_window_in_days = 0` (Low, *apply*).**
-  `staging/main.tf`, `aws_secretsmanager_secret.control_plane`: a `terraform destroy`, or anyone
-  with `secretsmanager:DeleteSecret`, removes every generated credential (store passwords, the
-  admin token, the master key that encrypts every stored tenant secret) at once, with no way back.
-  Recommendation: 7 days, as the mail secrets already have. Cost none; the trade-off is that a
-  destroy-and-recreate of staging must wait the window (or restore the secret, or use
-  `aws secretsmanager delete-secret --force-delete-without-recovery` deliberately).
 
 ## Dependencies and images
 

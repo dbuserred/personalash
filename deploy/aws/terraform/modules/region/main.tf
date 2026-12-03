@@ -47,6 +47,18 @@ module "vpc" {
   one_nat_gateway_per_az       = !var.single_nat_gateway
   enable_dns_hostnames         = true
 
+  # Flow logs to this region's flow logs bucket (flow_logs.tf), as Parquet with Hive-style keys.
+  # Only one aws_flow_log resource: with an S3 destination the module makes no log group or role.
+  enable_flow_log                     = true
+  flow_log_destination_type           = "s3"
+  flow_log_destination_arn            = local.flow_logs_destination_arn
+  flow_log_traffic_type               = "ALL"
+  flow_log_max_aggregation_interval   = 600 # one record per flow per 10 minutes, the cheaper choice
+  flow_log_file_format                = "parquet"
+  flow_log_hive_compatible_partitions = true
+  flow_log_per_hour_partition         = false
+  vpc_flow_log_tags                   = { Name = "${var.name}-flow-logs" }
+
   public_subnet_tags  = { "kubernetes.io/role/elb" = 1 }
   private_subnet_tags = { "kubernetes.io/role/internal-elb" = 1 }
   tags                = local.tags

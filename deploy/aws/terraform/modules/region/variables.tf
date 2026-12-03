@@ -123,6 +123,28 @@ variable "db_log_retention_days" {
   default     = 90
 }
 
+variable "flow_log_retention_days" {
+  description = "How long the VPC's flow logs (flow_logs.tf) are kept in their S3 bucket."
+  type        = number
+  default     = 90
+  validation {
+    condition     = var.flow_log_retention_days >= 1
+    error_message = "flow_log_retention_days must be at least 1."
+  }
+}
+
+variable "enable_guardduty" {
+  description = "A GuardDuty detector in this region with EKS audit logs, EKS runtime monitoring, S3 and RDS protection (guardduty.tf). Off: nothing GuardDuty-related is created."
+  type        = bool
+  default     = false
+}
+
+variable "guardduty_alert_email" {
+  description = "Where this region's GuardDuty findings (medium severity and above) are emailed through SNS. Empty: no topic; findings stay in the console."
+  type        = string
+  default     = ""
+}
+
 variable "namespace" {
   description = "Kubernetes namespace the control plane and its engine run in."
   type        = string

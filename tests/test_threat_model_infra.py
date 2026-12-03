@@ -65,17 +65,20 @@ def test_tm_infra_1_waf_logs_redact_credentials_and_query_strings():
 
 # ---- TM-INFRA-2: every bucket private, encrypted, TLS only, no ACLs -------------------------------
 
-@pytest.mark.parametrize("path", ["bootstrap/main.tf", "modules/region/main.tf", "staging/datasets.tf"])
+@pytest.mark.parametrize("path", ["bootstrap/main.tf", "bootstrap/cloudtrail.tf", "modules/region/main.tf",
+                                  "modules/region/flow_logs.tf", "staging/datasets.tf"])
 def test_tm_infra_2_every_bucket_is_private_encrypted_tls_only_and_owner_enforced(path):
     """The Terraform state (every credential Terraform generated, in plain text) and the engine's
     WAL archive and base backups (every tenant's data) had no bucket policy refusing plain HTTP, and
-    the backups bucket still honoured ACLs."""
+    the backups bucket still honoured ACLs. The log buckets (CloudTrail, flow logs) follow the same
+    rules; a bucket made with `count` is referred to as `[0]`."""
     text = _tf(path)
     buckets = _blocks(text, "resource", "aws_s3_bucket")
     assert buckets, path
     docs = _blocks(text, "data", "aws_iam_policy_document")
     for name in buckets:
-        ref = f"aws_s3_bucket.{name}.id"
+        ix = "[0]" if f"aws_s3_bucket.{name}[0]." in text else ""
+        ref = f"aws_s3_bucket.{name}{ix}.id"
         for kind in ("aws_s3_bucket_public_access_block", "aws_s3_bucket_server_side_encryption_configuration",
                      "aws_s3_bucket_ownership_controls", "aws_s3_bucket_policy"):
             assert any(ref in b for b in _blocks(text, "resource", kind).values()), (path, name, kind)
@@ -85,9 +88,9 @@ def test_tm_infra_2_every_bucket_is_private_encrypted_tls_only_and_owner_enforce
         own = next(b for b in _blocks(text, "resource", "aws_s3_bucket_ownership_controls").values() if ref in b)
         assert '"BucketOwnerEnforced"' in own
         pol = next(b for b in _blocks(text, "resource", "aws_s3_bucket_policy").values() if ref in b)
-        doc = docs[re.search(r"data\.aws_iam_policy_document\.([A-Za-z0-9_]+)\.json", pol).group(1)]
+        doc = docs[re.search(r"data\.aws_iam_policy_document\.([A-Za-z0-9_]+)(?:\[0\])?\.json", pol).group(1)]
         assert re.search(r'effect\s*=\s*"Deny"', doc) and "aws:SecureTransport" in doc and '"false"' in doc
-        assert f"aws_s3_bucket.{name}.arn" in doc and f"${{aws_s3_bucket.{name}.arn}}/*" in doc
+        assert f"aws_s3_bucket.{name}{ix}.arn" in doc and f"${{aws_s3_bucket.{name}{ix}.arn}}/*" in doc
 
 
 # ---- TM-INFRA-3: workflows run only pinned code, and no event text in scripts ---------------------

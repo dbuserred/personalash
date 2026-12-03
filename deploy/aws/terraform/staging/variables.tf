@@ -238,6 +238,20 @@ variable "dmarc_report_email" {
   default     = ""
 }
 
+# ---- security logging (BH3-INFRA-3; the account's CloudTrail trail is in ../bootstrap) -----------
+
+variable "flow_log_retention_days" {
+  description = "How long each region's VPC flow logs are kept in its S3 bucket (modules/region/flow_logs.tf)."
+  type        = number
+  default     = 90
+}
+
+variable "enable_guardduty" {
+  description = "GuardDuty in both regions: EKS audit logs, EKS runtime monitoring, S3 and RDS protection; findings of medium severity and up emailed to alert_email. Off by default: it bills per event analysed and per vCPU watched (30-day free trial). Turn on with -var enable_guardduty=true or in terraform.tfvars."
+  type        = bool
+  default     = false
+}
+
 variable "efs_csi_addon_version" {
   description = "The EFS CSI driver add-on version in both regions. Pinned so a plan never moves it by surprise; v4 is a major upgrade to review on its own (release notes, a staging check of the shared file mounts)."
   type        = string

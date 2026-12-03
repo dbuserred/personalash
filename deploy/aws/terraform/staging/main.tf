@@ -53,6 +53,11 @@ module "primary" {
   enable_external_secrets      = var.enable_external_secrets
   external_secrets_secret_arns = [local.control_plane_secret_arns.primary]
 
+  # Security logging (BH3-INFRA-3): flow logs always, GuardDuty when enable_guardduty.
+  flow_log_retention_days = var.flow_log_retention_days
+  enable_guardduty        = var.enable_guardduty
+  guardduty_alert_email   = var.alert_email
+
   # After a failover the recovery region writes; to fail back, this region's engine follows the
   # recovery region's archive until it is promoted again (docs/runbooks/region-failover.md).
   engine_read_bucket_arns  = [module.recovery.engine_backup_bucket_arn]
@@ -86,6 +91,10 @@ module "recovery" {
 
   enable_external_secrets      = var.enable_external_secrets
   external_secrets_secret_arns = [local.control_plane_secret_arns.recovery]
+
+  flow_log_retention_days = var.flow_log_retention_days
+  enable_guardduty        = var.enable_guardduty
+  guardduty_alert_email   = var.alert_email
 
   # Its engine runs as a replica of the primary's, restored from the primary's archive (and is
   # promoted in a failover).
@@ -166,11 +175,16 @@ locals {
   }
 }
 
+# Deleted with a 7-day recovery window, as the mail secrets are: a destroy (or anyone with
+# secretsmanager:DeleteSecret) can't remove every generated credential for good at once, and
+# `aws secretsmanager restore-secret` brings it back within the window. The name stays taken until
+# then: to recreate staging sooner, restore and import it, or delete it for good deliberately
+# (deploy/aws/README.md, "Tear down").
 resource "aws_secretsmanager_secret" "control_plane" {
   provider                = aws.primary
   name                    = "${local.name}/control-plane"
   description             = "Control plane credentials for ${var.environment} (deploy.sh reads them)"
-  recovery_window_in_days = 0 # staging: a destroy frees the name at once, so the next apply can create it again
+  recovery_window_in_days = 7
   replica {
     region = var.recovery_region
   }
