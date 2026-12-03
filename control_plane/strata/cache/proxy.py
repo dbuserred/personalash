@@ -380,7 +380,10 @@ class Upstream:
                     r, w = self._conn
                     w.write(_pack(list(argv)))
                     await w.drain()
-                    return await asyncio.wait_for(_read_reply(r), 5)
+                    # asyncio.timeout, not wait_for: on Python 3.11 wait_for can swallow a
+                    # cancellation that arrives as the read completes.
+                    async with asyncio.timeout(5):
+                        return await _read_reply(r)
                 except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError):
                     if self._conn is not None:
                         self._conn[1].close()
@@ -687,7 +690,8 @@ class Proxy:
                 left = deadline - time.monotonic()
                 if left <= 0 or len(buf) > MAX_FIRST_BYTES:
                     raise ProtocolError("no sign-in")
-                chunk = await asyncio.wait_for(cr.read(1024), left)
+                async with asyncio.timeout(left):   # see Upstream.call: never wait_for here
+                    chunk = await cr.read(1024)
                 if not chunk:
                     return
                 buf += chunk
@@ -784,9 +788,12 @@ class Proxy:
                 await cw.drain()
 
         tasks = [asyncio.ensure_future(up()), asyncio.ensure_future(down())]
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for t in pending:
-            t.cancel()
+        try:
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # Also when this connection is cancelled: neither direction may outlive it.
+            for t in tasks:
+                t.cancel()
         for t in done:
             exc = t.exception()
             if isinstance(exc, ProtocolError):
