@@ -68,7 +68,9 @@ LOADER_CONN_LIMIT, READER_CONN_LIMIT = 10, 5
 MAX_CIDRS = 50
 MIN_PREFIX = {4: 16, 6: 32}           # nothing wider than a /16 (IPv4) or a /32 (IPv6)
 PASSWORD_CHARS = 32
-NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+# \Z, not $: Python's $ also matches before a trailing newline, and these names are rendered into
+# pg_hba lines (pooler.rules) and quoted identifiers.
+NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}\Z")
 SERVICE = "strata-pg-endpoint"
 
 
@@ -203,7 +205,7 @@ def role_names(owner: str) -> dict:
 
 
 def _ident(name: str) -> str:
-    if not NAME.match(name or ""):
+    if not NAME.fullmatch(name or ""):
         raise errors.InvalidRequest("not a valid role or database name")
     return '"' + name + '"'
 
@@ -222,22 +224,25 @@ def ensure_platform_roles(backend, auth_password: str | None = None) -> None:
     exists = backend._run("SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = %s", (POOLER_AUTH_USER,), fetch=True)
     verb = "ALTER" if exists else "CREATE"
     backend._run(sql.SQL(verb + " ROLE {} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION "
-                         "NOBYPASSRLS CONNECTION LIMIT 20 PASSWORD {}").format(
+                         "NOBYPASSRLS PASSWORD {}").format(
         sql.Identifier(POOLER_AUTH_USER), sql.Literal(scram_verifier(auth_password))))
-    backend._run(LOOKUP_SQL)
+    backend._run(sql.SQL("ALTER ROLE {} RESET ALL").format(sql.Identifier(POOLER_AUTH_USER)))  # only ours
+    _install_lookup(backend, None)
     backend._run(f'GRANT CONNECT ON DATABASE postgres TO "{POOLER_AUTH_USER}"')
-    backend._run(f'GRANT USAGE ON SCHEMA _cp_pooler TO "{POOLER_AUTH_USER}"')
-    backend._run(f'GRANT EXECUTE ON FUNCTION _cp_pooler.lookup(text) TO "{POOLER_AUTH_USER}"')
+    size_auth_limit(backend)
 
 
 # Run as the superuser in `postgres` and in every database a pooler login may open: PgBouncer runs
 # its auth_query in the database the client asked for (CloudNativePG's pgbouncer.ini sets no
 # auth_dbname, and refuses it as a parameter), so each such database needs the function and the
-# auth user's CONNECT there. SECURITY DEFINER, so
-# it can read pg_shadow; its search_path is pinned and every name is qualified. It answers only for
-# a role that is a direct member of cp_pooler_login, can log in, and is neither a superuser nor a
-# replication role: through the public endpoint no other role can even be tried. PUBLIC can't run
-# it; the auth user can run nothing else.
+# auth user's CONNECT there. SECURITY DEFINER, so it can read pg_shadow; its search_path is pinned
+# and every name is qualified. It gives a real verifier only for a role that is a direct member of
+# cp_pooler_login, can log in, and is neither a superuser nor a replication role: through the public
+# endpoint no other role can even be tried. For every other name it answers the same unusable
+# verifier (UNUSABLE_VERIFIER: no password matches it), so PgBouncer goes on to pg_hba and refuses
+# every name the same way: "no such user" would tell an address on no allow-list which logins exist
+# (TM-PGEP-12). PUBLIC can't run it; the auth user can run nothing else.
+UNUSABLE_VERIFIER = ("SCRAM-SHA-256$4096:" + "A" * 22 + "==$" + "A" * 43 + "=:" + "A" * 43 + "=")
 LOOKUP_SQL = r"""
 CREATE SCHEMA IF NOT EXISTS _cp_pooler;
 REVOKE ALL ON SCHEMA _cp_pooler FROM PUBLIC;
@@ -246,7 +251,8 @@ CREATE OR REPLACE FUNCTION _cp_pooler.lookup(uname text)
   LANGUAGE sql STABLE SECURITY DEFINER
   SET search_path = pg_catalog, pg_temp AS
 $f$
-  SELECT s.usename, s.passwd
+  SELECT uname::pg_catalog.name, COALESCE((
+  SELECT s.passwd
     FROM pg_catalog.pg_shadow s
     JOIN pg_catalog.pg_roles r ON r.oid OPERATOR(pg_catalog.=) s.usesysid
    WHERE s.usename OPERATOR(pg_catalog.=) uname
@@ -254,26 +260,102 @@ $f$
      AND (r.rolvaliduntil IS NULL OR r.rolvaliduntil OPERATOR(pg_catalog.>) pg_catalog.now())
      AND EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m
                    JOIN pg_catalog.pg_roles g ON g.oid OPERATOR(pg_catalog.=) m.roleid
-                  WHERE m.member OPERATOR(pg_catalog.=) r.oid AND g.rolname OPERATOR(pg_catalog.=) 'cp_pooler_login')
+                  WHERE m.member OPERATOR(pg_catalog.=) r.oid AND g.rolname OPERATOR(pg_catalog.=) 'cp_pooler_login')),
+  'SCRAM-SHA-256$4096:AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=')
 $f$;
 REVOKE ALL ON FUNCTION _cp_pooler.lookup(text) FROM PUBLIC;
+"""  # a literal: deploy/aws/pg_read_check.py reads it with ast.literal_eval
+
+# The schema and the function, as the pooler must find them: both the superuser's.
+LOOKUP_OWNERS_SQL = """
+SELECT n.oid IS NOT NULL AND coalesce(ns.rolsuper, false) AND p.oid IS NOT NULL AND coalesce(fs.rolsuper, false)
+       AND coalesce(p.prosecdef, false)
+  FROM (SELECT 1) one
+  LEFT JOIN pg_catalog.pg_namespace n ON n.nspname OPERATOR(pg_catalog.=) '_cp_pooler'
+  LEFT JOIN pg_catalog.pg_roles ns ON ns.oid OPERATOR(pg_catalog.=) n.nspowner
+  LEFT JOIN pg_catalog.pg_proc p ON p.pronamespace OPERATOR(pg_catalog.=) n.oid
+        AND p.proname OPERATOR(pg_catalog.=) 'lookup'
+        AND p.proargtypes OPERATOR(pg_catalog.=) '25'::pg_catalog.oidvector
+  LEFT JOIN pg_catalog.pg_roles fs ON fs.oid OPERATOR(pg_catalog.=) p.proowner
 """
+
+
+def _install_lookup(backend, database: str | None) -> None:
+    """LOOKUP_SQL in `database` (None: the admin database), then checked: the schema and the
+    function must be the superuser's (a platform session that became the tenant would have made
+    them the tenant's, TM-PGEP-2). If not, the schema is moved aside and they are made again; still
+    not, and nothing is granted."""
+    from ...adapters.mercury import RESERVED_SCHEMAS_SQL
+
+    for attempt in range(2):
+        backend._run(RESERVED_SCHEMAS_SQL + LOOKUP_SQL, dbname=database)
+        if backend._run(LOOKUP_OWNERS_SQL, dbname=database, fetch=True)[0][0]:
+            break
+        log.warning("the pooler's lookup in %s wasn't the superuser's; making it again", database or "postgres")
+        # A superuser's schema holding someone else's function: the function goes (the schema then
+        # passes the guard); someone else's schema: moved aside by RESERVED_SCHEMAS_SQL above.
+        backend._run("DO $d$ BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles r "
+                     "ON r.oid OPERATOR(pg_catalog.=) n.nspowner WHERE n.nspname OPERATOR(pg_catalog.=) '_cp_pooler' "
+                     "AND r.rolsuper) THEN DROP FUNCTION IF EXISTS _cp_pooler.lookup(text); END IF; END $d$",
+                     dbname=database)
+    else:
+        raise RuntimeError(f"the pooler's lookup in {database or 'postgres'} isn't the superuser's")
+    backend._run(f'GRANT USAGE ON SCHEMA _cp_pooler TO "{POOLER_AUTH_USER}"', dbname=database)
+    backend._run(f'GRANT EXECUTE ON FUNCTION _cp_pooler.lookup(text) TO "{POOLER_AUTH_USER}"', dbname=database)
 
 
 def ensure_lookup(backend, database: str) -> None:
     """The auth_query in a project's database (see LOOKUP_SQL). The tenant owns that database and may
     create schemas, so a `_cp_pooler` that isn't the superuser's is moved aside first
-    (RESERVED_SCHEMAS_SQL): the function the pooler calls is always the platform's. The auth user
-    gets CONNECT on this database, USAGE on the schema and EXECUTE on the function: nothing else."""
-    from ...adapters.mercury import RESERVED_SCHEMAS_SQL
-
+    (RESERVED_SCHEMAS_SQL), and the owners are checked after (_install_lookup): the function the
+    pooler calls is always the platform's. The auth user gets CONNECT on this database, USAGE on
+    the schema and EXECUTE on the function: nothing else."""
     # Only behind a pooler: direct mode (a development server) has no auth user and no auth_query.
     if not backend._run("SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = %s", (POOLER_AUTH_USER,), fetch=True):
         return
-    backend._run(RESERVED_SCHEMAS_SQL + LOOKUP_SQL, dbname=database)
+    _install_lookup(backend, database)
+    new = not backend._run("SELECT pg_catalog.has_database_privilege(%s, %s, 'CONNECT')",
+                           (POOLER_AUTH_USER, database), fetch=True)[0][0]
     backend._run(f"GRANT CONNECT ON DATABASE {_ident(database)} TO {_ident(POOLER_AUTH_USER)}")
-    backend._run(f'GRANT USAGE ON SCHEMA _cp_pooler TO "{POOLER_AUTH_USER}"', dbname=database)
-    backend._run(f'GRANT EXECUTE ON FUNCTION _cp_pooler.lookup(text) TO "{POOLER_AUTH_USER}"', dbname=database)
+    if new:
+        size_auth_limit(backend)
+
+
+# cp_pooler_auth's connection limit (TM-PGEP-13). Without auth_dbname PgBouncer keeps an auth pool
+# per (database, pooler pod): each project database where someone signed in recently holds an
+# idle `cp_pooler_auth` connection on every pod the attempts reached, until PgBouncer's
+# server_idle_timeout (deploy/aws/pg_endpoint.py PARAMETERS: 30 s) closes it. A fixed limit of 20
+# was reached by twenty project databases x pods, after which every other project's login failed.
+# The limit now follows the databases the auth user may open, for every pod (three Poolers, two
+# instances each) with room for two connections each, and is capped at a third of the engine's
+# non-reserved connections, so signing-in can never take the engine's connections from the
+# projects themselves. Re-sized whenever a database is added (ensure_lookup) and on every
+# controller start (ensure_platform_roles).
+POOLER_PODS = 6
+AUTH_CONNS_PER_POD = 2
+AUTH_LIMIT_FLOOR = 20
+
+
+def auth_limit(databases: int, max_connections: int, reserved: int) -> int:
+    want = AUTH_LIMIT_FLOOR + max(databases, 1) * POOLER_PODS * AUTH_CONNS_PER_POD
+    cap = max(AUTH_LIMIT_FLOOR, (max_connections - reserved) // 3)
+    return min(want, cap)
+
+
+def size_auth_limit(backend) -> int:
+    from psycopg import sql
+
+    (dbs, mx, reserved), = backend._run(
+        "SELECT (SELECT count(*) FROM pg_catalog.pg_database d WHERE d.datallowconn "
+        "        AND pg_catalog.has_database_privilege(%s, d.oid, 'CONNECT'))::int, "
+        "pg_catalog.current_setting('max_connections')::int, "
+        "pg_catalog.current_setting('superuser_reserved_connections')::int "
+        "+ coalesce(pg_catalog.current_setting('reserved_connections', true), '0')::int",
+        (POOLER_AUTH_USER,), fetch=True)
+    limit = auth_limit(dbs, mx, reserved)
+    backend._run(sql.SQL("ALTER ROLE {} CONNECTION LIMIT {}").format(sql.Identifier(POOLER_AUTH_USER),
+                                                                     sql.Literal(limit)))
+    return limit
 
 
 def _set_password(backend, role: str, password: str) -> None:
@@ -293,15 +375,31 @@ def _create_login(backend, role: str, password: str, limit: int, extra: str = ""
     backend._run(f'GRANT {POOLER_GROUP} TO {_ident(role)}')
 
 
+def armed(backend, role: str) -> bool:
+    """The login exists and can sign in: LOGIN, a password, in the pooler group. drop_login takes
+    all three away before anything else (mercury.RealPostgres.disarm_role)."""
+    rows = backend._run(
+        "SELECT a.rolcanlogin AND a.rolpassword IS NOT NULL AND EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m "
+        "JOIN pg_catalog.pg_roles g ON g.oid OPERATOR(pg_catalog.=) m.roleid WHERE m.member OPERATOR(pg_catalog.=) a.oid "
+        "AND g.rolname OPERATOR(pg_catalog.=) %s) FROM pg_catalog.pg_authid a WHERE a.rolname OPERATOR(pg_catalog.=) %s",
+        (POOLER_GROUP, role), fetch=True)
+    return bool(rows and rows[0][0])
+
+
 def ensure_direct(backend, database: str, owner: str, password: str | None, limit: int) -> str:
     """The person's login. `password` None keeps the current one (re-applying grants after a
-    restore recreated the database, say). Returns the role."""
+    restore recreated the database, say): it never gives LOGIN, a password or a grant back to a
+    login that drop_login took them from (a removal that failed half-way, then the controller's
+    converge pass), nor makes one that isn't there. Returns the role."""
     role = role_names(owner)["direct"]
     ensure_platform_roles(backend)
     if password is not None:
         _create_login(backend, role, password, limit, "NOBYPASSRLS")
+    elif not armed(backend, role):
+        log.warning("not re-applying %s: the login is gone or being removed", role)
+        return role
     else:
-        backend._run(f"ALTER ROLE {_ident(role)} LOGIN CONNECTION LIMIT {int(limit)}")
+        backend._run(f"ALTER ROLE {_ident(role)} CONNECTION LIMIT {int(limit)}")
     backend._run(f"GRANT CONNECT ON DATABASE {_ident(database)} TO {_ident(role)}")
     ensure_lookup(backend, database)
     backend._run(f"GRANT {_ident(owner)} TO {_ident(role)}")
@@ -317,12 +415,72 @@ def _keep_set_config(backend, database: str, role: str) -> None:
     backend._run(GRANT_SET_CONFIG.format(role=role), dbname=database)
 
 
+# What the loader may not do with its CREATE on the database (TM-FIVETRAN-1): name a schema after a
+# role, or after anything a role of this project could be called. Every session's default
+# search_path is `"$user", public`, and "$user" is the CURRENT role: the person's login, the SQL
+# editor and Mercury's read-write endpoints run as the owner role, the API as `<owner>_anon` /
+# `<owner>_authenticated`. A schema `<owner>` made by the loader would come first in their
+# search_path, so its tables would shadow the owner's and its functions would run AS the owner
+# whenever the owner's code calls an unqualified name. An event trigger (the superuser's, in a
+# `_cp_fivetran` schema the tenant can't touch; RESERVED_SCHEMAS_SQL) refuses, for the loader only,
+# a CREATE SCHEMA or ALTER SCHEMA ... RENAME TO such a name, and the extension, publication,
+# subscription, server and language commands the dbt sandbox refuses too. Nobody else is affected:
+# the owner may still name its schemas as it likes. Loads into any other schema work as before.
+def loader_guard_sql(loader: str, owner: str) -> str:
+    for n in (loader, owner):
+        if not NAME.fullmatch(n):
+            raise errors.InvalidRequest("not a valid role name")
+    like = owner.replace("_", "\\_") + "\\_%"
+    return f"""
+CREATE SCHEMA IF NOT EXISTS _cp_fivetran;
+REVOKE ALL ON SCHEMA _cp_fivetran FROM PUBLIC;
+CREATE OR REPLACE FUNCTION _cp_fivetran.guard() RETURNS event_trigger LANGUAGE plpgsql SECURITY INVOKER
+  SET search_path = pg_catalog, pg_temp AS $f$
+DECLARE r record; nm text;
+BEGIN
+  IF current_user OPERATOR(pg_catalog.<>) '{loader}' AND session_user OPERATOR(pg_catalog.<>) '{loader}' THEN
+    RETURN;
+  END IF;
+  FOR r IN SELECT * FROM pg_catalog.pg_event_trigger_ddl_commands() LOOP
+    IF r.object_type OPERATOR(pg_catalog.=) 'schema' THEN
+      SELECT n.nspname::text INTO nm FROM pg_catalog.pg_namespace n WHERE n.oid OPERATOR(pg_catalog.=) r.objid;
+      IF nm IS NULL OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles x WHERE x.rolname::text OPERATOR(pg_catalog.=) nm)
+         OR nm OPERATOR(pg_catalog.=) '{owner}' OR nm OPERATOR(pg_catalog.~~) '{like}'
+         OR nm OPERATOR(pg_catalog.~) '^(cp|pg)_' THEN
+        RAISE EXCEPTION 'Fivetran''s loader may not name a schema %: it is (or could be) a role''s name', nm
+          USING ERRCODE = '42501';
+      END IF;
+    END IF;
+    IF r.command_tag OPERATOR(pg_catalog.=) ANY (ARRAY['CREATE EXTENSION', 'ALTER EXTENSION', 'CREATE PUBLICATION',
+       'CREATE SUBSCRIPTION', 'CREATE FOREIGN DATA WRAPPER', 'CREATE SERVER', 'CREATE USER MAPPING',
+       'CREATE LANGUAGE', 'CREATE EVENT TRIGGER']) THEN
+      RAISE EXCEPTION '% is not allowed for Fivetran''s loader', r.command_tag USING ERRCODE = '42501';
+    END IF;
+  END LOOP;
+END $f$;
+REVOKE ALL ON FUNCTION _cp_fivetran.guard() FROM PUBLIC;
+DO $do$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger WHERE evtname OPERATOR(pg_catalog.=) '_cp_fivetran_guard') THEN
+    CREATE EVENT TRIGGER _cp_fivetran_guard ON ddl_command_end EXECUTE FUNCTION _cp_fivetran.guard();
+  END IF;
+END $do$;
+"""
+
+
 def ensure_loader(backend, database: str, owner: str, password: str | None) -> str:
     """Fivetran's loader: may create schemas (which it then owns) and temporary tables in the
     project's database, which Fivetran's PostgreSQL destination requires, and nothing else: it is
-    not a member of the owner, anon or authenticated roles, and reads no table it didn't make."""
+    not a member of the owner, anon or authenticated roles, reads no table it didn't make, and may
+    not name a schema after a role (loader_guard_sql)."""
+    from ...adapters.mercury import RESERVED_SCHEMAS_SQL
+
     role = role_names(owner)["loader"]
     ensure_platform_roles(backend)
+    if password is None and not armed(backend, role):
+        raise errors.Conflict("Fivetran's loader login is gone or being removed",
+                              next_step="Set Strata up as a destination again.")
+    # The guard first: the loader gets CREATE only once it is in force.
+    backend._run(RESERVED_SCHEMAS_SQL + loader_guard_sql(role, owner), dbname=database)
     if password is not None:
         _create_login(backend, role, password, LOADER_CONN_LIMIT, "NOBYPASSRLS")
     backend._run(f"GRANT CONNECT, CREATE, TEMPORARY ON DATABASE {_ident(database)} TO {_ident(role)}")
@@ -340,6 +498,9 @@ def ensure_reader(backend, database: str, owner: str, password: str | None, tabl
     ensure_platform_roles(backend)
     if password is not None:
         _create_login(backend, role, password, READER_CONN_LIMIT, "BYPASSRLS")
+    elif not armed(backend, role):
+        raise errors.Conflict("Fivetran's reader login is gone or being removed",
+                              next_step="Remove the replication and set it up again.")
     backend._run(f"GRANT CONNECT ON DATABASE {_ident(database)} TO {_ident(role)}")
     ensure_lookup(backend, database)
     backend._run(f"ALTER ROLE {_ident(role)} SET default_transaction_read_only = on")
@@ -360,23 +521,25 @@ def ensure_reader(backend, database: str, owner: str, password: str | None, tabl
 
 
 def drop_login(backend, role: str, database: str | None, owner: str | None) -> None:
-    """Remove a login: its sessions end, what it owns in the database goes to the owner (a loader's
-    schemas: the data stays the project's), its grants go, then the role."""
-    from psycopg import sql
-
+    """Remove a login (mercury.RealPostgres.drop_role): first it can no longer be used at all (no
+    LOGIN, no password, out of the pooler group and the owner role, no CONNECT, sessions ended);
+    then what it owns goes to the owner where the owner owns the database (a loader's schemas: the
+    data stays the project's), what it holds in any other database is dropped (another tenant can
+    name this role in a grant or a policy of its own: that never keeps it alive), then the role,
+    then its sessions on the replicas (on_replicas). If the drop fails after the first step, the
+    role stays unusable and mercury.RoleNotDropped is raised: dropping it again finishes."""
     found = backend._run("SELECT oid FROM pg_catalog.pg_roles WHERE rolname = %s", (role,), fetch=True)
     if not found:
         return
     oid = found[0][0]
-    backend._run("SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE usename = %s",
-                 (role,))
-    if database and backend.database_exists(database):
-        if owner:
-            backend._run(sql.SQL("REASSIGN OWNED BY {} TO {}").format(sql.Identifier(role), sql.Identifier(owner)),
-                         dbname=database)
-        backend._run(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)), dbname=database)
-        backend._run(sql.SQL("REVOKE ALL ON DATABASE {} FROM {}").format(sql.Identifier(database), sql.Identifier(role)))
-    backend._run(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+    try:
+        backend.drop_role(role, database, reassign_to=owner)
+    except Exception:
+        try:
+            on_replicas(backend, role, oid)  # disarmed there too, once replayed: end what is left
+        except Exception:  # noqa: BLE001 - the first failure is the one to report
+            log.warning("could not end %s's sessions on the replicas either", role)
+        raise
     on_replicas(backend, role, oid)  # the read pooler's sessions, once the replicas have dropped it too
 
 
@@ -401,8 +564,19 @@ SELECT pg_catalog.host(r.client_addr), r.state, EXTRACT(epoch FROM r.replay_lag)
 WAL_NOW_SQL = ("SELECT (CASE WHEN pg_catalog.pg_is_in_recovery() THEN pg_catalog.pg_last_wal_replay_lsn() "
                "ELSE pg_catalog.pg_current_wal_lsn() END)::text")
 REPLICA_STATUS_TTL_S = 15.0
-CATCH_UP_S = 5.0
+# How long on_replicas keeps a lagging replica pending: as long as it may legitimately hold replay
+# back (its max_standby_streaming_delay / max_standby_archive_delay: queries on a standby delay
+# replay for up to that long per conflict), plus a margin, never more than CATCH_UP_MAX_S.
+CATCH_UP_MARGIN_S = 15.0
+CATCH_UP_MAX_S = 300.0
+TERMINATE_EVERY_S = 0.2
 _replica_status: dict = {}
+
+
+class ReplicaRevocationIncomplete(errors.Unavailable):
+    """A login's change (new password, removal) is in force on the primary, but a replica didn't
+    replay it in time (or couldn't be reached), so sessions there signed in with the old password
+    may remain. Raised after every replica was tried."""
 
 
 def replicas(backend) -> list[dict]:
@@ -448,12 +622,16 @@ def _replica_conn(backend, address: str):
 
 def on_replicas(backend, role: str, role_oid: int | None = None) -> int:
     """End `role`'s sessions on every streaming replica as well (where the read pooler's server
-    connections are). First each replica is given a few seconds to replay what the primary has
-    written so far, so the new password (or the role's removal) is in force there before the
-    sessions end and a client can't sign straight back in with the old one. Sessions are found by
-    the role's OID (`role_oid`, taken before a DROP ROLE: once the drop is replayed their usename
-    reads NULL). Best effort: a replica that can't be reached is logged (it isn't serving the read
-    pooler either). Returns how many replicas were done."""
+    connections are), and keep ending them until that replica has replayed the primary's WAL as of
+    now (the new password, or the role's removal): until then the old password still signs in
+    there (PgBouncer's auth_query and the server's own check both run on the standby), and Postgres
+    never ends a session because its password changed. So each replica stays pending, its
+    sessions of the role ended every TERMINATE_EVERY_S, until it has replayed, then they are ended
+    once more; a replica may take as long as its max_standby_*_delay allows (any tenant can hold
+    replay back that long with a query on the standby), plus CATCH_UP_MARGIN_S. Sessions are found
+    by the role's OID (`role_oid`, taken before a DROP ROLE: once the drop is replayed their usename
+    reads NULL). A replica that doesn't catch up in time, or can't be reached, raises
+    ReplicaRevocationIncomplete once every replica was tried. Returns how many replicas were done."""
     if not hasattr(backend, "url"):
         return 0
     try:
@@ -466,27 +644,62 @@ def on_replicas(backend, role: str, role_oid: int | None = None) -> int:
                 return 0
             role_oid = found[0][0]
         target = backend._run(WAL_NOW_SQL, fetch=True)[0][0]
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         log.warning("could not list the engine's replicas to end %s's sessions there", role, exc_info=True)
-        return 0
-    done = 0
+        raise ReplicaRevocationIncomplete(
+            "the change is in force on the primary, but the replicas couldn't be listed to end the login's "
+            "sessions there", next_step="Try again in a minute.", retry_after=60) from exc
+    pending: dict = {}
+    failed: list[str] = []
     for addr in addrs:
         try:
-            with _replica_conn(backend, addr) as c:
-                deadline = time.monotonic() + CATCH_UP_S
-                while not c.execute("SELECT COALESCE(pg_catalog.pg_last_wal_replay_lsn() >= %s::pg_lsn, true)",
-                                    (target,)).fetchone()[0]:
-                    if time.monotonic() > deadline:
-                        log.warning("replica %s hasn't replayed %s yet; ending %s's sessions there anyway", addr,
-                                    target, role)
-                        break
-                    time.sleep(0.1)
-                c.execute("SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity "
-                          "WHERE usesysid = %s::oid", (int(role_oid),))
-                done += 1
+            c = _replica_conn(backend, addr)
+            pending[addr] = (c, time.monotonic() + _catch_up_bound(c))
         except Exception:  # noqa: BLE001
-            log.warning("could not end %s's sessions on the replica at %s", role, addr)
+            failed.append(f"{addr} (unreachable)")
+    done = 0
+    try:
+        while pending:
+            for addr, (c, deadline) in list(pending.items()):
+                try:
+                    # Replayed first, then the sessions end: once a check says replayed, no session
+                    # signed in with the old password can start there any more.
+                    replayed = c.execute("SELECT COALESCE(pg_catalog.pg_last_wal_replay_lsn() >= %s::pg_lsn, true)",
+                                         (target,)).fetchone()[0]
+                    c.execute("SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity "
+                              "WHERE usesysid = %s::oid", (int(role_oid),))
+                except Exception:  # noqa: BLE001
+                    failed.append(f"{addr} (connection lost)")
+                    pending.pop(addr)[0].close()
+                    continue
+                if replayed:
+                    done += 1
+                    pending.pop(addr)[0].close()
+                elif time.monotonic() > deadline:
+                    failed.append(f"{addr} (hasn't replayed {target})")
+                    pending.pop(addr)[0].close()
+            if pending:
+                time.sleep(TERMINATE_EVERY_S)
+    finally:
+        for c, _ in pending.values():
+            c.close()
+    if failed:
+        log.error("ending %s's sessions on the replicas is incomplete: %s", role, ", ".join(failed))
+        raise ReplicaRevocationIncomplete(
+            f"the change is in force on the primary, but {len(failed)} replica(s) didn't apply it in time, so "
+            "read-only sessions using the old password may remain there",
+            next_step="Try again once the replicas have caught up (the page shows their lag).", retry_after=60,
+            replicas=failed)
     return done
+
+
+def _catch_up_bound(c) -> float:
+    rows = c.execute("SELECT setting::int FROM pg_catalog.pg_settings "
+                     "WHERE name IN ('max_standby_streaming_delay', 'max_standby_archive_delay')").fetchall()
+    ms = [v for (v,) in rows]
+    if any(v < 0 for v in ms):  # -1: a conflicting query may hold replay back for ever
+        return CATCH_UP_MAX_S
+    return min(CATCH_UP_MAX_S, max(ms, default=30000) / 1000.0 + CATCH_UP_MARGIN_S)
 
 
 def replica_sessions(backend, roles: list[str]) -> set[str]:
@@ -541,7 +754,10 @@ def addresses(settings, backend) -> dict:
     if mode(settings) == "pooler":
         tx = (settings.pg_endpoint_host, settings.pg_endpoint_port)
         se = (settings.pg_endpoint_session_host or settings.pg_endpoint_host, settings.pg_endpoint_session_port)
-        out = {"transaction": tx, "session": se, "sslmode": "require", "pooled": True}
+        # require unless the operator gave the poolers a publicly verifiable certificate (TM-PGEP-3).
+        ssl = getattr(settings, "pg_endpoint_sslmode", "") or "require"
+        out = {"transaction": tx, "session": se, "sslmode": ssl if ssl in ("verify-ca", "verify-full") else "require",
+               "pooled": True}
     else:
         host = settings.pg_endpoint_host or backend.public_host
         port = settings.pg_endpoint_port if settings.pg_endpoint_host else backend.public_port
@@ -618,7 +834,14 @@ def enable(db, platform, proj, by: str | None):
 
 def disable(db, platform, proj) -> None:
     """Off: the person's login is dropped (sessions end), the allow-list is kept for next time but
-    lets nothing in. Fivetran's logins are Fivetran's to remove (strata/fivetran)."""
+    lets nothing in. Fivetran's logins are Fivetran's to remove (strata/fivetran).
+
+    The row is off ("disabling") before the engine is touched: the pooler's rules stop naming the
+    login and the converge pass never re-grants it. drop_login makes the login unusable first; if
+    dropping it then fails, the row says "disable_failed" and the controller's pass tries again
+    (retry_disabled). If even that first step failed (the engine unreachable), the error is the
+    caller's, and the row stays "disabling" for the controller to finish."""
+    from ...adapters.mercury import RoleNotDropped
     from ...models import StrataPgEndpoint
 
     row = db.get(StrataPgEndpoint, proj.id)
@@ -630,14 +853,55 @@ def disable(db, platform, proj) -> None:
         database, owner = main_database(db, proj)
     except errors.ControlPlaneError:
         pass
+    row.enabled, row.status, row.status_detail = False, "disabling", None
+    retire_reveal(db, row)
+    db.commit()
+    try:
+        drop_login(backend, row.login_role, database, owner)
+    except RoleNotDropped as exc:
+        row = db.get(StrataPgEndpoint, proj.id)
+        row.status = "disable_failed"
+        row.status_detail = "The login can no longer sign in; removing it from the engine is retried."[:300]
+        db.commit()
+        log.warning("turning off %s's endpoint: %s", proj.id, exc)
+        return
+    except ReplicaRevocationIncomplete:
+        row = db.get(StrataPgEndpoint, proj.id)
+        row.status, row.status_detail = "off", "Removed; ending its sessions on a replica didn't finish."
+        db.commit()
+        raise
+    row = db.get(StrataPgEndpoint, proj.id)
+    row.status, row.status_detail = "off", None
+
+
+def retry_disabled(platform, row, db) -> None:
+    """The controller's pass: finish removing the login of an endpoint turned off whose removal
+    didn't complete ("disabling", "disable_failed")."""
+    from ...models import Project
+
+    backend = engine(platform)
+    database, owner = row.database, None
+    proj = db.get(Project, row.project_id)
+    if proj is not None and proj.deleted_at is None:
+        try:
+            database, owner = main_database(db, proj)
+        except errors.ControlPlaneError:
+            pass
+    project_id = row.project_id
     db.commit()
     drop_login(backend, row.login_role, database, owner)
-    row = db.get(StrataPgEndpoint, proj.id)
-    row.enabled, row.status, row.status_detail = False, "off", None
-    retire_reveal(db, row)
+    from ...models import StrataPgEndpoint
+
+    row = db.get(StrataPgEndpoint, project_id)
+    if row is not None and not row.enabled:
+        row.status, row.status_detail = "off", None
 
 
 def rotate(db, platform, proj):
+    """A new password: set, kept for its one reveal, then every session signed in with the old one
+    ends, on the primary and on each replica once it has replayed the change (on_replicas). If a
+    replica can't be confirmed, the new password is still the one in force and revealable, and
+    ReplicaRevocationIncomplete says so."""
     from ...models import StrataPgEndpoint
 
     row = db.get(StrataPgEndpoint, proj.id)
@@ -647,10 +911,11 @@ def rotate(db, platform, proj):
     password = new_password()
     db.commit()
     _set_password(backend, row.login_role, password)
-    terminate(backend, row.login_role)  # sessions signed in with the old password end
     row = db.get(StrataPgEndpoint, proj.id)
     store_reveal(db, platform, proj, row, password)
-    return row
+    db.commit()
+    terminate(backend, row.login_role)  # sessions signed in with the old password end
+    return db.get(StrataPgEndpoint, proj.id)
 
 
 def reveal(db, platform, proj) -> str:
@@ -671,11 +936,18 @@ def reveal(db, platform, proj) -> str:
 
 
 def converge(platform, row, db, proj) -> None:
-    """Re-apply the login's grants (a restored main database is a new database without them)."""
+    """Re-apply the login's grants (a restored main database is a new database without them). A
+    login that is gone or was disarmed (a removal that failed half-way) gets nothing back: the row
+    says so, and turning the endpoint off and on again makes a new one."""
     backend = engine(platform)
     database, owner = main_database(db, proj)
+    if not armed(backend, row.login_role):
+        row.status, row.status_detail = "error", "The login is missing: turn the endpoint off and on again."
+        return
     ensure_direct(backend, database, owner, None, row.conn_limit)
     row.database = database
+    if row.status == "error":
+        row.status, row.status_detail = "on", None
 
 
 def purge(db, platform, project_id: str) -> None:

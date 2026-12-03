@@ -400,7 +400,8 @@ def test_every_threat_model_row_names_a_test_that_exists():
     assert len(rows) >= 18
     defined = set()
     for f in ("test_strata_pg_endpoint.py", "test_strata_pipelines.py", "test_strata_fivetran.py",
-              "test_strata_pg_read_pooler.py"):  # the read-only string (TM-PGEP-9..11)
+              "test_strata_pg_read_pooler.py",  # the read-only string (TM-PGEP-9..11)
+              "test_strata_pg_endpoint_isolation.py"):  # between tenants (TM-PGEP-12..18)
         defined |= set(re.findall(r"^def (test_\w+)", (root / "tests" / f).read_text(), re.M))
     for row in rows:
         named = re.findall(r"`(test_\w+)`", row)

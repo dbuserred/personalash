@@ -176,8 +176,11 @@ def test_strata_as_a_destination_with_a_loader_that_can_only_make_its_own_schema
         c.execute("CREATE SCHEMA hubspot")
         c.execute("CREATE TABLE hubspot.contacts (id int)")
         c.execute("INSERT INTO hubspot.contacts VALUES (1)")
+        # ...nor name a schema after the owner role ("$user" in the owner's search_path: its functions
+        # would run as the owner) or another of the project's roles.
         for bad in ("SELECT * FROM public.secrets_of_the_app", "CREATE TABLE public.x (a int)",
-                    "SELECT * FROM auth.users", f'SET ROLE "{cfg["user"][:-8]}"'):
+                    "SELECT * FROM auth.users", f'SET ROLE "{cfg["user"][:-8]}"',
+                    f'CREATE SCHEMA "{cfg["user"][:-8]}"', f'CREATE SCHEMA "{cfg["user"][:-8]}_authenticated"'):
             with pytest.raises(psycopg.Error):
                 c.execute(bad)
     (su, repl, inherit), = psycopg.connect(MERCURY_URL, autocommit=True).execute(

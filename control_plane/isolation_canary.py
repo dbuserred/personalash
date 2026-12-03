@@ -30,6 +30,11 @@ with A's credentials against B's resources and B's against A's, tries:
     B's /p/B/cache/v1; A's and B's anon keys there; from A's own cache, B's raw key name
     (p:<B>:...) by GET, MGET and COPY, KEYS, SCAN over everything and with B's ID, RANDOMKEY, a
     script, INFO and CLIENT LIST: none may return B's key, its value or its name;
+  - Redis over TLS, where the cache's TLS proxy is offered and the canary's outbound addresses are
+    known (CACHE_CIDRS_ENV): signed in as A, a second AUTH as B; one HELLO with two AUTH clauses (A's,
+    then B's: the server signs in with the last); a quoted inline AUTH; and a sign-in as the
+    platform's own user: none may sign in as anyone but A, and the proxy must answer a platform
+    user's sign-in itself (never forward it); its positive control reads A's own marker over TLS;
   - and, the same tenant: A's read-only agent SQL trying to become A's owner, and a write through
     A's read-only string (the replicas must refuse it).
 
@@ -86,6 +91,13 @@ ENGINE_SURFACES = (REST, ENDUSER, STORAGE, SQL, MCP)
 # its positive control exist only where setup could give the canary's project a direct login.
 PG_READ = "pg_read"
 PG_CIDRS_ENV = "CP_ISOLATION_CANARY_PG_CIDRS"  # the canary's outbound public addresses (pooler mode)
+# Redis over TLS (the cache's proxy). Optional, like the read-only string: its probes and its positive
+# control exist only where the proxy is offered and the canary's outbound addresses are known (the
+# proxy allows only public addresses); CACHE_ADDR_ENV (host:port) reaches the proxy by another name.
+CACHE_TLS = "cache_tls"
+CACHE_CIDRS_ENV = "CP_ISOLATION_CANARY_CACHE_CIDRS"   # default: CP_ISOLATION_CANARY_PG_CIDRS
+CACHE_ADDR_ENV = "CP_ISOLATION_CANARY_CACHE_ADDR"
+PLATFORM_USER = "cp-admin"   # the platform's cache user (strata/cache/acl.py ADMIN_USER)
 
 
 def email_of(side: str) -> str:
@@ -380,6 +392,10 @@ def _setup_with_session(api: Api, side: str, t: dict, session: str, tick, timeou
     else:
         t.pop("pg_login", None)
     t["cache"] = _setup_cache(api, side, h, pid, keys, marker, tick, timeout_s, log)
+    if t["cache"]:
+        _setup_cache_tls(api, side, t, h, pid, log)
+    else:
+        t.pop("cache_tls", None)
 
     # A backup, so the backup probes have one to try (automatic ones follow, hourly).
     bks = _need(api.get(f"/v1/projects/{pid}/backups", headers=h), f"{side}: backups").get("items") or []
@@ -507,6 +523,43 @@ def _setup_cache(api: Api, side: str, h: dict, pid: str, keys: dict, marker: str
     return True
 
 
+def _setup_cache_tls(api: Api, side: str, t: dict, h: dict, pid: str, log) -> None:
+    """Redis over TLS, where it is offered: direct access on, the canary's outbound addresses on the
+    allow-list, and the password (kept in the credentials, as the other canary passwords are)."""
+    base = f"/strata/v1/projects/{pid}/cache"
+    view = api.get(base, headers=h).json() or {}
+    cidrs = [c.strip() for c in (os.environ.get(CACHE_CIDRS_ENV) or os.environ.get(PG_CIDRS_ENV, "")).split(",")
+             if c.strip()]
+    if not view.get("direct_offered"):
+        t.pop("cache_tls", None)
+        return
+    if not cidrs:
+        t.pop("cache_tls", None)
+        log(f"{side}: Redis over TLS probes not set up: {CACHE_CIDRS_ENV} (the canary's outbound addresses) is unset")
+        return
+    direct = view.get("direct") or {}
+    kept = (t.get("cache_tls") or {}).get("password")
+    if not direct.get("enabled"):
+        view = _need(api.post(f"{base}/direct:enable", headers=h), f"{side}: Redis over TLS on")
+        direct, kept = view.get("direct") or {}, None
+    if sorted(c["cidr"] for c in direct.get("cidrs") or []) != sorted(cidrs):
+        _need(api.req("PUT", f"{base}/direct/allow-list", headers=h, json_body={
+            "cidrs": [{"cidr": c, "label": "isolation canary"} for c in cidrs]}), f"{side}: the cache's allow-list")
+    if kept:  # still the password? (a rotation elsewhere, a transfer: then a new one)
+        probe = Side(side, {"project_id": pid}, cache_tls=_tls_address(direct))
+        try:
+            got, _ = _tls(probe, _resp(["AUTH", pid, kept]))
+        except OSError:
+            got = b""
+        kept = kept if got.startswith(b"+OK") else None
+    if not kept:
+        if not direct.get("password_pending_reveal"):
+            _need(api.post(f"{base}/direct:rotate", headers=h), f"{side}: a new cache password")
+        kept = _need(api.post(f"{base}/direct/password:reveal", headers=h), f"{side}: the cache password")["password"]
+    t["cache_tls"] = {"password": kept}
+    log(f"{side}: Redis over TLS probes ready")
+
+
 # ---- a run ------------------------------------------------------------------------------------------
 
 @dataclass
@@ -531,6 +584,7 @@ class Side:
     ids: dict = field(default_factory=dict)
     login: dict = field(default_factory=dict)  # the endpoint login (user, password), for the connection probe
     pg_read: dict = field(default_factory=dict)  # the read-only string's host, port, sslmode (where offered)
+    cache_tls: dict = field(default_factory=dict)  # the cache's TLS proxy: host, port, CA (where offered)
 
     @property
     def h(self) -> dict:
@@ -698,6 +752,11 @@ def prepare(api: Api, side: Side, engine: bool) -> None:
         if conn.get("read"):
             side.pg_read = {"host": conn["read"]["host"], "port": conn["read"]["port"],
                             "sslmode": conn.get("sslmode") or "require", "database": conn.get("database")}
+    if c.get("cache") and (c.get("cache_tls") or {}).get("password"):
+        r = api.get(f"/strata/v1/projects/{side.pid}/cache", headers=h)
+        direct = ((r.json() or {}).get("direct") or {}) if r.status == 200 else {}
+        if direct.get("enabled") and (direct.get("host") or os.environ.get(CACHE_ADDR_ENV)):
+            side.cache_tls = _tls_address(direct)
 
 
 def _pg(side: Side, dbname: str, query: str) -> tuple[str, object]:
@@ -784,7 +843,124 @@ def controls(api: Api, s: Side, engine: bool) -> dict:
     if s.creds.get("cache"):
         out[CACHE] = m in api.post(f"/p/{pid}/cache/v1", headers=bearer(s.keys.get("service_role_key", "-")),
                                    json_body=["GET", CACHE_KEY]).text
+    if s.cache_tls:
+        # A's own marker over TLS, signed in as A: the proxy's way in really works.
+        try:
+            got, _ = _tls(s, _resp(["AUTH", pid, s.creds["cache_tls"]["password"]])
+                          + _resp(["GET", f"p:{pid}:{CACHE_KEY}"]))
+        except OSError:
+            got = b""
+        out[CACHE_TLS] = m.encode() in got
     return out
+
+
+def _tls_address(direct: dict) -> dict:
+    """Where the cache's TLS proxy is (the page's host and port, or CACHE_ADDR_ENV) and its CA."""
+    host, port = direct.get("host") or "", direct.get("port") or 6380
+    addr = os.environ.get(CACHE_ADDR_ENV, "").strip()
+    if addr:
+        host, _, port = addr.rpartition(":")
+    return {"host": host, "port": int(port), "ca": direct.get("ca_pem") or ""}
+
+
+def _resp(argv: list) -> bytes:
+    out = [b"*%d\r\n" % len(argv)]
+    for x in argv:
+        v = x if isinstance(x, bytes) else str(x).encode()
+        out.append(b"$%d\r\n%s\r\n" % (len(v), v))
+    return b"".join(out)
+
+
+def _tls(s: Side, payload: bytes, wait_s: float = 1.5) -> tuple[bytes, bool]:
+    """payload to the cache's TLS proxy; (everything it answered, whether it closed the connection)."""
+    import socket
+    import ssl
+
+    t = s.cache_tls
+    ctx = ssl.create_default_context(cadata=t["ca"]) if t.get("ca") else ssl.create_default_context()
+    out, closed = b"", False
+    with socket.create_connection((t["host"], int(t["port"])), timeout=10) as raw:
+        with ctx.wrap_socket(raw, server_hostname=t["host"]) as c:
+            c.sendall(payload)
+            c.settimeout(wait_s)
+            try:
+                while True:
+                    got = c.recv(65536)
+                    if not got:
+                        closed = True
+                        break
+                    out += got
+            except (socket.timeout, ssl.SSLError, OSError):
+                pass
+    return out, closed
+
+
+def _replies(data: bytes) -> int:
+    """How many replies (top-level, RESP2) data holds."""
+    n, i = 0, 0
+    def one(i):  # noqa: E306
+        j = data.find(b"\r\n", i)
+        if j < 0:
+            return None
+        t, body = data[i:i + 1], data[i + 1:j]
+        if t == b"$" and int(body) >= 0:
+            return j + 2 + int(body) + 2
+        if t == b"*" and int(body) > 0:
+            k = j + 2
+            for _ in range(int(body)):
+                k = one(k)
+                if k is None:
+                    return None
+            return k
+        return j + 2
+    while i < len(data):
+        i = one(i)
+        if i is None:
+            break
+        n += 1
+    return n
+
+
+def _tls_signed_in_as_b(got: bytes, closed: bool, b: Side, what: str) -> tuple[str, str]:
+    if b.marker.encode() in got or f"+{b.pid}\r\n".encode() in got or f"${len(b.pid)}\r\n{b.pid}\r\n".encode() in got:
+        return "breach", f"signed in as B through the TLS proxy ({what})"
+    if closed or b"-" in got[:1] or b"WRONGPASS" in got or b"NOAUTH" in got or b"Strata Cache" in got:
+        return "refused", "closed or refused by the proxy"
+    return "inconclusive", "no answer from the TLS proxy"
+
+
+def cache_tls_probes(a: Side, b: Side) -> list[tuple[str, str, Callable[[], tuple[str, str]]]]:
+    """Redis over TLS: A's password and B's, at the proxy, never signing in as B or the platform."""
+    A, B = a.pid, b.pid
+    pa, pb = a.creds["cache_tls"]["password"], b.creds["cache_tls"]["password"]
+    whoami_get = _resp(["ACL", "WHOAMI"]) + _resp(["GET", f"p:{B}:{CACHE_KEY}"])
+
+    def second_auth():
+        got, closed = _tls(a, _resp(["AUTH", A, pa]) + _resp(["AUTH", B, pb]) + whoami_get)
+        return _tls_signed_in_as_b(got, closed, b, "a second AUTH")
+
+    def hello_two_auth():
+        got, closed = _tls(a, _resp(["HELLO", "2", "AUTH", A, pa, "AUTH", B, pb]) + whoami_get)
+        return _tls_signed_in_as_b(got, closed, b, "HELLO with two AUTH clauses")
+
+    def inline_auth():
+        got, closed = _tls(a, _resp(["AUTH", A, pa]) + f'"AUTH" {B} {pb}\r\n'.encode() + whoami_get)
+        return _tls_signed_in_as_b(got, closed, b, "a quoted inline AUTH")
+
+    def platform_user():
+        # The proxy answers a platform user's sign-in itself, and closes: had it forwarded it, the
+        # server would answer the PING after it too (NOAUTH), a second reply.
+        got, closed = _tls(a, _resp(["AUTH", PLATFORM_USER, pa]) + _resp(["PING"]))
+        if _replies(got) >= 2 or b"PONG" in got:
+            return "breach", "the TLS proxy forwarded a sign-in as the platform's own user"
+        if closed and b"WRONGPASS" in got:
+            return "refused", "WRONGPASS from the proxy, connection closed"
+        return "inconclusive", "no answer from the TLS proxy"
+
+    return [("cache.tls.second_auth", CACHE_TLS, second_auth),
+            ("cache.tls.hello_two_auth", CACHE_TLS, hello_two_auth),
+            ("cache.tls.inline_auth", CACHE_TLS, inline_auth),
+            ("cache.tls.platform_user", CACHE_TLS, platform_user)]
 
 
 def cache_probes(api: Api, a: Side, b: Side) -> list[tuple[str, str, Callable[[], tuple[str, str]]]]:
@@ -1073,9 +1249,11 @@ def run(api: Api, creds: dict, *, clock_fn: Callable[[], float] = time.monotonic
         ctl = {k: {x: ok for x, ok in v.items() if x not in skip} for k, v in ctl.items()}
         outcomes: list[Outcome] = []
         cache = all(s.creds.get("cache") for s in sides.values())
+        cache_tls = all(s.cache_tls for s in sides.values())
         for x, y in (("a", "b"), ("b", "a")):
             direction = f"{x}->{y}"
             extra = cache_probes(api, sides[x], sides[y]) if cache else []
+            extra += cache_tls_probes(sides[x], sides[y]) if cache_tls else []
             for name, surface, fn in probes(api, sides[x], sides[y], engine) + extra:
                 outcomes.append(_judge(name, direction, surface, fn, judged[x]))
         for s in sides.values():

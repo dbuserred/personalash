@@ -12,6 +12,12 @@ The HTTP API (the data plane; Upstash's REST format, so @upstash/redis works wit
   base64` returns strings base64-encoded ("OK" excepted), as Upstash does. Errors are
   {"error": "..."} with a 4xx/5xx status (in a pipeline, per command with 200).
 
+  The key is checked before a byte of the body is read; then at most the plan's request size is.
+  Each command is checked (commands.py: allowed, at most 64 keys, none twice where a copy redoes
+  work) and charged what it can add to the project's memory (commands.growth, its sources sized
+  for COPY and the stores) before anything runs. The replies are read against a budget (the plan's
+  memory, at most MAX_RESPONSE_BYTES): past it, 413. SCAN's cursor is sealed for the project.
+
 Management (the console; owners change direct access, viewers see the page):
 
   GET  /strata/v1/projects/{id}/cache                           connection details, plan limits, usage
@@ -25,18 +31,22 @@ Enabling and disabling the cache itself is the project's services API (POST /v1/
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
+import secrets
 import time
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from ... import errors
 from ...api.deps import CTX, DB
 from . import acl, commands as C, service as S
-from .backend import AuthFailed, CommandError, Unreachable
+from .backend import AuthFailed, CommandError, ReplyTooLarge, Unreachable, reply_size
 
 router = APIRouter(prefix="/p/{ref}", tags=["strata cache"])
 manage = APIRouter(prefix="/strata/v1", tags=["strata cache"])
@@ -44,6 +54,9 @@ BASE = "/projects/{project_id}/cache"
 
 MAX_PIPELINE = 1000
 MAX_SCAN_COUNT = 1000
+SCAN_STEP = 1000                 # server buckets one SCAN step looks at
+SCAN_STEPS = 100                 # steps one HTTP SCAN may take before it hands back a (sealed) cursor
+MAX_RESPONSE_BYTES = 32 * 1024 ** 2   # one HTTP response, at most (and at most the plan's memory)
 
 Key = Annotated[str | None, Header(alias="apikey")]
 Auth = Annotated[str | None, Header()]
@@ -155,12 +168,43 @@ def _clean(msg: str, pid: str) -> str:
     return str(msg).replace(acl.prefix(pid), "")
 
 
-def _scan(b, pid: str, argv: list[str]):
-    """SCAN, as the platform, only ever under the project's prefix; names come back without it."""
-    pre = acl.prefix(pid)
-    cursor = argv[1] if len(argv) > 1 else "0"
-    if not cursor.isdigit():
+def _cursor_key(platform) -> bytes:
+    return hashlib.sha256(b"strata-cache-scan-cursor\0" + (platform.settings.master_key or "").encode()).digest()
+
+
+def _seal_cursor(platform, pid: str, cursor: int) -> str:
+    """The server's SCAN cursor, sealed for one project: a project can hand it back, never read it
+    (its value is a position in the whole server's hash table, so it would tell how many keys every
+    tenant holds), and it opens for no other project."""
+    key, nonce = _cursor_key(platform), secrets.token_bytes(8)
+    pad = hmac.new(key, b"pad\0" + pid.encode() + nonce, hashlib.sha256).digest()[:8]
+    body = nonce + bytes(a ^ b for a, b in zip(int(cursor).to_bytes(8, "big"), pad))
+    tag = hmac.new(key, b"tag\0" + pid.encode() + body, hashlib.sha256).digest()[:8]
+    return base64.urlsafe_b64encode(body + tag).decode().rstrip("=")
+
+
+def _open_cursor(platform, pid: str, token: str) -> int:
+    try:
+        raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+    except (ValueError, TypeError):
+        raise C.Refused("invalid cursor") from None
+    if len(raw) != 24:
         raise C.Refused("invalid cursor")
+    key, body, tag = _cursor_key(platform), raw[:16], raw[16:]
+    if not hmac.compare_digest(tag, hmac.new(key, b"tag\0" + pid.encode() + body, hashlib.sha256).digest()[:8]):
+        raise C.Refused("invalid cursor")
+    pad = hmac.new(key, b"pad\0" + pid.encode() + body[:8], hashlib.sha256).digest()[:8]
+    return int.from_bytes(bytes(a ^ b for a, b in zip(body[8:], pad)), "big")
+
+
+def _scan(b, platform, pid: str, argv: list[str]):
+    """SCAN, as the platform, only ever under the project's prefix; names come back without it.
+    The server's walk covers every tenant's keys, so it goes on here (SCAN_STEP buckets a step, at
+    most SCAN_STEPS steps) until it has the COUNT asked for or is done: a project with no keys gets
+    cursor "0" at once, however many keys the others hold, and any other cursor is sealed."""
+    pre = acl.prefix(pid)
+    token = argv[1] if len(argv) > 1 else "0"
+    cursor = 0 if token == "0" else _open_cursor(platform, pid, token)
     match, count, typ = "*", 10, None
     i = 2
     while i < len(argv):
@@ -176,14 +220,18 @@ def _scan(b, pid: str, argv: list[str]):
         else:
             typ = argv[i + 1]
         i += 2
-    cmd = ["SCAN", cursor, "MATCH", pre + match, "COUNT", str(count)] + (["TYPE", typ] if typ else [])
-    nxt, keys = b.admin(*cmd)
-    own = []
-    for k in keys:
-        name = k if isinstance(k, bytes) else str(k).encode()
-        if name.startswith(pre.encode()):
-            own.append(name[len(pre):])
-    return [nxt, own]
+    own: list[bytes] = []
+    for _ in range(SCAN_STEPS):
+        cmd = ["SCAN", str(cursor), "MATCH", pre + match, "COUNT", str(SCAN_STEP)] + (["TYPE", typ] if typ else [])
+        nxt, keys = b.admin(*cmd)
+        for k in keys:
+            name = k if isinstance(k, bytes) else str(k).encode()
+            if name.startswith(pre.encode()):
+                own.append(name[len(pre):])
+        cursor = int(nxt)
+        if cursor == 0 or len(own) >= count:
+            break
+    return ["0" if cursor == 0 else _seal_cursor(platform, pid, cursor), own]
 
 
 def _size(n: int) -> str:
@@ -195,37 +243,79 @@ def _size(n: int) -> str:
     return f"{max(1, n // 1024)} KB"
 
 
-def _admit(b, proj, row, lim: dict, n: int, grow: int) -> None:
-    """The plan's commands-a-second (shared by every API pod and the TLS proxy, counted on the
-    cache) and memory quota (the meter's last reading, plus what was written since)."""
+def size_sources(b, need: list[tuple[bytes, str]]) -> dict:
+    """What commands.growth needs to size amplifying commands: {(key, kind): n} (and each byte-sized
+    key's encoding), asked as the platform (the keys are the project's own: the API prefixed them)."""
+    if not need:
+        return {}
+    ask: list[list] = []
+    for key, kind in need:
+        ask += [["XLEN", key]] if kind == "entries" else [["MEMORY", "USAGE", key, "SAMPLES", "0"],
+                                                          ["OBJECT", "ENCODING", key]]
+    got, out, i = b.admin_many(ask), {}, 0
+    for key, kind in need:
+        if kind == "entries":
+            out[(key, "entries")] = got[i] if isinstance(got[i], int) else 0
+            i += 1
+            continue
+        n, enc = got[i], got[i + 1]
+        i += 2
+        if isinstance(n, CommandError):
+            raise errors.Unavailable("the cache didn't answer", retry_after=1)
+        out[(key, "bytes")] = n if isinstance(n, int) else 0
+        out[(key, "encoding")] = enc.decode() if isinstance(enc, bytes) else (enc if isinstance(enc, str) else "")
+    return out
+
+
+def _admit(b, proj, row, lim: dict, n: int, run: int, grow: int) -> None:
+    """The plan's commands a second (shared by every API pod and the TLS proxy, counted on the
+    cache) and memory quota (the meter's last reading, plus what was let in since: commands.growth,
+    an upper bound on what each command can add). Only commands let through count for usage
+    (`run`: those not refused one by one in a pipeline)."""
     sec = int(time.time())
     ops_key = S.OPS_KEY.format(pid=proj.id, sec=sec)
-    cmds = [["INCRBY", ops_key, str(n)], ["EXPIRE", ops_key, "2"],
-            ["INCRBY", S.METER_OPS_KEY.format(pid=proj.id), str(n)]]
+    wkey = S.WRITTEN_KEY.format(pid=proj.id)
+    cmds = [["INCRBY", ops_key, str(n)], ["EXPIRE", ops_key, "2"]]
     if grow:
-        cmds.append(["INCRBY", S.WRITTEN_KEY.format(pid=proj.id), str(grow)])
+        cmds.append(["INCRBY", wkey, str(grow)])
     out = b.admin_many(cmds)
     if any(isinstance(x, CommandError) for x in out):
         raise errors.Unavailable("the cache didn't answer", retry_after=1)
     if int(out[0]) > lim["ops_per_s"]:
+        if grow:
+            b.admin("DECRBY", wkey, str(grow))
         raise errors.Throttled(f"more than {lim['ops_per_s']} cache commands a second for this project "
                                f"({lim['plan']} plan)", retry_after=1, scope=proj.id,
                                next_step="Slow down, batch commands in a pipeline, or move to a larger plan.")
     if grow:
-        if row.over_quota or (row.used_bytes or 0) + int(out[3]) > lim["memory_bytes"]:
-            b.admin("DECRBY", S.WRITTEN_KEY.format(pid=proj.id), str(grow))
+        if row.over_quota or (row.used_bytes or 0) + int(out[2]) > lim["memory_bytes"]:
+            b.admin("DECRBY", wkey, str(grow))
             raise OverQuota(f"the project's cache is full: the {lim['plan']} plan holds "
                             f"{_size(lim['memory_bytes'])}", scope=proj.id,
                             next_step="Delete keys or let them expire (reads and deletes still work), or move "
                                       "to a larger plan.")
+    if run:
+        b.admin("INCRBY", S.METER_OPS_KEY.format(pid=proj.id), str(run))
 
 
-def _run(request: Request, db, ref: str, apikey, authorization, encoding, mode: str):
-    platform = request.app.state.platform
-    try:
+def response_cap(lim: dict) -> int:
+    """The most one HTTP response may hold: the plan's memory, at most MAX_RESPONSE_BYTES."""
+    return min(MAX_RESPONSE_BYTES, int(lim["memory_bytes"]))
+
+
+def _authorize(platform, ref: str, apikey, authorization):
+    """Who is calling, and their plan: everything that needs no body. A request without the project's
+    service_role key is refused here, before a byte of its body is read."""
+    with platform.sessions() as db:
         proj, row = _project_and_row(db, platform, ref, apikey, authorization)
         lim = S.limits(db, proj)
-        raw = _body_limited(request, lim["request_bytes"])
+        db.expunge(proj)
+        db.expunge(row)
+        return proj, row, lim
+
+
+def _run(request: Request, platform, proj, row, lim, raw: bytes, encoding, mode: str):
+    try:
         try:
             body = json.loads(raw or b"null")
         except ValueError:
@@ -236,59 +326,92 @@ def _run(request: Request, db, ref: str, apikey, authorization, encoding, mode: 
         if len(cmds) > MAX_PIPELINE:
             raise errors.PayloadTooLarge(f"at most {MAX_PIPELINE} commands in one request")
         argvs = [_argv(c) for c in cmds]
-        names, refusals = [], {}
+        pid = proj.id
+        names, refusals, needs = [], {}, {}
         for i, a in enumerate(argvs):
             try:
                 name = C.check(a)
                 if mode == "multi" and name in C.PLATFORM:
                     raise C.Refused("SCAN can't run inside a transaction")
                 C.key_positions(a)
+                C.check_keys(a)
+                if C.growing(name):
+                    needs[i] = C.sources(C.prefixed(a, pid))
             except C.Refused as exc:
                 name, refusals[i] = None, str(exc)
             names.append(name)
+        b = S.backend(platform)
+        sizes = size_sources(b, sorted({x for n in needs.values() for x in n}))
+        grow = 0
+        for i in needs:
+            if i in refusals:
+                continue
+            try:
+                grow += C.growth(C.prefixed(argvs[i], pid), int(lim["request_bytes"]), sizes)
+            except C.Refused as exc:
+                names[i], refusals[i] = None, str(exc)
         if refusals and mode != "pipeline":
             raise errors.InvalidRequest("ERR " + next(iter(refusals.values())))
-        grow = sum(sum(len(x.encode()) for x in a) for i, a in enumerate(argvs)
-                   if i not in refusals and C.growing(names[i]))
-        b = S.backend(platform)
-        _admit(b, proj, row, lim, len(argvs), grow)
-        results = _execute(b, platform, proj, row, argvs, names, refusals, transaction=mode == "multi")
+        _admit(b, proj, row, lim, len(argvs), len(argvs) - len(refusals), grow)
+        cap = response_cap(lim)
+        try:
+            results = _execute(b, platform, proj, row, argvs, names, refusals, transaction=mode == "multi",
+                               max_reply_bytes=cap)
+        except ReplyTooLarge:
+            raise errors.PayloadTooLarge(
+                f"the replies are larger than the {_size(cap)} one response may hold (the commands ran)",
+                scope=pid, next_step="Read large values in parts (GETRANGE, LRANGE with a range, HSCAN/SSCAN/ZSCAN "
+                                     "with COUNT) or over several requests.") from None
     except errors.ControlPlaneError as exc:
         return _fail(request, exc)
     except (Unreachable, AuthFailed) as exc:
-        db.rollback()
-        S.log.warning("cache: %s's request failed: %s", ref, type(exc).__name__)
+        S.log.warning("cache: %s's request failed: %s", proj.id, type(exc).__name__)
         return _fail(request, errors.Unavailable("the cache isn't answering just now", retry_after=2,
                                                   next_step="Retry shortly."))
     from ..inactivity import touch
 
     touch(platform, proj.id, "cache")
     b64 = (encoding or "").strip().lower() == "base64"
-    pid = proj.id
     if mode == "one":
         r = results[0]
         if isinstance(r, CommandError):
             request.state.error = "command error"
             return JSONResponse({"error": _clean(str(r), pid)}, status_code=400)
-        return JSONResponse({"result": _enc(r, b64)})
-    if mode == "multi" and results and all(isinstance(r, CommandError) for r in results) \
+        out = JSONResponse({"result": _enc(r, b64)})
+    elif mode == "multi" and results and all(isinstance(r, CommandError) for r in results) \
             and str(results[0]).startswith("EXECABORT"):
         return JSONResponse({"error": _clean(str(results[0]), pid)}, status_code=400)
-    return JSONResponse([{"error": _clean(str(r), pid)} if isinstance(r, CommandError) else {"result": _enc(r, b64)}
-                         for r in results])
+    else:
+        out = JSONResponse([{"error": _clean(str(r), pid)} if isinstance(r, CommandError) else {"result": _enc(r, b64)}
+                            for r in results])
+    if len(out.body) > cap:  # encoded (base64, JSON escapes) past the cap: refused all the same
+        del out
+        return _fail(request, errors.PayloadTooLarge(
+            f"the response is larger than the {_size(cap)} one response may hold (the commands ran)", scope=pid,
+            next_step="Read large values in parts (GETRANGE, LRANGE with a range, HSCAN/SSCAN/ZSCAN with COUNT) "
+                      "or over several requests."))
+    return out
 
 
-def _execute(b, platform, proj, row, argvs, names, refusals, *, transaction: bool) -> list:
+def _execute(b, platform, proj, row, argvs, names, refusals, *, transaction: bool, max_reply_bytes: int) -> list:
     pid, user, password = proj.id, acl.username(proj.id), S.internal_password(platform, row)
     out: list = [None] * len(argvs)
     batch: list[int] = []
+    left = [max_reply_bytes]
+
+    def spend(v) -> None:
+        left[0] -= reply_size(v)
+        if left[0] < 0:
+            raise ReplyTooLarge("the replies are larger than one response may hold")
 
     def flush():
         if not batch:
             return
-        res = b.as_user(user, password, [C.prefixed(argvs[i], pid) for i in batch], transaction=transaction)
+        res = b.as_user(user, password, [C.prefixed(argvs[i], pid) for i in batch], transaction=transaction,
+                        max_reply_bytes=max(0, left[0]))
         for i, r in zip(batch, res):
             out[i] = r if isinstance(r, CommandError) else C.unprefixed(names[i], r, pid)
+            spend(r)
         batch.clear()
 
     for i, a in enumerate(argvs):
@@ -298,7 +421,8 @@ def _execute(b, platform, proj, row, argvs, names, refusals, *, transaction: boo
         elif names[i] in C.PLATFORM:
             flush()
             try:
-                out[i] = _scan(b, pid, a)
+                out[i] = _scan(b, platform, pid, a)
+                spend(out[i])
             except C.Refused as exc:
                 out[i] = CommandError("ERR " + str(exc))
             except CommandError as exc:
@@ -309,49 +433,52 @@ def _execute(b, platform, proj, row, argvs, names, refusals, *, transaction: boo
     return out
 
 
-def _body_limited(request: Request, limit: int) -> bytes:
+async def _read_body(request: Request, limit: int) -> bytes:
+    """The body, up to the plan's request size (read only once the caller is known)."""
     n = request.headers.get("content-length")
     if n and n.isdigit() and int(n) > limit:
         raise errors.PayloadTooLarge(f"the request is larger than the plan's {limit // 1024} KB")
-    raw = request.state.cache_body
-    if len(raw) > limit:
-        raise errors.PayloadTooLarge(f"the request is larger than the plan's {limit // 1024} KB")
-    return raw
-
-
-async def _read(request: Request, ceiling: int = 64 * 1024 ** 2) -> None:
-    """The body, read before the (sync) handler runs; refused past the largest plan's size."""
-    n = request.headers.get("content-length")
-    if n and n.isdigit() and int(n) > ceiling:
-        raise errors.PayloadTooLarge("the request is too large")
     chunks, size = [], 0
     async for c in request.stream():
         size += len(c)
-        if size > ceiling:
-            raise errors.PayloadTooLarge("the request is too large")
+        if size > limit:
+            raise errors.PayloadTooLarge(f"the request is larger than the plan's {limit // 1024} KB")
         chunks.append(c)
-    request.state.cache_body = b"".join(chunks)
+    return b"".join(chunks)
 
 
-Body = Depends(_read)
+async def _serve(request: Request, ref: str, apikey, authorization, encoding, mode: str):
+    """The credential first (no body read: TM-CACHE-6), then the body up to the plan's size, then the
+    commands (sync: the cache client and the store, in the thread pool)."""
+    platform = request.app.state.platform
+    try:
+        proj, row, lim = await run_in_threadpool(_authorize, platform, ref, apikey, authorization)
+        raw = await _read_body(request, int(lim["request_bytes"]))
+    except errors.ControlPlaneError as exc:
+        return _fail(request, exc)
+    except (Unreachable, AuthFailed) as exc:
+        S.log.warning("cache: %s's request failed: %s", ref, type(exc).__name__)
+        return _fail(request, errors.Unavailable("the cache isn't answering just now", retry_after=2,
+                                                  next_step="Retry shortly."))
+    return await run_in_threadpool(_run, request, platform, proj, row, lim, raw, encoding, mode)
 
 
-@router.post("/cache/v1", dependencies=[Body])
-def cache_command(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None,
-                  upstash_encoding: Encoding = None):
-    return _run(request, db, ref, apikey, authorization, upstash_encoding, "one")
+@router.post("/cache/v1")
+async def cache_command(ref: str, request: Request, apikey: Key = None, authorization: Auth = None,
+                        upstash_encoding: Encoding = None):
+    return await _serve(request, ref, apikey, authorization, upstash_encoding, "one")
 
 
-@router.post("/cache/v1/pipeline", dependencies=[Body])
-def cache_pipeline(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None,
-                   upstash_encoding: Encoding = None):
-    return _run(request, db, ref, apikey, authorization, upstash_encoding, "pipeline")
+@router.post("/cache/v1/pipeline")
+async def cache_pipeline(ref: str, request: Request, apikey: Key = None, authorization: Auth = None,
+                         upstash_encoding: Encoding = None):
+    return await _serve(request, ref, apikey, authorization, upstash_encoding, "pipeline")
 
 
-@router.post("/cache/v1/multi-exec", dependencies=[Body])
-def cache_multi_exec(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None,
-                     upstash_encoding: Encoding = None):
-    return _run(request, db, ref, apikey, authorization, upstash_encoding, "multi")
+@router.post("/cache/v1/multi-exec")
+async def cache_multi_exec(ref: str, request: Request, apikey: Key = None, authorization: Auth = None,
+                           upstash_encoding: Encoding = None):
+    return await _serve(request, ref, apikey, authorization, upstash_encoding, "multi")
 
 
 # ---- management -------------------------------------------------------------------------------------------------

@@ -201,6 +201,11 @@ class Settings:
     # the other two never change.
     pg_endpoint_read_host: str = ""
     pg_endpoint_read_port: int = 5432
+    # What the strings say about the poolers' certificate (pooler mode). "require" (the default):
+    # encrypted, server not verified (CloudNativePG's own CA, which customers don't have). An
+    # operator who gave the poolers a certificate from a public CA for pg_endpoint_host
+    # (deploy/aws/README.md, "Certificates") sets "verify-full". TM-PGEP-3.
+    pg_endpoint_sslmode: str = "require"
     # ---- Strata Cache (control_plane/strata/cache; docs/strata.md, "Cache") --------------------------
     # CP_STRATA_CACHE=on offers a per-project Redis-compatible cache (Valkey). Its own cluster
     # (CP_STRATA_CACHE_URL, the `cp-admin` ACL user's CP_STRATA_CACHE_PASSWORD), never the platform's
@@ -216,6 +221,9 @@ class Settings:
     strata_cache_port: int = 6380
     strata_cache_ca: str = ""
     strata_cache_meter_every_s: float = 30.0
+    # The most any request body may be, app-wide (control_plane/bodylimit.py; routes that need more,
+    # Storage's uploads, say so there). CP_MAX_BODY_BYTES.
+    max_body_bytes: int = 16 * 1024 ** 2
     # ---- end Strata Cache ---------------------------------------------------------------------------
     # Pipelines may write to a directory on this server (destination kind `local`): development,
     # kind and tests only. Unset: off.
@@ -357,6 +365,9 @@ class Settings:
             pg_endpoint_namespace=e("CP_PG_ENDPOINT_NAMESPACE", "cp").strip(),
             pg_endpoint_read_host=e("CP_PG_ENDPOINT_READ_HOST", "").strip(),
             pg_endpoint_read_port=int(e("CP_PG_ENDPOINT_READ_PORT", "5432")),
+            pg_endpoint_sslmode=(e("CP_PG_ENDPOINT_SSLMODE", "require").strip().lower()
+                                 if e("CP_PG_ENDPOINT_SSLMODE", "require").strip().lower()
+                                 in ("require", "verify-ca", "verify-full") else "require"),
             # Strata Cache (on|off; 1/true/yes also mean on)
             strata_cache=e("CP_STRATA_CACHE", "off").strip().lower() in ("on", "1", "true", "yes"),
             strata_cache_url=e("CP_STRATA_CACHE_URL", "").strip(),
@@ -366,6 +377,7 @@ class Settings:
             strata_cache_ca=(_read_optional(e("CP_STRATA_CACHE_CA_FILE", "").strip())
                              or _ca_b64(e("CP_STRATA_CACHE_CA_B64", ""))),
             strata_cache_meter_every_s=float(e("CP_STRATA_CACHE_METER_EVERY_S", "30")),
+            max_body_bytes=int(e("CP_MAX_BODY_BYTES", str(16 * 1024 ** 2))),
             pipelines_local_dir=e("CP_PIPELINES_LOCAL_DIR", "").strip(),
             tls_cert_file=e("CP_TLS_CERT", ""),
             tls_key_file=e("CP_TLS_KEY", ""),

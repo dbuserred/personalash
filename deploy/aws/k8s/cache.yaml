@@ -11,7 +11,7 @@
 # made by cache.py (a Network Load Balancer on AWS, ClusterIP on kind).
 #
 # Third-party images are pinned by tag and digest, both at least 14 days old when pinned:
-#   valkey/valkey 8.1.11-alpine (released 2026-10-27; BSD-3-Clause)
+#   valkey/valkey 8.1.12-alpine (released 2026-11-18, a security release; BSD-3-Clause)
 #   oliver006/redis_exporter v1.97.0 (released 2026-11-04; MIT)
 apiVersion: v1
 kind: Namespace
@@ -46,7 +46,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: valkey
-          image: valkey/valkey:8.1.11-alpine@sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a
+          image: valkey/valkey:8.1.12-alpine@sha256:9971099af41c36e887aabdfe22b80c0fe45df949163dfc9cb434febc57cfc3fc
           command: ["valkey-server", "/etc/valkey/valkey.conf"]
           ports:
             - {containerPort: 6379, name: valkey}
@@ -172,6 +172,10 @@ spec:
             - {name: CP_STRATA_CACHE_URL, value: "redis://strata-cache.cp-cache.svc:6379/0"}
             - {name: CP_STRATA_CACHE_PROXY_LISTEN, value: "0.0.0.0:6380"}
             - {name: CP_STRATA_CACHE_PROXY_REPLICAS, value: "__CACHE_PROXY_REPLICAS__"}
+            # Upstream connections for every project together, across the replicas: Valkey's
+            # maxclients (4000) less a reserve for the control plane, the proxy's own and the exporter
+            # (deploy/aws/cache.py PROXY_MAX_UPSTREAM).
+            - {name: CP_STRATA_CACHE_PROXY_MAX_UPSTREAM, value: "3000"}
             - {name: CP_STRATA_CACHE_TLS_CERT_FILE, value: /etc/strata-cache-tls/tls.crt}
             - {name: CP_STRATA_CACHE_TLS_KEY_FILE, value: /etc/strata-cache-tls/tls.key}
             - name: CP_STRATA_CACHE_PROXY_PASSWORD

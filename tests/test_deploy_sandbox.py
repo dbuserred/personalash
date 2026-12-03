@@ -71,6 +71,16 @@ def test_on_the_api_and_controller_send_work_to_the_workers():
         assert env["CP_SANDBOX_TOKEN"]["valueFrom"] == {"secretKeyRef": {"name": "cp-control-plane-sandbox", "key": "token"}}
     svc = _obj(docs, "Service", "cp-control-plane-sandbox")
     assert svc["spec"]["ports"] == [{"name": "http", "port": 8090, "targetPort": "http"}]
+    # dbt goes to the dbt workers, with their own token: the controller only (TM-SANDBOX-11).
+    for key in ("token", "dbt-token", "metrics-token"):
+        assert len(base64.b64decode(secret["data"][key])) == 48
+    assert len({secret["data"][k] for k in ("token", "dbt-token", "metrics-token")}) == 3
+    ctl = _env(_obj(docs, "Deployment", "cp-control-plane-controller")["spec"]["template"]["spec"]["containers"][0])
+    assert ctl["CP_SANDBOX_DBT_URL"]["value"] == "http://cp-control-plane-sandbox-dbt.cp.svc:8090"
+    assert ctl["CP_SANDBOX_DBT_TOKEN"]["valueFrom"] == {"secretKeyRef": {"name": "cp-control-plane-sandbox", "key": "dbt-token"}}
+    api = _env(_obj(docs, "Deployment", "cp-control-plane-api")["spec"]["template"]["spec"]["containers"][0])
+    assert not {"CP_SANDBOX_DBT_URL", "CP_SANDBOX_DBT_TOKEN"} & set(api)
+    assert _obj(docs, "Service", "cp-control-plane-sandbox-dbt")["spec"]["selector"]["app.kubernetes.io/component"] == "sandbox-dbt"
 
 
 @needs_helm
@@ -91,15 +101,18 @@ def test_a_worker_holds_nothing_of_the_platforms():
     env = _env(c)
     assert "CP_SANDBOX_TOKEN" not in env and env["CP_SANDBOX_TOKEN_FILE"]["value"] == "/var/run/secrets/cp-sandbox/token"
     assert not [e for e in c["env"] if "valueFrom" in e]  # no secret as an environment variable
+    assert env["CP_SANDBOX_KIND"]["value"] == "analytics" and env["CP_SANDBOX_DBT_SLOTS"]["value"] == "0"
     assert c["securityContext"]["readOnlyRootFilesystem"] is True
     assert c["securityContext"]["allowPrivilegeEscalation"] is False
     assert c["securityContext"]["capabilities"] == {"drop": ["ALL"]}
     assert c["readinessProbe"]["httpGet"] == {"path": "/healthz", "port": "http"}
-    # Sized from the 768 MB runner budget: 3Gi = the worker's 512 MB + 1 dbt run + 2 runners.
-    assert c["resources"] == {"requests": {"cpu": "250m", "memory": "1Gi"}, "limits": {"memory": "3Gi"}}
+    # Sized from the 768 MB runner budget: 3Gi = the worker's 512 MB + 3 runners (no dbt here);
+    # scratch space bounded (TM-SANDBOX-12).
+    assert c["resources"] == {"requests": {"cpu": "250m", "memory": "1Gi", "ephemeral-storage": "256Mi"},
+                              "limits": {"memory": "3Gi", "ephemeral-storage": "2Gi"}}
     from control_plane import sandbox
 
-    assert sandbox.analytics_slots(3 * 1024 ** 3, 1) == 2
+    assert sandbox.analytics_slots(3 * 1024 ** 3, 1) == 2 and sandbox.analytics_slots(3 * 1024 ** 3, 0) == 3
     # Only the sessions (read-write) and the datasets (read-only) of the data volume.
     mounts = {m["mountPath"]: m for m in c["volumeMounts"]}
     assert mounts["/data/analytics"]["subPath"] == "analytics" and not mounts["/data/analytics"].get("readOnly")
@@ -107,7 +120,10 @@ def test_a_worker_holds_nothing_of_the_platforms():
     assert not [m for m in c["volumeMounts"] if m["name"] == "data" and "subPath" not in m]
     vols = {v["name"]: v for v in spec["volumes"]}
     assert vols["token"]["secret"]["items"] == [{"key": "token", "path": "token"}]
-    assert vols["metrics-token"]["secret"]["items"] == [{"key": "CP_METRICS_TOKEN", "path": "token"}]
+    # The workers' own metrics token, never the API's (TM-SANDBOX-15).
+    assert vols["metrics-token"]["secret"] == {"secretName": "cp-control-plane-sandbox", "defaultMode": 0o440,
+                                               "optional": True, "items": [{"key": "metrics-token", "path": "token"}]}
+    assert vols["tmp"]["emptyDir"] == {"sizeLimit": "1Gi"}
     assert not [v for v in spec["volumes"] if "hostPath" in v]
     # The namespace's admission rules: every container with CPU and memory requests, non-root, no
     # escalation, no capabilities, a read-only root; no host namespaces or ports.
@@ -123,6 +139,36 @@ def test_a_worker_holds_nothing_of_the_platforms():
 
 
 @needs_helm
+def test_the_dbt_workers_hold_no_data_at_all():
+    docs = _render(*STAGING)
+    dep = _obj(docs, "Deployment", "cp-control-plane-sandbox-dbt")
+    spec = dep["spec"]["template"]["spec"]
+    assert dep["spec"]["replicas"] == 2 and spec["automountServiceAccountToken"] is False
+    assert spec["enableServiceLinks"] is False and "initContainers" not in spec
+    (c,) = spec["containers"]
+    env = _env(c)
+    assert env["CP_SANDBOX_KIND"]["value"] == "dbt" and env["CP_SANDBOX_DBT_SLOTS"]["value"] == "1"
+    assert env["CP_DBT_WORK_DIR"]["value"] == "/tmp/dbt" and "CP_SANDBOX_TOKEN" not in env
+    assert not [e for e in c["env"] if "valueFrom" in e] and "envFrom" not in c
+    # No data volume, no claim: nothing of any tenant's.
+    assert {v["name"] for v in spec["volumes"]} == {"tmp", "token", "metrics-token"}
+    assert {m["mountPath"] for m in c["volumeMounts"]} == {"/tmp", "/var/run/secrets/cp-sandbox", "/var/run/secrets/cp-metrics"}
+    vols = {v["name"]: v for v in spec["volumes"]}
+    assert vols["token"]["secret"]["items"] == [{"key": "dbt-token", "path": "token"}]
+    assert vols["tmp"]["emptyDir"] == {"sizeLimit": "5Gi"}
+    assert c["resources"]["limits"]["ephemeral-storage"] == "6Gi"
+    assert {"cpu", "memory"} <= set(c["resources"]["requests"])
+    assert c["securityContext"] == {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                    "capabilities": {"drop": ["ALL"]}}
+    assert spec["securityContext"]["runAsNonRoot"] is True
+    labels = dep["spec"]["template"]["metadata"]["labels"]
+    assert labels["app.kubernetes.io/name"] == "control-plane-sandbox" and labels["app.kubernetes.io/component"] == "sandbox-dbt"
+    assert _obj(docs, "PodDisruptionBudget", "cp-control-plane-sandbox-dbt")["spec"]["selector"]["matchLabels"] == {
+        "app.kubernetes.io/name": "control-plane-sandbox", "app.kubernetes.io/instance": "cp",
+        "app.kubernetes.io/component": "sandbox-dbt"}
+
+
+@needs_helm
 def test_the_workers_network_policy():
     docs = _render(*STAGING)
     pol = _obj(docs, "NetworkPolicy", "cp-control-plane-sandbox")["spec"]
@@ -135,12 +181,21 @@ def test_the_workers_network_policy():
                       "app.kubernetes.io/component": c} for c in ("api", "controller")]
     assert prom["from"] == [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "cp-monitoring"}},
                              "podSelector": {"matchLabels": {"app": "prometheus"}}}]
-    dns, engine = pol["egress"]
+    # The analytics workers reach nothing at all, not even DNS (TM-SANDBOX-11).
+    assert pol["egress"] == []
+    assert "ipBlock" not in yaml.safe_dump(pol)
+    # The dbt workers: jobs from the controller only; out to DNS and the engine's 5432 only.
+    dpol = _obj(docs, "NetworkPolicy", "cp-control-plane-sandbox-dbt")["spec"]
+    assert dpol["policyTypes"] == ["Ingress", "Egress"]
+    assert dpol["podSelector"]["matchLabels"]["app.kubernetes.io/component"] == "sandbox-dbt"
+    jobs, prom = dpol["ingress"]
+    assert [p["podSelector"]["matchLabels"]["app.kubernetes.io/component"] for p in jobs["from"]] == ["controller"]
+    dns, engine = dpol["egress"]
     assert dns["ports"] == [{"port": 53, "protocol": "UDP"}, {"port": 53, "protocol": "TCP"}]
     assert dns["to"][0]["podSelector"] == {"matchLabels": {"k8s-app": "kube-dns"}}
     assert engine == {"to": [{"podSelector": {"matchLabels": {"cnpg.io/cluster": "engine"}}}],
                       "ports": [{"port": 5432, "protocol": "TCP"}]}
-    assert "ipBlock" not in yaml.safe_dump(pol)  # nowhere outside the cluster, not even the metadata service
+    assert "ipBlock" not in yaml.safe_dump(dpol)  # nowhere outside the cluster, not even the metadata service
 
 
 @needs_helm
@@ -172,7 +227,9 @@ def test_workers_need_the_shared_volume():
 def test_the_values_say_where_gvisor_is_on():
     staging = yaml.safe_load((ROOT / "deploy/aws/values-staging.yaml").read_text())["sandbox"]
     assert staging["enabled"] is True and staging["runtimeClassName"] == ""
-    assert staging["replicas"] == 2 and staging["resources"]["requests"] == {"cpu": "250m", "memory": "1Gi"}
+    assert staging["replicas"] == 2
+    assert staging["resources"]["requests"] == {"cpu": "250m", "memory": "1Gi", "ephemeral-storage": "256Mi"}
+    assert staging["dbt"]["replicas"] == 2 and staging["dbt"]["slots"] == 1
     assert "rehearsal has proved" in (ROOT / "deploy/aws/values-staging.yaml").read_text()
     rehearsal = yaml.safe_load((ROOT / "deploy/aws/values-rehearsal.yaml").read_text())
     assert rehearsal["sandbox"]["enabled"] is True and rehearsal["sandbox"]["runtimeClassName"] == "gvisor"
@@ -315,8 +372,12 @@ def test_the_rehearsal_checks_the_workers_and_kind_shares_a_directory():
 def test_prometheus_scrapes_the_workers():
     mon = (ROOT / "deploy/monitoring/k8s/monitoring.yaml").read_text()
     job = mon[mon.index("job_name: cp-sandbox"):mon.index("job_name: engine")]
-    assert "credentials_file: /etc/prometheus/secrets/metrics-token" in job
-    assert "__meta_kubernetes_pod_label_app_kubernetes_io_component" in job and "regex: sandbox" in job
+    # The workers' own token (TM-SANDBOX-15), both kinds of worker.
+    assert "credentials_file: /etc/prometheus/secrets/sandbox-metrics-token" in job
+    assert "__meta_kubernetes_pod_label_app_kubernetes_io_component" in job and "regex: sandbox|sandbox-dbt" in job
+    fn = _function("metrics_token_secret")
+    assert "--from-file=sandbox-metrics-token=<(secret_field cp-control-plane-sandbox metrics-token" in fn
+    assert "metrics_token_secret" in _function("monitoring") and "metrics_token_secret" in _function("rotate")
 
 
 def test_the_check_script_runs_in_an_api_pod_and_says_how_it_went():

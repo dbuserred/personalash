@@ -1,7 +1,7 @@
 """Who may run what on the customer cache: one Valkey ACL user per project, its key and channel
 patterns, the commands it may run, and its passwords.
 
-Verified on the pinned server (Valkey 8.1.11, the image deploy/aws/k8s/cache.yaml runs; the tests
+Verified on the pinned server (Valkey 8.1.12, the image deploy/aws/k8s/cache.yaml runs; the tests
 run against the same binary with CP_TEST_CACHE_URL). An ACL key pattern (`~p:<project>:*`) is
 checked against a command's *key arguments* only:
 
@@ -87,6 +87,8 @@ NEVER = frozenset(("keys scan randomkey dbsize info flushdb flushall config debu
                    "waitaof memory|stats memory|doctor memory|purge memory|malloc-stats object|help").split())
 
 # What may still run when the project is over its memory quota: reads, and what frees memory.
+# Not XREADGROUP: it reads, but it also stores a consumer (its name) and a pending-entries record
+# for every entry it delivers, so an over-quota project could still grow by it (verified on 8.1.11).
 SHRINKING = frozenset(("del unlink getdel expire pexpire expireat pexpireat persist lpop rpop lmpop ltrim lrem "
                        "spop srem zrem zpopmin zpopmax zmpop zremrangebyrank zremrangebyscore zremrangebylex hdel "
                        "xdel xtrim xack").split())
@@ -96,7 +98,7 @@ READS = frozenset(("get getrange strlen mget lcs substr getbit bitcount bitpos b
                    "hrandfield hscan smembers sismember smismember scard srandmember sinter sintercard sunion sdiff "
                    "sscan zcard zcount zscore zmscore zrank zrevrank zrange zrangebyscore zrevrangebyscore "
                    "zrangebylex zrevrangebylex zrevrange zlexcount zrandmember zunion zinter zintercard zdiff "
-                   "zscan xlen xrange xrevrange xread xreadgroup xpending xinfo|stream xinfo|groups "
+                   "zscan xlen xrange xrevrange xread xpending xinfo|stream xinfo|groups "
                    "xinfo|consumers pfcount geodist geohash geopos georadius_ro georadiusbymember_ro geosearch "
                    "sort_ro").split())
 OVER_QUOTA_ALLOWED = tuple(c for c in DIRECT_ALLOWED
@@ -135,8 +137,11 @@ def sha256_hex(password: str) -> str:
 def internal_password(master_key: str, project_id: str, generation: int) -> str:
     """The password the HTTP API signs in as the project's user with: derived from the platform's
     master key, the project and the cache's generation (bumped by a transfer and by rotation), so it
-    is never stored and a new generation stops the old one. Customers never see it."""
-    key = hashlib.sha256(b"strata-cache-internal\0" + (master_key or "").encode()).digest()
+    is never stored and a new generation stops the old one. Customers never see it. Without a master
+    key it would be a constant anyone can compute from a project's (public) ID: refused."""
+    if not master_key:
+        raise ValueError("Strata Cache needs the platform's master key (CP_MASTER_KEY)")
+    key = hashlib.sha256(b"strata-cache-internal\0" + master_key.encode()).digest()
     return hmac.new(key, f"{check_project(project_id)}:{int(generation)}".encode(), hashlib.sha256).hexdigest()
 
 
@@ -154,12 +159,23 @@ def project_rule(project_id: str, password_hashes: list[str], *, on: bool = True
             + [f"~{pre}*", "resetchannels", f"&{pre}*", "-@all"] + ["+" + c for c in allowed])
 
 
+# The proxy sizes what an amplifying command (COPY, SUNIONSTORE...) would copy before it lets one
+# through, and how many entries an XREADGROUP could add to a group's pending list: these, and only
+# these, on project keys (a selector: they can't be combined with the root's HGETALL or INCRBY).
+PROXY_SIZING = ("memory|usage", "object|encoding", "xlen")
+
+
 def proxy_rule(password_hash: str) -> list[str]:
-    """The TLS proxy: reads who may connect (`_cp:proxy:*`) and counts commands per project and
-    second (`_cp:ops:*`, shared with the HTTP API's count). No project's keys."""
-    return ["reset", "on", "#" + password_hash, f"%R~{PLATFORM_PREFIX}proxy:*", f"~{PLATFORM_PREFIX}ops:*",
-            "resetchannels", "-@all", "+hgetall", "+incrby", "+expire", "+ping", "+auth", "+hello",
-            "+client|setname"]
+    """The TLS proxy: reads who may connect (`_cp:proxy:*`), counts commands per project and second
+    (`_cp:ops:*`, shared with the HTTP API's count) and for usage (`_cp:opsm:*`), counts the bytes it
+    lets in (`_cp:wr:*`, shared with the HTTP API: the memory quota between the meter's passes), and
+    sizes the sources of amplifying commands (PROXY_SIZING, read-only, on `p:*`). It reads and
+    writes no project's values."""
+    pre = PLATFORM_PREFIX
+    return ["reset", "on", "#" + password_hash, f"%R~{pre}proxy:*", f"~{pre}ops:*", f"~{pre}opsm:*",
+            f"~{pre}wr:*", "resetchannels", "-@all", "+hgetall", "+hmget", "+incrby", "+expire", "+ping",
+            "+auth", "+hello", "+client|setname",
+            "(%R~p:* " + " ".join("+" + c for c in PROXY_SIZING) + ")"]
 
 
 def exporter_rule(password_hash: str) -> list[str]:

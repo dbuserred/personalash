@@ -113,6 +113,18 @@ app.kubernetes.io/component: sandbox
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
 {{- end -}}
+{{/* The dbt workers: the same name label (the engine's policy admits them by it and their component),
+     their own component, so their Service, policy and budget select them alone. */}}
+{{- define "cp.sandboxDbtSelector" -}}
+app.kubernetes.io/name: control-plane-sandbox
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: sandbox-dbt
+{{- end -}}
+{{- define "cp.sandboxDbtLabels" -}}
+{{ include "cp.sandboxDbtSelector" . }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
+{{- end -}}
 {{- define "cp.sandboxSecret" -}}{{ .Values.sandbox.existingSecret | default (printf "%s-sandbox" (include "cp.name" .)) }}{{- end -}}
 
 {{/* The API's and the controller's way to the workers: with it, analytics runners and dbt runs go
@@ -126,5 +138,18 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
     secretKeyRef:
       name: {{ include "cp.sandboxSecret" . }}
       key: token
+{{- end }}
+{{- end -}}
+
+{{/* The controller's way to the dbt workers (dbt runs go there, with their own token). */}}
+{{- define "cp.sandboxDbtClientEnv" -}}
+{{- if .Values.sandbox.enabled }}
+- name: CP_SANDBOX_DBT_URL
+  value: {{ printf "http://%s-sandbox-dbt.%s.svc:%v" (include "cp.name" .) .Release.Namespace .Values.sandbox.port | quote }}
+- name: CP_SANDBOX_DBT_TOKEN
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "cp.sandboxSecret" . }}
+      key: dbt-token
 {{- end }}
 {{- end -}}

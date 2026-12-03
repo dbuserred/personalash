@@ -640,7 +640,15 @@ def main() -> int:
                 time.sleep(0.2)
         deadline = time.time() + 600
         while not heartbeat.exists() and time.time() < deadline:  # the controller's cold first pass
+            if controller.poll() is not None:  # it exited: say why now, not after a 10-minute wait
+                break
             time.sleep(0.5)
+        if not heartbeat.exists():
+            controller_log.flush()
+            tail = (work / "controller.log").read_text(errors="replace").splitlines()[-60:]
+            state = f"exited with {controller.returncode}" if controller.poll() is not None else "still running"
+            print(f"the controller never finished its first pass ({state}); the end of its log:", flush=True)
+            print("\n".join("  " + line for line in tail) or "  (empty)", flush=True)
         print(f"running: {a.active_tenants:,} active tenants, up to {a.active_dbs:,} running databases, "
               f"{a.minutes:g} min ...", flush=True)
         world = World(a, fleet["sizes"], fleet["tenants"], password_key, a.db)

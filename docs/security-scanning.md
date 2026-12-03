@@ -116,8 +116,20 @@ exact one that was reviewed, running with no more privilege than it needs.
 ### How staging signs
 
 After the `image` job pushes `cp-staging/control-plane:<commit>`, it makes a CycloneDX SBOM of the
-image with Trivy. Then it runs `deploy.sh sign`, which runs `deploy/ci/sign_image.sh` once for
-each region's ECR (ECR replicates the image to the recovery region, so it is signed there as well).
+image with Trivy. Then it runs `deploy.sh sign --image <tag>@<digest>`, which runs
+`deploy/ci/sign_image.sh` once for each region's ECR (ECR replicates the image to the recovery
+region, so it is signed there as well).
+
+- **Only what this run pushed.** The digest is the one `docker push` printed, and the tag in ECR
+  must name it. `deploy.sh sign` refuses a region whose tag names another digest (pushed there
+  first by someone else) and a bare tag. If the commit's tag already exists (a re-run), the job uses
+  it only if this workflow signed it, with provenance naming the same commit; anything else stops
+  the run: check who pushed it, delete the tag, run again.
+- **Only the signing job could sign.** The workflow grants `contents: read`; each job that assumes
+  the deploy role asks for `id-token: write` itself (`image`, `primary`, `recovery`, `report`), and
+  only `image` runs cosign. Every job runs code from main and holds the deploy role anyway.
+- **The base image by digest.** The Dockerfile's `FROM` lines name the multi-arch index digest
+  (with the tag, for reading); Renovate moves it two weeks after a push.
 
 - **Keyless.** cosign trades the job's GitHub OIDC token (`id-token: write`) for a Fulcio
   certificate that lasts ten minutes. The certificate names the workflow:
@@ -167,19 +179,31 @@ with `kind load`, the signature policy is left out and the other policies stay.
 ### The admission policies
 
 `deploy/aws/policies/cluster-policies.yaml` is the source, in Audit mode. `deploy/aws/policies.py`
-renders it for a mode and an environment. The policies apply to pods in `cp`, `cp-*` and
-`cnpg-system`. In `kube-system` they apply only to pods labelled `policies.strata/managed: "true"`
-(our own installers). They check by rule, not against a list of today's pods:
+renders it for a mode and an environment. The policies apply to pods in `cp`, `cp-*`,
+`cnpg-system` and `external-secrets` (the operator whose IAM role reads `cp-secrets`). In
+`kube-system` they apply only to pods labelled `policies.strata/managed: "true"` (our own
+installers), and only in the background scan: Kyverno's webhooks never see `kube-system`, but the
+policies' `matchConditions` name it, as Kyverno applies them to the scan too. They check by rule,
+not against a list of today's pods:
 
 | Policy / rule | Requires | Exception? |
 |---|---|---|
-| `strata-verify-images` / `verify-control-plane-image` | An image from our registries (staging's ECR `cp-*/…`, the rehearsal's `kind-registry:5000`) carries a signature and SLSA provenance from the staging workflow on main (rehearsal: the run's key). In Enforce, the pod is pinned to the verified digest. Pods only, so a Deployment's template keeps its tag. | no |
+| `strata-verify-images` / `verify-control-plane-image` | An image from our registries (staging's ECR `cp-*/…` under every ECR hostname: `dkr.ecr`, `dkr.ecr-fips`, `dkr-ecr.….on.aws`, `dkr-ecr-fips.….on.aws`; the rehearsal's `kind-registry:5000`) carries a signature and SLSA provenance from the staging workflow on main (rehearsal: the run's key). In Enforce, the pod is pinned to the verified digest. Pods only, so a Deployment's template keeps its tag. | no |
+| `strata-image-references` / `allowed-registries` | Every image is ours (this environment's registry) or from a repository `deploy/` pins: `ghcr.io/cloudnative-pg/{postgresql,cloudnative-pg,pgbouncer}`, `ghcr.io/external-secrets/external-secrets`, `axllent/mailpit`, `boky/postfix`, `valkey/valkey`, `oliver006/redis_exporter`, `curlimages/curl`, `hashicorp/vault`, `prom/prometheus`, `prom/alertmanager`, `registry.k8s.io/kube-state-metrics/kube-state-metrics`, written as `deploy/` writes them (Docker Hub without `docker.io/`). A new one is added to the list, in review. | no |
 | `strata-image-references` / `require-digest` | Every other image is `name:tag@sha256:…` | no |
 | `strata-image-references` / `disallow-latest` | No `:latest`, and no image without a tag | no |
 | `strata-resource-requests` / `require-requests` | CPU and memory requests on every container and init container | no |
 | `strata-pod-security` / `run-as-non-root`, `no-privilege-escalation`, `drop-all-capabilities`, `added-capabilities` (only `NET_BIND_SERVICE` may be added), `read-only-root-fs` | What the names say | yes, with a reason |
 | `strata-pod-security` / `privileged`, `host-namespaces` (network, PID, IPC, host ports), `host-path` | None of these | `kube-system` only, with a reason |
-| `strata-pod-security` / `exception-has-reason` | An exception names only those checks, with a reason of at least 20 characters | n/a |
+| `strata-pod-security` / `allowed-capabilities` | Even with an exception, a container adds back only `NET_BIND_SERVICE`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`, `SETGID`, `SETUID`, `SYS_CHROOT` (Postfix's; all in the runtime's default set). `SYS_ADMIN`, `SYS_MODULE`, `SYS_PTRACE`, `NET_ADMIN`, `NET_RAW`, `BPF`, `ALL` and the rest are refused. | no |
+| `strata-pod-security` / `seccomp`, `proc-mount`, `apparmor`, `sysctls`, `volume-types`, `host-process` | Kubernetes' restricted profile: a seccomp profile (RuntimeDefault or Localhost) on the pod or every container, never Unconfined; `procMount` Default; AppArmor never Unconfined (field or annotation); only the safe sysctls; volumes only `configMap`, `secret`, `emptyDir`, `persistentVolumeClaim`, `projected`, `downwardAPI`, `ephemeral` (and `hostPath`, which `host-path` refuses); no Windows host process | no |
+| `strata-pod-security` / `exception-has-reason` | An exception names only the exceptable checks, with a reason of at least 20 characters | n/a |
+| `strata-poolers` / `pooler-pod-template` | A CloudNativePG Pooler in `cp` has deploy's pod template: one container `pgbouncer` on the PgBouncer image `pg_endpoint.py` pins (the policy is rendered with it), resources and securityContext only, `bootstrap-controller` without an image, no other pod field, the one label, no `policies.strata/*` annotation | no |
+| `strata-poolers` / `controller-changes-pg-hba-only` | A service account in `cp` (the controller may patch the Poolers) changes nothing but `spec.pgbouncer.pg_hba`; the deploy role may change the rest | no |
+
+Every pod-security rule looks at ephemeral containers too: `kubectl debug` in our namespaces needs
+an allowed image by digest and a restricted security context (a custom profile with
+`readOnlyRootFilesystem: true`), like any other container.
 
 An exception is two annotations on the pod, or on a Deployment's, Job's or CronJob's pod template:
 
@@ -199,10 +223,18 @@ Modes, switching to Enforce, reading the reports and rolling back are in
 `tests/test_admission_policies.py` checks the following offline:
 
 - the policies parse and render for every mode and environment;
-- every image under `deploy/` is ours or pinned by digest;
+- every image under `deploy/` is ours or pinned by digest, and the registry allowlist is exactly the
+  repositories `deploy/` pins;
 - every exception names real checks and gives a reason;
 - both workflows sign with pinned tools;
 - Kyverno's chart is pinned with its checksum, and its images are the chart's version by digest.
+
+`tests/test_admission_regressions.py` holds the findings fixed since (TM-INFRA-13 and 14). With the
+Kyverno CLI (`KYVERNO_BIN`) it runs the rendered policies in Enforce over the attacks and over every
+workload `deploy/` runs (the manifests with their placeholders filled, the pods `mail.py` and
+`pg_endpoint.py` write, and, with `HELM_BIN`, the chart for staging and the rehearsal); without the
+CLI those tests skip. The CLI cannot load `webhookConfiguration`, so those runs leave it out and the
+`matchConditions` are checked on their own.
 
 ## Updating the scanners
 

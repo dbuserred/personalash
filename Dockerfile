@@ -1,11 +1,14 @@
 # The control plane: API (`serve`), controller (`controller`) and operational commands, one image.
-FROM python:3.13-slim-trixie AS build
+# The base image by tag (for reading) and by its multi-arch index digest (what is pulled: the image we
+# sign is built from exactly this). Renovate moves the digest (pinDigests), two weeks after a push.
+# Python 3.13.18, Debian trixie, pushed 2026-11-07.
+FROM python:3.13-slim-trixie@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90 AS build
 WORKDIR /src
 COPY pyproject.toml README.md LICENSE ./
 COPY control_plane ./control_plane
 RUN pip wheel --no-cache-dir --wheel-dir /wheels '.[postgres,datasets,dbt,valkey]'
 
-FROM python:3.13-slim-trixie
+FROM python:3.13-slim-trixie@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90
 # pg_dump / pg_restore for Mercury backups and sealing (a client at least as new as the server).
 # Debian's security updates are applied on every build, so a fixed CVE in the base image's
 # packages doesn't wait for the next base-image release.

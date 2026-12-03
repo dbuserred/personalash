@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import logging
-import zlib
 from datetime import timedelta
 
 from sqlalchemy import select
@@ -34,9 +33,33 @@ PROXY_KEY = acl.PLATFORM_PREFIX + "proxy:user:{pid}"
 WRITTEN_KEY = acl.PLATFORM_PREFIX + "wr:{pid}"       # bytes the HTTP API let in since the meter's last pass
 OPS_KEY = acl.PLATFORM_PREFIX + "ops:{pid}:{sec}"     # commands this second (HTTP API rate limit)
 METER_OPS_KEY = acl.PLATFORM_PREFIX + "opsm:{pid}"    # commands since the meter's last pass (usage)
-EXACT_KEYS = 2000          # a project's first keys in a pass are each measured; beyond, one in SAMPLE_EVERY
+EXACT_KEYS = 2000          # kept for the stand-in's tests: every key is measured, on the server and here
 SAMPLE_EVERY = 16
 SCAN_COUNT = 1000
+METER_BATCH = 200          # keys one meter script measures (it holds the server while it runs)
+# One step of the meter, run by the server itself (as cp-admin: no tenant can run a script): a SCAN
+# batch, and every project key in it measured exactly (MEMORY USAGE ... SAMPLES 0: every element of
+# an aggregate, not an estimate from its first few), summed per project. Nothing is sampled, so no
+# choice of key names or element order hides a byte; and the API process gets back one small reply
+# per batch instead of a reply per key.
+METER_SCRIPT = """
+local r = redis.call('SCAN', ARGV[1], 'MATCH', 'p:prj_*', 'COUNT', ARGV[2])
+local per, order = {}, {}
+for _, k in ipairs(r[2]) do
+  if string.len(k) > 27 and string.sub(k, 27, 27) == ':' then
+    local pid = string.sub(k, 3, 26)
+    local m = redis.call('MEMORY', 'USAGE', k, 'SAMPLES', '0')
+    if not per[pid] then per[pid] = {0, 0}; table.insert(order, pid) end
+    per[pid][1] = per[pid][1] + 1
+    if m then per[pid][2] = per[pid][2] + m end
+  end
+end
+local out = {r[1]}
+for _, pid in ipairs(order) do
+  table.insert(out, pid); table.insert(out, per[pid][1]); table.insert(out, per[pid][2])
+end
+return out
+"""
 DELETE_BATCH = 500
 MAX_CIDRS = 50
 
@@ -175,7 +198,10 @@ def apply_acl(db, platform, proj, row, state: str | None = None, *, kill: bool =
                 continue
         b.admin_many([["DEL", pkey],
                       ["HSET", pkey, "project", proj.id, "on", "1", "cidrs", json.dumps(cidrs),
-                       "connections", str(lim["connections"]), "ops_per_s", str(lim["ops_per_s"])]])
+                       "connections", str(lim["connections"]), "ops_per_s", str(lim["ops_per_s"]),
+                       # The memory quota, for the proxy's count between the meter's passes (TM-CACHE-6).
+                       "memory", str(lim["memory_bytes"]), "used", str(int(row.used_bytes or 0)),
+                       "max_value", str(lim["request_bytes"])]])
     else:
         b.admin("DEL", pkey)
     if kill or state == "off":
@@ -376,31 +402,28 @@ def _project_of(key: str) -> str | None:
 
 
 def measure(b) -> dict[str, list]:
-    """One pass over the keyspace: {project: [keys, estimated bytes]}. A project's first EXACT_KEYS
-    keys are each measured (MEMORY USAGE); beyond, one key in SAMPLE_EVERY (by a hash of its name),
-    weighted. Valkey can't sum memory by prefix; this is the estimate quotas are enforced on."""
+    """One pass over the keyspace: {project: [keys, bytes]}, every key measured exactly (MEMORY USAGE
+    with SAMPLES 0), on the server by METER_SCRIPT a batch at a time. Valkey can't sum memory by
+    prefix; this is what quotas are enforced on. (The stand-in has no scripts: it is asked key by key.)"""
     per: dict[str, list] = {}
     cursor = b"0"
     while True:
-        cursor, keys = b.admin("SCAN", cursor, "MATCH", "p:prj_*", "COUNT", str(SCAN_COUNT))
-        ask, weights = [], []
-        for k in keys:
-            name = _s(k)
-            pid = _project_of(name)
-            if pid is None:
-                continue
-            st = per.setdefault(pid, [0, 0])
-            st[0] += 1
-            if st[0] <= EXACT_KEYS:
-                ask.append(["MEMORY", "USAGE", k, "SAMPLES", "5"])
-                weights.append((pid, 1))
-            elif zlib.crc32(name.encode("utf-8", "surrogateescape")) % SAMPLE_EVERY == 0:
-                ask.append(["MEMORY", "USAGE", k, "SAMPLES", "5"])
-                weights.append((pid, SAMPLE_EVERY))
-        if ask:
-            for (pid, w), r in zip(weights, b.admin_many(ask)):
-                if isinstance(r, int):
-                    per[pid][1] += r * w
+        if b.real:
+            got = b.admin("EVAL", METER_SCRIPT, "0", cursor, str(METER_BATCH))
+            cursor = got[0]
+            for i in range(1, len(got) - 2, 3):
+                pid = _s(got[i])
+                if acl.PROJECT_ID.match(pid):
+                    st = per.setdefault(pid, [0, 0])
+                    st[0] += int(got[i + 1])
+                    st[1] += int(got[i + 2])
+        else:
+            cursor, keys = b.admin("SCAN", cursor, "MATCH", "p:prj_*", "COUNT", str(SCAN_COUNT))
+            mine = [(pid, k) for k in keys if (pid := _project_of(_s(k))) is not None]
+            for (pid, _), r in zip(mine, b.admin_many([["MEMORY", "USAGE", k, "SAMPLES", "0"] for _, k in mine])):
+                st = per.setdefault(pid, [0, 0])
+                st[0] += 1
+                st[1] += r if isinstance(r, int) else 0
         if _s(cursor) == "0":
             break
     return per
@@ -427,13 +450,19 @@ def meter_pass(platform, mine=None) -> int:
             rows = [r for r in rows if mine(db, r.tenant_id)]
         if not rows:
             return 0
-        # The counters first, read and reset, so what is written during the scan counts next time.
-        resets = b.admin_many([["GETDEL", WRITTEN_KEY.format(pid=r.project_id)] for r in rows]
+        # The counters first. What was written so far is read, not reset: it keeps counting against
+        # the quota until this pass's reading is in the store, and only then is it taken off (below),
+        # so the quota never forgets a write while the pass runs. (Writes during the scan may count
+        # twice for a pass: on the safe side.)
+        resets = b.admin_many([["GET", WRITTEN_KEY.format(pid=r.project_id)] for r in rows]
                               + [["GETDEL", METER_OPS_KEY.format(pid=r.project_id)] for r in rows])
+        written = {r.project_id: _int(v) for r, v in zip(rows, resets[:len(rows)])}
         ops = {r.project_id: _int(v) for r, v in zip(rows, resets[len(rows):])}
         per = measure(b)
         users = {_s(u) for u in (b.admin("ACL", "USERS") or [])}
         now = clock.now()
+        followups: list[list] = []
+        measured: set[str] = set()
         for row in rows:
             proj = db.get(Project, row.project_id)
             res = db.get(Resource, row.resource_id) if row.resource_id else None
@@ -441,6 +470,7 @@ def meter_pass(platform, mine=None) -> int:
                 purge(db, platform, row.project_id)
                 continue
             n, used = per.get(row.project_id, [0, 0])
+            measured.add(row.project_id)
             quota = limits(db, proj)["memory_bytes"]
             _usage(db, platform, proj, res, row, used, ops.get(row.project_id, 0), now)
             row.keys, row.used_bytes, row.measured_at = n, int(used), now
@@ -453,7 +483,16 @@ def meter_pass(platform, mine=None) -> int:
                     changed += 1
                 except (Unreachable, CommandError) as exc:
                     row.last_error = f"the cache didn't take the change: {exc}"[:300]
+            elif row.direct_enabled and state != "off":
+                # The proxy's view of the quota: this reading (it counts what it lets in on top).
+                pkey = PROXY_KEY.format(pid=proj.id)
+                followups.append(["HSET", pkey, "used", str(int(used)), "memory", str(quota)])
         db.commit()
+        # This reading is stored: what it measured comes off the written counters.
+        followups += [["DECRBY", WRITTEN_KEY.format(pid=pid), str(n)] for pid, n in written.items()
+                      if n and pid in measured]
+        if followups:
+            b.admin_many(followups)
     return changed
 
 

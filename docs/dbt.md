@@ -55,7 +55,12 @@ control plane never imports dbt: only the sandboxed process does.
    directories and `/dev/shm` are covered by empty tmpfs, so is the work directory
    (`CP_DBT_WORK_DIR`, where other runs keep theirs) with only this run's directory bound back
    in (TM-DBT-9), and the network namespace has no
-   interface but a downed loopback. The database is reached through a Unix socket in the run
+   interface but a downed loopback. Then the boot code enters a nested user + mount namespace,
+   which locks every one of those mounts (none can be unmounted or made writable again from
+   inside), and drops every capability (bounding set, `capset`, locked securebits) and sets
+   `no_new_privs` before dbt is imported (TM-SANDBOX-10); it refuses to start dbt with any
+   capability left. A run's directory is capped as a whole too (2 GB or 200,000 files; the run is
+   stopped past it: TM-SANDBOX-12). The database is reached through a Unix socket in the run
    directory that Strata forwards to the database host and port only (doing TLS itself when the
    engine requires it).
 6. **Results.** The log is captured, redacted (the run's password, DSNs, tokens) and capped at
@@ -74,7 +79,7 @@ runtime around it).
 |---|---|---|
 | What dbt's process gets | its own user, network, mount and PID namespaces: no network but the socket bridge, a read-only filesystem but its run directory, the data, home and work directories covered | a stripped environment, rlimits and the socket bridge; otherwise the pod's user, files and network |
 | In the controller's pod (no `CP_SANDBOX_URL`) | where the runtime allows user namespaces | **staging before sandbox workers:** escaped code would run as the control plane, with its secrets and network (residual risk below) |
-| On a sandbox worker under runc (`sandbox.enabled`) | where the runtime allows them; Kubernetes' RuntimeDefault seccomp doesn't, so **staging today** is process mode here | escaped code is in a pod with no platform secrets or service account token, which may reach only DNS and the engine's Postgres port, and sees only the analytics sessions and the datasets |
+| On a dbt sandbox worker under runc (`sandbox.enabled`: `cp-control-plane-sandbox-dbt`) | where the runtime allows them; Kubernetes' RuntimeDefault seccomp doesn't, so **staging today** is process mode here | escaped code is in a pod with no platform secrets, no service account token and no tenant data (no data volume at all), which may reach only DNS and the engine's Postgres port; one run at a time, and whatever a run leaves behind is killed when it ends (TM-SANDBOX-11). A worker that can see analytics sessions refuses process-mode dbt |
 | On a sandbox worker under gVisor (`sandbox.runtimeClassName: gvisor`) | **yes**: gVisor's kernel offers user namespaces and doesn't apply the pod's seccomp profile to the sandboxed process; `tests/test_sandbox_worker.py` passes inside `runsc` | (only if namespaces were refused) |
 
 With workers, the controller still does everything that needs the platform's credentials: it
@@ -127,8 +132,11 @@ dbt role), so the same applies to people querying them.
   separate dbt runner pod (no platform secrets or service account token, egress only to the
   engine) or nodes whose runtime allows user namespaces, with `CP_DBT_SANDBOX=namespace` so a
   fallback refuses runs instead of weakening them (docs/threat-model.md, "dbt without namespaces").
-  **The sandbox workers are that runner pod** (`sandbox.enabled`, on in staging): process mode
-  there leaves escaped code in a pod with nothing of the platform's. Under gVisor
+  **The dbt sandbox workers are that runner pod** (`sandbox.enabled`, on in staging): process
+  mode there leaves escaped code in a pod with nothing of the platform's and no tenant's data
+  (TM-SANDBOX-11). What it still sees: the dbt workers' token (a file readable by the uid dbt runs
+  as; with it, dbt jobs only, not analytics), and its own run; a run waiting for a slot queues
+  rather than fails (TM-SANDBOX-13). Under gVisor
   (`sandbox.runtimeClassName: gvisor`) dbt gets namespace mode back as well; staging turns that on
   once the kind rehearsal has proved gVisor's installer in CI.
 - The dbt role can read every row of the source tables it is granted that RLS doesn't hide, and

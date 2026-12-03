@@ -11,26 +11,40 @@
 #   rehearsal  the same, signed with the kind rehearsal's one-run key (its public key is passed in)
 #
 # They work by rule, not by a list of today's pods. Every pod in cp, cp-* (cp-monitoring, cp-testing,
-# cp-capacity, and any cp-* namespace added later) and cnpg-system, and in kube-system those labelled
+# cp-capacity, cp-cache, and any cp-* namespace added later), cnpg-system and external-secrets (the
+# operator whose IAM role reads cp-secrets), and in kube-system those labelled
 # policies.strata/managed: "true" (our own installers), must:
-#   - run images we built only if they are signed by our workflow (verify-control-plane-image);
-#   - run every other image by digest (require-digest), never :latest or untagged (disallow-latest);
+#   - run images we built only if they are signed by our workflow (verify-control-plane-image), under
+#     whichever of ECR's hostnames names our repositories (dkr.ecr, dkr.ecr-fips, dkr-ecr(-fips).on.aws);
+#   - run images only from our registries or the third-party repositories deploy/ pins
+#     (allowed-registries), every other image by digest (require-digest), never :latest or untagged
+#     (disallow-latest);
 #   - run as non-root, without privilege escalation, with every capability dropped (NET_BIND_SERVICE may
 #     be added back), with a read-only root filesystem, and without privileged mode, host namespaces,
 #     host ports or hostPath volumes;
+#   - and, with no exception at all: add no capability outside a short list (allowed-capabilities),
+#     run under a seccomp profile (RuntimeDefault or Localhost), with /proc masked, no AppArmor
+#     Unconfined, only safe sysctls, only the volume types listed in volume-types, and no Windows
+#     host process; ephemeral containers (kubectl debug) are checked like the others;
 #   - request CPU and memory for every container.
-# The admission webhooks never see kube-system (the chart's default namespaceSelector, so a Kyverno
-# outage can never block a system pod): there, the background scan reports.
+# The CloudNativePG Poolers in cp (strata-poolers) run only the PgBouncer image deploy.sh pins, with
+# the pod template it writes, and a service account in cp (the controller) may change only their
+# pg_hba.
+# The admission webhooks never see kube-system (Kyverno's namespaceSelector, so a Kyverno outage can
+# never block a system pod): there, the background scan reports. The matchConditions name it all the
+# same, as Kyverno applies them to the background scan too.
 #
 # An exception is an annotation on the pod (on a Deployment's, Job's or CronJob's pod template),
 # naming the checks it skips and saying why, in at least 20 characters:
 #   policies.strata/exception: "run-as-non-root,read-only-root-fs"
 #   policies.strata/exception-reason: "Postfix's master starts as root to chroot ..."
 # Without a reason long enough, the exception does nothing (and exception-has-reason reports it).
-# The supply-chain checks (signature, digest, :latest) and resource requests have no exception, and
-# privileged, host-namespaces and host-path can be excepted in kube-system only.
+# The supply-chain checks (signature, registries, digest, :latest), resource requests and the
+# restricted-profile rules have no exception, and privileged, host-namespaces and host-path can be
+# excepted in kube-system only.
 #
-# The rules avoid literal image references (Renovate reads every line under deploy/ that names an image).
+# The rules avoid literal image references (Renovate reads every line under deploy/ that names an image):
+# the third-party repositories are named without a tag, and the PgBouncer pin comes from pg_endpoint.py.
 apiVersion: kyverno.io/v1
 kind: ClusterPolicy
 metadata:
@@ -41,9 +55,10 @@ metadata:
     pod-policies.kyverno.io/autogen-controllers: none
     policies.kyverno.io/title: Our images are signed by our workflow, with provenance
     policies.kyverno.io/description: >-
-      An image from our registries (the staging ECR repositories cp-*, the kind rehearsal's local
-      registry) runs only with a Sigstore signature and a SLSA provenance attestation from the
-      staging workflow on main. Enforce also pins the pod to the digest that was verified.
+      An image from our registries (the staging ECR repositories cp-*, under every hostname ECR
+      serves them at; the kind rehearsal's local registry) runs only with a Sigstore signature and a
+      SLSA provenance attestation from the staging workflow on main. Enforce also pins the pod to
+      the digest that was verified.
 spec:
   background: false
   webhookConfiguration:
@@ -53,19 +68,24 @@ spec:
       - name: strata-namespaces
         expression: >-
           request.namespace == 'cp' || request.namespace.startsWith('cp-') ||
-          request.namespace == 'cnpg-system'
+          request.namespace == 'cnpg-system' || request.namespace == 'external-secrets'
   rules:
     - name: verify-control-plane-image
       match:
         any:
           - resources:
               kinds: [Pod]
-              namespaces: [cp, "cp-*", cnpg-system]
+              namespaces: [cp, "cp-*", cnpg-system, external-secrets]
       verifyImages:
         - type: SigstoreBundle
           failureAction: Audit
+          # Our repositories under each of ECR's endpoints (the nodes' credential provider pulls
+          # from all of them): the standard one, FIPS, and the dual-stack ones.
           imageReferences:
             - "*.dkr.ecr.*.amazonaws.com/cp-*/*"
+            - "*.dkr.ecr-fips.*.amazonaws.com/cp-*/*"
+            - "*.dkr-ecr.*.on.aws/cp-*/*"
+            - "*.dkr-ecr-fips.*.on.aws/cp-*/*"
             - "kind-registry:5000/*"
           mutateDigest: false
           verifyDigest: false
@@ -103,10 +123,11 @@ kind: ClusterPolicy
 metadata:
   name: strata-image-references
   annotations:
-    policies.kyverno.io/title: Third-party images by digest, never latest
+    policies.kyverno.io/title: Images from our registries or the repositories we pin, by digest, never latest
     policies.kyverno.io/description: >-
-      An image we did not build runs only by digest (a tag can be moved; a digest cannot). No image
-      runs as :latest or without a tag or digest.
+      An image comes from our registries (signed) or from one of the third-party repositories
+      deploy/ pins. An image we did not build runs only by digest (a tag can be moved; a digest
+      cannot). No image runs as :latest or without a tag or digest.
 spec:
   background: true
   webhookConfiguration:
@@ -116,14 +137,65 @@ spec:
       - name: strata-namespaces
         expression: >-
           request.namespace == 'cp' || request.namespace.startsWith('cp-') ||
-          request.namespace == 'cnpg-system'
+          request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' ||
+          request.namespace == 'kube-system'
   rules:
-    - name: require-digest
+    - name: allowed-registries
       match: &scope
         any:
           - resources:
               kinds: [Pod]
-              namespaces: [cp, "cp-*", cnpg-system, kube-system]
+              namespaces: [cp, "cp-*", cnpg-system, external-secrets, kube-system]
+      preconditions:
+        all:
+          - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
+            operator: Equals
+            value: true
+      validate:
+        failureAction: Audit
+        message: >-
+          every image comes from our registries (signed by our workflow) or from a third-party
+          repository deploy/ pins (deploy/aws/policies/cluster-policies.yaml, allowed-registries);
+          a new repository is added there, in review. No exception skips this.
+        foreach:
+          - list: "request.object.spec.[containers, initContainers, ephemeralContainers][]"
+            deny:
+              conditions:
+                any:
+                  # Ours first (policies.py keeps this environment's, the ones whose signature it
+                  # checks), then what deploy/ pins, as written there (Kyverno compares the text of
+                  # the reference: Docker Hub's repositories without docker.io/).
+                  - key: "{{ element.image }}"
+                    operator: AnyNotIn
+                    value:
+                      - "*.dkr.ecr.*.amazonaws.com/cp-*/*"
+                      - "*.dkr.ecr-fips.*.amazonaws.com/cp-*/*"
+                      - "*.dkr-ecr.*.on.aws/cp-*/*"
+                      - "*.dkr-ecr-fips.*.on.aws/cp-*/*"
+                      - "kind-registry:5000/*"
+                      # CloudNativePG: the engine (ENGINE_IMAGE), its operator (CNPG_OPERATOR_IMAGE,
+                      # also the pods' bootstrap-controller) and PgBouncer (pg_endpoint.py)
+                      - "ghcr.io/cloudnative-pg/postgresql:*"
+                      - "ghcr.io/cloudnative-pg/cloudnative-pg:*"
+                      - "ghcr.io/cloudnative-pg/pgbouncer:*"
+                      # the External Secrets Operator (ESO_IMAGE)
+                      - "ghcr.io/external-secrets/external-secrets:*"
+                      # outbound email (mail.py: MAILPIT_IMAGE, POSTFIX_IMAGE)
+                      - "axllent/mailpit:*"
+                      - "boky/postfix:*"
+                      # Valkey (k8s/valkey.yaml, k8s/cache.yaml) and its exporter (k8s/cache.yaml)
+                      - "valkey/valkey:*"
+                      - "oliver006/redis_exporter:*"
+                      # the gVisor installer and its check (k8s/gvisor.yaml, k8s/gvisor-check.yaml)
+                      - "curlimages/curl:*"
+                      # the test tenant's Vault (k8s/test-vault.yaml, cp-testing)
+                      - "hashicorp/vault:*"
+                      # monitoring (deploy/monitoring/k8s/monitoring.yaml, cp-monitoring)
+                      - "prom/prometheus:*"
+                      - "prom/alertmanager:*"
+                      - "registry.k8s.io/kube-state-metrics/kube-state-metrics:*"
+    - name: require-digest
+      match: *scope
       preconditions:
         all:
           - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
@@ -140,7 +212,12 @@ spec:
               all:
                 - key: "{{ element.image }}"
                   operator: AnyNotIn
-                  value: ["*.dkr.ecr.*.amazonaws.com/cp-*/*", "kind-registry:5000/*"]
+                  value:
+                    - "*.dkr.ecr.*.amazonaws.com/cp-*/*"
+                    - "*.dkr.ecr-fips.*.amazonaws.com/cp-*/*"
+                    - "*.dkr-ecr.*.on.aws/cp-*/*"
+                    - "*.dkr-ecr-fips.*.on.aws/cp-*/*"
+                    - "kind-registry:5000/*"
             deny:
               conditions:
                 all:
@@ -187,14 +264,15 @@ spec:
       - name: strata-namespaces
         expression: >-
           request.namespace == 'cp' || request.namespace.startsWith('cp-') ||
-          request.namespace == 'cnpg-system'
+          request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' ||
+          request.namespace == 'kube-system'
   rules:
     - name: require-requests
       match: &scope
         any:
           - resources:
               kinds: [Pod]
-              namespaces: [cp, "cp-*", cnpg-system, kube-system]
+              namespaces: [cp, "cp-*", cnpg-system, external-secrets, kube-system]
       preconditions:
         all:
           - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
@@ -204,6 +282,7 @@ spec:
         failureAction: Audit
         message: "every container (init containers too) sets resources.requests.cpu and resources.requests.memory"
         foreach:
+          # Not ephemeral containers: Kubernetes gives them no resources.
           - list: "request.object.spec.[containers, initContainers][]"
             deny:
               conditions:
@@ -228,7 +307,9 @@ metadata:
       Non-root, no privilege escalation, every capability dropped (NET_BIND_SERVICE may be added
       back), a read-only root filesystem; no privileged containers, host namespaces, host ports or
       hostPath volumes. A pod that cannot comply names the checks it skips, with its reason, in the
-      policies.strata/exception and policies.strata/exception-reason annotations.
+      policies.strata/exception and policies.strata/exception-reason annotations. With no exception:
+      added capabilities only from a short list, a seccomp profile, /proc masked, no AppArmor
+      Unconfined, safe sysctls only, the listed volume types only, no Windows host process.
 spec:
   background: true
   webhookConfiguration:
@@ -238,14 +319,15 @@ spec:
       - name: strata-namespaces
         expression: >-
           request.namespace == 'cp' || request.namespace.startsWith('cp-') ||
-          request.namespace == 'cnpg-system'
+          request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' ||
+          request.namespace == 'kube-system'
   rules:
     - name: run-as-non-root
       match: &scope
         any:
           - resources:
               kinds: [Pod]
-              namespaces: [cp, "cp-*", cnpg-system, kube-system]
+              namespaces: [cp, "cp-*", cnpg-system, external-secrets, kube-system]
       preconditions:
         all:
           - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
@@ -264,7 +346,7 @@ spec:
           every container runs as a non-root user (securityContext.runAsNonRoot: true, and a
           runAsUser other than 0, on the pod or the container)
         foreach:
-          - list: "request.object.spec.[containers, initContainers][]"
+          - list: "request.object.spec.[containers, initContainers, ephemeralContainers][]"
             deny:
               conditions:
                 any:
@@ -292,7 +374,7 @@ spec:
         failureAction: Audit
         message: "every container sets securityContext.allowPrivilegeEscalation: false"
         foreach:
-          - list: "request.object.spec.[containers, initContainers][]"
+          - list: "request.object.spec.[containers, initContainers, ephemeralContainers][]"
             deny:
               conditions:
                 any:
@@ -317,7 +399,7 @@ spec:
         failureAction: Audit
         message: "every container drops every capability (securityContext.capabilities.drop: [ALL])"
         foreach:
-          - list: "request.object.spec.[containers, initContainers][]"
+          - list: "request.object.spec.[containers, initContainers, ephemeralContainers][]"
             deny:
               conditions:
                 any:
@@ -342,7 +424,7 @@ spec:
         failureAction: Audit
         message: "no container adds back a capability but NET_BIND_SERVICE"
         foreach:
-          - list: "request.object.spec.[containers, initContainers][]"
+          - list: "request.object.spec.[containers, initContainers, ephemeralContainers][]"
             deny:
               conditions:
                 any:
@@ -369,7 +451,7 @@ spec:
           every container sets securityContext.readOnlyRootFilesystem: true (mount an emptyDir
           where it writes, /tmp for example)
         foreach:
-          - list: "request.object.spec.[containers, initContainers][]"
+          - list: "request.object.spec.[containers, initContainers, ephemeralContainers][]"
             deny:
               conditions:
                 any:
@@ -397,7 +479,7 @@ spec:
         failureAction: Audit
         message: "no container may run privileged"
         foreach:
-          - list: "request.object.spec.[containers, initContainers][]"
+          - list: "request.object.spec.[containers, initContainers, ephemeralContainers][]"
             deny:
               conditions:
                 any:
@@ -465,6 +547,157 @@ spec:
               - key: "{{ length(request.object.spec.volumes[?hostPath] || `[]`) }}"
                 operator: GreaterThan
                 value: 0
+    # ---- no exception skips the rules below (policies.py NON_EXCEPTABLE) ----
+    - name: allowed-capabilities
+      match: *scope
+      preconditions:
+        all:
+          - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
+            operator: Equals
+            value: true
+      validate:
+        failureAction: Audit
+        # What Postfix's master needs to chroot and drop to its user (mail.py _pod_security), all
+        # in the container runtime's default set: an exception from added-capabilities can add
+        # these and nothing else.
+        message: >-
+          a container may add back only NET_BIND_SERVICE, CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL,
+          SETGID, SETUID or SYS_CHROOT, even with an exception: SYS_ADMIN, SYS_MODULE, SYS_PTRACE,
+          NET_ADMIN, NET_RAW, BPF, ALL and every other capability are refused
+        foreach:
+          - list: "request.object.spec.[containers, initContainers, ephemeralContainers][]"
+            deny:
+              conditions:
+                any:
+                  - key: "{{ element.securityContext.capabilities.add || `[]` }}"
+                    operator: AnyNotIn
+                    value: [NET_BIND_SERVICE, CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL, SETGID, SETUID, SYS_CHROOT]
+    - name: seccomp
+      match: *scope
+      preconditions:
+        all:
+          - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
+            operator: Equals
+            value: true
+      validate:
+        failureAction: Audit
+        message: >-
+          every container runs under a seccomp profile, RuntimeDefault or Localhost
+          (securityContext.seccompProfile on the pod, or on every container), never Unconfined
+        foreach:
+          - list: "request.object.spec.[containers, initContainers, ephemeralContainers][]"
+            deny:
+              conditions:
+                any:
+                  - key: "{{ element.securityContext.seccompProfile.type || request.object.spec.securityContext.seccompProfile.type || '' }}"
+                    operator: AnyNotIn
+                    value: [RuntimeDefault, Localhost]
+    - name: proc-mount
+      match: *scope
+      preconditions:
+        all:
+          - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
+            operator: Equals
+            value: true
+      validate:
+        failureAction: Audit
+        message: "every container keeps /proc masked (securityContext.procMount unset or Default, never Unmasked)"
+        foreach:
+          - list: "request.object.spec.[containers, initContainers, ephemeralContainers][]"
+            deny:
+              conditions:
+                any:
+                  - key: "{{ element.securityContext.procMount || 'Default' }}"
+                    operator: NotEquals
+                    value: Default
+    - name: apparmor
+      match: *scope
+      preconditions:
+        all:
+          - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
+            operator: Equals
+            value: true
+      validate:
+        failureAction: Audit
+        message: >-
+          AppArmor stays on: appArmorProfile (pod or container) is RuntimeDefault or Localhost, and the
+          container.apparmor.security.beta.kubernetes.io annotations runtime/default or localhost/*,
+          never Unconfined
+        foreach:
+          - list: "request.object.spec.[containers, initContainers, ephemeralContainers][]"
+            deny:
+              conditions:
+                any:
+                  - key: "{{ element.securityContext.appArmorProfile.type || request.object.spec.securityContext.appArmorProfile.type || 'RuntimeDefault' }}"
+                    operator: AnyNotIn
+                    value: [RuntimeDefault, Localhost]
+                  - key: "{{ request.object.metadata.annotations.\"container.apparmor.security.beta.kubernetes.io/{{ element.name }}\" || 'runtime/default' }}"
+                    operator: AnyNotIn
+                    value: [runtime/default, "localhost/*"]
+    - name: sysctls
+      match: *scope
+      preconditions:
+        all:
+          - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
+            operator: Equals
+            value: true
+      validate:
+        failureAction: Audit
+        # Kubernetes' safe set (Pod Security baseline): namespaced, and none reaches the node.
+        message: >-
+          only the safe sysctls may be set (kernel.shm_rmid_forced, net.ipv4.ip_local_port_range,
+          net.ipv4.ip_local_reserved_ports, net.ipv4.ip_unprivileged_port_start, net.ipv4.tcp_syncookies,
+          net.ipv4.ping_group_range, net.ipv4.tcp_keepalive_time, net.ipv4.tcp_fin_timeout,
+          net.ipv4.tcp_keepalive_intvl, net.ipv4.tcp_keepalive_probes)
+        deny:
+          conditions:
+            any:
+              - key: "{{ request.object.spec.securityContext.sysctls[].name || `[]` }}"
+                operator: AnyNotIn
+                value: [kernel.shm_rmid_forced, net.ipv4.ip_local_port_range, net.ipv4.ip_local_reserved_ports,
+                        net.ipv4.ip_unprivileged_port_start, net.ipv4.tcp_syncookies, net.ipv4.ping_group_range,
+                        net.ipv4.tcp_keepalive_time, net.ipv4.tcp_fin_timeout, net.ipv4.tcp_keepalive_intvl,
+                        net.ipv4.tcp_keepalive_probes]
+    - name: volume-types
+      match: *scope
+      preconditions:
+        all:
+          - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
+            operator: Equals
+            value: true
+      validate:
+        failureAction: Audit
+        # Pod Security restricted's list, without csi (no inline CSI volume is used); hostPath is
+        # host-path's to refuse (exceptable in kube-system only).
+        message: >-
+          volumes are configMap, secret, emptyDir, persistentVolumeClaim, projected, downwardAPI or
+          ephemeral (no nfs, iscsi, rbd, cephfs, glusterfs, flexVolume, gitRepo, csi, ...)
+        deny:
+          conditions:
+            any:
+              # Every key of every volume: its name and its one type.
+              - key: "{{ request.object.spec.volumes[].keys(@)[] || `[]` }}"
+                operator: AnyNotIn
+                value: [name, configMap, secret, emptyDir, persistentVolumeClaim, projected, downwardAPI,
+                        ephemeral, hostPath]
+    - name: host-process
+      match: *scope
+      preconditions:
+        all:
+          - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
+            operator: Equals
+            value: true
+      validate:
+        failureAction: Audit
+        message: "no Windows host process (securityContext.windowsOptions.hostProcess, pod or container)"
+        foreach:
+          - list: "request.object.spec.[containers, initContainers, ephemeralContainers][]"
+            deny:
+              conditions:
+                any:
+                  - key: "{{ element.securityContext.windowsOptions.hostProcess || request.object.spec.securityContext.windowsOptions.hostProcess || `false` }}"
+                    operator: Equals
+                    value: true
     - name: exception-has-reason
       match: *scope
       preconditions:
@@ -492,3 +725,105 @@ spec:
                 operator: AnyNotIn
                 value: [run-as-non-root, no-privilege-escalation, drop-all-capabilities, added-capabilities,
                         read-only-root-fs, privileged, host-namespaces, host-path]
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: strata-poolers
+  annotations:
+    policies.kyverno.io/title: The PgBouncer Poolers run what deploy.sh wrote
+    policies.kyverno.io/description: >-
+      The controller's service account may patch the CloudNativePG Poolers (their pg_hba), and a
+      Pooler's spec.template becomes the pooler pods in cp. So a Pooler's pod template runs only
+      the PgBouncer image pg_endpoint.py pins, with no other container, command, volume or
+      exception annotation, and a service account in cp may change nothing but spec.pgbouncer.pg_hba.
+spec:
+  # Admission only: the background scan would need read access to the Poolers it doesn't have.
+  background: false
+  webhookConfiguration:
+    failurePolicy: Ignore
+    timeoutSeconds: 10
+    matchConditions:
+      - name: strata-namespaces
+        expression: request.namespace == 'cp'
+  rules:
+    - name: pooler-pod-template
+      # An update is checked as a whole even when the Pooler already broke the rule (a pin deploy.sh
+      # has since changed): it is deploy.sh that puts it right, not the controller's next patch.
+      match:
+        any:
+          - resources:
+              kinds: [postgresql.cnpg.io/v1/Pooler]
+              namespaces: [cp]
+              operations: [CREATE, UPDATE]
+      validate:
+        failureAction: Audit
+        allowExistingViolations: false
+        message: >-
+          a Pooler's spec.template is what deploy/aws/pg_endpoint.py writes: the one container
+          pgbouncer, on the PgBouncer image it pins, with resources and a securityContext only; the
+          init container bootstrap-controller (the operator's image) likewise; no other pod field,
+          no label but strata.dev/pg-endpoint, and no policies.strata/* annotation
+        deny:
+          conditions:
+            any:
+              - key: "{{ length(request.object.spec.template.spec.containers[?image != '__PGBOUNCER_IMAGE__'] || `[]`) }}"
+                operator: GreaterThan
+                value: 0
+              - key: "{{ request.object.spec.template.spec.containers[].name || `[]` }}"
+                operator: AnyNotIn
+                value: [pgbouncer]
+              - key: "{{ request.object.spec.template.spec.initContainers[].name || `[]` }}"
+                operator: AnyNotIn
+                value: [bootstrap-controller]
+              - key: "{{ request.object.spec.template.spec.containers[].keys(@)[] || `[]` }}"
+                operator: AnyNotIn
+                value: [name, image, resources, securityContext]
+              - key: "{{ request.object.spec.template.spec.initContainers[].keys(@)[] || `[]` }}"
+                operator: AnyNotIn
+                value: [name, resources, securityContext]
+              - key: "{{ keys(request.object.spec.template.spec || `{}`) }}"
+                operator: AnyNotIn
+                value: [securityContext, containers, initContainers]
+              - key: "{{ keys(request.object.spec.template.metadata.labels || `{}`) }}"
+                operator: AnyNotIn
+                value: [strata.dev/pg-endpoint]
+              - key: "{{ keys(request.object.spec.template.metadata.annotations || `{}`) }}"
+                operator: AnyIn
+                value: ["policies.strata/*"]
+    - name: controller-changes-pg-hba-only
+      match:
+        any:
+          - resources:
+              kinds: [postgresql.cnpg.io/v1/Pooler]
+              namespaces: [cp]
+              operations: [UPDATE]
+      preconditions:
+        all:
+          # A service account in cp: the controller (rbac-pg-endpoint.yaml), or whatever takes its
+          # token. deploy.sh applies the Poolers as the deploy role, not as a service account.
+          - key: "{{ request.userInfo.username }}"
+            operator: AnyIn
+            value: ["system:serviceaccount:cp:*"]
+      validate:
+        failureAction: Audit
+        allowExistingViolations: false
+        message: >-
+          a service account in cp changes a Pooler's spec.pgbouncer.pg_hba only (the projects'
+          allow-lists): its other spec, labels and annotations are deploy.sh's
+        deny:
+          conditions:
+            any:
+              # (Kyverno reads one level of braces inside {{ }}: the spec and its pgbouncer separately.)
+              - key: "{{ to_string(merge(request.object.spec, {pgbouncer: `null`})) }}"
+                operator: NotEquals
+                value: "{{ to_string(merge(request.oldObject.spec, {pgbouncer: `null`})) }}"
+              - key: "{{ to_string(merge(request.object.spec.pgbouncer || `{}`, {pg_hba: `null`})) }}"
+                operator: NotEquals
+                value: "{{ to_string(merge(request.oldObject.spec.pgbouncer || `{}`, {pg_hba: `null`})) }}"
+              - key: "{{ to_string(request.object.metadata.labels || `{}`) }}"
+                operator: NotEquals
+                value: "{{ to_string(request.oldObject.metadata.labels || `{}`) }}"
+              - key: "{{ to_string(request.object.metadata.annotations || `{}`) }}"
+                operator: NotEquals
+                value: "{{ to_string(request.oldObject.metadata.annotations || `{}`) }}"

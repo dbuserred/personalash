@@ -175,9 +175,10 @@ def _go(platform, run_id: str):
         schema, threads = run.target_schema or cfg.target_schema, min(int(cfg.threads or 4), MAX_THREADS)
         sources = [s for s in (cfg.source_schemas or ["public"]) if isinstance(s, str)]
         database, owner = _target(platform, db, proj, run)
+        tenant = proj.tenant_id
         # With sandbox workers (CP_SANDBOX_URL) dbt runs there: the worker checks dbt and its
         # isolation and says which it used (control_plane/sandbox.py). Never locally instead.
-        remote = sandbox_workers.enabled()
+        remote = sandbox_workers.dbt_enabled()
         mode = "?"
         if not remote:
             if not sandbox.dbt_available(settings):
@@ -226,7 +227,8 @@ def _go(platform, run_id: str):
         role_ready = True  # whatever prepare_role got through is undone
         _with_retries(lambda: sandbox.prepare_role(
             backend, database=database, owner=owner, readonly=f"{owner}_readonly", target=schema, sources=sources,
-            password=password, valid_s=timeout * (len(commands) + 1) + 300, threads=threads,
+            # Every command's time, and as long again for a turn on a sandbox worker (it queues).
+            password=password, valid_s=timeout * (len(commands) + 2) + 300, threads=threads,
             statement_timeout_s=timeout))
         argvs = ([["deps"]] if info["packages"] == "local" else []) + [_argv(c) for c in commands]
         if remote:
@@ -236,7 +238,8 @@ def _go(platform, run_id: str):
                 stream = sandbox_workers.dbt(sandbox_workers.DbtJob(
                     project=ws / "project", argvs=argvs, host=backend.host, port=backend.port,
                     sslmode=getattr(backend, "sslmode", None), dbname=database, role=sandbox.dbt_role(owner),
-                    password=password, profile=info["profile"], schema=schema, threads=threads, timeout_s=timeout),
+                    password=password, profile=info["profile"], schema=schema, threads=threads, timeout_s=timeout,
+                    tenant=tenant, queue_s=timeout),
                     sink=sink, cancelled=lambda: run_id in _cancelled)
             except sandbox_workers.DbtFailed as exc:
                 raise _Fail(str(exc)) from None

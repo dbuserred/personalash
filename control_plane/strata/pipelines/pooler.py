@@ -37,6 +37,7 @@ project the way a request to its API would.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -63,13 +64,20 @@ def rules(entries: list[tuple[str, list[str], list[str]]]) -> list[str]:
     """[(database, [roles], [cidrs])] -> the pooler's pg_hba lines (deterministic order)."""
     lines = list(HEAD)
     for database, roles, cidrs in sorted(entries):
-        if not E.NAME.match(database):
+        if not E.NAME.fullmatch(database):  # the whole name: a trailing newline would split the line
             continue
+        nets = []
+        for cidr in cidrs:  # normalized again: only an address range ever reaches a line
+            try:
+                nets.append(str(ipaddress.ip_network(str(cidr), strict=False)))
+            except ValueError:
+                nets.append(None)
         for role in sorted(set(roles)):
-            if not E.NAME.match(role):
+            if not E.NAME.fullmatch(role):
                 continue
-            for cidr in cidrs:
-                lines.append(f"hostssl {database} {role} {cidr} scram-sha-256")
+            for net in nets:
+                if net:
+                    lines.append(f"hostssl {database} {role} {net} scram-sha-256")
     return lines + TAIL
 
 
@@ -284,3 +292,13 @@ def converge_all(platform) -> None:
             except Exception:  # noqa: BLE001 - one project never stops the others
                 db.rollback()
                 log.warning("could not re-apply the endpoint of %s", row.project_id, exc_info=True)
+        # Turned off, but the login's removal didn't finish (E.disable): it can't sign in, and is
+        # dropped here (another tenant's lock or a lagging replica held it up).
+        for row in list(db.scalars(select(StrataPgEndpoint).where(
+                StrataPgEndpoint.enabled.is_(False), StrataPgEndpoint.status.in_(("disabling", "disable_failed"))))):
+            try:
+                E.retry_disabled(platform, row, db)
+                db.commit()
+            except Exception:  # noqa: BLE001
+                db.rollback()
+                log.warning("could not finish removing the endpoint login of %s", row.project_id, exc_info=True)

@@ -48,7 +48,7 @@ from . import client as C
 
 SYNC_FREQUENCY = {"15m": 15, "hourly": 60, "daily": 1440}
 DEFAULT_REGION = "GCP_US_EAST4"   # Fivetran's default data processing region
-REGION = re.compile(r"^[A-Z0-9_]{3,40}$")
+REGION = re.compile(r"^[A-Z0-9_]{3,40}\Z")
 STATUS_TTL_S = 60.0
 SYNC_TIMEOUT_S = 6 * 3600
 _status_cache: dict[str, tuple[float, dict]] = {}
@@ -451,12 +451,15 @@ def rotate(db, platform, proj, part: str) -> StrataFivetran:
         else:
             api.update_connection(data["connection_id"], {"config": {"password": password}})
     finally:
-        E.terminate(backend, data["role"])
+        # The new password is kept before the old one's sessions are ended: ending them on a lagging
+        # replica may fail loudly (endpoint.ReplicaRevocationIncomplete), with the new one in force.
         row = db.get(StrataFivetran, proj.id)
         setattr(row, part, _store_password(db, platform, proj, data,
                                            f"fivetran-{'loader' if part == 'destination' else 'reader'}-password",
                                            password))
-    return row
+        db.commit()
+        E.terminate(backend, data["role"])
+    return db.get(StrataFivetran, proj.id)
 
 
 # ---- status ------------------------------------------------------------------------------------------------

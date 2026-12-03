@@ -62,6 +62,10 @@ def _bind_vector(registry) -> None:
 def create_app(settings: Settings | None = None, adapters: list[Adapter] | None = None,
                gateway=None, billing=None) -> FastAPI:
     settings = settings or Settings.from_env()
+    if settings.strata_cache and not settings.master_key:
+        # The HTTP API's per-project cache passwords are derived from the master key: without one
+        # they would be computable from a project's (public) ID (strata/cache/acl.py).
+        raise ValueError("CP_STRATA_CACHE=on needs CP_MASTER_KEY")
     engine = make_engine(settings.database_url, require_tls=settings.require_db_tls,
                          pool_size=settings.db_pool_size, max_overflow=settings.db_max_overflow)
     if settings.auto_migrate:
@@ -505,6 +509,10 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     app.include_router(strata_cache.router)
     app.include_router(strata_dataplane.router)
     app.include_router(strata_site.router)
+    # Outermost of the app's own middleware: no body past CP_MAX_BODY_BYTES reaches any route.
+    from .bodylimit import BodyLimit
+
+    app.add_middleware(BodyLimit, default=settings.max_body_bytes)
     return app
 
 

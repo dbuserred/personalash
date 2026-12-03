@@ -26,6 +26,14 @@ from pathlib import Path
 
 ACL_PY = Path(__file__).resolve().parents[2] / "control_plane" / "strata" / "cache" / "acl.py"
 PROXY_PORT = 6380
+MAXCLIENTS = 4000
+# Connections the server keeps for the platform: the control plane's two pools (64 each per API and
+# controller process), the proxy's own lookup connections, the exporter. The TLS proxy's budget for
+# every project together (CP_STRATA_CACHE_PROXY_MAX_UPSTREAM in k8s/cache.yaml, proxy.MAX_UPSTREAM)
+# is what's left.
+PLATFORM_RESERVE = 1000
+PROXY_MAX_UPSTREAM = MAXCLIENTS - PLATFORM_RESERVE
+MAX_VALUE = "8mb"                  # the largest plan's request (plans.py cache_request_bytes)
 NLB_ANNOTATIONS = {
     "service.beta.kubernetes.io/aws-load-balancer-type": "external",
     "service.beta.kubernetes.io/aws-load-balancer-nlb-target-type": "ip",
@@ -50,9 +58,17 @@ def _hash(var: str) -> str:
     return hashlib.sha256(pw.encode()).hexdigest()
 
 
+def _bytes(size: str) -> int:
+    n, unit = re.fullmatch(r"([0-9]+)(kb|mb|gb)", size).groups()
+    return int(n) * {"kb": 1024, "mb": 1024 ** 2, "gb": 1024 ** 3}[unit]
+
+
 def conf(maxmemory: str) -> str:
     if not re.fullmatch(r"[0-9]+(kb|mb|gb)", maxmemory):
         raise SystemExit("maxmemory is like 1gb or 256mb")
+    # Every client's buffers together (TM-CACHE-6): an eighth of maxmemory, at least 32 MB. Past it
+    # the server closes the clients holding the most (a tenant's unread replies), not anyone's keys.
+    clients_mb = max(32, _bytes(maxmemory) // 8 // 1024 ** 2)
     acl = _acl()
     admin = ["reset", "on", "#" + _hash("CACHE_ADMIN_PASSWORD"), "~*", "&*", "+@all"]
     lines = [
@@ -66,12 +82,16 @@ def conf(maxmemory: str) -> str:
         'save ""',
         f"maxmemory {maxmemory}",
         "maxmemory-policy noeviction",     # full: writes refused, never another project's keys evicted
-        "maxclients 4000",
+        f"maxclients {MAXCLIENTS}",        # the proxy's budget leaves PLATFORM_RESERVE for the platform
         "timeout 0",
         "tcp-keepalive 60",
-        "proto-max-bulk-len 8mb",          # the largest plan's request
+        f"proto-max-bulk-len {MAX_VALUE}",  # the largest plan's request: no value (SETRANGE, APPEND...) beyond
         "client-query-buffer-limit 16mb",
+        # A client that doesn't read its replies: closed past 64 MB (or 32 MB for a minute), in the
+        # server's memory never more than that (TM-CACHE-6). The control plane and the proxy read theirs.
+        "client-output-buffer-limit normal 64mb 32mb 60",
         "client-output-buffer-limit pubsub 32mb 8mb 60",
+        f"maxmemory-clients {clients_mb}mb",
         "lazyfree-lazy-user-del yes",      # deleting a project's keys never stalls the others
         "enable-debug-command no",
         "enable-module-command no",

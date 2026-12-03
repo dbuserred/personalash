@@ -250,23 +250,37 @@ the deployment's choice:
 
 | | Without workers (`CP_SANDBOX_URL` unset) | Sandbox workers (`sandbox.enabled`) | Sandbox workers under gVisor (`sandbox.runtimeClassName: gvisor`) |
 |---|---|---|---|
-| Runs in | the API pod (analytics) or the controller pod (dbt) | `cp-control-plane-sandbox` pods | the same pods, in a gVisor sandbox |
-| A process that escapes its protections reaches | the control plane's secrets (master key, store URL, operator token), its service account and its network | the worker's token and the metrics token, the analytics sessions and the datasets (read-only), DNS and the engine's port | the same, through gVisor's own kernel (the Sentry), not the node's |
+| Runs in | the API pod (analytics) or the controller pod (dbt) | `cp-control-plane-sandbox` pods (analytics), `cp-control-plane-sandbox-dbt` pods (dbt) | the same pods, in a gVisor sandbox |
+| A process that escapes its protections reaches | the control plane's secrets (master key, store URL, operator token), its service account and its network | analytics: that worker's token and the workers' metrics token, the analytics sessions and the datasets (read-only), no network; dbt: the dbt workers' token and the metrics token, no tenant data, DNS and the engine's port | the same, through gVisor's own kernel (the Sentry), not the node's |
 | Startup / query time | baseline | baseline, plus one HTTP request | about 2x (below) |
 
-**How the work gets there.** `python -m control_plane sandbox-worker` serves HTTP on port 8090 to
-the API and the controller only (a NetworkPolicy), one job per connection, each with
-`Authorization: Bearer <token>`: a 48-character secret the chart makes once and keeps
-(`<release>-control-plane-sandbox`, or `sandbox.existingSecret`), compared in constant time;
-anything else is a 401. `POST /v1/analytics` runs one runner job (`query`, `read`, `import` or
+**Two kinds of worker** (`CP_SANDBOX_KIND`; TM-SANDBOX-11). dbt never runs where tenants' data
+is: the **analytics workers** mount the sessions and datasets, run no dbt and may reach nothing on
+the network (not even DNS); the **dbt workers** mount no data volume at all, run no analytics job,
+take jobs from the controller only and may reach only DNS and the engine's Postgres port. A worker
+that can see analytics sessions refuses dbt in process mode (no user namespaces: nothing would hide
+them). On a dbt worker in process mode one run at a time; the worker is its processes' child
+subreaper, so whatever a run leaves behind (a process that left its process group with `setsid()`
+included) is killed when the run ends and before the next starts. In namespace mode dbt is locked
+in a nested user + mount namespace with no capabilities (TM-SANDBOX-10).
+
+**How the work gets there.** `python -m control_plane sandbox-worker` serves plain HTTP on port
+8090 (the analytics workers to the API and the controller, the dbt workers to the controller only:
+NetworkPolicies), one job per connection, each with `Authorization: Bearer <token>`: a
+48-character secret the chart makes once and keeps (`<release>-control-plane-sandbox`, keys
+`token` and `dbt-token`, or `sandbox.existingSecret`), compared in constant time; anything else is
+a 401. The worker reads its token from a file only (`CP_SANDBOX_TOKEN_FILE`) and refuses to start
+with `CP_SANDBOX_TOKEN` in its environment (TM-SANDBOX-16). No TLS on that hop: accepted while
+NetworkPolicies are enforced, mTLS is the follow-up (TM-SANDBOX-17). `POST /v1/analytics` runs one runner job (`query`, `read`, `import` or
 `compact`) on a session file and answers with its exit code and output; `POST /v1/dbt` takes the
 checked project (a tar.gz the worker unpacks again with the same caps), the commands and the
 run's database role, and streams the log and each command's results back as NDJSON, with a
 heartbeat; closing the connection stops the run and kills its process groups. `GET /healthz`
-(the readiness probe) says the runtime (`runc` or `gvisor`), the slots and dbt's isolation mode;
-`GET /metrics` (the metrics token) exports `cp_sandbox_jobs_total{kind,result}`,
+(the readiness probe) says the kind, the runtime (`runc` or `gvisor`), the slots and dbt's
+isolation mode; `GET /metrics` (the workers' own metrics token, the sandbox Secret's
+`metrics-token`, never the API's: TM-SANDBOX-15) exports `cp_sandbox_jobs_total{kind,result}`,
 `cp_sandbox_job_seconds_total`, `cp_sandbox_busy_slots`, `cp_sandbox_slots` and
-`cp_sandbox_info{runtime,dbt_isolation}`; Prometheus scrapes it (job `cp-sandbox`).
+`cp_sandbox_info{runtime,dbt_isolation,kind}`; Prometheus scrapes it (job `cp-sandbox`).
 
 **What a worker checks.** A session reference is `<tenant>/<session>.duckdb` (both IDs checked)
 under its own analytics folder; an import's CSV is named after that session; every dataset file
@@ -274,23 +288,42 @@ must be under its datasets folder; the limits are bounded. Locking (one process 
 file), the plan's size cap and compaction after a stopped query stay in the API, so both paths
 answer alike: a runner killed for memory, CPU or time gets the same message as before.
 
-**Files.** The workers mount two sub-paths of the control plane's data volume: `analytics`
-(read-write, the session files) and `datasets` (read-only, the sample datasets' mirror). Nothing
-else on it (backups, sealed data, storage objects). The volume must be ReadWriteMany: EFS on
+**Files.** The analytics workers mount two sub-paths of the control plane's data volume:
+`analytics` (read-write, the session files) and `datasets` (read-only, the sample datasets'
+mirror). Nothing else on it (backups, sealed data, storage objects); the dbt workers mount none of
+it. Scratch space is bounded (TM-SANDBOX-12): `/tmp` has a `sizeLimit` (`sandbox.tmpSizeLimit`,
+`sandbox.dbt.tmpSizeLimit`), each worker an ephemeral-storage limit, and a dbt run's directory is
+stopped past 2 GB or 200,000 files. The volume must be ReadWriteMany: EFS on
 AWS staging; in the kind rehearsal a directory every node shares
 (`deploy/aws/k8s/rehearsal-shared-volume.yaml`). The chart refuses `sandbox.enabled` without
 `persistence.enabled`.
 
 **The switch.** With `CP_SANDBOX_URL` set (the chart sets it, and `CP_SANDBOX_TOKEN`, on the API
-and the controller when `sandbox.enabled`), runners and dbt runs go to the workers, never back to
-a local process: a worker that can't be reached is a retryable 503 (`retry_after: 5`), and one
-whose slots are all busy for 10 s is the same "at capacity" answer as before. Unset, everything
-runs locally, as it always did.
+and the controller when `sandbox.enabled`; and `CP_SANDBOX_DBT_URL` / `CP_SANDBOX_DBT_TOKEN` on the
+controller), runners and dbt runs go to the workers, never back to a local process: a worker that
+can't be reached is a retryable 503 (`retry_after: 5`), and one whose slots are all busy for 10 s
+is the same "at capacity" answer as before. Unset, everything runs locally, as it always did.
 
-**Capacity.** A worker runs `sandbox.dbtSlots` dbt runs at once (1) and fills the rest of its
-memory limit with analytics runners at 768 MB each beside its own 512 MB: the default 3Gi limit
-gives 2 runners and 1 dbt run per worker. Staging runs 2 workers (250m CPU and 1Gi requested
-each); the API's own limit stays 2Gi.
+**Capacity and fair shares.** An analytics worker fills its memory limit with runners at 768 MB
+each beside its own 512 MB (the default 3Gi limit: 3 runners); a dbt worker runs
+`sandbox.dbt.slots` runs at once (1; one in process mode whatever it says). One tenant holds at
+most half of a worker's analytics slots (`sandbox.tenantSlots`, `CP_SANDBOX_TENANT_SLOTS`) and at
+most `CP_SANDBOX_TENANT_RUNNERS` (2) remote runners across the API pods (shared limits, Valkey);
+past that its query is refused retryably, saying it is over its share (scope `analytics.tenant`).
+A dbt run that finds every dbt slot busy waits, up to its own timeout, instead of failing, and one
+tenant has at most `CP_SANDBOX_TENANT_DBT_RUNS` (1) runs on the workers at once (TM-SANDBOX-13,
+TM-SANDBOX-14). Staging runs 2 analytics workers (250m CPU and 1Gi requested each) and 2 dbt
+workers (100m and 768Mi); the API's own limit stays 2Gi.
+
+**Network.** Everything the workers may not reach (the node's metadata service, the API, Valkey,
+the Kubernetes API) is NetworkPolicy, which EKS enforces only with the VPC CNI's policy agent
+(TM-SANDBOX-19). `deploy.sh` warns loudly when it isn't on, and `deploy.sh sandbox-check` proves
+from inside each kind of worker that those addresses don't answer (and that the engine does from a
+dbt worker), failing otherwise. Also set the nodes' IMDS hop limit to 1
+(`http_put_response_hop_limit = 1` in the node group's launch template: deploy/aws/README.md,
+"Sandbox workers and gVisor"), so that a pod can't reach the metadata service even without the
+policies. The dbt workers' DNS (kube-dns recursion) remains an exfiltration channel: accepted
+(TM-SANDBOX-18).
 
 **gVisor.** `sandbox.runtimeClassName: gvisor` runs the workers under gVisor's `runsc` (the
 systrap platform, directfs, a memory-backed root overlay), installed on the nodes by a DaemonSet
@@ -2009,7 +2042,10 @@ a browser or a mobile app (use the API keys there).
 
 Click **Reveal password**. Strata shows it once and then forgets it: copy it into your password
 manager or your app's secrets. Lost it? **Rotate password** makes a new one (connections using the
-old one are closed) and shows that one once.
+old one are closed, on the replicas too: Strata keeps closing them there until each replica has
+applied the change, which can take up to its replay delay, typically well under a minute) and shows
+that one once. If a replica can't be confirmed in time, Rotate says so; the new password is in force
+and revealable, and you can rotate again once the replicas have caught up.
 
 ### 3. Say who may connect
 
@@ -2040,16 +2076,24 @@ Two connection strings are shown:
 psql "postgresql://o_..._direct:YOUR-PASSWORD@<host>:5432/b_...?sslmode=require"
 ```
 
-TLS is required (`sslmode=require`); plaintext connections are refused. Each login has a connection
+TLS is required (`sslmode=require`); plaintext connections are refused. `require` encrypts but
+doesn't check who answered: the poolers present the engine cluster's own certificate, and PgBouncer
+can't tie your password exchange to the TLS channel (no SCRAM channel binding), so someone on your
+network path could relay your sign-in. Connect from networks you control (your servers, your office,
+a VPN), not shared Wi-Fi. Where the operator has given the poolers a certificate from a public CA,
+the strings say `sslmode=verify-full` and your client checks it. Each login has a connection
 limit set by your plan (Free 10, Pro 60). Direct connections count as activity: a project with
 connected clients isn't scaled to zero, and a sleeping one wakes when a client connects.
 
 **Turn off** removes the login and closes every direct connection (Fivetran's too). Your data stays.
+The login stops working at once (no password, no rights); if removing it from the engine doesn't
+finish (the page then says `disable_failed`), Strata finishes it in the background.
 
 How it works: PgBouncer (in front of the shared engine) answers only for these per-project logins,
-never for a superuser or a replication role, and lets each in only to its own database, from its own
-project's addresses, over TLS. On a development server (no pooler) the same login works straight
-against the engine and the allow-list is recorded but not enforced; the dialog says so.
+never for a superuser or a replication role (every other name gets the same refusal), and lets each
+in only to its own database, from its own project's addresses, over TLS. Settings you put on your
+database (`ALTER DATABASE ... SET ...`) apply to your sessions, never to the platform's. On a
+development server (no pooler) the same login works straight against the engine and the allow-list is recorded but not enforced; the dialog says so.
 docs/threat-model.md, TM-PGEP-*, has the details.
 
 ### Read-only connections
@@ -2117,14 +2161,35 @@ can't be enabled.
 | Memory (keys and values) | 30 MB | 256 MB | 1 GB |
 | Commands a second (HTTP and TLS together) | 1,000 | 5,000 | 10,000 |
 | Redis connections at once | 30 | 250 | 1,000 |
-| One HTTP request | 1 MB | 8 MB | 8 MB |
+| One HTTP request, one value, one command over TLS | 1 MB | 8 MB | 8 MB |
+| One HTTP response | 30 MB | 32 MB | 32 MB |
+| Keys in one command | 64 (1,000 for `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS`, `TOUCH`) | same | same |
 
-A full cache refuses writes (HTTP `507` with code `cache_full`; over TLS, `NOPERM` on writes) until
-keys are deleted or expire: reads and deletes keep working. Nothing is evicted, so one key is never
-dropped to make room for another. Usage is measured every 30 seconds; between measurements the HTTP
-API counts what each request adds, so a burst can't run far past the quota. Over the commands a
-second, the HTTP API answers `429` and the TLS proxy stops reading your connections until the next
-second.
+A full cache refuses writes (HTTP `507` with code `cache_full`; over TLS, an error in the command's
+place, `ERR unknown command 'strata-cache: the project's cache is full...'`, and once the meter has
+seen it, `NOPERM` on writes) until keys are deleted or expire: reads and deletes keep working.
+Nothing is evicted, so one key is never dropped to make room for another. Usage is measured every 30
+seconds, every key exactly. Between measurements the HTTP API and the TLS proxy count, before each
+command runs, the most it can add: its arguments plus a little for each (what a stored element
+costs beyond its bytes); for `SETRANGE`, `SETBIT` and `BITFIELD`, the size they make (refused past
+the plan's value size above); for `COPY`, `SUNIONSTORE`, `ZUNIONSTORE`, `SORT ... STORE` and the other
+commands that store a copy of existing keys, their sources' size (up to twice, more for small
+compact ones); for `XREADGROUP`, the pending entries it can add. So a burst can't run far past the
+quota, over HTTP or TLS. `LMOVE`, `RPOPLPUSH` and `SMOVE` move, so they count as their arguments.
+
+Over the commands a second, the HTTP API answers `429` and the TLS proxy stops reading your
+connections until the next second; a batch bigger than a second's worth goes at the plan's rate.
+Refused commands (`429`, `507`, or refused in a pipeline) aren't counted for usage.
+
+One command may name a key once where a repeat redoes work (`SUNION s s ...`, `ZUNIONSTORE d 2 a a`,
+`MGET a a`): it's refused with "the same key twice", over HTTP and TLS. A destination may also be a
+source (`SUNIONSTORE a a b`), and `RENAME`, `COPY` and `LMOVE` (a rotation, `LMOVE q q LEFT RIGHT`)
+may name one key twice.
+
+A response whose replies are larger than the limit above is refused with `413` (the commands did
+run): read large values in parts (`GETRANGE`, `LRANGE` with a range, `HSCAN`/`SSCAN`/`ZSCAN`). A
+Redis client that leaves more than 64 MB of replies unread (32 MB for a minute) is disconnected by
+the server.
 
 Usage is recorded for billing as `cache.byte_hours` and `cache.commands` (not priced during the
 preview).
@@ -2132,7 +2197,11 @@ preview).
 **One shared cache for every plan.** All projects share one Valkey, each in its own key space with
 its own Valkey user (below). A dedicated instance per Pro project is planned ("Pro, later"): on the
 current staging cluster (three m7i.large nodes) a 1 GB instance per Pro project isn't affordable,
-and the per-project user already isolates keys, commands and channels on the server itself.
+and the per-project user already isolates keys, commands and channels on the server itself. What a
+shared server can't isolate: the plans' quotas together are more than the server, so a project at
+its quota (Free included) is a neighbour of everyone; a project can be a little over its quota
+until the next measurement; and a command over a project's own large keys takes server time in
+proportion to them.
 
 ### The HTTP API
 
@@ -2175,6 +2244,8 @@ const n = await redis.incr('visits')
 Not over HTTP, with the reason in the error: blocking reads (`BLPOP` and the like: poll, or use
 TLS), `SUBSCRIBE` (use TLS), `MULTI`/`EXEC` (use `/multi-exec`), scripts and functions, server and
 connection commands. `KEYS` is refused: use `SCAN 0 MATCH user:*`, which only ever sees your keys.
+`SCAN`'s cursor is opaque (pass back what you got; `"0"` means done), and an empty result with a
+cursor other than `"0"` means keep going.
 
 Keys are your own names (`greeting`); on the server they're `p:<project>:greeting` (the HTTP API
 adds and removes the prefix).
@@ -2193,7 +2264,10 @@ On the **Cache** page, under **Redis over TLS**:
    allows (so never `0.0.0.0/0`) and private ranges are refused. Taking an address off closes its connections.
 
 The username is the project's ID. TLS is required (1.2 or later); the page shows the host, the port
-(6380) and the CA certificate to trust. Over TLS, keys are the server's names: start every key with
+(6380) and the CA certificate to trust. Clients speak the Redis protocol's arrays (RESP), as every
+client library does: inline commands (typing `PING` into a raw `openssl s_client`) are refused and
+close the connection, as does a second `AUTH` or `HELLO` on one connection, a `HELLO` with more
+than one `AUTH`, and a value or command over the plan's size. Over TLS, keys are the server's names: start every key with
 `p:<project>:` (ioredis's `keyPrefix` does it for you); anything else is refused with `NOPERM`.
 
 ```js
@@ -2224,7 +2298,7 @@ r.set(pre + "greeting", "hello", ex=60)   # the HTTP API's "greeting"
 
 Over TLS `SCAN`, `KEYS`, `RANDOMKEY`, `DBSIZE`, `INFO`, `CLIENT LIST` and `CLIENT TRACKING` are
 refused (`NOPERM`): Valkey checks a user's key pattern against a command's key arguments only, and
-these take none, so they would show every project's key names (verified on the pinned 8.1.11). To
+these take none, so they would show every project's key names (verified on the pinned 8.1.12). To
 list keys, use the HTTP API's `SCAN` or keep an index (a set) of your own. `SUBSCRIBE` and `PUBLISH`
 work on channels starting with `p:<project>:`.
 
@@ -2246,7 +2320,9 @@ paused project's user is off (nothing works until it is restored); a full one ma
 delete. The isolation canary (`POST /v1/platform/isolation-canary`, and the controller every five minutes)
 tries, as project A, to read project B's cache: B's keys by name, `MGET`, `COPY`, `KEYS`, `SCAN` (all, and with B's
 prefix), `RANDOMKEY`, `EVAL`, `INFO` and `CLIENT LIST`, plus B's HTTP API with A's keys and the
-anon key, and checks that A's own reads still work.
+anon key, and checks that A's own reads still work. Where the TLS proxy is offered, it also tries,
+over TLS, signing in as B after A (a second `AUTH`, a `HELLO` with both, a quoted inline `AUTH`) and
+as the platform's own user.
 
 ### What happens when
 
@@ -2259,7 +2335,7 @@ anon key, and checks that A's own reads still work.
 
 ### Licences
 
-  * **Valkey** (`valkey/valkey:8.1.11-alpine`, pinned by digest): BSD-3-Clause, © the Valkey
+  * **Valkey** (`valkey/valkey:8.1.12-alpine`, pinned by digest): BSD-3-Clause, © the Valkey
     contributors (and Redis Ltd. for code from before the fork). Unmodified; we run the upstream
     image.
   * **redis_exporter** (`oliver006/redis_exporter:v1.97.0`, pinned by digest; the cache's metrics):
@@ -2351,7 +2427,9 @@ the Postgres endpoint, so turn that on first (Connect).
 **Use Strata as a Fivetran destination** does three things:
 
   1. creates a loader login that can create schemas of its own and temporary tables in your
-     database, and nothing else (it can't read your tables);
+     database, and nothing else (it can't read your tables). It can't give a schema the name of
+     one of your project's roles (such as your database's owner role, whose sessions look in a
+     schema of their own name first), nor install extensions;
   2. adds Fivetran's addresses for its region to your allow-list;
   3. creates a Fivetran destination (and its group) pointing at your project, and runs Fivetran's
      setup tests. Their results are shown; **Run setup tests** runs them again.

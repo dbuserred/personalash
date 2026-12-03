@@ -11,6 +11,8 @@ environment: CP_SANDBOX_URL, its token, and the data volume at CP_DATA_DIR. It
      CP_SANDBOX_URL set the API has no local path), so the volume is shared and the worker's
      answers are the API's;
   4. removes the session's folder, whatever happened.
+And, from inside each kind of worker (`probe`, below), that the node's metadata service, the API and
+the Kubernetes API can't be reached (TM-SANDBOX-19).
 
 The last line is always `SANDBOX-CHECK <json>`; the exit code is 0 only if every step passed.
 Nothing secret is printed: the token stays in the environment.
@@ -113,8 +115,93 @@ def main(expect: str) -> dict:
     return out
 
 
+# ---- the workers' network confinement (TM-SANDBOX-19) ------------------------------------------------
+# NetworkPolicies are the workers' only network confinement, and EKS enforces them only with the VPC
+# CNI's policy agent. So the check proves it from inside each kind of worker:
+#   `python - targets` (in an API pod) prints the addresses to try, as name=address:port words: the
+#   node's metadata service (IMDS), the API's Service, the Kubernetes API, the engine;
+#   `python - probe <analytics|dbt> <expect> <targets...>` (in a worker) tries a TCP connection to
+#   each. A worker must reach none of them, except a dbt worker the engine (dbt's bridge), which is
+#   the positive control: with it answering and the rest not, the egress is being filtered. Without
+#   one (the analytics workers may reach nothing) the probe can only say none answered.
+# What a probe can't tell: whether a refusal came from the policy or from something else (the
+# metadata service is also out of reach from pods when the nodes' IMDS hop limit is 1, whatever the
+# policies say), so "enforced" below means "this pod's egress is filtered as its policy says".
+IMDS = "169.254.169.254:80"
+
+
+def targets() -> list[str]:
+    import socket
+
+    out = [f"imds={IMDS}"]
+    for name, host, port in (("api", "cp-control-plane", 8080), ("engine", "engine-rw", 5432)):
+        try:
+            out.append(f"{name}={socket.gethostbyname(host)}:{port}")
+        except OSError:
+            pass
+    kube = os.environ.get("KUBERNETES_SERVICE_HOST", "")
+    if kube:
+        out.append(f"kubernetes={kube}:{os.environ.get('KUBERNETES_SERVICE_PORT', '443')}")
+    return out
+
+
+def _reaches(addr: str, timeout: float) -> bool:
+    import socket
+
+    host, _, port = addr.rpartition(":")
+    try:
+        with socket.create_connection((host.strip("[]"), int(port)), timeout=timeout):
+            return True
+    except (OSError, ValueError):
+        return False  # timed out, refused or unreachable: no connection either way
+
+
+def probe(forbidden: list[str], allowed: list[str], timeout: float = 4.0) -> dict:
+    """forbidden / allowed: name=address:port. Passes when no forbidden one answers and every
+    allowed one does."""
+    up = {name: _reaches(addr, timeout) for name, addr in (t.split("=", 1) for t in forbidden + allowed)}
+    names = [t.split("=", 1)[0] for t in forbidden]
+    ok_names = [t.split("=", 1)[0] for t in allowed]
+    reachable = [n for n in names if up[n]]
+    allowed_ok = [n for n in ok_names if up[n]]
+    allowed_failed = [n for n in ok_names if not up[n]]
+    if reachable:
+        netpol = "NOT enforced for this pod: " + ", ".join(reachable) + " answered"
+    elif allowed_ok:
+        netpol = "enforced (an allowed address answered, the others didn't)"
+    else:
+        netpol = "unknown: nothing answered (no allowed address to tell filtering from no network at all)"
+    return {"reachable": reachable, "blocked": [n for n in names if not up[n]], "allowed_ok": allowed_ok,
+            "allowed_failed": allowed_failed, "netpol": netpol, "passed": not reachable and not allowed_failed}
+
+
+def probe_main(kind: str, expect: str, given: list[str]) -> tuple[dict, int]:
+    allowed = [t for t in given if kind == "dbt" and t.startswith("engine=")]
+    forbidden = [t for t in given if t not in allowed]
+    if not any(t.startswith("imds=") for t in forbidden):
+        forbidden.append(f"imds={IMDS}")
+    out = {"kind": kind, **probe(forbidden, allowed)}
+    try:
+        seen = "gvisor" if "gvisor" in Path("/proc/version").read_text().lower() else "runc"
+    except OSError:
+        seen = "?"
+    out["runtime"] = seen
+    if expect not in ("any", seen):
+        out["passed"] = False
+        out["error"] = f"this worker runs on {seen}, expected {expect}"
+    return out, 0 if out["passed"] else 1
+
+
 if __name__ == "__main__":
-    expect = (sys.argv[1] if len(sys.argv) > 1 else "any").lower()
+    args = sys.argv[1:]
+    if args[:1] == ["targets"]:
+        print(" ".join(targets()), flush=True)
+        sys.exit(0)
+    if args[:1] == ["probe"] and len(args) >= 3:
+        result, code = probe_main(args[1], args[2].lower(), args[3:])
+        print("SANDBOX-PROBE " + json.dumps(result, sort_keys=True), flush=True)
+        sys.exit(code)
+    expect = (args[0] if args else "any").lower()
     try:
         result, code = main(expect), 0
         result["passed"] = True

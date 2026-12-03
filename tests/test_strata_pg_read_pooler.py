@@ -20,10 +20,7 @@ import json
 import os
 import re
 import shutil
-import signal
-import socket
 import subprocess
-import tempfile
 import threading
 import time
 import types
@@ -43,6 +40,7 @@ from control_plane.strata.pipelines import endpoint as E
 from control_plane.strata.pipelines import pooler as PO
 from control_plane.strata.teradata.cloud import limits as td_limits
 from tests.conftest import MERCURY_URL
+from tests.pgbouncer_cnpg import PGBOUNCER, CnpgBouncer
 from tests.test_strata import account, org, run
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,7 +48,7 @@ REPLICA_PORT = int(os.environ.get("CP_TEST_PG_REPLICA_PORT") or 0)
 needs_replica = pytest.mark.skipif(not (MERCURY_URL and REPLICA_PORT),
                                    reason="needs a real engine and a streaming standby of it "
                                           "(CP_TEST_MERCURY_URL, CP_TEST_PG_REPLICA_PORT)")
-needs_pgbouncer = pytest.mark.skipif(not (MERCURY_URL and REPLICA_PORT and shutil.which("pgbouncer")),
+needs_pgbouncer = pytest.mark.skipif(not (MERCURY_URL and REPLICA_PORT and PGBOUNCER),
                                      reason="needs a real engine, a standby and PgBouncer")
 READ_LABEL = "Read-only (replicas, same region)"
 
@@ -696,92 +694,15 @@ def test_the_isolation_canary_probes_the_read_string(settings, monkeypatch):
 
 # ---- through PgBouncer, configured as CloudNativePG configures the read Pooler ---------------------------
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def _self_signed(directory: Path) -> None:
-    import datetime
-
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
-    from cryptography.x509.oid import NameOID
-
-    key = ec.generate_private_key(ec.SECP256R1())
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "engine-pooler-read")])
-    now = datetime.datetime.now(datetime.timezone.utc)
-    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
-            .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(minutes=5))
-            .not_valid_after(now + datetime.timedelta(hours=1)).sign(key, hashes.SHA256()))
-    (directory / "tls.key").write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                                                          serialization.NoEncryption()))
-    (directory / "tls.crt").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-
-
-class LocalPooler:
-    """A PgBouncer in front of the standby with the read Pooler's settings: auth_query as
-    cp_pooler_auth in `postgres`, auth_type hba with the controller's rules (then the catch-all rule
-    CloudNativePG appends), TLS required of clients, transaction mode, the Pooler's parameters."""
+class LocalPooler(CnpgBouncer):
+    """A PgBouncer in front of the standby, configured as CloudNativePG configures the read Pooler
+    (tests/pgbouncer_cnpg.py): auth_query as cp_pooler_auth with NO auth_dbname, so the lookup runs in
+    the database the client asks for, on the standby, as in the cluster; auth_type hba with the
+    controller's rules (then the catch-all rule CloudNativePG appends), TLS offered and required by
+    the rules, transaction mode, the Pooler's parameters. It starts closed."""
 
     def __init__(self, auth_password: str):
-        self.dir = Path(tempfile.mkdtemp(prefix="pg-ro-bouncer-", dir="/tmp"))
-        self.port = _free_port()
-        _self_signed(self.dir)
-        params = dict(_deploy_module().PARAMETERS)
-        lines = ["[databases]", f"* = host=127.0.0.1 port={REPLICA_PORT}", "[pgbouncer]",
-                 "listen_addr = 127.0.0.1", f"listen_port = {self.port}", "unix_socket_dir =",
-                 "auth_type = hba", f"auth_hba_file = {self.dir}/pg_hba.conf", f"auth_file = {self.dir}/userlist.txt",
-                 f"auth_user = {E.POOLER_AUTH_USER}", f"auth_query = {_deploy_module().AUTH_QUERY}",
-                 "auth_dbname = postgres", "pool_mode = transaction",
-                 f"client_tls_key_file = {self.dir}/tls.key", f"client_tls_cert_file = {self.dir}/tls.crt",
-                 f"logfile = {self.dir}/pgbouncer.log", f"pidfile = {self.dir}/pgbouncer.pid"]
-        lines += [f"{k} = {v}" for k, v in params.items()]
-        (self.dir / "pgbouncer.ini").write_text("\n".join(lines) + "\n")
-        (self.dir / "userlist.txt").write_text(f'"{E.POOLER_AUTH_USER}" "{auth_password}"\n')
-        self.hba(PO.rules([]))
-        os.chmod(self.dir, 0o755)
-        for f in self.dir.iterdir():
-            os.chmod(f, 0o600)
-        cmd = ["pgbouncer", str(self.dir / "pgbouncer.ini")]
-        if os.geteuid() == 0:  # PgBouncer refuses to run as root
-            subprocess.run(["chown", "-R", "postgres", str(self.dir)], check=True)
-            cmd = ["runuser", "-u", "postgres", "--"] + cmd
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        deadline = time.monotonic() + 10
-        while True:
-            with socket.socket() as s:
-                if s.connect_ex(("127.0.0.1", self.port)) == 0:
-                    break
-            assert time.monotonic() < deadline and self.proc.poll() is None, self.log()
-            time.sleep(0.05)
-
-    def hba(self, rules: list[str]) -> None:
-        # The rules the controller writes, then the catch-all rule CloudNativePG appends after them.
-        (self.dir / "pg_hba.conf").write_text("\n".join(rules + ["host all all 0.0.0.0/0 scram-sha-256"]) + "\n")
-        if getattr(self, "proc", None):
-            os.kill(int((self.dir / "pgbouncer.pid").read_text().strip()), signal.SIGHUP)  # CloudNativePG reloads
-            time.sleep(0.5)
-
-    def log(self) -> str:
-        try:
-            return (self.dir / "pgbouncer.log").read_text()[-2000:]
-        except OSError:
-            return ""
-
-    def connect(self, user, password, database, sslmode="require"):
-        return psycopg.connect(host="127.0.0.1", port=self.port, dbname=database, user=user, password=password,
-                               sslmode=sslmode, connect_timeout=5)
-
-    def close(self):
-        self.proc.terminate()
-        try:
-            self.proc.wait(5)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-        shutil.rmtree(self.dir, ignore_errors=True)
+        super().__init__(E.POOLER_AUTH_USER, auth_password, PO.rules([]), REPLICA_PORT, name="engine-pooler-read")
 
 
 @needs_pgbouncer
@@ -797,6 +718,8 @@ def test_through_pgbouncer_as_the_read_pooler(rc, rapp):
     b_info, b = _on(rc, h, _project(rc, rapp, h, t, "b"))
     backend = rapp.state.platform.registry.get("mercury").backend
     E.ensure_platform_roles(backend, "auth-user-test-password")
+    for info in (a_info, b_info):  # turned on before the auth user existed (direct mode): the lookup now
+        E.ensure_lookup(backend, info["database"])
     _sql(rc, h, pid_a, "create table items (id int primary key); insert into items values (1)")
     _replayed()
     bouncer = LocalPooler("auth-user-test-password")

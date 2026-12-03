@@ -1004,7 +1004,8 @@ def test_tls_proxy_end_to_end(cc, capp, tls_proxy, monkeypatch):
 def test_proxy_parsing_and_allow_list():
     assert X.parse_first(b"*3\r\n$4\r\nAUTH\r\n$1\r\nu\r\n$1\r\np\r\n*1\r\n") == ([b"AUTH", b"u", b"p"], 28)
     assert X.parse_first(b"*3\r\n$4\r\nAUTH\r\n$1\r\nu\r\n") is None
-    assert X.parse_first(b"AUTH u p\r\nPING") == ([b"AUTH", b"u", b"p"], 10)
+    with pytest.raises(X.ProtocolError, match="inline"):  # RESP arrays only (TM-CACHE-4)
+        X.parse_first(b"AUTH u p\r\nPING")
     with pytest.raises(X.ProtocolError):
         X.parse_first(b"*99\r\n")
     assert X.credentials([b"AUTH", b"u", b"p"]) == ("u", "p")
@@ -1017,7 +1018,8 @@ def test_proxy_parsing_and_allow_list():
     for i in range(0, len(stream), 3):  # split anywhere
         names += c.feed(stream[i:i + 3])
     assert names == [b"get", b"set", b"auth"]
-    assert X.Commands().feed(b"PING\r\nhello x\r\n") == [b"ping", b"hello"]
+    with pytest.raises(X.ProtocolError, match="inline"):
+        X.Commands().feed(b"PING\r\nhello x\r\n")
     assert X.allowed("203.0.113.9", ["203.0.113.0/24"]) and not X.allowed("203.0.114.1", ["203.0.113.0/24"])
     assert X.allowed("::ffff:203.0.113.9", ["203.0.113.0/24"]) and not X.allowed("x", ["0.0.0.0/0"])
     assert not X.allowed("203.0.113.9", [])
@@ -1300,7 +1302,8 @@ def test_threat_model_rows_name_tests_that_exist():
     rows = [ln for ln in doc.splitlines() if ln.startswith("| TM-CACHE-")]
     assert [r.split(" | ")[0][2:] for r in rows] == [f"TM-CACHE-{i}" for i in range(1, len(rows) + 1)]
     assert len(rows) >= 6
-    here = set(re.findall(r"^def (test_\w+)", Path(__file__).read_text(), re.M))
+    here = set(re.findall(r"^def (test_\w+)", Path(__file__).read_text()
+                          + (ROOT / "tests/test_strata_cache_isolation.py").read_text(), re.M))
     for r in rows:
         named = re.findall(r"`(test_\w+)`", r)
         assert named and all(n in here for n in named), r[:16]
