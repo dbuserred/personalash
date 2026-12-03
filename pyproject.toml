@@ -61,6 +61,9 @@ include = ["control_plane*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# A test stuck this long prints every thread's stack (it isn't failed for it): a hang in CI then
+# says where it is before the job's timeout-minutes ends it.
+faulthandler_timeout = 600
 markers = [
     "local_sandbox: runs with local analytics/dbt processes even when CP_TEST_SANDBOX sends work to a sandbox worker",
     "production_password_cost: hashes passwords at production's scrypt cost (tests/conftest.py lowers it otherwise)",
