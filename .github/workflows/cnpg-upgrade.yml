@@ -13,7 +13,9 @@ name: cnpg-upgrade
 
 on:
   pull_request:
-    paths: ["deploy/**", ".github/workflows/cnpg-upgrade.yml"]
+    # What an operator, engine or pooler upgrade goes through (about an hour; run it by hand otherwise).
+    paths: ["deploy/aws/deploy.sh", "deploy/aws/pg_endpoint.py", "deploy/monitoring/cnpg-queries.yaml",
+            "deploy/ci/cnpg-upgrade-from.env", "deploy/ci/cnpg_upgrade_probe.py", ".github/workflows/cnpg-upgrade.yml"]
   workflow_dispatch:
 
 permissions:
