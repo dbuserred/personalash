@@ -689,3 +689,26 @@ def test_the_bootstrap_sql_runs_on_a_real_server():
         assert admin_rows("SELECT has_database_privilege('public', %s, 'CONNECT')", (name,)) == [(False,)]
     finally:
         admin_exec(f'DROP DATABASE "{name}"')
+
+
+@needs_pg
+def test_g1b_the_metrics_exporter_keeps_connect_on_the_application_database(sc, sapp, project):  # noqa: F811
+    """CloudNativePG's exporter (cnpg_metrics_exporter, in pg_monitor) runs its queries in the cluster's
+    application database, `app`: harden_cluster closes it to PUBLIC but keeps pg_monitor on it (the
+    upgrade rehearsal found every query-based metric missing without), and no one else."""
+    mercury = sapp.state.platform.registry.get("mercury")
+    made = not admin_rows("SELECT 1 FROM pg_database WHERE datname = 'app'")
+    if made:
+        admin_exec('CREATE DATABASE "app"')
+    try:
+        admin_exec("REVOKE CONNECT ON DATABASE app FROM pg_monitor")  # as CloudNativePG's initdb leaves it
+        dbs = mercury.harden_cluster()
+        assert "app" in dbs
+        assert admin_rows("SELECT has_database_privilege('pg_monitor', 'app', 'CONNECT')") == [(True,)]
+        assert admin_rows("SELECT has_database_privilege('public', 'app', 'CONNECT')") == [(False,)]
+        for role in ("cp_pooler_auth", "streaming_replica"):
+            if admin_rows("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)):
+                assert admin_rows("SELECT has_database_privilege(%s, 'app', 'CONNECT')", (role,)) == [(False,)], role
+    finally:
+        if made:
+            admin_exec('DROP DATABASE "app" WITH (FORCE)')

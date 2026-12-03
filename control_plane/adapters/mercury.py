@@ -691,7 +691,8 @@ class RealPostgres:
 
     def harden_cluster(self) -> list[str]:
         """Every database on the server that isn't a branch: no CONNECT or TEMPORARY for PUBLIC
-        (the owner, the superuser and CLUSTER_CONNECT's roles on `postgres` keep theirs), and the
+        (the owner, the superuser, CLUSTER_CONNECT's roles on `postgres` and APP_CONNECT's on `app` keep
+        theirs), and the
         statistics privileges of STATS_SQL. template0 accepts no connections and is left alone."""
         from psycopg import sql
 
@@ -706,6 +707,11 @@ class RealPostgres:
                                             (list(CLUSTER_CONNECT),), fetch=True)]
             stmts += [sql.SQL("GRANT CONNECT ON DATABASE postgres TO {}").format(sql.Identifier(r))
                       for r in sorted(keep)]
+        if APP_DATABASE in dbs:
+            keep = [r[0] for r in self._run("SELECT rolname FROM pg_catalog.pg_roles WHERE rolname = ANY(%s)",
+                                            (list(APP_CONNECT),), fetch=True)]
+            stmts += [sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(sql.Identifier(APP_DATABASE),
+                                                                           sql.Identifier(r)) for r in sorted(keep)]
         if stmts:
             self._run(sql.SQL(lock) + sql.SQL(";\n").join(stmts))
         for d in dbs:
@@ -1163,6 +1169,10 @@ PLATFORM_HARDENING = "cp-platform-functions v3"
 # replication itself needs no CONNECT) and its default pooler auth user, and pg_monitor, the
 # predefined role metrics exporters are made members of. The superuser needs no grant.
 CLUSTER_CONNECT = ("cp_pooler_auth", "streaming_replica", "cnpg_pooler_pgbouncer", "pg_monitor")
+# CloudNativePG's metrics exporter runs its queries (deploy/monitoring/cnpg-queries.yaml) in the
+# cluster's application database, `app`: pg_monitor (its cnpg_metrics_exporter role) keeps CONNECT
+# there too, or every metric the alerts use is missing. Nothing of a tenant's is in `app`.
+APP_DATABASE, APP_CONNECT = "app", ("pg_monitor",)
 
 # TM-DATAPLANE-9: pg_stat_database (and its conflicts view) lists every database on the server with
 # its sessions, commits, rows written and blocks read: another project's activity. The view's

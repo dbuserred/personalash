@@ -575,7 +575,10 @@ print("bootstrap: " + json.dumps({"initdb": {
                     "REVOKE CONNECT, TEMPORARY ON DATABASE template1 FROM PUBLIC",
                     "GRANT CONNECT ON DATABASE postgres TO pg_monitor", keep, stats],
     "postInitTemplateSQL": [stats],
-    "postInitApplicationSQL": ["REVOKE CONNECT, TEMPORARY ON DATABASE app FROM PUBLIC", stats],
+    # CloudNativePG's metrics exporter (cnpg_metrics_exporter, in pg_monitor) runs its queries in
+    # the application database: it keeps CONNECT there, no one else does.
+    "postInitApplicationSQL": ["REVOKE CONNECT, TEMPORARY ON DATABASE app FROM PUBLIC",
+                               "GRANT CONNECT ON DATABASE app TO pg_monitor", stats],
 }}))
 PY
 }
