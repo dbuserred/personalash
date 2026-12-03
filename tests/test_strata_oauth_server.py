@@ -1115,3 +1115,31 @@ def test_enterprise_mcp_tools_reach_app_users_only_when_offered_and_only_read_on
     finally:
         E._cache.clear()
         srv.close()
+
+
+def test_an_operator_grant_makes_no_oauth_app_secret_or_redirect(sc, p):
+    """Operators repair through a time-limited grant and never take a credential that outlives it
+    (the operator-scope rule): no new OAuth app (its client secret), no secret rotation, no change of
+    where an app's users' sign-ins go. Reading the apps and other edits still work."""
+    from tests.conftest import ADMIN, auth
+
+    enable(sc, p)
+    c = new_client(sc, p)
+    tid = sc.get(f"/v1/projects/{p['pid']}", headers=p["h"]).json()["tenant_id"]
+    admin = auth(ADMIN)
+    op = sc.post("/v1/platform/operators", json={"name": "SRE", "email": "sre@cp.example"}, headers=admin).json()
+    g = sc.post("/v1/platform/operator-grants", headers=admin, json={
+        "operator_id": op["principal_id"], "tenant_id": tid, "role": "editor", "reason": "ticket 91", "ttl_s": 600})
+    assert g.status_code == 201, g.text
+    oh = auth(op["token"])
+    base = f"/strata/v1/projects/{p['pid']}/oauth/clients"
+    refused = {
+        "create": sc.post(base, headers=oh, json={"name": "Ops", "redirect_uris": ["https://ops.example/cb"]}),
+        "rotate": sc.post(f"{base}/{c['client_id']}/secret", headers=oh),
+        "redirect": sc.patch(f"{base}/{c['client_id']}", headers=oh, json={"redirect_uris": ["https://ops.example/cb"]}),
+    }
+    bad = {k: (r.status_code, r.text[:160]) for k, r in refused.items()
+           if not (r.status_code == 403 and r.json()["error"]["details"].get("policy") == "operator-scope")}
+    assert not bad, bad
+    r = sc.patch(f"{base}/{c['client_id']}", headers=oh, json={"name": "Acme Reader (renamed)"})
+    assert r.status_code == 200, r.text
