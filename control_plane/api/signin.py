@@ -165,7 +165,7 @@ def git_callback(body: CallbackIn, request: Request, db: DB):
     ctx = Ctx(principal_id=None, kind="system", tenant_id=None, client="api", request_id=request.state.request_id)
     resp = _new_tenant(db, request, ctx, slug=slug, name=f"{who['name']}'s tenant", region=st.region or p.settings.region,
                        plan="free", admin_email=who["email"], admin_name=who["name"], billing_ref=None,
-                       auth_source="git", key=None)
+                       auth_source="git", key=None, created_by_email=who["email"])  # capped per address
     body_ = json.loads(resp.body)
     user = db.get(Principal, body_["user"]["id"])
     user.external_id = ext

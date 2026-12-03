@@ -44,6 +44,42 @@ projects, the Mercury engine and the secret store), so it doubles as an end-to-e
    - **Settings:** rotate keys, pause or delete the project, or restore one paused for inactivity
      ([Inactive Free projects](#inactive-free-projects)).
 
+## Plans and limits
+
+An organization's plan sets its limits (`control_plane/plans.py`): **Free** has 2 projects, a hard
+compute cap and restricted egress until the address is confirmed; **Pro** (pay as you go) and
+Committed are paid. Each Free organization has its own allowance, so the number of them is capped:
+
+- **One account may create at most 4 Free organizations** (`CP_MAX_FREE_ORGS_PER_ACCOUNT`, default
+  4; 0 = no cap). One more is refused with 403, code `limit_reached`, "this account already has 4
+  Free organizations (the limit is 4)", next step "Delete an unused Free organization, or upgrade
+  one to a paid plan." (`details`: `used`, `limit`, `limit_name: free_organizations`). The
+  new-organization form shows that message, and warns before you submit when you're at the limit
+  (`GET /strata/v1/me` returns `free_organizations: {used, limit}`).
+- **What counts:** Free organizations the account *created* that still exist. Pro and Committed
+  ones don't count and aren't capped. An organization offboarded (deleted) stops counting. One
+  upgraded to a paid plan stops counting at once; one moved back to Free counts again, so that move
+  (a platform administrator's `PATCH /v1/tenants/{id}` with `plan: free`) is refused while the
+  account that created it already has 4.
+- **Counted by creator, not owner:** making someone else the owner and leaving frees no slot, and
+  being made an owner of someone else's organization (an invitation) costs nothing. Otherwise one
+  account could make Free organizations without end and pass each to a throwaway account.
+- **Every self-serve path is capped:** the console (`POST /strata/v1/orgs`, counted per account);
+  the control plane's `POST /v1/signup` and a first Git sign-in, which have no account and are
+  counted per address (lower case). The console's organizations are attributed to the account's
+  address too, so `/v1/signup` with that address can't add four more. The reverse doesn't apply:
+  sign-ups by address (unconfirmed when made) never count against a console account, so a stranger
+  can't use up someone's allowance.
+- **Exempt:** a platform administrator's contracted onboarding (`POST /v1/tenants`), which isn't
+  attributed to anyone. Joining an organization by invitation and transferring a project between
+  organizations create no organization.
+- **Accounts already over the cap** (organizations made before it) keep them all; they just can't
+  create another Free one until they are under it.
+- **Two at once:** a creation holds a lock on its creator (a Postgres advisory lock, until the new
+  organization is committed), so two requests at a count of 3 can't both pass.
+
+Code: `limits.check_free_orgs` and `check_free_org_downgrade`; tests: `tests/test_free_org_cap.py`.
+
 ## How a project's API works
 
 **Keys.** Each project has a signing secret, held in the regional secret store by reference. Its

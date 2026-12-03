@@ -858,8 +858,15 @@ def signout(db: DB, authorization: Auth = None):
 
 
 @router.get("/me")
-def me(db: DB, authorization: Auth = None):
-    return _account_view(db, current_account(db, authorization))
+def me(request: Request, db: DB, authorization: Auth = None):
+    """The account and its organizations, with how many Free organizations it may still create
+    (`free_organizations`: used and limit; limit 0 = no cap), for the new-organization form."""
+    from ..limits import free_orgs_used
+
+    acc = current_account(db, authorization)
+    return {**_account_view(db, acc),
+            "free_organizations": {"used": free_orgs_used(db, account_id=acc.id),
+                                   "limit": _p(request).settings.max_free_orgs_per_account}}
 
 
 # ---- Settings, Security: two-factor sign-in, password and email ---------------------------------------
@@ -1298,7 +1305,9 @@ def _slug(name: str) -> str:
 
 @router.post("/orgs", status_code=201)
 def create_org(body: OrgIn, request: Request, db: DB, authorization: Auth = None):
-    """A new organization: a control-plane tenant on the chosen plan, owned by this account."""
+    """A new organization: a control-plane tenant on the chosen plan, owned by this account. A
+    Free one is refused (403, `limit_reached`) while the account already holds
+    CP_MAX_FREE_ORGS_PER_ACCOUNT (4) Free organizations it created (limits.check_free_orgs)."""
     from ..api.tenancy import _new_tenant
     from ..authz import Ctx
 
@@ -1308,7 +1317,8 @@ def create_org(body: OrgIn, request: Request, db: DB, authorization: Auth = None
     ctx = Ctx(principal_id=None, kind="system", tenant_id=None, client="strata", request_id=request.state.request_id)
     resp = _new_tenant(db, request, ctx, slug=_slug(body.name), name=body.name.strip(), region=region,
                        plan=PLANS[body.plan], admin_email=acc.email, admin_name=acc.email.split("@")[0],
-                       billing_ref=None, auth_source="email", key=None)
+                       billing_ref=None, auth_source="email", key=None,
+                       created_by_account=acc.id, created_by_email=acc.email)
     import json
 
     out = json.loads(resp.body)

@@ -59,6 +59,7 @@ PLACEHOLDERS = {
     "CP_NAMESPACE": "cp",
     "RULES_CHECKSUM": "0123456789abcdef",
     "ALERTMANAGER_CHECKSUM": "0123456789abcdef",
+    "PROMETHEUS_CHECKSUM": "0123456789abcdef",
     # Strata Cache (deploy/aws/k8s/cache.yaml; deploy.sh strata_cache)
     "CACHE_STORAGE_CLASS": "cp-gp3",
     "CACHE_STORAGE_SIZE": "10Gi",

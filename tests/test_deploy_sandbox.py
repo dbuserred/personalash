@@ -385,3 +385,20 @@ def test_the_check_script_runs_in_an_api_pod_and_says_how_it_went():
     assert 'print("SANDBOX-CHECK "' in src and "sys.exit(code)" in src
     assert "CP_SANDBOX_TOKEN" not in src  # the token is read by control_plane.sandbox, never printed
     assert "A._run(path, \"query\"" in src and "A._run(path, \"import\"" in src and "A._run(path, \"read\"" in src
+
+
+def test_a_prometheus_config_change_restarts_prometheus():
+    """prometheus.yml is mounted with subPath, which never sees a ConfigMap update: a new scrape job
+    or credentials file (the workers' own metrics token) reached Prometheus only when something else
+    restarted it, and until then it scraped with the old settings (404 from every worker). The pod
+    carries a checksum of the file, so a deploy that changes it restarts the pod."""
+    mon = (ROOT / "deploy/monitoring/k8s/monitoring.yaml").read_text()
+    docs = [d for d in yaml.safe_load_all(mon) if d]
+    prom = next(d for d in docs if d.get("kind") == "Deployment" and d["metadata"]["name"] == "prometheus")
+    ann = prom["spec"]["template"]["metadata"]["annotations"]
+    assert ann.get("checksum/config") == "__PROMETHEUS_CHECKSUM__", ann
+    body = _function("monitoring")
+    assert 'prom_sum="$(python3' in body and "monitoring.yaml" in body.split("prom_sum=", 1)[1].split("\n", 1)[0]
+    # Every placeholder in the manifest is filled in by the same sed.
+    for placeholder in sorted(set(re.findall(r"__[A-Z_]+__", mon))):
+        assert f"s#{placeholder}#" in body, placeholder

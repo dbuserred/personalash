@@ -634,6 +634,49 @@ def _flood(maxclients: int, entry_extra: dict, replicas=1) -> int:
     return asyncio.run(go())
 
 
+def test_a_cancelled_connection_ends_even_as_its_sign_in_arrives(monkeypatch):
+    # Python 3.11's asyncio.wait_for swallows a cancellation that lands as the read it wraps
+    # completes; the connection then went on to its pipe and waited forever (a hung CI shard).
+    monkeypatch.delenv("CP_STRATA_CACHE_PROXY_MAX_UPSTREAM", raising=False)
+    pid = f"prj_{0:020x}"
+
+    class Up:
+        async def call(self, *argv):
+            if argv[0] != "HGETALL":
+                return 0
+            return [b"project", pid.encode(), b"on", b"1", b"cidrs", b'["203.0.113.0/24"]',
+                    b"connections", b"1000", b"ops_per_s", b"10000", b"memory", str(30 * MB).encode()]
+
+        async def open(self):
+            return asyncio.StreamReader(), _W()
+
+    async def go():
+        px = X.Proxy(Up())
+        stuck = 0
+        for _ in range(50):
+            r = asyncio.StreamReader()
+            t = asyncio.ensure_future(px.handle(r, _W()))
+            await asyncio.sleep(0)               # the connection is waiting for its sign-in
+            r.feed_data(X._pack(["AUTH", pid, "pw"]))
+            await asyncio.sleep(0)
+            t.cancel()                           # and is cancelled the moment it arrives
+            done, _ = await asyncio.wait([t], timeout=1)
+            if not done:
+                stuck += 1
+                r.feed_eof()
+                await asyncio.wait([t], timeout=1)
+        rest = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        for t in rest:
+            t.cancel()
+        await asyncio.gather(*rest, return_exceptions=True)
+        return stuck, px.upstream, sum(px.conns.values()), len(rest)
+
+    stuck, upstream, conns, leftover = asyncio.run(go())
+    assert stuck == 0, f"{stuck} of 50 cancelled connections kept running"
+    assert (upstream, conns) == (0, 0)
+    assert leftover == 0, f"{leftover} tasks outlived their connections"
+
+
 def test_many_projects_fill_the_servers_connection_slots(monkeypatch):
     lines = conf(monkeypatch)
     maxclients = int(next(ln.split()[1] for ln in lines if ln.startswith("maxclients ")))

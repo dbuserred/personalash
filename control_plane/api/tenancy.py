@@ -67,12 +67,23 @@ class SignUp(BaseModel):
 
 
 def _new_tenant(db, request: Request, ctx, *, slug: str, name: str, region: str, plan: str, admin_email: str,
-                admin_name: str, billing_ref: str | None, auth_source: str, key: str | None, allowed_regions=None):
+                admin_name: str, billing_ref: str | None, auth_source: str, key: str | None, allowed_regions=None,
+                created_by_account: str | None = None, created_by_email: str | None = None):
+    """`created_by_account` / `created_by_email`: who is creating it, for the cap on Free
+    organizations per account (limits.check_free_orgs). Neither: not attributed and not capped
+    (a platform administrator's contracted onboarding)."""
+    from ..limits import check_free_orgs, creator_email
+
     p = _platform(request)
     if region not in p.settings.regions:
         raise errors.InvalidRequest(f"unknown region {region}", next_step=f"One of {list(p.settings.regions)}.")
+    created_by_email = creator_email(created_by_email)
+    if plan in PLANS and not PLANS[plan].paid:
+        # Locks this creator's Free-organization count until the tenant below is committed.
+        check_free_orgs(db, p.settings, account_id=created_by_account, email=created_by_email)
     t = Tenant(slug=slug, name=name, home_region=region, plan=plan, billing_ref=billing_ref,
-               policy={"allowed_regions": allowed_regions or [region]}, cell=_assign_cell(db, p.settings))
+               policy={"allowed_regions": allowed_regions or [region]}, cell=_assign_cell(db, p.settings),
+               created_by_account=created_by_account, created_by_email=created_by_email)
     db.add(t)
     try:
         db.flush()
@@ -168,9 +179,10 @@ def signup(body: SignUp, request: Request, db: DB, key: IdemKey = None):
         return r
     ctx = Ctx(principal_id=None, kind="system", tenant_id=None, client=request.headers.get("x-client", "api"),
               request_id=request.state.request_id)
+    # Capped per address (limits.check_free_orgs): this API has no account beyond the email.
     resp = _new_tenant(db, request, ctx, slug=slug, name=body.name + "'s tenant", region=region, plan="free",
                        admin_email=body.email, admin_name=body.name, billing_ref=None,
-                       auth_source=body.auth_source, key=key)
+                       auth_source=body.auth_source, key=key, created_by_email=body.email)
     # FIN-03: an email sign-up starts unverified, with restricted egress, until the link is followed.
     from ..verification import send
 
@@ -204,7 +216,9 @@ class TenantCreate(BaseModel):
 
 @router.post("/tenants", status_code=202, tags=["tenants"])
 def create_tenant(body: TenantCreate, request: Request, db: DB, ctx: CTX, key: IdemKey = None):
-    """Contracted onboarding by a platform administrator: home region, first admin, plan, billing reference."""
+    """Contracted onboarding by a platform administrator: home region, first admin, plan, billing reference.
+    Not attributed to any account, so not under the cap on Free organizations per account: the
+    operator acts deliberately, and a contracted customer may need more."""
     require_platform(ctx)
     check_name(body.slug, "tenant name")
     if body.plan not in PLANS:
@@ -336,6 +350,11 @@ def patch_tenant(tenant_id: str, body: TenantPatch, request: Request, db: DB, ct
 
         if changes["plan"] not in PLANS:
             raise errors.InvalidRequest("unknown plan")
+        from ..limits import check_free_org_downgrade
+
+        # Back on a Free plan it counts again for the account that created it: refused while that
+        # account already holds the cap (an upgrade, by contrast, frees a slot at once).
+        check_free_org_downgrade(db, _platform(request).settings, t, changes["plan"])
         change_plan(db, _platform(request), t, plan=changes["plan"], paid_opt_in=t.paid_opt_in,
                     reason="changed by a platform administrator")
     if "state" in changes and t.state in ("ready", "suspended"):
