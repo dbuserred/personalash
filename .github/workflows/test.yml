@@ -99,11 +99,17 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
           pip install -e '.[dev,postgres,datasets,valkey]'  # datasets: pyarrow, for Parquet import tests
       - name: Engine settings as deployed
-        # The engine's own temp_file_limit (deploy/aws/deploy.sh); the service container takes no
-        # server arguments.
+        # The engine's own max_connections and temp_file_limit (deploy/aws/deploy.sh): a project's
+        # connection ceiling is a share of max_connections (strata/pipelines/endpoint.py), so the
+        # tests see the plans' limits as staging does. The service container takes no server
+        # arguments: the settings go in with ALTER SYSTEM, and max_connections needs a restart.
         run: |
-          psql postgresql://postgres:postgres@localhost:5432/postgres -c "ALTER SYSTEM SET temp_file_limit = '5GB'" \
-            -c "SELECT pg_reload_conf()"
+          psql postgresql://postgres:postgres@localhost:5432/postgres -c "ALTER SYSTEM SET max_connections = 400" \
+            -c "ALTER SYSTEM SET temp_file_limit = '5GB'"
+          docker restart "${{ job.services.postgres.id }}"
+          for _ in $(seq 60); do pg_isready -q -h localhost -p 5432 && break; sleep 1; done
+          test "$(psql -At postgresql://postgres:postgres@localhost:5432/postgres -c 'SHOW max_connections')" = 400
+          test "$(psql -At postgresql://postgres:postgres@localhost:5432/postgres -c 'SHOW temp_file_limit')" = 5GB
       - name: Check migrations match models
         run: alembic upgrade head && alembic check
         env:
