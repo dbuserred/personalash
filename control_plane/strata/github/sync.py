@@ -322,8 +322,8 @@ def apply_one(pdb, f: SqlFile, commit: str) -> str:
                                             "SAVEPOINT aren't allowed in it", pg_code="0A000") from None
             raise
         if conn.info.transaction_status != TransactionStatus.INTRANS or not conn.execute(
-                "SELECT pg_xact_status(%s::xid8) = 'in progress' AND pg_current_xact_id()::text = %s",
-                (xid, xid)).fetchone()[0]:
+                "SELECT pg_current_xact_id()::text = %s",
+                (xid,)).fetchone()[0]:
             raise errors.InvalidRequest("the migration ended its own transaction")
         conn.execute("INSERT INTO strata.schema_migrations (version, name, sha256, commit_sha) VALUES (%s, %s, %s, %s)",
                      (f.version, f.name, f.sha256, commit))

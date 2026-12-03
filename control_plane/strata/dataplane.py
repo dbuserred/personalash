@@ -66,6 +66,12 @@ SIGN_IN_FAILURES = 10              # failed passwords for one email ...
 SIGN_IN_WINDOW = "15 minutes"      # ... within this long lock it for as long again
 MAX_OBJECT_BYTES = 50 * 1024 ** 2
 STORAGE_QUOTA = {"free": 1024 ** 3, "payg": 100 * 1024 ** 3, "committed": 1024 ** 4}
+# The storage quota counts the bytes the platform stored for a project (its files under
+# data_dir/strata/<project>), never storage.objects, a table the project's owner can rewrite
+# (TM-STORAGE-1). The count is kept in data_dir/strata-usage/<project>.json, outside the project's
+# own directory, under the project's storage lock; it is recounted from the disk when missing (a
+# project from before it) and at least this often, so a write that died half-way can't drift it.
+STORAGE_RECOUNT_S = 24 * 3600
 IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 WAKE_EVERY_S = 30  # how often a busy project's activity is reported to the control plane
 
@@ -1819,6 +1825,72 @@ def _blob(pdb: ProjectDB, bucket: str, name: str) -> Path:
     return f
 
 
+# ---- the storage quota (TM-STORAGE-1) -----------------------------------------------------------------
+
+def _usage_file(pdb: ProjectDB) -> Path:
+    return pdb.files.parent.parent / "strata-usage" / f"{pdb.project.id}.json"
+
+
+def _disk_bytes(root: Path) -> int:
+    total = 0
+    for f in (root.rglob("*") if root.exists() else ()):
+        try:
+            if f.is_file() and not f.is_symlink():
+                total += f.stat().st_size
+        except OSError:  # removed while counting
+            pass
+    return total
+
+
+def _stored_bytes(pdb: ProjectDB) -> int:
+    """The bytes this project has on the platform's disk. Call under _storage_lock."""
+    f = _usage_file(pdb)
+    try:
+        d = json.loads(f.read_text())
+        if time.time() - float(d["at"]) < STORAGE_RECOUNT_S and int(d["bytes"]) >= 0:
+            return int(d["bytes"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    n = _disk_bytes(pdb.files)
+    _set_stored_bytes(pdb, n, recounted=True)
+    return n
+
+
+def _set_stored_bytes(pdb: ProjectDB, n: int, recounted: bool = False) -> None:
+    f = _usage_file(pdb)
+    f.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    at = time.time()
+    if not recounted:  # keep the time of the last count from the disk
+        try:
+            at = float(json.loads(f.read_text())["at"])
+        except (OSError, ValueError, KeyError, TypeError):
+            at = 0.0  # unknown: recounted next time
+    tmp = f.with_name(f"{f.name}.{secrets.token_hex(4)}.part")
+    tmp.write_text(json.dumps({"bytes": max(0, int(n)), "at": at}))
+    tmp.replace(f)
+
+
+def _storage_lock(conn, pdb: ProjectDB, who: "Caller") -> None:
+    """One upload or deletion at a time per project, to commit (TM-DATAPLANE-3): as the owner, then
+    back to the caller's role, whose policies decide what it may read, write and delete."""
+    # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- the project's owner role, a name the platform generated
+    conn.execute(f'SET LOCAL ROLE "{pdb.owner}"')
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext('strata.storage.quota'))")
+    # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- db_role maps the caller's role onto one of the project's four platform-made role names
+    conn.execute(f'SET LOCAL ROLE "{pdb.db_role(who.role)}"')
+
+
+def _remove_blob(pdb: ProjectDB, f: Path) -> int:
+    """Delete a stored file; the bytes it gave back. Call under _storage_lock."""
+    try:
+        size = f.stat().st_size
+        f.unlink()
+    except FileNotFoundError:
+        return 0
+    _set_stored_bytes(pdb, _stored_bytes(pdb) - size)
+    return size
+
+
 @router.get("/storage/v1/bucket")
 def list_buckets(ref: str, request: Request, db: DB, apikey: Key = None, authorization: Auth = None):
     pdb = project_db(request, db, ref)
@@ -1995,19 +2067,17 @@ async def put_object(ref: str, bucket: str, path: str, request: Request, db: DB,
     quota = STORAGE_QUOTA.get(pdb.plan, STORAGE_QUOTA["free"])
 
     def go(conn):
-        # The quota counts every file in the project, not only those the caller's policies show
-        # it, and one upload at a time: as the owner, under a per-project lock held to commit
-        # (TM-DATAPLANE-3). Then back to the caller's role for the insert, under its policies.
-        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- the project's owner role, a name the platform generated
-        conn.execute(f'SET LOCAL ROLE "{pdb.owner}"')
-        conn.execute("SELECT pg_advisory_xact_lock(hashtext('strata.storage.quota'))")
-        used = conn.execute("SELECT coalesce(sum(size), 0) FROM storage.objects").fetchone()[0]
-        if upsert:  # a replaced file's bytes stop counting
-            old = conn.execute("SELECT size FROM storage.objects WHERE bucket_id = %s AND name = %s",
-                               (bucket, name)).fetchone()
-            used -= old[0] if old else 0
-        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- db_role maps the caller's role onto one of the project's four platform-made role names
-        conn.execute(f'SET LOCAL ROLE "{pdb.db_role(who.role)}"')
+        # The quota counts every byte the platform stored for the project (TM-STORAGE-1: not
+        # storage.objects, which the owner can rewrite), one upload at a time under the project's
+        # storage lock, held to commit (TM-DATAPLANE-3). The file this upload replaces on disk, if
+        # any, stops counting.
+        _storage_lock(conn, pdb, who)
+        f = _blob(pdb, bucket, name)
+        try:
+            replaced = f.stat().st_size
+        except FileNotFoundError:
+            replaced = 0
+        used = _stored_bytes(pdb) - replaced
         if used + len(data) > quota:
             raise errors.QuotaExceeded(f"this project's storage is full ({quota // 1024 ** 3} GB on its plan)",
                                        next_step="Delete files, or upgrade the organization's plan.")
@@ -2017,11 +2087,13 @@ async def put_object(ref: str, bucket: str, path: str, request: Request, db: DB,
         conn.execute("INSERT INTO storage.objects (bucket_id, name, size, content_type) VALUES (%s, %s, %s, %s)"
                      + conflict, (bucket, name, len(data), ctype))
         # Bytes are written inside the transaction: if the write fails, the row isn't committed.
-        f = _blob(pdb, bucket, name)
+        # The count follows the disk either way (a row rolled back after the write leaves the file).
         f.parent.mkdir(parents=True, exist_ok=True)
         tmp = f.with_suffix(".part")
+        _set_stored_bytes(pdb, used + replaced + len(data))  # until the file is in place: both count
         tmp.write_bytes(data)
         tmp.replace(f)
+        _set_stored_bytes(pdb, used + len(data))
 
     _run(pdb, who, go)
     return {"Key": f"{bucket}/{name}", "size": len(data)}
@@ -2034,11 +2106,20 @@ def delete_object(ref: str, bucket: str, path: str, request: Request, db: DB, ap
     pdb = project_db(request, db, ref)
     who = caller(pdb, apikey, authorization)
     name = _object_name(path)
-    n = _run(pdb, who, lambda conn: conn.execute(
-        "DELETE FROM storage.objects WHERE bucket_id = %s AND name = %s", (bucket, name)).rowcount)
-    if not n:
+
+    def go(conn):
+        _storage_lock(conn, pdb, who)
+        n = conn.execute("DELETE FROM storage.objects WHERE bucket_id = %s AND name = %s", (bucket, name)).rowcount
+        f = _blob(pdb, bucket, name)
+        # The service role may also remove a file whose row is gone (the owner deleted it in SQL):
+        # otherwise its bytes would count against the quota for good (TM-STORAGE-1).
+        if n or (who.role == "service_role" and f.exists()):
+            _remove_blob(pdb, f)
+            return True
+        return False
+
+    if not _run(pdb, who, go):
         raise errors.NotFound("object not found")
-    _blob(pdb, bucket, name).unlink(missing_ok=True)
     return {"message": "deleted"}
 
 
@@ -2058,16 +2139,21 @@ async def delete_objects(ref: str, bucket: str, request: Request, db: DB, apikey
     if len(names) > 1000:
         raise errors.InvalidRequest("at most 1000 files at a time")
     names = list(dict.fromkeys(_object_name(n) for n in names))
-    gone = _run(pdb, who, lambda conn: conn.execute(
-        """WITH d AS (DELETE FROM storage.objects WHERE bucket_id = %s AND name = ANY(%s)
-             RETURNING id, bucket_id, name, owner, size, content_type, created_at, updated_at)
-           SELECT coalesce(json_agg(json_build_object('id', id, 'bucket_id', bucket_id, 'name', name, 'owner', owner,
-             'created_at', created_at, 'updated_at', updated_at,
-             'metadata', json_build_object('size', size, 'mimetype', content_type)) ORDER BY name), '[]'::json)
-           FROM d""", (bucket, names)).fetchone()[0])
-    for o in gone:
-        _blob(pdb, bucket, o["name"]).unlink(missing_ok=True)
-    return gone
+
+    def go(conn):
+        _storage_lock(conn, pdb, who)
+        gone = conn.execute(
+            """WITH d AS (DELETE FROM storage.objects WHERE bucket_id = %s AND name = ANY(%s)
+                 RETURNING id, bucket_id, name, owner, size, content_type, created_at, updated_at)
+               SELECT coalesce(json_agg(json_build_object('id', id, 'bucket_id', bucket_id, 'name', name, 'owner', owner,
+                 'created_at', created_at, 'updated_at', updated_at,
+                 'metadata', json_build_object('size', size, 'mimetype', content_type)) ORDER BY name), '[]'::json)
+               FROM d""", (bucket, names)).fetchone()[0]
+        for o in gone:
+            _remove_blob(pdb, _blob(pdb, bucket, o["name"]))
+        return gone
+
+    return _run(pdb, who, go)
 
 
 @router.api_route("/storage/v1/object/{bucket}", methods=["GET", "HEAD", "POST", "PUT"], include_in_schema=False)
@@ -2310,6 +2396,7 @@ def purge(db, platform, proj: Project) -> None:
     remove_dbt_cloud(db, proj.id)  # its dbt Cloud account (and the token's secret)
     purge_dbt(db, proj.id)  # its dbt set-up (and stored .zip), jobs and runs
     shutil.rmtree(Path(platform.settings.data_dir) / "strata" / proj.id, ignore_errors=True)
+    (Path(platform.settings.data_dir) / "strata-usage" / f"{proj.id}.json").unlink(missing_ok=True)
 
 
 def offboarded_leftovers(db, platform, limit: int | None = None) -> list[str]:

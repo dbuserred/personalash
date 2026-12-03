@@ -98,6 +98,12 @@ jobs:
           # handling of a newer pg_dump/pg_restore against an older server.
           sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
           pip install -e '.[dev,postgres,datasets,valkey]'  # datasets: pyarrow, for Parquet import tests
+      - name: Engine settings as deployed
+        # The engine's own temp_file_limit (deploy/aws/deploy.sh); the service container takes no
+        # server arguments.
+        run: |
+          psql postgresql://postgres:postgres@localhost:5432/postgres -c "ALTER SYSTEM SET temp_file_limit = '5GB'" \
+            -c "SELECT pg_reload_conf()"
       - name: Check migrations match models
         run: alembic upgrade head && alembic check
         env:

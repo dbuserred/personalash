@@ -196,8 +196,9 @@ def test_sql_editor_cannot_read_another_projects_activity_stats(sc, sapp):
 
 @needs_pg
 def test_g5_another_projects_sessions_show_no_query_state_or_address(sc, busy):
-    """pg_stat_activity stays readable (clients list their own sessions in it); for other roles' sessions
-    Postgres shows no query text, state, timings or client address."""
+    """Another project's sessions aren't readable at all (TM-ENGINE-6): pg_stat_activity is refused
+    (it showed their database, login, application name and transaction id), and the project's own
+    view of its sessions, _cp_monitor.pg_stat_activity, lists its own database's only."""
     import psycopg
 
     mine, other, theirs = busy
@@ -210,17 +211,17 @@ def test_g5_another_projects_sessions_show_no_query_state_or_address(sc, busy):
     with psycopg.connect(host=u.hostname, port=u.port or 5432, dbname=theirs, user=cred["user"],
                          password=cred["password"], application_name="iso-victim-app") as conn:
         conn.execute("SELECT 'ISO-VICTIM-QUERY-7c1' AS marker").fetchone()
-        out = sql_ok(sc, mine, f"SELECT query, state, client_addr::text, backend_start, xact_start "
-                               f"FROM pg_stat_activity WHERE datname = '{theirs}'")
-    assert "ISO-VICTIM-QUERY" not in str(out)
-    for q, state, addr, started, xact in out["rows"]:
-        assert q in (None, "<insufficient privilege>") and state is None and addr is None and started is None
+        refused = sql(sc, mine, f"SELECT query, state FROM pg_catalog.pg_stat_activity WHERE datname = '{theirs}'")
+        own = sql_ok(sc, mine, "SELECT datname, application_name, query FROM _cp_monitor.pg_stat_activity")
+    assert refused.status_code != 200 and "permission denied" in refused.text, refused.text
+    assert "ISO-VICTIM" not in str(own) and theirs not in str(own), own
 
 
 @needs_pg
 def test_g5_own_database_stats_still_work(sc, project):  # noqa: F811
     """The dashboard's numbers for the project's own database: the Reports page (superuser query) and the
-    database settings page (pg_database_size and pg_stat_activity of current_database(), as the project)."""
+    database settings page (pg_database_size and the project's own _cp_monitor.pg_stat_activity, as the
+    project: pg_catalog's is closed to projects, TM-ENGINE-6)."""
     p = project
     r = sc.get(f"/strata/v1/projects/{p['pid']}/database", headers=p["h"])
     assert r.status_code == 200 and r.json()["live"], r.text
@@ -230,7 +231,7 @@ def test_g5_own_database_stats_still_work(sc, project):  # noqa: F811
     assert r.status_code == 200, r.text
     assert r.json()["facts"]["size_bytes"] > 1024 ** 2 and r.json()["facts"]["connections"] >= 0
     own = sql_ok(sc, p, "SELECT pg_database_size(current_database()) > 0, "
-                        "(SELECT count(*) FROM pg_stat_activity WHERE pid = pg_backend_pid())")
+                        "(SELECT count(*) FROM _cp_monitor.pg_stat_activity WHERE pid = pg_backend_pid())")
     assert own["rows"] == [[True, 1]]
 
 

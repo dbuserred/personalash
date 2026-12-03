@@ -162,7 +162,11 @@ hour.
 
 File metadata lives in `storage.objects`, under row-level security (with no policies, only the
 service key can upload). Bytes are kept on the platform's data volume. Each file can be up to
-50 MB, and each project's storage is capped by its plan: 1 GB on Free, 100 GB on Pro.
+50 MB, and each project's storage is capped by its plan: 1 GB on Free, 100 GB on Pro. The cap
+counts the bytes Strata stored for the project, not the `size` column of `storage.objects` (which
+the owner can edit): a file whose row you delete in SQL still counts until you delete it through the
+API with the service key (`DELETE /storage/v1/object/<bucket>/<path>` removes the file even when its
+row is gone).
 
 **What the control plane still does underneath:**
 - **Scale to zero:** an idle Free project's database suspends. The next API request resumes it,
@@ -185,6 +189,11 @@ step, the timeline (`/v1/operations/{id}/events`), and Retry from a failed step.
   - **In the SQL editor:** a branch picker sends `?branch=<name>` to `/p/<project>/pg/v1/query`
     and `/tables`. On a branch other than main, the editor shows which branch it is on.
   - **Limits:** REST, auth and storage serve `main` only.
+  - **Read-only endpoints** (an endpoint with `"mode": "read_only"`) read every schema of their
+    branch, but the `auth` and `storage` tables only as the AI tools' read-only role does: no
+    password hashes, refresh tokens, one-time or SAML codes, or OAuth secrets (`auth.users` gives
+    `id`, `email`, the metadata and the sign-in times). Existing read-only endpoints get the same on
+    the controller's next start.
 - **Backups:**
   - **Taking one:** back up any branch now. Automatic backups follow the plan.
   - **Restoring:** a backup restores into a new branch, or overwrites a branch after a typed
@@ -549,6 +558,29 @@ The API's own 20-second deadline always applies on top. The page also shows the 
 the database's size, open connections, the replication level, and the connection details (host,
 port, database, user; never the password).
 
+**Temporary files** (sorts, hashes and CTEs that don't fit in `work_mem` spill to disk) are limited
+per session by plan: 1 GB on Free, 5 GB on Pay as you go, 10 GB on Committed (`temp_file_limit`). A
+query that needs more fails with "temporary file size exceeds temp_file_limit"; add an index, filter
+earlier or lower the rows a sort sees. The limit isn't yours to change: all projects share the
+engine's disk.
+
+**Your own sessions, locks and settings.** The engine is shared, so `pg_stat_activity`, `pg_locks`
+(and the functions under them, such as `pg_stat_get_activity`, `pg_lock_status`, `txid_status`),
+`pg_db_role_setting` and `pg_shdescription` aren't readable by your roles: they listed every
+project's sessions and settings. Your database's own are in the `_cp_monitor` schema:
+
+```sql
+select pid, usename, application_name, state, query from _cp_monitor.pg_stat_activity;
+select locktype, relation::regclass, mode, granted, pid from _cp_monitor.pg_locks;
+select setrole::regrole, setconfig from _cp_monitor.pg_db_role_setting;
+```
+
+They have the same columns as the catalogs. Another role's sessions show without their query, as in
+`pg_stat_activity`. GUI tools that read `pg_catalog.pg_stat_activity` (session monitors, "server
+status" panels) get "permission denied"; psql's `\l+` and `\drds` too (`\l` works, and so does
+`pg_dump`). `pg_database` stays readable: database names are opaque ids, and a connection limit you
+set on your database (`ALTER DATABASE ... CONNECTION LIMIT`) is visible to other projects.
+
 ### Migrations: one history
 
 **Migrations** lists every schema change Strata applied, newest first, merged from three records:
@@ -736,7 +768,8 @@ Vector.
 - **Index:** `create index on t using hnsw (embedding vector_cosine_ops)`. An advisor flags vector
   columns without one.
 - **Plan limit:** a column can have at most 1,536 dimensions on Free and 4,096 on Pro. A table
-  change that declares more is refused.
+  change that declares more is refused. The limit is on columns: a `real[]` column cast to `vector`
+  in a query (`embedding::vector`) isn't checked, and is limited only by pgvector's own maximum.
 - **Branches, backups and restores** carry the extension and the data, because they are copies of
   the database.
 - **Ownership:** pgvector's own functions aren't part of the project's REST API. The project's
@@ -2126,7 +2159,10 @@ can't tie your password exchange to the TLS channel (no SCRAM channel binding), 
 network path could relay your sign-in. Connect from networks you control (your servers, your office,
 a VPN), not shared Wi-Fi. Where the operator has given the poolers a certificate from a public CA,
 the strings say `sslmode=verify-full` and your client checks it. Each login has a connection
-limit set by your plan (Free 10, Pro 60). Direct connections count as activity: a project with
+limit set by your plan (Free 10, Pay as you go 60, Committed 73). A project's logins together
+(yours, Fivetran's loader and reader, dbt's during a run) never hold more than a quarter of the
+engine's connections (100 of 400), so no project can take them from the others; on Committed yours
+gets what the others leave. Direct connections count as activity: a project with
 connected clients isn't scaled to zero, and a sleeping one wakes when a client connects.
 
 **Turn off** removes the login and closes every direct connection (Fivetran's too). Your data stays.

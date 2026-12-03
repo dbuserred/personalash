@@ -450,13 +450,16 @@ EOF
 # writer's archive. A switchover moves the primary with a demotion and a promotion token, so the
 # new primary has replayed every WAL record the old one wrote (switchover below).
 engine() {
-  local mode=$1 storage_class="" size=2Gi cpu=100m mem=256Mi sa="" backup="" bootstrap="" replica="" external=""
+  # temp_file_limit: the engine-wide default for any session the platform doesn't give a plan's limit
+  # (branch databases get theirs, mercury.TEMP_FILE_LIMITS: Free 1GB, Pay as you go 5GB, Committed
+  # 10GB). Superuser-only, so no tenant can raise it; sized against the volume (TM-ENGINE-4).
+  local mode=$1 storage_class="" size=2Gi cpu=100m mem=256Mi temp_limit=512MB sa="" backup="" bootstrap="" replica="" external=""
   if [ "$mode" != rehearsal ]; then
     local bucket role_arn primary_bucket recovery_bucket
     bucket="$(cfg "c['regions']['$mode']['engine_bucket']")"
     role_arn="$(cfg "c['regions']['$mode']['engine_role']")"
     storage_class=", storageClass: cp-gp3"
-    size=50Gi; cpu=500m; mem=1Gi
+    size=50Gi; cpu=500m; mem=1Gi; temp_limit=5GB
     sa="serviceAccountTemplate: {metadata: {annotations: {eks.amazonaws.com/role-arn: \"$role_arn\"}}}"
     backup="backup:
     retentionPolicy: 14d
@@ -524,7 +527,7 @@ spec:
     disableDefaultQueries: true
     customQueriesConfigMap: [{name: cp-cnpg-queries, key: queries}]
   postgresql:
-    parameters: {max_connections: "400"}
+    parameters: {max_connections: "400", temp_file_limit: "$temp_limit"}
   affinity:
     topologyKey: topology.kubernetes.io/zone
     podAntiAffinityType: required
@@ -564,14 +567,20 @@ EOF
 engine_initdb() {
   python3 - <<'PY'
 import json
-stats = ("DO $cp_stats$ DECLARE f regprocedure; BEGIN "
-         "REVOKE SELECT ON pg_catalog.pg_stat_database, pg_catalog.pg_stat_database_conflicts FROM PUBLIC; "
-         "GRANT SELECT ON pg_catalog.pg_stat_database, pg_catalog.pg_stat_database_conflicts TO pg_read_all_stats; "
-         "FOR f IN SELECT p.oid::regprocedure FROM pg_catalog.pg_proc p "
-         "WHERE p.pronamespace = 'pg_catalog'::regnamespace AND p.proname ~ '^pg_stat_get_db_' LOOP "
-         "EXECUTE pg_catalog.format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', f); "
-         "EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION %s TO pg_read_all_stats', f); "
-         "END LOOP; END $cp_stats$")
+# The controller's STATS_SQL (control_plane/adapters/mercury.py), word for word.
+stats = ('DO $cp_stats$ DECLARE f regprocedure; v regclass; BEGIN FOR v IN SELECT c.oid::regclass FROM '
+         "pg_catalog.pg_class c WHERE c.relnamespace = 'pg_catalog'::regnamespace AND (c.relname = ANY "
+         "(ARRAY['pg_stat_database', 'pg_stat_database_conflicts', 'pg_stat_activity', 'pg_locks', "
+         "'pg_stat_ssl', 'pg_stat_gssapi', 'pg_prepared_xacts', 'pg_shdescription']) OR c.relname ~ "
+         "'^pg_stat_progress_') LOOP EXECUTE pg_catalog.format('REVOKE SELECT ON %s FROM PUBLIC', v); "
+         "EXECUTE pg_catalog.format('GRANT SELECT ON %s TO pg_read_all_stats', v); END LOOP; REVOKE "
+         'SELECT ON pg_catalog.pg_db_role_setting FROM PUBLIC; GRANT SELECT ON '
+         'pg_catalog.pg_db_role_setting TO pg_read_all_settings; FOR f IN SELECT p.oid::regprocedure '
+         "FROM pg_catalog.pg_proc p WHERE p.pronamespace = 'pg_catalog'::regnamespace AND p.proname ~ "
+         "'^(pg_stat_get_db_|pg_stat_get_backend_|pg_stat_get_activity$|pg_stat_get_progress_info$|pg_lock_status$|pg_blocking_pids$|pg_safe_snapshot_blocking_pids$|txid_status$|pg_xact_status$|pg_prepared_xact$)' "
+         "LOOP EXECUTE pg_catalog.format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', f); EXECUTE "
+         "pg_catalog.format('GRANT EXECUTE ON FUNCTION %s TO pg_read_all_stats', f); END LOOP; END "
+         '$cp_stats$')
 keep = ("DO $cp_keep$ BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'streaming_replica') "
         "THEN GRANT CONNECT ON DATABASE postgres TO streaming_replica; END IF; END $cp_keep$")
 print("bootstrap: " + json.dumps({"initdb": {
