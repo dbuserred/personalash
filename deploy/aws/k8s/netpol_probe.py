@@ -5,6 +5,7 @@ cache's TLS proxy, a throwaway probe pod): standard library only, nothing instal
     python - resolve <name>=<host:port|env:VAR>... -> name=address:port words (those that resolve here)
     python - probe <name>=<target>:<allow|deny>...  -> NETPOL-PROBE {json}; exit 1 if any is wrong
     python - prometheus <url> <job>:<min>...      -> NETPOL-PROM {json}; exit 1 if a target is down
+    python - imds [<host:port>]                   -> IMDS-PROBE {json} (deploy.sh efs-imds-check)
 
 A probe target is `<host>:<port>` (a name is resolved in the pod), `env:<VAR>` (a connection URL in
 the pod's own environment, e.g. CP_DATABASE_URL: its host and port are used, and neither is printed,
@@ -21,6 +22,7 @@ import os
 import socket
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -124,6 +126,37 @@ def prometheus(url: str, wants: list[str], wait_s: float = 150.0) -> dict:
         time.sleep(10)
 
 
+IMDS = "169.254.169.254:80"
+
+
+def imds(target: str = IMDS, timeout: float = 4.0) -> dict:
+    """Does the node's metadata service answer this pod? An IMDSv2 token request (PUT
+    /latest/api/token), as every AWS SDK makes first. With the nodes' hop limit at 1 the TCP
+    connection may still open, but the answer never comes back to a pod off the host network
+    ("no-answer"); "no-connection" is a NetworkPolicy (or the hop limit); "reachable" means a pod can
+    fetch the node role's credentials. The token is read and dropped here: never printed, never
+    used. No proxy: the request goes to the address itself."""
+    host, _, port = target.rpartition(":")
+    out: dict = {"target": target}
+    try:
+        socket.create_connection((host, int(port)), timeout=timeout).close()
+    except OSError as exc:
+        out.update(state="no-connection", error=type(exc).__name__)
+        return out
+    req = urllib.request.Request(f"http://{target}/latest/api/token", method="PUT", data=b"",
+                                 headers={"X-aws-ec2-metadata-token-ttl-seconds": "30"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            r.read()
+            out.update(state="reachable", http=r.status)
+    except urllib.error.HTTPError as exc:  # it answered, if only to refuse: a pod reaches it
+        out.update(state="reachable", http=exc.code)
+    except (OSError, ValueError) as exc:  # timed out, or the connection dropped without an answer
+        out.update(state="no-answer", error=type(exc).__name__)
+    return out
+
+
 def main(argv: list[str]) -> int:
     if argv[:1] == ["resolve"]:
         print(" ".join(resolve(argv[1:])), flush=True)
@@ -136,6 +169,9 @@ def main(argv: list[str]) -> int:
         out = prometheus(argv[1], argv[2:])
         print("NETPOL-PROM " + json.dumps(out, sort_keys=True), flush=True)
         return 0 if out["passed"] else 1
+    if argv[:1] == ["imds"] and len(argv) <= 2:
+        print("IMDS-PROBE " + json.dumps(imds(*argv[1:]), sort_keys=True), flush=True)
+        return 0
     raise SystemExit(__doc__)
 
 

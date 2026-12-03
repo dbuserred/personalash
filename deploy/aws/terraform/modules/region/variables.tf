@@ -209,3 +209,9 @@ variable "efs_csi_addon_version" {
   type        = string
   default     = null
 }
+
+variable "kyverno_ecr_repository" {
+  description = "The ECR repository (its name, e.g. cp-staging/control-plane) whose image signatures Kyverno reads with a role of its own (kyverno.tf). Empty: no role, and Kyverno uses the node's."
+  type        = string
+  default     = ""
+}

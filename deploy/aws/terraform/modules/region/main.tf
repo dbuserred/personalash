@@ -160,6 +160,8 @@ module "efs_csi_irsa" {
 
   role_name             = "${var.name}-efs-csi"
   attach_efs_csi_policy = true
+  # attach_efs_csi_policy covers access points only; mounting with IAM needs efs_client (below).
+  role_policy_arns = { efs_client = aws_iam_policy.efs_client.arn }
   oidc_providers = {
     main = {
       provider_arn               = module.eks.oidc_provider_arn
@@ -192,6 +194,26 @@ resource "aws_efs_file_system" "this" {
   performance_mode = "generalPurpose"
   throughput_mode  = "elastic"
   tags             = merge(local.tags, { Name = var.name })
+}
+
+# BH3-INFRA-4, phase 1 (deploy/aws/README.md, "EFS and the metadata service"): every EFS volume
+# mounts with `tls` and `iam`, so efs-utils in the CSI driver's node pods signs each mount with the
+# driver's credentials. Until the file system has a policy (phase 2) EFS lets any client in and this
+# grants nothing new; with one, the policy names who may mount. No ClientRootAccess: every mount
+# goes through an access point that maps the client to uid 10001 (deploy.sh, StorageClass cp-efs).
+data "aws_iam_policy_document" "efs_client" {
+  statement {
+    sid       = "MountAndWrite"
+    actions   = ["elasticfilesystem:ClientMount", "elasticfilesystem:ClientWrite"]
+    resources = [aws_efs_file_system.this.arn]
+  }
+}
+
+resource "aws_iam_policy" "efs_client" {
+  name        = "${var.name}-efs-client"
+  description = "${var.name}: the EFS CSI driver mounts and writes the shared file system with IAM"
+  policy      = data.aws_iam_policy_document.efs_client.json
+  tags        = local.tags
 }
 
 resource "aws_efs_mount_target" "this" {

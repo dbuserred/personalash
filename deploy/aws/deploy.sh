@@ -77,6 +77,10 @@
 #                                   with NetworkPolicies enforced (README, "Turning on NetworkPolicy enforcement"):
 #                                   staging's flows work (ALB, NLBs, engine, Prometheus, ESO, RDS, Valkey) and
 #                                   isolation holds; before enforcement, a baseline (isolation shows OPEN)
+#   deploy/aws/deploy.sh efs-imds-check [primary|recovery]
+#                                   between the two phases of README, "EFS and the metadata service": every
+#                                   EFS mount has tls and iam, every AWS caller off the host network its own
+#                                   role; says which phase is in effect, and fails on what phase 2 would break
 #
 # The tour, tokens, operator-token, report and console-service always use the region that writes.
 #
@@ -418,11 +422,22 @@ writer_operator_check() {  # writer_operator_check <slot>, staging only
   fi
 }
 
+# ---- EFS: TLS and IAM mounts (BH3-INFRA-4; README, "EFS and the metadata service") ----------------
+# Every EFS volume mounts with `tls` (efs-utils' TLS tunnel; the driver adds it to every access point
+# mount anyway, and with it listed a volume set to encryptInTransit: false fails to mount instead of
+# mounting in plain text) and `iam` (efs-utils signs the mount with the CSI driver's credentials). The
+# StorageClass carries them for new volumes; a volume made before has none, so storage_classes adds
+# them to every EFS PersistentVolume (spec.mountOptions may change; a pod's mount reads it when the
+# pod starts) and stamps the volume. The stamp becomes a pod annotation of the chart's pods
+# (control_plane), so the deploy rolls them, one new pod ready before an old one stops, and every
+# pod mounts again with the options. Without a file system policy (phase 2) IAM mounts work as before.
+EFS_MOUNT_OPTIONS="tls,iam"
+
 storage_classes() {  # staging only: encrypted gp3 for the engine, EFS for shared files
-  local role=$1 kms efs
+  local role=$1 kms efs manifest
   kms="$(cfg "c['regions']['$role']['kms_key_arn']")"
   efs="$(cfg "c['regions']['$role']['efs_id']")"
-  kubectl apply -f - <<EOF
+  manifest="$(cat <<EOF
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata: {name: cp-gp3}
@@ -441,7 +456,35 @@ parameters:
   directoryPerms: "700"
   uid: "10001"
   gid: "10001"
+mountOptions: [$EFS_MOUNT_OPTIONS]
 EOF
+)"
+  # mountOptions may change on a StorageClass (only parameters, provisioner, reclaimPolicy and
+  # volumeBindingMode may not), so this applies to the existing class in place.
+  printf '%s\n' "$manifest" | kubectl apply -f -
+  efs_volumes
+}
+
+efs_volumes() {  # staging only: every EFS PersistentVolume mounts with EFS_MOUNT_OPTIONS
+  local patches name patch
+  patches="$(kubectl get pv -o json | python3 "$HERE/efs_imds.py" pv-patches "$EFS_MOUNT_OPTIONS" "$(date +%s)")" \
+    || die "couldn't read the PersistentVolumes to give the EFS ones their mount options"
+  while read -r name patch; do
+    [ -n "$name" ] || continue
+    log "EFS volume $name: mounts with $EFS_MOUNT_OPTIONS from now on (its pods mount it again in the control plane's rollout)"
+    kubectl patch pv "$name" --type merge -p "$patch" >/dev/null
+  done <<<"$patches"
+}
+
+efs_mounts_stamp() {  # the newest EFS options stamp ("" if none): a pod annotation, so a new one rolls the pods
+  kubectl get pv -o json 2>/dev/null | python3 "$HERE/efs_imds.py" stamp 2>/dev/null || true
+}
+
+efs_mounts_report() {  # after the control plane's rollout: a warning for any pod still on an old EFS mount
+  local out
+  out="$(printf '{"pvs":%s,"pods":%s}' "$(kubectl get pv -o json)" "$(kubectl get pods -A -o json)" \
+    | python3 "$HERE/efs_imds.py" mounts "$EFS_MOUNT_OPTIONS")" && return 0
+  printf 'warning: not every EFS mount has %s yet (deploy/aws/deploy.sh efs-imds-check):\n%s\n' "$EFS_MOUNT_OPTIONS" "$out" >&2
 }
 
 # The engine customers' databases live in: three instances, one per zone, a synchronous standby,
@@ -1325,6 +1368,12 @@ control_plane() {
     sec_sum="$(secrets_checksum)"
     [ -z "$sec_sum" ] || sets+=(--set-string "podAnnotations.secrets-checksum=$sec_sum")
     if eso_on "$mode"; then sets+=(--set-string "secrets.extraSecrets[0]=cp-secrets-cluster"); fi
+    # EFS mounts (storage_classes): a volume that just got EFS_MOUNT_OPTIONS has a new stamp, and the
+    # pods roll (no pod stops before its replacement is ready) and mount it again with them. The
+    # same stamp on the next deploy changes nothing.
+    local efs_stamp
+    efs_stamp="$(efs_mounts_stamp)"
+    [ -z "$efs_stamp" ] || sets+=(--set-string "podAnnotations.efs-mount-options=$efs_stamp")
   fi
   # Sandbox workers under gVisor: runsc installed on the nodes, and proven, before the chart uses it.
   [ "$(sandbox_runtime "${values[@]}" "${sets[@]}")" != gvisor ] || gvisor "$mode"
@@ -1367,6 +1416,7 @@ control_plane() {
   fi
   [ -z "$url" ] || log "public address: $url (it can take a few minutes to answer after it's first created)"
   [ -z "$ingress_file" ] || rm -f "$ingress_file"  # it holds the origin secret
+  [ "$mode" = rehearsal ] || efs_mounts_report
   kubectl get pods -n "$NS" -o wide
 }
 
@@ -2391,6 +2441,131 @@ netpol_check() {  # netpol_check [primary|recovery]
 }
 # ---- end of NetworkPolicy enforcement ---------------------------------------------------------------
 
+# ---- EFS and the metadata service: the check between the phases (README, "EFS and the metadata service") ----
+# Phase 1 (a deploy): every EFS mount has tls and iam, and no pod off the host network needs the
+# metadata service (each AWS caller has a role of its own, the load balancer controller its region
+# and VPC). Phase 2 (terraform apply): the file system's policy and the nodes' hop limit of 1.
+# efs-imds-check says which phase a region is in, and fails on anything that phase 2 would break.
+# Staging only: the kind rehearsal has neither EFS nor a metadata service. Prints names, options,
+# role names and states, never a credential (the probe pod drops the token it may get).
+
+imds_probe_pod() {  # imds_probe_pod <image>: a throwaway pod off the host network asks the metadata service for a token
+  local image=$1 pod phase="" out
+  pod="efs-imds-check-probe-$(date +%s)"
+  kubectl run "$pod" -n "$NS" --restart=Never --image="$image" --labels=cp-efs-imds-check=probe \
+    --override-type=strategic --overrides="$(restricted_pod "$pod")" \
+    --command -- python -c "$(cat "$HERE/k8s/netpol_probe.py")" imds >/dev/null 2>&1 || { echo "the probe pod wasn't admitted"; return 0; }
+  for _ in $(seq 60); do
+    phase="$(kubectl get pod -n "$NS" "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+    case "$phase" in Succeeded|Failed) break ;; esac
+    sleep 2
+  done
+  out="$(kubectl logs -n "$NS" "$pod" 2>&1 || true)"
+  kubectl delete pod -n "$NS" "$pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  printf '%s\n' "$out"
+}
+
+efs_imds_check() {  # efs_imds_check [primary|recovery]
+  local mode=${1:-primary} region cluster efs out rc pods krole lbrole aws_role ours nodes_state imds_state fs_state=none
+  case "$mode" in primary|recovery) ;; *) die "usage: deploy/aws/deploy.sh efs-imds-check [primary|recovery] (staging only: kind has no EFS and no metadata service)" ;; esac
+  load_config
+  use_cluster "$mode"
+  region="$(region_of "$mode")"
+  cluster="$(cfg "c['regions']['$mode']['cluster']")"
+  efs="$(cfg "c['regions']['$mode']['efs_id']")"
+  NP_FAILED=()
+  log "efs-imds-check: the $mode region ($region)"
+  pods="$(kubectl get pods -A -o json)"
+
+  # -- EFS: every mount with tls and iam -------------------------------------------------------------
+  rc=0; out="$(kubectl get storageclass cp-efs -o json 2>/dev/null | python3 "$HERE/efs_imds.py" storageclass "$EFS_MOUNT_OPTIONS")" || rc=$?
+  if [ "$rc" = 0 ]; then np_result pass "EFS StorageClass" "$out"; else np_result fail "EFS StorageClass" "$out"; fi
+  rc=0; out="$(printf '{"pvs":%s,"pods":%s}' "$(kubectl get pv -o json)" "$pods" \
+    | python3 "$HERE/efs_imds.py" mounts "$EFS_MOUNT_OPTIONS")" || rc=$?
+  out="$(sed '2,$s/^/        /' <<<"$out")"
+  if [ "$rc" = 0 ]; then np_result pass "EFS volumes and the pods that mount them ($EFS_MOUNT_OPTIONS)" "$out"
+  else np_result fail "EFS volumes and the pods that mount them ($EFS_MOUNT_OPTIONS)" "$out"; fi
+  # Who mounts: efs-utils in the driver's node pods (host network), with the driver's role when its
+  # node service account has one (IRSA), else the node's. Phase 2's file system policy allows both.
+  out="$(python3 "$HERE/efs_imds.py" identities "EFS CSI node pods (they mount)|kube-system|app=efs-csi-node|report" <<<"$pods" || true)"
+  np_result info "who mounts EFS" "$out (expected: $(cfg "(c['regions']['$mode'].get('efs_csi_role') or '?').rsplit('/', 1)[-1]") or the node group's role; phase 2 allows both)"
+  rc=0
+  out="$(aws efs describe-file-system-policy --region "$region" --file-system-id "$efs" --output json 2>&1)" || rc=$?
+  if [ "$rc" != 0 ] && grep -q PolicyNotFound <<<"$out"; then out='{}'; rc=0; fi
+  if [ "$rc" != 0 ]; then
+    np_result skip "EFS file system policy" "couldn't read it ($(head -c 200 <<<"$out"))"
+  else
+    rc=0; out="$(python3 "$HERE/efs_imds.py" fs-policy <<<"$out")" || rc=$?
+    case "$out" in none:*) np_result info "EFS file system policy" "$out" ;;
+      *) fs_state=set; if [ "$rc" = 0 ]; then np_result pass "EFS file system policy" "$out"; else np_result fail "EFS file system policy" "$out"; fi ;;
+    esac
+  fi
+
+  # -- the metadata service: every AWS caller off the host network has a role of its own ------------------
+  krole="$(kyverno_role "$mode")"
+  lbrole="$(lb_role "$mode")"
+  aws_role="$(cfg "(c.get('aws_integration') or {}).get('role_arn') or ''")"
+  local specs=(
+    "Kyverno admission controller (ECR signatures)|kyverno|app.kubernetes.io/instance=kyverno,app.kubernetes.io/component=admission-controller|irsa=$krole"
+    "Kyverno reports controller|kyverno|app.kubernetes.io/instance=kyverno,app.kubernetes.io/component=reports-controller|irsa=$krole"
+    "Kyverno background controller|kyverno|app.kubernetes.io/instance=kyverno,app.kubernetes.io/component=background-controller|irsa=$krole"
+    "EBS CSI controller (engine volumes)|kube-system|app=ebs-csi-controller|irsa"
+    "EFS CSI controller (access points)|kube-system|app=efs-csi-controller|irsa"
+    "engine (WAL archive and backups in S3)|$NS|cnpg.io/cluster=engine|irsa=$(cfg "c['regions']['$mode']['engine_role']")")
+  [ -z "$lbrole" ] || specs+=("load balancer controller|kube-system|app.kubernetes.io/name=aws-load-balancer-controller|irsa=$lbrole")
+  ! eso_on "$mode" || specs+=("External Secrets Operator (Secrets Manager)|external-secrets|app.kubernetes.io/name=external-secrets|irsa=$(eso_role "$mode")")
+  [ -z "$aws_role" ] || specs+=("API pods (Strata's AWS integration)|$NS|app.kubernetes.io/component=api|irsa=$aws_role"
+                                "controller pods (pipelines to S3)|$NS|app.kubernetes.io/component=controller|irsa=$aws_role")
+  [ -n "$krole" ] || np_result fail "Kyverno's role" "none in the deploy config: terraform apply in deploy/aws/terraform/staging (phase 1), then deploy this region"
+  rc=0; out="$(python3 "$HERE/efs_imds.py" identities "${specs[@]}" <<<"$pods")" || rc=$?
+  out="$(sed '2,$s/^/        /' <<<"$out")"
+  if [ "$rc" = 0 ]; then np_result pass "AWS callers off the host network have their own role (IRSA)" "$out"
+  else np_result fail "AWS callers off the host network have their own role (IRSA)" "$out"; fi
+  if [ -n "$lbrole" ]; then
+    rc=0; out="$(kubectl get deploy -n kube-system aws-load-balancer-controller -o json 2>/dev/null \
+      | python3 "$HERE/efs_imds.py" lb-controller "$region" "$(cfg "c['regions']['$mode']['vpc_id']")")" || rc=$?
+    if [ "$rc" = 0 ]; then np_result pass "load balancer controller: region and VPC" "$out"; else np_result fail "load balancer controller: region and VPC" "$out"; fi
+  fi
+  rc=0; out="$(python3 "$HERE/netpol_check.py" not-ready "$NS,cp-monitoring,cp-cache,cnpg-system,external-secrets,kyverno,kube-system" <<<"$pods")" || rc=$?
+  if [ "$rc" = 0 ]; then np_result pass "pods ready" "$out"; else np_result fail "pods ready" "$out"; fi
+
+  # -- the metadata service: the nodes' setting, and what a pod off the host network sees ------------------
+  nodes_state=0
+  out="$(aws ec2 describe-instances --region "$region" --output json \
+      --filters "Name=tag:eks:cluster-name,Values=$cluster" "Name=instance-state-name,Values=running" \
+      --query 'Reservations[].Instances[].{id:InstanceId,hop:MetadataOptions.HttpPutResponseHopLimit,tokens:MetadataOptions.HttpTokens,endpoint:MetadataOptions.HttpEndpoint}' \
+      2>/dev/null | python3 "$HERE/efs_imds.py" nodes)" || nodes_state=$?
+  np_result info "nodes' metadata options" "$out"
+  ours="$(kubectl get deploy -n "$NS" cp-control-plane-api -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)"
+  imds_state=1
+  if [ -z "$ours" ]; then
+    out="no API Deployment here, so no image for the probe pod"
+  else
+    out="$(python3 "$HERE/efs_imds.py" imds <<<"$(imds_probe_pod "$ours")")" && imds_state=0 || imds_state=$?
+  fi
+  case "$imds_state" in
+    0) np_result pass "metadata service from a pod (not on the host network)" "$out" ;;
+    2) if [ "$nodes_state" = 0 ]; then np_result fail "metadata service from a pod (not on the host network)" "$out, though every node says hop limit 1"
+       else np_result info "metadata service from a pod (not on the host network)" "$out (expected until phase 2's terraform apply)"; fi ;;
+    *) np_result fail "metadata service from a pod (not on the host network)" "$out" ;;
+  esac
+
+  echo
+  if [ "${#NP_FAILED[@]}" -gt 0 ]; then
+    printf '\033[1;31m%s\033[0m\n' "efs-imds-check ($mode): ${#NP_FAILED[@]} failed: ${NP_FAILED[*]}" \
+      "  Don't apply phase 2 (the file system policy, the hop limit) until this passes in both regions." >&2
+    exit 1
+  fi
+  if [ "$nodes_state" = 0 ] && [ "$imds_state" = 0 ] && [ "$fs_state" = set ]; then
+    log "efs-imds-check ($mode): phase 2 is in effect (TLS and IAM required by EFS; pods can't reach the metadata service)"
+  elif [ "$nodes_state" = 0 ] || [ "$fs_state" = set ]; then
+    log "efs-imds-check ($mode): phase 2 is partly in effect (file system policy: $fs_state; every node at hop limit 1: $([ "$nodes_state" = 0 ] && echo yes || echo no)): finish the apply"
+  else
+    log "efs-imds-check ($mode): phase 1 is complete here; phase 2 may be applied (deploy/aws/README.md, \"EFS and the metadata service\")"
+  fi
+}
+# ---- end of EFS and the metadata service ----------------------------------------------------------------
+
 deploy() {
   local mode=$1 image=$2
   if [ "$mode" != rehearsal ]; then
@@ -3247,6 +3422,8 @@ policy_mode() {  # policy_mode <slot>: Audit, Enforce or off (CP_POLICY_MODE; el
   esac
 }
 
+kyverno_role() { cfg "(c['regions']['$1'].get('kyverno_role') or '')" 2>/dev/null || true; }
+
 policies() {  # policies <slot>: Kyverno and the ClusterPolicies, in the current cluster
   local slot=$1 mode env=staging chart rendered keep p extra=()
   mode="$(policy_mode "$slot")"
@@ -3259,8 +3436,26 @@ policies() {  # policies <slot>: Kyverno and the ClusterPolicies, in the current
   helm repo add kyverno https://kyverno.github.io/kyverno >/dev/null 2>&1 || true
   chart="$(fetch_chart kyverno/kyverno "$KYVERNO_CHART_VERSION" "$KYVERNO_CHART_SHA256")" \
     || die "couldn't download the Kyverno chart $KYVERNO_CHART_VERSION (see the warnings above)"
+  # ---- Kyverno's own AWS identity (README, "EFS and the metadata service") -------------------------
+  # In staging Kyverno reads our images' signatures from ECR. With a role of its own (IRSA,
+  # terraform/modules/region/kyverno.tf) it never needs the node's role through the metadata service,
+  # which the hop limit of 1 closes to pods. The role is also a pod annotation: EKS adds a role's
+  # credentials to a pod only when it starts, so a new or changed role restarts the controllers.
+  local kyverno_sets=() krole c
+  if [ "$slot" != rehearsal ]; then
+    krole="$(kyverno_role "$slot")"
+    if [ -n "$krole" ]; then
+      for c in admissionController reportsController backgroundController; do
+        kyverno_sets+=(--set-string "$c.rbac.serviceAccount.annotations.eks\.amazonaws\.com/role-arn=$krole"
+                       --set-string "$c.podAnnotations.cp/aws-role=$krole")
+      done
+    else
+      log "Kyverno: no role of its own yet (terraform apply in deploy/aws/terraform/staging); it reads ECR with the node's role"
+    fi
+  fi
+  # ---- end of Kyverno's own AWS identity ------------------------------------------------------------
   helm upgrade --install kyverno "$chart" --namespace kyverno --create-namespace \
-    -f "$HERE/policies/kyverno-values.yaml" --wait --timeout 10m
+    -f "$HERE/policies/kyverno-values.yaml" "${kyverno_sets[@]}" --wait --timeout 10m
   if [ "$env" = rehearsal ]; then
     if [ -n "${CP_REHEARSAL_COSIGN_PUB:-}" ]; then
       extra=(--key "$CP_REHEARSAL_COSIGN_PUB")
@@ -3454,5 +3649,6 @@ case "$cmd" in
   pg-read-check) pg_read_check_cmd "${arg:-primary}" ;;
   sandbox-check) sandbox_check "${arg:-primary}" ;;
   netpol-check) netpol_check "${arg:-primary}" ;;
-  *) sed -n '2,79p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  efs-imds-check) efs_imds_check "${arg:-primary}" ;;
+  *) sed -n '2,83p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

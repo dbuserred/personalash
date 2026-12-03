@@ -830,8 +830,8 @@ Turning enforcement on, and checking every staging flow with it: [Turning on Net
 enforcement](#turning-on-networkpolicy-enforcement). Independently of the policies, set the nodes'
 **IMDS hop limit to 1** (IMDSv2 is already required), so that no pod (only the node itself) can
 reach the metadata service and the node role's credentials: see
-[The metadata service: hop limit 1](#the-metadata-service-hop-limit-1-proposed-not-applied) there
-(Kyverno needs its own role first).
+[EFS and the metadata service](#efs-and-the-metadata-service) (phase 1 gives Kyverno its own role
+first; phase 2 sets the hop limit).
 
 ```sh
 deploy/aws/deploy.sh sandbox-check primary   # health, the token, a session's query, import and read on a worker,
@@ -1002,34 +1002,224 @@ If a pod still can't connect after the add-on is back to false (`kubectl -n kube
 status ds/aws-node` done), restart it (`kubectl -n cp rollout restart deploy/<name>`): its new
 network has no policy attached.
 
-### The metadata service: hop limit 1 (proposed, not applied)
+### The metadata service: hop limit 1
 
-The nodes' launch template comes from the EKS module's defaults: IMDSv2 required
-(`http_tokens = "required"`) but `http_put_response_hop_limit = 2`, so any pod can fetch the node
+The nodes' launch template came from the EKS module's defaults: IMDSv2 required
+(`http_tokens = "required"`) but `http_put_response_hop_limit = 2`, so any pod could fetch the node
 role's credentials (ECR pulls, the VPC CNI's network-interface rights) from 169.254.169.254. With
 enforcement on, the API, controller and capacity pods can't (their egress excepts that address)
 and the sandbox workers can't reach anything; every pod without an egress policy (the engine, the
-poolers, the operators, Prometheus, the jobs) still can. Hop limit 1 closes it for every pod. The
-change, in `terraform/modules/region/main.tf`, `eks_managed_node_groups.default`:
+poolers, the operators, Prometheus, the jobs) still can. Hop limit 1 closes it for every pod off
+the host network, whatever the policies. It is rolled out in two phases with the EFS hardening:
+[EFS and the metadata service](#efs-and-the-metadata-service).
 
-```hcl
-metadata_options = {
-  http_endpoint               = "enabled"
-  http_tokens                 = "required"
-  http_put_response_hop_limit = 1
-}
+## EFS and the metadata service
+
+Two hardening steps from the threat model (BH3-INFRA-4 and the IMDS hop limit), rolled out in two
+phases so that nothing that runs today loses access on the way:
+
+- **The shared EFS** let in any NFS client in the VPC: the mount targets admit port 2049 from the
+  whole VPC and the file system had no policy, so a pod that could open that port (a userspace NFS
+  client needs no privilege) read and wrote every tenant's analytics sessions, backup artifacts and
+  sealed data. Phase 1 makes every mount use TLS and IAM; phase 2 gives the file system a policy
+  that refuses anything else.
+- **The metadata service** answered pods two hops away (above). Phase 1 gives every pod that calls
+  AWS a role of its own (and its region); phase 2 sets the hop limit to 1.
+
+Phase 1 changes nothing a running component depends on; phase 2 is applied only once
+`deploy.sh efs-imds-check` passes in both regions, and each part has a rollback that takes effect
+in seconds.
+
+### Who uses AWS from a pod
+
+What every component we deploy does with AWS, and why none needs the metadata service from a pod
+after phase 1. Pods on the host network reach it in one hop and are unaffected by the hop limit.
+`tests/test_efs_imds_hardening.py` keeps this honest: a new workload in `k8s/` or the monitoring
+stack fails it until it is classified, and every boto3 client of the control plane names its region.
+
+| Component | Network | Uses the metadata service for | After phase 1 |
+|---|---|---|---|
+| Kyverno (admission, reports and background controllers) | pod | **credentials**: it read our images' signatures from ECR with the SDK's default credentials, the node's role | Its own role (`terraform/modules/region/kyverno.tf`, read-only on the image repository), on its three service accounts (deploy.sh). The one component hop limit 1 would have broken: in Enforce, every pod of ours refused |
+| AWS Load Balancer Controller | pod | region and VPC ID, unless given | Its own role; `region` and `vpcId` set by deploy.sh (already so) |
+| External Secrets Operator | pod | nothing | Its own role; the SecretStore names the region (already so) |
+| engine (CloudNativePG, barman-cloud to S3), restore-drill clusters | pod | nothing | Their own roles (engine, drill); region from the role's environment (already so) |
+| EBS CSI controller (add-on) | pod | region, if not in its environment | Its own role, which brings `AWS_REGION` (already so) |
+| EBS CSI node (add-on) | pod | instance ID and zone | Reads them from the Kubernetes API when the metadata service doesn't answer (its default sources: `imds`, then `kubernetes`) |
+| EFS CSI controller (add-on) | pod | region and zone | Its own role; v3.6.0 reads its region and zone from the Kubernetes API when the metadata service doesn't answer |
+| EFS CSI node (add-on; efs-utils mounts) | host | its credentials for `iam` mounts, its region | Unaffected (one hop). Mounts with the driver's role when its service account has one, else the node's; phase 2's policy allows both |
+| VPC CNI (`aws-node`), kube-proxy, EKS Pod Identity agent | host | network interfaces, credentials | Unaffected |
+| API and controller | pod | nothing | Their own role (Strata's AWS integration); every boto3 client names its region. Without that role they have no AWS identity, by design (their NetworkPolicy already blocks 169.254.169.254) |
+| sample datasets build and sync Jobs | pod | nothing | Their own roles; `AWS_REGION` set |
+| CoreDNS, metrics-server, Prometheus, Alertmanager, kube-state-metrics, the CloudNativePG operator and poolers, Valkey, Strata Cache, Mailpit and Postfix (SES by SMTP), the test Vault, the canaries, the restore drill's Job, the capacity test, the tour, gVisor's installer (host PID, not host network) | pod | nothing | Nothing to do |
+| sandbox workers (customer code) | pod | must not | Hop limit 1 is for them, besides their NetworkPolicy |
+
+### Phase 1: TLS and IAM mounts, and a role for every AWS caller
+
+**What it changes.**
+
+- Terraform, IAM only, in both regions: `elasticfilesystem:ClientMount` and `ClientWrite` on the
+  file system for the EFS CSI driver's role (`aws_iam_policy.efs_client`; the module's
+  `attach_efs_csi_policy` covers access points only, and no `ClientRootAccess`: every mount goes
+  through an access point that makes the client uid 10001); a role for Kyverno; both roles in the
+  deploy config.
+- deploy.sh: the `cp-efs` StorageClass gets `mountOptions: [tls, iam]`, for volumes made from now
+  on. A StorageClass change doesn't touch existing volumes, so deploy.sh also adds the options to
+  every EFS PersistentVolume (`spec.mountOptions` may change on a volume; it is read when a pod
+  mounts it, at the pod's start) and stamps it (`cp/efs-mount-options-at`). The stamp becomes a pod
+  annotation of the chart's pods, so that deploy rolls the API, the controller and the analytics
+  workers once: each new pod mounts with `tls,iam` and is ready before an old one stops
+  (`maxUnavailable: 0`). A new pod that couldn't mount would wait in `ContainerCreating` while the
+  old ones keep serving, and the deploy would fail at `helm --wait`. Later deploys find the options
+  in place and roll nothing.
+- deploy.sh: Kyverno's admission, reports and background controllers get the role (a service
+  account annotation, and the same as a pod annotation, since a pod gets a role's credentials only
+  when it starts: they restart once, one replica at a time).
+
+`tls` changes nothing for running mounts: the driver already mounts every access-point volume
+through efs-utils' TLS tunnel. Listed, it makes a volume marked `encryptInTransit: false` fail to
+mount instead of mounting in plain text; the driver logs a deprecation note for it, which is
+harmless. `iam` is the real change: efs-utils signs each mount with the driver's credentials.
+Without a file system policy (until phase 2) EFS lets IAM mounts in as before.
+
+**Steps.**
+
+1. Terraform, from `deploy/aws/terraform/staging` (run `terraform init` first if it asks; no
+   module or provider version changes). The plan must show, per region (`module.primary`,
+   `module.recovery`), only additions: `aws_iam_policy.efs_client`,
+   `module.efs_csi_irsa.aws_iam_role_policy_attachment.this["efs_client"]`,
+   `aws_iam_role.kyverno[0]`, `aws_iam_policy.kyverno_ecr[0]` and
+   `aws_iam_role_policy_attachment.kyverno_ecr[0]`; and in place, the two
+   `aws_ssm_parameter.deploy_config_*` (the deploy config gains `kyverno_role` and
+   `efs_csi_role`). Nothing to destroy or replace. Then apply.
+
+   ```bash
+   terraform plan -var deployer_role_arn=<deployer_role_arn> -out phase1.plan
+   terraform apply phase1.plan
+   ```
+
+2. Deploy the standby region, then the writer (or let the `staging` workflow deploy both), from
+   `main` with this change: `deploy/aws/deploy.sh recovery --image <tag>`, then
+   `deploy/aws/deploy.sh primary --image <tag>`. Each logs `EFS volume pvc-…: mounts with tls,iam
+   from now on` once, then the rollout.
+
+3. Check both regions; each must end with `phase 1 is complete here`:
+
+   ```bash
+   deploy/aws/deploy.sh efs-imds-check recovery
+   deploy/aws/deploy.sh efs-imds-check primary
+   ```
+
+   It checks: the StorageClass and every EFS volume have `tls,iam`; no running pod mounted a
+   volume before it had them; who mounts EFS (the driver's role, or the node's: phase 2 allows
+   both); the file system's policy (`none` in phase 1); that Kyverno's three controllers, the EBS
+   and EFS CSI controllers, the engine, the load balancer controller, the External Secrets Operator
+   and (with Strata's AWS integration) the API and controller all run with a role of their own; that
+   the load balancer controller is given its region and VPC; that every pod is ready; the nodes'
+   metadata options (`hop limit 2` in phase 1); and, from a throwaway pod off the host network,
+   whether the metadata service answers (`reachable`: expected until phase 2). It prints names,
+   options and role names, never a credential (the probe pod drops the token it may get).
+
+4. Also `deploy/aws/deploy.sh policies report primary` (no new image-signature failures: Kyverno
+   reads ECR with its role now) and `deploy/aws/deploy.sh verify primary`.
+
+**Rollback.** Revert the change and deploy: the controllers lose the role and use the node's again
+(still reachable at hop limit 2). The volumes keep their options until they are taken off by hand,
+then the pods roll:
+
+```bash
+kubectl get pv -o custom-columns=NAME:.metadata.name,DRIVER:.spec.csi.driver,OPTIONS:.spec.mountOptions
+kubectl patch pv <pv> --type json -p '[{"op":"remove","path":"/spec/mountOptions"}]'   # each EFS volume
+kubectl patch storageclass cp-efs --type json -p '[{"op":"remove","path":"/mountOptions"}]'
+kubectl -n cp rollout restart deploy/cp-control-plane-api deploy/cp-control-plane-controller deploy/cp-control-plane-sandbox
 ```
 
-Not applied here, because it replaces every node (a new launch template version, a rolling
-replacement of the node group: plan for it like a node upgrade) and because one thing of ours
-needs the node role through the metadata service today: **Kyverno** reads our images' signatures
-from ECR with the default AWS credentials, which on a pod without its own role are the node's (two
-hops). Before hop limit 1, give Kyverno's admission controller an IRSA role with ECR read access
-(or its signature checks fail; in Enforce, our pods would be refused). Everything else of ours uses
-IRSA (the API and controller, the engine, the External Secrets Operator, the restore drill, the
-datasets jobs) or runs on the host network (the VPC CNI, kube-proxy, the EFS node driver); the load
-balancer controller is given its region and VPC. After the change, check `deploy.sh netpol-check`
-in both regions, a new volume (EBS) and a Kyverno policy report (`deploy.sh policies report`).
+The Terraform additions can stay (they grant nothing anyone uses), or go with a revert and apply.
+
+### Phase 2: the file system policy and hop limit 1
+
+Only after phase 1 is deployed and `efs-imds-check` passes in both regions. A Terraform change of
+its own, merged after phase 1 is deployed; until then the Terraform below isn't on `main`.
+
+**Before you start.**
+
+- **vCPU quota.** The node roll below launches new nodes before it drains the old ones: EKS grows
+  the group by up to twice its number of zones (six nodes here). Six `m7i.large` are 12 vCPUs on
+  top of the 6 running (and the operator instance). Check the On-Demand Standard quota in both
+  regions and ask for more first if it is short (free, usually granted within minutes):
+
+  ```bash
+  aws service-quotas get-service-quota --service-code ec2 --quota-code L-1216C47A --region us-east-1
+  aws service-quotas get-service-quota --service-code ec2 --quota-code L-1216C47A --region us-east-2
+  ```
+
+- No switchover in progress and no `staging` workflow run; keep `CP_POLICY_MODE` as it is (Audit).
+
+**What it changes**, in `terraform/modules/region/main.tf`, both regions:
+
+- `aws_efs_file_system_policy.this`: deny any request without TLS (`aws:SecureTransport` false),
+  and allow `ClientMount` and `ClientWrite` only to the EFS CSI driver's role and the node group's
+  role (whichever efs-utils mounts with: `efs-imds-check`'s "who mounts EFS"). No
+  `ClientRootAccess`; `bypass_policy_lockout_safety_check = false`. An NFS client without IAM, or
+  with any other identity, can no longer mount; mounts already made keep working.
+- The node group's `metadata_options`: `http_endpoint = "enabled"`, `http_tokens = "required"`,
+  `http_put_response_hop_limit = 1`.
+
+**The plan** must show, per region, exactly: `aws_efs_file_system_policy.this` to add;
+`module.eks.module.eks_managed_node_group["default"].aws_launch_template.this[0]` to update in
+place (`metadata_options.http_put_response_hop_limit` 2 to 1: a new launch template version, and
+`default_version` moves to it); and
+`module.eks.module.eks_managed_node_group["default"].aws_eks_node_group.this[0]` to update in place
+(its `launch_template.version`). Nothing to destroy or replace. Anything else: stop.
+
+```bash
+cd deploy/aws/terraform/staging
+terraform plan -var deployer_role_arn=<deployer_role_arn> -target=module.recovery -out phase2-recovery.plan
+terraform apply phase2-recovery.plan        # the standby region first
+cd - && deploy/aws/deploy.sh efs-imds-check recovery && deploy/aws/deploy.sh netpol-check recovery
+cd deploy/aws/terraform/staging
+terraform plan -var deployer_role_arn=<deployer_role_arn> -out phase2.plan   # now the writer's only
+terraform apply phase2.plan
+```
+
+**What you see during the node roll** (each region, about 20 to 40 minutes): the node group's
+status is `UPDATING` (`aws eks describe-nodegroup`, `aws eks list-updates`). EKS launches the new
+nodes (hop limit 1) first, waits for them to be Ready, then cordons and drains the old ones, one at
+a time (the module's default `max_unavailable_percentage = 33`: one of three nodes), and finally
+removes them. Drains respect every PodDisruptionBudget: the engine's replicas go one at a time, and
+CloudNativePG switches the primary over to a replica before the primary's node drains (a few
+seconds of reconnects for clients of the engine); the API, controller and Kyverno keep their
+minimums. Every pod restarts once, on a new node. A pod that can't be evicted within 15 minutes
+stops the update (`PodEvictionFailure`) with the old nodes still in place: nothing is forced. If
+the drain stalls on the engine, see [Change a node group's instance type](#change-a-node-groups-instance-type), step 2.
+
+**After**, in each region: `deploy/aws/deploy.sh efs-imds-check <region>` must end with `phase 2 is
+in effect` (the file system policy requires TLS and names the two roles; every node has hop limit
+1; the probe pod gets no answer from the metadata service), and `deploy/aws/deploy.sh netpol-check
+<region>` must pass as before (every pod ready). Then, once: `deploy/aws/deploy.sh policies report
+primary`, `deploy/aws/deploy.sh verify primary`, and `deploy/aws/deploy.sh restore-drill <region>`
+(a new EBS volume, and S3 as the engine reads it). With gVisor on (`sandbox.runtimeClassName:
+gvisor`; staging runs runc today), deploy each region once more: the new nodes get the gVisor label
+on a deploy.
+
+**Rollback**, fastest first; each takes effect at once:
+
+- Mounts refused (pods in `ContainerCreating`, `access denied` from efs-utils in `kubectl describe
+  pod`): remove the file system's policy, then find the cause:
+
+  ```bash
+  aws efs delete-file-system-policy --region <region> --file-system-id <efs id>
+  ```
+
+- Something needs the metadata service from a pod: give the running nodes hop limit 2 back (no
+  restart, no new node):
+
+  ```bash
+  aws ec2 modify-instance-metadata-options --region <region> --instance-id <id> \
+    --http-put-response-hop-limit 2 --http-endpoint enabled      # each node
+  ```
+
+- Then revert the phase-2 change and apply: the plan shows the policy destroyed and the launch
+  template back to hop limit 2 (another node roll, like the first).
 
 ## Secrets
 
@@ -1426,7 +1616,10 @@ the workload, or give its pod template an exception and its reason.
   - running pods are never evicted.
 - **Signature checks need the network.** Kyverno reads the signature from ECR and Sigstore's
   trust root from `tuf-repo-cdn.sigstore.dev`. Both go through the NAT gateway, and results are
-  cached. If either can't be reached, our pods are refused.
+  cached. If either can't be reached, our pods are refused. Kyverno reads ECR with a role of its
+  own (`terraform/modules/region/kyverno.tf`, read-only on the image repository), which deploy.sh
+  gives its controllers; before that role existed it used the node's role through the metadata
+  service ([EFS and the metadata service](#efs-and-the-metadata-service)).
 - **Images signed before this existed.** An image tag built before signing was added has no
   signature, so Enforce refuses it. A re-run of the staging workflow's `image` job no longer signs
   an existing tag it can't show this workflow signed: delete the tag (after checking it) and run
@@ -1746,10 +1939,11 @@ lifecycle rule do it, then destroy again.
 | | |
 |---|---|
 | `terraform/bootstrap` | State bucket, GitHub OIDC provider, deploy role, the account's CloudTrail trail with its bucket and key (`cloudtrail.tf`) |
-| `terraform/modules/region` | One region: VPC, EKS, EFS, KMS, engine backup bucket and role, RDS store, the Valkey for shared limits (`valkey.tf`), the External Secrets Operator's role (`external_secrets.tf`) and the restore drill's (`restore_drill.tf`), VPC flow logs with their bucket and the logs key (`flow_logs.tf`), GuardDuty, off by default (`guardduty.tf`) |
+| `terraform/modules/region` | One region: VPC, EKS, EFS, KMS, engine backup bucket and role, RDS store, the Valkey for shared limits (`valkey.tf`), the External Secrets Operator's role (`external_secrets.tf`), the restore drill's (`restore_drill.tf`) and Kyverno's (`kyverno.tf`), VPC flow logs with their bucket and the logs key (`flow_logs.tf`), GuardDuty, off by default (`guardduty.tf`) |
 | `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, the sample datasets bucket and its roles (`datasets.tf`), the API pods' role for Strata's AWS integration (`aws_integration.tf`), CloudFront, WAF and your own domain's certificate and DNS (`cloudfront.tf`), Amazon SES and email DNS (`mail.tf`), whether the Postgres endpoint is on (`pg_endpoint.tf`), whether Strata Cache is on (`strata_cache.tf`), whether each region has a Valkey (`valkey.tf`), the External Secrets Operator (`external_secrets.tf`), restore drills (`restore_drill.tf`), and the uptime check with its alarm and email (`uptime.tf`) |
-| `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project, rotate secrets, run a restore drill, set up and run the isolation canary, check the sandbox workers, check every staging flow with NetworkPolicies enforced (`netpol-check`) |
+| `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project, rotate secrets, run a restore drill, set up and run the isolation canary, check the sandbox workers, check every staging flow with NetworkPolicies enforced (`netpol-check`), check the EFS and metadata-service hardening between its phases (`efs-imds-check`) |
 | `netpol_check.py`, `k8s/netpol_probe.py` | `deploy.sh netpol-check`: its judgements over kubectl's and the AWS CLI's output, and the probes it runs in pods ([Turning on NetworkPolicy enforcement](#turning-on-networkpolicy-enforcement)) |
+| `efs_imds.py` | The EFS volumes' mount options (`deploy.sh` adds them to existing volumes) and `deploy.sh efs-imds-check`'s judgements; its probe is `k8s/netpol_probe.py imds` ([EFS and the metadata service](#efs-and-the-metadata-service)) |
 | `external_secrets.py` | The External Secrets Operator's `SecretStore` and `ExternalSecret` for each region and role (`deploy.sh` renders them) |
 | `mail.py` | Outbound email: the mail server for each mode (Mailpit, or Postfix to SES or direct), its Service and NetworkPolicy, the control plane's SMTP settings, and `mail check`'s DNS checks (`deploy.sh mail` renders them) |
 | `cache.py` | Strata Cache: `valkey.conf` with the platform users' password hashes, the TLS proxy's Service (a Network Load Balancer on staging) and its address (`deploy.sh strata_cache` renders them; off on staging unless `enable_strata_cache`) |

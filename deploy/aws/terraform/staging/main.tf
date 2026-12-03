@@ -48,6 +48,10 @@ module "primary" {
   valkey_node_type      = var.valkey_node_type
   enable_restore_drills = var.enable_restore_drills
 
+  # Kyverno reads our images' signatures with a role of its own, never the node's through the
+  # metadata service (deploy/aws/README.md, "EFS and the metadata service").
+  kyverno_ecr_repository = aws_ecr_repository.control_plane.name
+
   # The External Secrets Operator reads this region's copy of the credentials secret, and only that
   # (external_secrets.tf).
   enable_external_secrets      = var.enable_external_secrets
@@ -88,6 +92,10 @@ module "recovery" {
   enable_valkey         = var.enable_valkey
   valkey_node_type      = var.valkey_node_type
   enable_restore_drills = var.enable_restore_drills
+
+  # Kyverno reads our images' signatures with a role of its own, never the node's through the
+  # metadata service (deploy/aws/README.md, "EFS and the metadata service").
+  kyverno_ecr_repository = aws_ecr_repository.control_plane.name
 
   enable_external_secrets      = var.enable_external_secrets
   external_secrets_secret_arns = [local.control_plane_secret_arns.recovery]
@@ -311,6 +319,8 @@ locals {
         lb_role       = module.primary.lb_controller_role_arn
         eso_role      = module.primary.external_secrets_role_arn
         drill_role    = module.primary.restore_drill_role_arn
+        kyverno_role  = module.primary.kyverno_role_arn
+        efs_csi_role  = module.primary.efs_csi_role_arn
         vpc_id        = module.primary.vpc_id
         vpc_cidr      = var.primary_cidr
       }
@@ -324,6 +334,8 @@ locals {
         lb_role       = module.recovery.lb_controller_role_arn
         eso_role      = module.recovery.external_secrets_role_arn
         drill_role    = module.recovery.restore_drill_role_arn
+        kyverno_role  = module.recovery.kyverno_role_arn
+        efs_csi_role  = module.recovery.efs_csi_role_arn
         vpc_id        = module.recovery.vpc_id
         vpc_cidr      = var.recovery_cidr
       }
