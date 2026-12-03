@@ -51,6 +51,7 @@ description = "Fake Stripe-shaped key in a function-masking test: 'sk_live_' the
 condition = "AND"
 paths = ['''^tests/test_bh3_code_regressions\.py$''']
 regexTarget = "secret"
+# nosemgrep: detected-stripe-api-key, detected-picatic-api-key -- the fake key this allowlist names (see its description)
 regexes = ['''^sk_live_9f8e7d6c5b4a39281706f5e4d3c2b1a0$''']
 
 [[rules]]
@@ -85,4 +86,5 @@ description = "Made-up values in bug hunt 3 tests: Settings repr sentinels, each
 condition = "AND"
 paths = ['''^tests/test_bh3_infra_regressions\.py$''', '''^tests/test_bh3_code_regressions\.py$''']
 regexTarget = "secret"
+# nosemgrep: detected-stripe-api-key, detected-picatic-api-key -- the fake key this allowlist names (see its description)
 regexes = ['''^GHKEY-SENTINEL-12$''', '''^VALKEY-SENTINEL-19$''', '''^sk_live_9f8e7d6c5b4a39281706f5e4d3c2b1a0$''']
