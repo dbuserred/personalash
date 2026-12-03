@@ -43,6 +43,35 @@ controller:
   # this, the controller uses the API pods' service account (and so its IRSA role) too.
   useApiIdentity: false
 
+# Sandbox workers (templates/sandbox.yaml, control_plane/sandbox.py; docs/strata.md, "Sandbox
+# workers"): customer code, analytics runners and dbt, in pods of their own instead of the API's and
+# the controller's. Off: those processes start in the API and controller pods, as before. Rollback:
+# set enabled false and deploy again (nothing is stored on the workers).
+sandbox:
+  enabled: false
+  # "gvisor" runs the workers under gVisor (runsc), the RuntimeClass deploy/aws/k8s/gvisor.yaml
+  # installs; "" is the cluster's default runtime (runc).
+  runtimeClassName: ""
+  replicas: 2
+  port: 8090
+  # Each worker runs this many dbt runs at once; analytics runners fill the rest of its memory limit
+  # in 768 MB runner budgets beside the worker (512 MB, gVisor's own memory included): 3Gi -> 2.
+  dbtSlots: 1
+  resources:
+    requests: {cpu: 250m, memory: 1Gi}
+    limits: {memory: 3Gi}
+  pdb:
+    minAvailable: 1
+  # A Secret with the key `token` the API, controller and workers share; empty: the chart makes
+  # <release>-control-plane-sandbox once (48 random characters) and keeps it.
+  existingSecret: ""
+  # The engine's instances, the one place the workers may connect to (dbt's bridge, port 5432).
+  engineSelector: {cnpg.io/cluster: engine}
+  extraEgress: []
+  monitoringNamespace: cp-monitoring
+  nodeSelector: {}
+  tolerations: []
+
 # A project's public Postgres endpoint (docs/strata.md, "Connect with a Postgres client"): with it,
 # the controller may get and patch the two PgBouncer Poolers deploy.sh makes (nothing else), to
 # write the projects' allow-lists, and mounts its service-account token for that. With the read

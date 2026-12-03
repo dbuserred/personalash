@@ -1,6 +1,7 @@
 # The staging deployment rehearsed on a three-zone kind cluster in CI: the same chart, values,
 # engine (CloudNativePG, three instances across zones) and verification as staging, with a
-# CloudNativePG cluster standing in for RDS and no shared file storage.
+# CloudNativePG cluster standing in for RDS and a directory every kind node shares standing in for
+# EFS (k8s/rehearsal-shared-volume.yaml).
 image:
   repository: control-plane
   tag: ci
@@ -11,7 +12,7 @@ api:
   resources:
     requests: {cpu: 100m, memory: 256Mi}
 controller:
-  # One controller: without shared storage (EFS in staging), backup files must stay with one pod.
+  # One controller, as before the rehearsal had a shared volume (backup files stayed with one pod).
   replicas: 1
   resources:
     requests: {cpu: 100m, memory: 256Mi}
@@ -25,5 +26,21 @@ config:
   # Strata Cache: on in the rehearsal (deploy.sh strata_cache deploys its Valkey and TLS proxy;
   # STRATA_CACHE=0 turns it off). deploy.sh sets this to match what it deployed.
   CP_STRATA_CACHE: "on"
+# The data volume, shared by every pod on every node (ReadWriteMany): the static volume deploy.sh
+# makes from the directory kind's nodes share (k8s/rehearsal-shared-volume.yaml). The sandbox
+# workers need it: they open the API's analytics session files.
 persistence:
-  enabled: false
+  enabled: true
+  storageClass: cp-rehearsal-shared
+  accessMode: ReadWriteMany
+  size: 10Gi
+# Sandbox workers under gVisor, as staging would run them: deploy.sh installs runsc on kind's worker
+# nodes and starts a pod under it first (k8s/gvisor.yaml), and `deploy.sh sandbox-check rehearsal`
+# then runs a session's query, import and read on a worker.
+sandbox:
+  enabled: true
+  runtimeClassName: gvisor
+  replicas: 2
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 3Gi}

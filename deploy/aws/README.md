@@ -739,6 +739,60 @@ Turn it off: `terraform apply -var enable_valkey=false`, then deploy both region
 without `CP_VALKEY_URL` and keep their own limits. On kind, `deploy.sh rehearsal` runs a Valkey in
 the cluster instead (`k8s/valkey.yaml`, with a generated token).
 
+## Sandbox workers and gVisor
+
+Customer code (analytics runners and dbt) runs in its own pods, `cp-control-plane-sandbox`, not in
+the API's and the controller's (docs/strata.md, "Sandbox workers"; TM-SANDBOX-8). Staging has
+them **on, under runc**: `sandbox.enabled: true` in `values-staging.yaml`, two workers with 250m
+CPU and 1Gi requested each (3Gi limit: 2 analytics runners and 1 dbt run per worker), on the
+existing nodes. gVisor (`sandbox.runtimeClassName: gvisor`) is proved first in CI: the kind
+rehearsal (`values-rehearsal.yaml`) runs its workers under gVisor and checks them end to end.
+
+**Turn the workers on or off:** `sandbox.enabled` in `values-staging.yaml`, then deploy both
+regions. Off (the rollback): the API and controller lose `CP_SANDBOX_URL` and run runners and dbt
+in their own pods again, as before; nothing is stored on the workers, so nothing is lost. A dbt run
+in flight on a stopped worker fails as interrupted; start it again.
+
+**Turn gVisor on:** `sandbox.runtimeClassName: gvisor`, then deploy. Before the chart, `deploy.sh`:
+
+1. labels the nodes `cp.sandbox/gvisor=true` (every node; a node added later gets it on the next
+   deploy, and no gVisor worker is scheduled on it until then);
+2. applies `k8s/gvisor.yaml`: the `gvisor` RuntimeClass (handler `runsc`, those nodes only, 50m
+   and 160Mi of overhead per pod) and the `cp-gvisor-installer` DaemonSet in `kube-system`, whose
+   privileged init container installs gVisor 20261116.0 (checksums pinned) in
+   `/opt/gvisor/<version>` on the node and adds the `runsc` handler to
+   `/etc/containerd/config.toml`, between `# BEGIN cp-gvisor` and `# END cp-gvisor` (AL2023's and
+   kind's file alike), with runsc's settings in `/etc/containerd/runsc.toml` (systrap, directfs,
+   root overlay in memory). containerd restarts only if that changed, only after it accepts the
+   new file, and only with `KillMode=process`, so running pods keep running: the installer checks
+   every container that ran before still runs with the same PID. One node at a time;
+3. waits for the DaemonSet, then starts `k8s/gvisor-check.yaml` under the runtime and requires
+   gVisor's kernel in its output. If either fails, the deploy stops with the installer's log and
+   how to go on without gVisor (`runtimeClassName: ""`).
+
+**Check it:**
+
+```sh
+deploy/aws/deploy.sh sandbox-check primary   # health, the token, a session's query, import and read on a worker
+kubectl -n cp get pods -l app.kubernetes.io/component=sandbox -o wide
+kubectl -n cp exec deploy/cp-control-plane-sandbox -- uname -r    # 4.19.0-gvisor under gVisor; the node's kernel under runc
+kubectl -n cp exec deploy/cp-control-plane-sandbox -- dmesg       # "Starting gVisor..." under gVisor
+kubectl -n kube-system logs -l app.kubernetes.io/name=cp-gvisor-installer -c install
+```
+
+The workers' `/healthz` also says `"runtime": "gvisor"`, and Prometheus has
+`cp_sandbox_info{runtime="gvisor"}` (job `cp-sandbox`).
+
+**Turn gVisor off:** `sandbox.runtimeClassName: ""` and deploy: the workers restart under runc.
+runsc stays on the nodes, unused. To remove it from a node: `kubectl label node <node>
+cp.sandbox/gvisor-`, delete the lines between the markers in `/etc/containerd/config.toml`, and
+restart containerd once no pod there uses `runsc`.
+
+**Rehearsal (CI):** kind's nodes share one directory of the runner (`deploy/ci/kind.yaml`), which
+`k8s/rehearsal-shared-volume.yaml` makes the control plane's ReadWriteMany data volume in place of
+EFS; `deploy.sh rehearsal` installs gVisor on kind's workers as above, and the workflow runs
+`deploy.sh sandbox-check rehearsal`.
+
 ## Secrets
 
 The generated credentials (operator and metrics tokens, the platform key, the stores' URLs,
@@ -1266,7 +1320,7 @@ images are deleted along with everything else.
 | `terraform/bootstrap` | State bucket, GitHub OIDC provider, deploy role |
 | `terraform/modules/region` | One region: VPC, EKS, EFS, KMS, engine backup bucket and role, RDS store, the Valkey for shared limits (`valkey.tf`), the External Secrets Operator's role (`external_secrets.tf`) and the restore drill's (`restore_drill.tf`) |
 | `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, the sample datasets bucket and its roles (`datasets.tf`), the API pods' role for Strata's AWS integration (`aws_integration.tf`), CloudFront, WAF and your own domain's certificate and DNS (`cloudfront.tf`), Amazon SES and email DNS (`mail.tf`), whether the Postgres endpoint is on (`pg_endpoint.tf`), whether Strata Cache is on (`strata_cache.tf`), whether each region has a Valkey (`valkey.tf`), the External Secrets Operator (`external_secrets.tf`), restore drills (`restore_drill.tf`), and the uptime check with its alarm and email (`uptime.tf`) |
-| `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project, rotate secrets, run a restore drill, set up and run the isolation canary |
+| `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project, rotate secrets, run a restore drill, set up and run the isolation canary, check the sandbox workers |
 | `external_secrets.py` | The External Secrets Operator's `SecretStore` and `ExternalSecret` for each region and role (`deploy.sh` renders them) |
 | `mail.py` | Outbound email: the mail server for each mode (Mailpit, or Postfix to SES or direct), its Service and NetworkPolicy, the control plane's SMTP settings, and `mail check`'s DNS checks (`deploy.sh mail` renders them) |
 | `cache.py` | Strata Cache: `valkey.conf` with the platform users' password hashes, the TLS proxy's Service (a Network Load Balancer on staging) and its address (`deploy.sh strata_cache` renders them; off on staging unless `enable_strata_cache`) |
@@ -1276,4 +1330,4 @@ images are deleted along with everything else.
 | `engine_purge.py` | `wipe-projects --purge-engine-backups`: one region's engine archive emptied of everything older than a fresh base backup |
 | `values-staging*.yaml`, `values-rehearsal.yaml` | Chart values for staging, its standby, and the CI rehearsal |
 | `policies/`, `policies.py` | The admission policies (Kyverno's values and the ClusterPolicies) and their renderer and report ([Admission policies](#admission-policies)) |
-| `k8s/` | Tour Job, canary, the isolation canary's CronJob, the restore drill (`restore_drill.py` and its CronJob), the test tenant's Vault, the sample datasets' build and sync Jobs, the rehearsal's Valkey, and Strata Cache (`cache.yaml`: the customers' Valkey, its exporter and TLS proxy) |
+| `k8s/` | Tour Job, canary, the isolation canary's CronJob, the restore drill (`restore_drill.py` and its CronJob), the test tenant's Vault, the sample datasets' build and sync Jobs, the rehearsal's Valkey and shared volume, gVisor's RuntimeClass and installer (`gvisor.yaml`, `gvisor-check.yaml`), the sandbox workers' check (`sandbox_check.py`), and Strata Cache (`cache.yaml`: the customers' Valkey, its exporter and TLS proxy) |

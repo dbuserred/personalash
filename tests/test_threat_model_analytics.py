@@ -4,6 +4,8 @@ Each test drives the attack end to end over HTTP, the way a project editor would
 import os
 import threading
 
+import pytest
+
 from tests.test_strata import account, needs_pg, org, project, run, sapp, sc, sql  # noqa: F401
 from tests.test_strata_db import analytics_session
 
@@ -113,6 +115,7 @@ def test_duckdb_errors_dont_reveal_host_paths(sc, project, sapp):
 
 
 @needs_pg
+@pytest.mark.local_sandbox  # the cap on sandbox workers: tests/test_sandbox_worker.py
 def test_analytics_runners_are_capped_across_tenants(sc, project, sapp, monkeypatch):
     """Many tenants' runners at once could exhaust the host's memory and PIDs: a process-wide cap."""
     from control_plane.strata import analytics

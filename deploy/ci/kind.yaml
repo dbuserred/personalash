@@ -1,5 +1,10 @@
 # Three worker nodes in three zones, plus the control-plane node, which also runs Postgres (standing
 # in for a managed database outside the zones) and the probe.
+#
+# Every node mounts the same directory of the machine running kind, /tmp/cp-rehearsal-shared, at
+# /var/lib/cp-shared: the staging rehearsal's shared data volume (deploy/aws/k8s/rehearsal-shared-
+# volume.yaml, standing in for EFS). Make it first, owned by the pods' user, or Docker makes it as
+# root and the pods can't write it:  install -d -o 10001 -g 10001 -m 0770 /tmp/cp-rehearsal-shared
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 # The staging rehearsal pulls its signed image from a local registry (helm/kind-action's `registry`:
@@ -11,9 +16,13 @@ containerdConfigPatches:
       config_path = "/etc/containerd/certs.d"
 nodes:
   - role: control-plane
+    extraMounts: [{hostPath: /tmp/cp-rehearsal-shared, containerPath: /var/lib/cp-shared}]
   - role: worker
     labels: {topology.kubernetes.io/zone: zone-a}
+    extraMounts: [{hostPath: /tmp/cp-rehearsal-shared, containerPath: /var/lib/cp-shared}]
   - role: worker
     labels: {topology.kubernetes.io/zone: zone-b}
+    extraMounts: [{hostPath: /tmp/cp-rehearsal-shared, containerPath: /var/lib/cp-shared}]
   - role: worker
     labels: {topology.kubernetes.io/zone: zone-c}
+    extraMounts: [{hostPath: /tmp/cp-rehearsal-shared, containerPath: /var/lib/cp-shared}]

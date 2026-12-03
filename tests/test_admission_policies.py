@@ -222,7 +222,11 @@ def test_every_exception_in_deploy_names_real_checks_and_says_why():
     for where, notes in found:
         checks = [c.strip() for c in notes["policies.strata/exception"].split(",")]
         assert checks and set(checks) <= set(pol.EXCEPTABLE), (where, checks)
-        assert not {"privileged", "host-namespaces", "host-path"} & set(checks), where  # kube-system only
+        if {"privileged", "host-namespaces", "host-path"} & set(checks):  # kube-system only
+            assert where == "gvisor.yaml", where
+            ds = next(d for d in yaml.safe_load_all((ROOT / "deploy/aws/k8s/gvisor.yaml").read_text())
+                      if d and d.get("kind") == "DaemonSet")
+            assert ds["metadata"]["namespace"] == "kube-system"
         assert len(notes.get("policies.strata/exception-reason", "")) >= 40, where
 
 
@@ -479,3 +483,29 @@ def test_the_rehearsal_pushes_through_localhost_and_the_cluster_pulls_the_same_d
     assert r.stdout.strip() == "kind-registry:5000/control-plane-unsigned@sha256:" + "a" * 64
     assert "push localhost:5000/control-plane-unsigned:ci" in log.read_text()
     assert "kind-registry" not in log.read_text()
+
+
+def test_the_gvisor_installer_excepts_exactly_what_its_install_step_needs():
+    ds = next(d for d in yaml.safe_load_all((ROOT / "deploy/aws/k8s/gvisor.yaml").read_text())
+              if d and d.get("kind") == "DaemonSet")
+    tpl = ds["spec"]["template"]
+    names = {n.strip() for n in tpl["metadata"]["annotations"]["policies.strata/exception"].split(",")}
+    assert tpl["metadata"]["labels"]["policies.strata/managed"] == "true"
+    spec = tpl["spec"]
+    need = set()
+    if spec.get("hostPID") or spec.get("hostNetwork") or spec.get("hostIPC"):
+        need.add("host-namespaces")
+    for c in spec.get("initContainers", []) + spec["containers"]:
+        sc = c.get("securityContext") or {}
+        if sc.get("privileged"):
+            need.add("privileged")
+        if not sc.get("runAsNonRoot"):
+            need.add("run-as-non-root")
+        if sc.get("allowPrivilegeEscalation") is not False:
+            need.add("no-privilege-escalation")
+        if "ALL" not in ((sc.get("capabilities") or {}).get("drop") or []):
+            need.add("drop-all-capabilities")
+        if not sc.get("readOnlyRootFilesystem"):
+            need.add("read-only-root-fs")
+    assert need <= names, f"missing exceptions: {sorted(need - names)}"
+    assert names <= need, f"exceptions it doesn't need: {sorted(names - need)}"

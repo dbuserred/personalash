@@ -220,7 +220,8 @@ step, the timeline (`/v1/operations/{id}/events`), and Retry from a failed step.
   - **Isolation:** each query runs in its own process with external access off and locked (no
     files, ATTACH, COPY TO, extensions or URLs). The only files it can read are the read-only
     sample datasets (next section). Limits: 512 MB of memory, 2 threads, 60 s of CPU and 30 s of
-    wall-clock time.
+    wall-clock time. With sandbox workers, that process runs in a pod of its own, optionally
+    under gVisor ("Sandbox workers" below).
 - **Engines:**
   - **Catalog:** every engine the plan includes, with its dependencies and limits.
   - **Enabling:** enabling an engine starts its dependencies first, as one durable workflow;
@@ -235,6 +236,84 @@ step, the timeline (`/v1/operations/{id}/events`), and Retry from a failed step.
 - **Header:** a suspended project shows **Database sleeping** ("Wakes on the next request"), with
   **· Analytics active** when an analytics session is running. A project paused for inactivity
   shows **Paused (inactive)** instead (see the next section).
+
+## Sandbox workers
+
+Customer code runs in a process the control plane starts: an analytics runner (DuckDB) for every
+query, import, dashboard or notebook read and compaction, and dbt for every transformation run.
+Those processes carry their own protections, the same in every mode: rlimits (memory, CPU,
+file size, open files), DuckDB with external access off and locked and `allowed_paths` naming
+exactly the dataset files a query uses, statements vetted before any tenant SQL runs, and dbt's
+confinement (an environment built from nothing, a socket bridge as its only database address,
+user namespaces where the runtime allows them; [dbt.md](dbt.md)). Where that process runs is
+the deployment's choice:
+
+| | Without workers (`CP_SANDBOX_URL` unset) | Sandbox workers (`sandbox.enabled`) | Sandbox workers under gVisor (`sandbox.runtimeClassName: gvisor`) |
+|---|---|---|---|
+| Runs in | the API pod (analytics) or the controller pod (dbt) | `cp-control-plane-sandbox` pods | the same pods, in a gVisor sandbox |
+| A process that escapes its protections reaches | the control plane's secrets (master key, store URL, operator token), its service account and its network | the worker's token and the metrics token, the analytics sessions and the datasets (read-only), DNS and the engine's port | the same, through gVisor's own kernel (the Sentry), not the node's |
+| Startup / query time | baseline | baseline, plus one HTTP request | about 2x (below) |
+
+**How the work gets there.** `python -m control_plane sandbox-worker` serves HTTP on port 8090 to
+the API and the controller only (a NetworkPolicy), one job per connection, each with
+`Authorization: Bearer <token>`: a 48-character secret the chart makes once and keeps
+(`<release>-control-plane-sandbox`, or `sandbox.existingSecret`), compared in constant time;
+anything else is a 401. `POST /v1/analytics` runs one runner job (`query`, `read`, `import` or
+`compact`) on a session file and answers with its exit code and output; `POST /v1/dbt` takes the
+checked project (a tar.gz the worker unpacks again with the same caps), the commands and the
+run's database role, and streams the log and each command's results back as NDJSON, with a
+heartbeat; closing the connection stops the run and kills its process groups. `GET /healthz`
+(the readiness probe) says the runtime (`runc` or `gvisor`), the slots and dbt's isolation mode;
+`GET /metrics` (the metrics token) exports `cp_sandbox_jobs_total{kind,result}`,
+`cp_sandbox_job_seconds_total`, `cp_sandbox_busy_slots`, `cp_sandbox_slots` and
+`cp_sandbox_info{runtime,dbt_isolation}`; Prometheus scrapes it (job `cp-sandbox`).
+
+**What a worker checks.** A session reference is `<tenant>/<session>.duckdb` (both IDs checked)
+under its own analytics folder; an import's CSV is named after that session; every dataset file
+must be under its datasets folder; the limits are bounded. Locking (one process per session
+file), the plan's size cap and compaction after a stopped query stay in the API, so both paths
+answer alike: a runner killed for memory, CPU or time gets the same message as before.
+
+**Files.** The workers mount two sub-paths of the control plane's data volume: `analytics`
+(read-write, the session files) and `datasets` (read-only, the sample datasets' mirror). Nothing
+else on it (backups, sealed data, storage objects). The volume must be ReadWriteMany: EFS on
+AWS staging; in the kind rehearsal a directory every node shares
+(`deploy/aws/k8s/rehearsal-shared-volume.yaml`). The chart refuses `sandbox.enabled` without
+`persistence.enabled`.
+
+**The switch.** With `CP_SANDBOX_URL` set (the chart sets it, and `CP_SANDBOX_TOKEN`, on the API
+and the controller when `sandbox.enabled`), runners and dbt runs go to the workers, never back to
+a local process: a worker that can't be reached is a retryable 503 (`retry_after: 5`), and one
+whose slots are all busy for 10 s is the same "at capacity" answer as before. Unset, everything
+runs locally, as it always did.
+
+**Capacity.** A worker runs `sandbox.dbtSlots` dbt runs at once (1) and fills the rest of its
+memory limit with analytics runners at 768 MB each beside its own 512 MB: the default 3Gi limit
+gives 2 runners and 1 dbt run per worker. Staging runs 2 workers (250m CPU and 1Gi requested
+each); the API's own limit stays 2Gi.
+
+**gVisor.** `sandbox.runtimeClassName: gvisor` runs the workers under gVisor's `runsc` (the
+systrap platform, directfs, a memory-backed root overlay), installed on the nodes by a DaemonSet
+without Terraform changes (`deploy/aws/k8s/gvisor.yaml`; deploy/aws/README.md, "Sandbox workers
+and gVisor"). Measured on a synthetic 41-million-row NYC taxi table (one runner, 2 threads,
+median of 5 after a warm-up; nested virtualization, so EC2 should do better):
+
+| Query | runc | gVisor | |
+|---|---|---|---|
+| `SELECT 1` (a runner's start) | 0.115 s | 0.217 s | 1.9x |
+| `count(*)` | 0.185 s | 0.398 s | 2.2x |
+| group by payment type | 0.343 s | 0.729 s | 2.1x |
+| trips per hour by borough (a join) | 0.653 s | 1.391 s | 2.1x |
+| top 100 by distance (a sort) | 0.348 s | 0.933 s | 2.7x |
+
+Within the 30 s limit either way. Under gVisor, dbt's user namespaces work (gVisor doesn't apply
+the pod's seccomp profile to the sandboxed process, and its own kernel offers them), so dbt runs
+in namespace mode there; under runc, Kubernetes' RuntimeDefault seccomp refuses them and dbt
+runs in process mode, inside the worker pod.
+
+**Turning it off.** `sandbox.enabled: false` and deploy again: the API and controller lose
+`CP_SANDBOX_URL` and run everything locally; nothing is stored on the workers. A dbt run in
+flight when a worker stops fails as interrupted (start it again).
 
 ## Inactive Free projects
 

@@ -161,6 +161,7 @@ def _fetch(platform, db, proj: Project, cfg: StrataDbtProject, run: StrataDbtRun
 
 
 def _go(platform, run_id: str):
+    from ... import sandbox as sandbox_workers
     from . import lineage, sandbox, source
 
     settings = platform.settings
@@ -174,12 +175,17 @@ def _go(platform, run_id: str):
         schema, threads = run.target_schema or cfg.target_schema, min(int(cfg.threads or 4), MAX_THREADS)
         sources = [s for s in (cfg.source_schemas or ["public"]) if isinstance(s, str)]
         database, owner = _target(platform, db, proj, run)
-        if not sandbox.dbt_available(settings):
-            raise _Fail("dbt isn't installed on this server (the control plane's `dbt` extra)")
-        try:
-            mode = sandbox.isolation(settings)
-        except RuntimeError as exc:
-            raise _Fail(str(exc)) from None
+        # With sandbox workers (CP_SANDBOX_URL) dbt runs there: the worker checks dbt and its
+        # isolation and says which it used (control_plane/sandbox.py). Never locally instead.
+        remote = sandbox_workers.enabled()
+        mode = "?"
+        if not remote:
+            if not sandbox.dbt_available(settings):
+                raise _Fail("dbt isn't installed on this server (the control plane's `dbt` extra)")
+            try:
+                mode = sandbox.isolation(settings)
+            except RuntimeError as exc:
+                raise _Fail(str(exc)) from None
         base = Path(settings.dbt_work_dir or tempfile.gettempdir())
         base.mkdir(parents=True, exist_ok=True)
         ws = Path(tempfile.mkdtemp(prefix="sdbt-", dir=str(base)))
@@ -215,35 +221,48 @@ def _go(platform, run_id: str):
         sink.add(f"strata: dbt project {info['name']} from {details['source']}"
                  + (f" ({details.get('repository')} @ {str(details.get('commit'))[:7]}, {details.get('directory')}/)"
                     if details["source"] == "github" else ""))
-        sink.add(f"strata: isolation: {mode}; target {run.target}, schema {schema}")
+        if not remote:
+            sink.add(f"strata: isolation: {mode}; target {run.target}, schema {schema}")
         role_ready = True  # whatever prepare_role got through is undone
         _with_retries(lambda: sandbox.prepare_role(
             backend, database=database, owner=owner, readonly=f"{owner}_readonly", target=schema, sources=sources,
             password=password, valid_s=timeout * (len(commands) + 1) + 300, threads=threads,
             statement_timeout_s=timeout))
-        bridge = sandbox.Bridge(ws / "pg", backend.host, backend.port, getattr(backend, "sslmode", None))
-        tgt = sandbox.Target(host=backend.host, port=backend.port, dbname=database, role=sandbox.dbt_role(owner),
-                             password=password)
-        (ws / "profiles" / "profiles.yml").write_text(
-            sandbox.profiles_yml(info["profile"], tgt, ws / "pg", schema, threads))
-        hide = sandbox.hidden_paths(settings)
         argvs = ([["deps"]] if info["packages"] == "local" else []) + [_argv(c) for c in commands]
-        for argv in argvs:
-            if run_id in _cancelled:
-                ok, summary = False, "the run was cancelled"
-                break
-            sink.add("$ dbt " + " ".join(argv))
-            out = sandbox.run_command(settings=settings, ws=ws, project=ws / "project", argv=argv, sink=sink,
-                                      timeout_s=timeout, isolation_mode=mode, hide=hide)
+        if remote:
+            # The worker runs every command (its own copy of the project, its own bridge to the
+            # database, the same sandbox) and streams the log and each command's outcome back.
+            try:
+                stream = sandbox_workers.dbt(sandbox_workers.DbtJob(
+                    project=ws / "project", argvs=argvs, host=backend.host, port=backend.port,
+                    sslmode=getattr(backend, "sslmode", None), dbname=database, role=sandbox.dbt_role(owner),
+                    password=password, profile=info["profile"], schema=schema, threads=threads, timeout_s=timeout),
+                    sink=sink, cancelled=lambda: run_id in _cancelled)
+            except sandbox_workers.DbtFailed as exc:
+                raise _Fail(str(exc)) from None
+            except errors.ControlPlaneError as exc:
+                raise _Fail(f"{exc.message}; start the run again in a moment") from None
+            mode = stream.isolation
+            sink.add(f"strata: isolation: {mode}; target {run.target}, schema {schema}; "
+                     f"on a sandbox worker (runtime {stream.runtime})")
+            details = {**details, "runtime": stream.runtime}
+            commands_out = stream
+        else:
+            bridge = sandbox.Bridge(ws / "pg", backend.host, backend.port, getattr(backend, "sslmode", None))
+            tgt = sandbox.Target(host=backend.host, port=backend.port, dbname=database, role=sandbox.dbt_role(owner),
+                                 password=password)
+            (ws / "profiles" / "profiles.yml").write_text(
+                sandbox.profiles_yml(info["profile"], tgt, ws / "pg", schema, threads))
+            commands_out = _local_commands(settings, ws, argvs, sink, timeout, mode, sandbox.hidden_paths(settings),
+                                           lambda: run_id in _cancelled)
+        for argv, out in commands_out:
             if out.run_results is not None:
                 results = lineage.results(out.run_results) + [r for r in results if r["unique_id"] not in
                                                                {x.get("unique_id") for x in
                                                                 (out.run_results.get("results") or [])}]
             if out.manifest is not None:
                 manifest = out.manifest
-                py = [n for n in (manifest.get("nodes") or {}).values()
-                      if isinstance(n, dict) and n.get("language") == "python"]
-                if py:
+                if sandbox.python_models(manifest):
                     ok, summary = False, "Python models aren't supported (dbt-postgres builds SQL models only)"
                     break
             if out.returncode != 0:
@@ -251,6 +270,14 @@ def _go(platform, run_id: str):
                 summary = (f"`dbt {' '.join(argv)[:80]}` stopped after {timeout} s" if out.timed_out
                            else f"`dbt {' '.join(argv)[:80]}` failed")
                 break
+        else:
+            if run_id in _cancelled:
+                ok, summary = False, "the run was cancelled"
+            elif remote and not commands_out.finished:
+                raise _Fail(commands_out.error or
+                            "the sandbox worker running dbt stopped before the run finished; start the run again")
+        if remote:
+            commands_out.close()  # this side stopped first (a failure, Python models): the worker stops too
         counts = lineage.summary(results)
         if ok:
             bits = [f"{v} {k}" for k, v in counts.items() if v]
@@ -273,6 +300,19 @@ def _go(platform, run_id: str):
     if graph:
         extra["lineage"] = graph
     return ("succeeded" if ok else "failed"), summary, extra
+
+
+def _local_commands(settings, ws: Path, argvs: list[list[str]], sink, timeout: float, mode: str, hide: list[str],
+                    cancelled):
+    """Each command in this process's sandbox, in order, as (argv, Outcome); stops when cancelled."""
+    from . import sandbox
+
+    for argv in argvs:
+        if cancelled():
+            return
+        sink.add("$ dbt " + " ".join(argv))
+        yield argv, sandbox.run_command(settings=settings, ws=ws, project=ws / "project", argv=argv, sink=sink,
+                                        timeout_s=timeout, isolation_mode=mode, hide=hide)
 
 
 def _with_retries(fn, attempts: int = 3):

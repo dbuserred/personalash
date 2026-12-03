@@ -58,6 +58,7 @@ spec:
               value: "0"           # the controller runs in its own Deployment
             - name: CP_WORKERS
               value: {{ .Values.api.workers | quote }}
+            {{- include "cp.sandboxClientEnv" . | nindent 12 }}
             {{- if .Values.tls.secretName }}
             - name: CP_TLS_CERT
               value: /etc/cp-tls/tls.crt

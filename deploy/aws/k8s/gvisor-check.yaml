@@ -1,0 +1,31 @@
+# deploy.sh gvisor: one pod under the gvisor RuntimeClass (k8s/gvisor.yaml) before the chart asks for
+# it. It prints the kernel it sees and the first lines of dmesg: gVisor's kernel says "gvisor" in its
+# release and "Starting gVisor..." in dmesg; under runc it would be the node's. No network, no token,
+# not root, nothing written.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cp-gvisor-check
+  labels: {app.kubernetes.io/name: cp-gvisor-check, app.kubernetes.io/part-of: cp-gvisor}
+spec:
+  runtimeClassName: gvisor
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  activeDeadlineSeconds: 180
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    - name: check
+      # The installer's image (k8s/gvisor.yaml): curl 8.23.0, pinned by digest.
+      image: curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
+      command: ["/bin/sh", "-c", "echo \"kernel: $(uname -r)\"; dmesg 2>/dev/null | head -2"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: ["ALL"]}
+      resources:
+        requests: {cpu: 10m, memory: 16Mi}
+        limits: {memory: 64Mi}

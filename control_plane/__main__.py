@@ -16,6 +16,8 @@
                                                   # delete every project and its backups (control_plane/wipe.py)
     python -m control_plane isolation-canary setup   # the two canary tenants; credentials JSON in (stdin) and out
     python -m control_plane isolation-canary run     # one run of the tenant isolation canary (its CronJob)
+    python -m control_plane sandbox-worker           # run customer code (analytics, dbt) for the API and
+                                                     # controller (CP_SANDBOX_URL; control_plane/sandbox.py)
 """
 import sys
 
@@ -211,6 +213,10 @@ def main(argv: list[str]) -> None:
         from .isolation_canary import main as canary_main
 
         canary_main(argv[1:], settings)
+    elif cmd == "sandbox-worker":
+        from .sandbox import main as sandbox_main
+
+        sandbox_main(settings)
     elif cmd == "digest":
         from .rebuild import release_digest
 

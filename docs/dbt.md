@@ -64,6 +64,30 @@ control plane never imports dbt: only the sandboxed process does.
    graph (600 nodes, 20 KB of SQL per node); the raw artifacts are not kept. The run directory is
    deleted.
 
+### Where the process runs: namespace, process, sandbox worker, gVisor
+
+Two independent choices: **where** dbt's process starts (the controller's pod, or a sandbox
+worker's), and **how** it is confined there (namespace or process mode, and the container
+runtime around it).
+
+| | Namespace mode | Process mode |
+|---|---|---|
+| What dbt's process gets | its own user, network, mount and PID namespaces: no network but the socket bridge, a read-only filesystem but its run directory, the data, home and work directories covered | a stripped environment, rlimits and the socket bridge; otherwise the pod's user, files and network |
+| In the controller's pod (no `CP_SANDBOX_URL`) | where the runtime allows user namespaces | **staging before sandbox workers:** escaped code would run as the control plane, with its secrets and network (residual risk below) |
+| On a sandbox worker under runc (`sandbox.enabled`) | where the runtime allows them; Kubernetes' RuntimeDefault seccomp doesn't, so **staging today** is process mode here | escaped code is in a pod with no platform secrets or service account token, which may reach only DNS and the engine's Postgres port, and sees only the analytics sessions and the datasets |
+| On a sandbox worker under gVisor (`sandbox.runtimeClassName: gvisor`) | **yes**: gVisor's kernel offers user namespaces and doesn't apply the pod's seccomp profile to the sandboxed process; `tests/test_sandbox_worker.py` passes inside `runsc` | (only if namespaces were refused) |
+
+With workers, the controller still does everything that needs the platform's credentials: it
+fetches and checks the project (steps 1 to 3), prepares and afterwards locks the run's database
+role (step 4), and records the results. The worker gets the checked project as a tar.gz (unpacked
+again with the same caps), the commands, the engine's host and port, and the run's role and
+password (valid until the deadline); it runs the bridge and dbt (step 5), streams the redacted log
+and each command's results back, stops at the first failed command or a Python model, and deletes
+the run directory. Closing the connection (a cancelled run, a stopped controller) kills the run's
+process groups on the worker. A worker that can't be reached, or stops mid-run, fails the run
+with "start the run again". The run's log says where it ran: `strata: isolation: namespace; ...;
+on a sandbox worker (runtime gvisor)`, and the run's record carries `runtime`.
+
 **Runs are operations** (`strata.dbt.run`: prepare, database, execute, report). One at a time per
 project (a lease on the project's dbt row, renewed by the worker's heartbeat); a run whose worker
 died is failed as interrupted, never run twice. A person's run wakes a sleeping database; a
@@ -103,6 +127,10 @@ dbt role), so the same applies to people querying them.
   separate dbt runner pod (no platform secrets or service account token, egress only to the
   engine) or nodes whose runtime allows user namespaces, with `CP_DBT_SANDBOX=namespace` so a
   fallback refuses runs instead of weakening them (docs/threat-model.md, "dbt without namespaces").
+  **The sandbox workers are that runner pod** (`sandbox.enabled`, on in staging): process mode
+  there leaves escaped code in a pod with nothing of the platform's. Under gVisor
+  (`sandbox.runtimeClassName: gvisor`) dbt gets namespace mode back as well; staging turns that on
+  once the kind rehearsal has proved gVisor's installer in CI.
 - The dbt role can read every row of the source tables it is granted that RLS doesn't hide, and
   write anything in its target schemas: that is its job. Repository write access is trust.
 - A run's SQL counts against the project's database like any other client's.

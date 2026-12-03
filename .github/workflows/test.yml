@@ -179,6 +179,8 @@ jobs:
           df -h /
       - name: Build the image
         run: docker build -t control-plane:ci .
+      - name: The nodes' shared directory (deploy/ci/kind.yaml)
+        run: sudo install -d -o 10001 -g 10001 -m 0770 /tmp/cp-rehearsal-shared
       - uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1
         with:
           cluster_name: cp
@@ -606,6 +608,8 @@ jobs:
           df -h /
       - name: Build the image
         run: docker build -t control-plane:ci .
+      - name: The nodes' shared directory (deploy/ci/kind.yaml)
+        run: sudo install -d -o 10001 -g 10001 -m 0770 /tmp/cp-rehearsal-shared
       - uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1
         with:
           cluster_name: cp
@@ -655,6 +659,8 @@ jobs:
         run: bash deploy/aws/deploy.sh isolation-canary rehearsal
       - name: The read pooler (type ro; the same rules and TLS; reads from a replica, writes refused)
         run: bash deploy/aws/deploy.sh pg-read-check rehearsal
+      - name: Sandbox workers under gVisor (a session's query, import and read on a worker)
+        run: bash deploy/aws/deploy.sh sandbox-check rehearsal
       - name: Shared limits (every API replica uses the one Valkey)
         run: |
           for pod in $(kubectl -n cp get pods -l app.kubernetes.io/component=api --field-selector=status.phase=Running \
@@ -699,6 +705,9 @@ jobs:
           kubectl get events -n cp --sort-by=.lastTimestamp | tail -60 || true
           kubectl logs -n cp -l app.kubernetes.io/component=api --tail=80 --prefix || true
           kubectl logs -n cp -l app.kubernetes.io/component=controller --tail=80 --prefix || true
+          kubectl logs -n cp -l app.kubernetes.io/component=sandbox --tail=80 --prefix || true
+          kubectl logs -n kube-system -l app.kubernetes.io/name=cp-gvisor-installer -c install --tail=60 --prefix || true
+          kubectl get runtimeclass,pv,pvc -A || true
           kubectl logs -n cnpg-system deploy/cnpg-cloudnative-pg --tail=80 || true
           kubectl get pods -n cp-monitoring -o wide || true
           kubectl logs -n cp-monitoring deploy/prometheus --tail=60 || true

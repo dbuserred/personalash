@@ -1,0 +1,24 @@
+# Rehearsal only (deploy.sh rehearsal): the control plane's data volume, shared by every pod on every
+# node the way staging's EFS is (ReadWriteMany), so the API, the controller and the sandbox workers
+# see the same analytics session files.
+#
+# Every kind node mounts the same directory of the machine running kind at /var/lib/cp-shared
+# (deploy/ci/kind.yaml, extraMounts), and this PersistentVolume is that path on whichever node a pod
+# lands on: one directory, one kernel, so files, flock() locks and renames behave as on one disk.
+# Chosen over an NFS server in the cluster (an image, a privileged pod, the nodes' NFS client
+# modules) and over a node-local provisioner (local-path: one node's disk, not shared). It is
+# prebound to the chart's claim (claimRef), and `type: Directory` fails the pod with a clear event if
+# the mount is missing. The directory belongs to uid 10001 (the pods' user): hostPath volumes get no
+# fsGroup, so CI makes it that way before kind starts (.github/workflows/test.yml).
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: cp-rehearsal-shared
+  labels: {app.kubernetes.io/part-of: cp-rehearsal}
+spec:
+  capacity: {storage: 10Gi}
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: cp-rehearsal-shared
+  claimRef: {namespace: cp, name: cp-control-plane-data}
+  hostPath: {path: /var/lib/cp-shared, type: Directory}

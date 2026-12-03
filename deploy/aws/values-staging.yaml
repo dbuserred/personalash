@@ -55,3 +55,17 @@ persistence:
 
 networkPolicy:
   enabled: true
+
+# Sandbox workers (docs/strata.md, "Sandbox workers"): analytics runners and dbt run in their own
+# pods, which mount only the sessions and datasets folders of the EFS volume (datasets read-only),
+# hold no control-plane secret, and may reach only DNS and the engine. Two small workers (250m, 1Gi
+# requested; 3Gi limit: 2 analytics runners and 1 dbt run each) fit the three m7i.large nodes.
+# Under runc for now: gVisor (runtimeClassName: gvisor) waits until the kind rehearsal has proved the
+# installer (k8s/gvisor.yaml) in CI. Rollback: enabled: false and deploy again.
+sandbox:
+  enabled: true
+  runtimeClassName: ""
+  replicas: 2
+  resources:
+    requests: {cpu: 250m, memory: 1Gi}
+    limits: {memory: 3Gi}

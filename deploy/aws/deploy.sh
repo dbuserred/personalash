@@ -71,6 +71,8 @@
 #   deploy/aws/deploy.sh pg-read-check [primary|recovery|rehearsal]
 #                                   the Postgres endpoint's read pooler (CP_PG_READ_POOLER) end to end in the
 #                                   cluster: type ro, same rules and TLS, reads from a replica, writes refused
+#   deploy/aws/deploy.sh sandbox-check [primary|recovery|rehearsal]
+#                                   the sandbox workers end to end (gVisor where the chart asks for it)
 #
 # The tour, tokens, operator-token, report and console-service always use the region that writes.
 #
@@ -1151,6 +1153,8 @@ control_plane() {
     [ -z "$sec_sum" ] || sets+=(--set-string "podAnnotations.secrets-checksum=$sec_sum")
     if eso_on "$mode"; then sets+=(--set-string "secrets.extraSecrets[0]=cp-secrets-cluster"); fi
   fi
+  # Sandbox workers under gVisor: runsc installed on the nodes, and proven, before the chart uses it.
+  [ "$(sandbox_runtime "${values[@]}" "${sets[@]}")" != gvisor ] || gvisor "$mode"
   local role=writer; [ "$mode" != rehearsal ] && [ "$mode" != "$WRITER" ] && role=standby
   log "control plane ($mode, the $role) $image"
   helm upgrade --install cp "$CHART" -n "$NS" "${values[@]}" "${sets[@]}" --wait --timeout 15m
@@ -1187,8 +1191,9 @@ fixtures() {
   # The tenant isolation canary: its tenants made or repaired, then its CronJob. A failed setup
   # doesn't stop the deploy: the runs then report BROKEN (CPIsolationCanaryBroken).
   isolation_canary_setup || true
-  # The rehearsal's API pods share no volume (values-rehearsal.yaml persistence.enabled: false), so
-  # the storage and backups positive controls can't pass there: skip those two controls.
+  # The rehearsal skips the storage and backups positive controls, as it did when its API pods
+  # shared no volume; its shared volume (k8s/rehearsal-shared-volume.yaml) came with the sandbox
+  # workers, and those two controls haven't been proved on it yet.
   local skip=""
   [ "${3:-}" = rehearsal ] && skip="storage,backups"
   sed "s#__IMAGE__#$1#; s#__PULL__#$2#; s#__SKIP_SURFACES__#$skip#" "$HERE/k8s/isolation-canary-cronjob.yaml" \
@@ -1735,6 +1740,80 @@ mail_cmd() {  # mail_cmd <sub> [args]
 
 # ---- commands -----------------------------------------------------------------------------------
 
+# ---- sandbox workers and gVisor (chart: sandbox.*; k8s/gvisor.yaml; docs/strata.md, "Sandbox workers") ----
+# With sandbox.enabled the API and controller send customer code (analytics runners, dbt) to the
+# sandbox worker pods; with sandbox.runtimeClassName gvisor those pods run under gVisor. Before the
+# chart asks for that runtime, the installer puts runsc on the labelled nodes and a pod must start
+# under it, or the deploy stops here with what to do.
+
+sandbox_runtime() {  # sandbox_runtime <helm values and --set args>: the workers' runtimeClassName ("" = runc, or no workers)
+  helm template cp "$CHART" -n "$NS" "$@" --show-only templates/sandbox.yaml 2>/dev/null \
+    | awk '$1 == "runtimeClassName:" {print $2; exit}' || true
+}
+
+gvisor() {  # gvisor <primary|recovery|rehearsal>: runsc on the nodes, and one pod proven to run under it
+  local mode=$1 nodes
+  log "gVisor for the sandbox workers (k8s/gvisor.yaml)"
+  # The nodes it goes on: kind's workers in the rehearsal; every node in staging (a node added later
+  # gets the label, and so gVisor, on the next deploy; until then no worker is scheduled there).
+  if [ "$mode" = rehearsal ]; then
+    mapfile -t nodes < <(kubectl get nodes -l '!node-role.kubernetes.io/control-plane' -o name)
+  else
+    mapfile -t nodes < <(kubectl get nodes -o name)
+  fi
+  [ "${#nodes[@]}" -gt 0 ] || die "no nodes to install gVisor on"
+  kubectl label --overwrite "${nodes[@]}" cp.sandbox/gvisor=true >/dev/null
+  kubectl apply -f "$HERE/k8s/gvisor.yaml"
+  if ! kubectl rollout status -n kube-system ds/cp-gvisor-installer --timeout=8m; then
+    kubectl logs -n kube-system -l app.kubernetes.io/name=cp-gvisor-installer -c install --tail=30 --prefix 2>/dev/null || true
+    die "gVisor's installer didn't finish on every labelled node (its log is above). To deploy without gVisor: sandbox.runtimeClassName \"\" in the values (the workers then run under runc)"
+  fi
+  gvisor_check
+}
+
+gvisor_check() {  # a pod with runtimeClassName gvisor must start, and see gVisor's kernel
+  local phase="" out
+  kubectl delete pod -n "$NS" cp-gvisor-check --ignore-not-found --wait=true >/dev/null
+  kubectl apply -n "$NS" -f "$HERE/k8s/gvisor-check.yaml" >/dev/null
+  for _ in $(seq 90); do
+    phase="$(kubectl get pod -n "$NS" cp-gvisor-check -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+    case "$phase" in Succeeded|Failed) break ;; esac
+    sleep 2
+  done
+  out="$(kubectl logs -n "$NS" cp-gvisor-check 2>/dev/null || true)"
+  if [ "$phase" != Succeeded ] || ! grep -q 'gvisor' <<<"$out"; then
+    printf '%s\n' "$out"
+    kubectl describe pod -n "$NS" cp-gvisor-check 2>/dev/null | sed -n '/^Events:/,$p' | tail -15 || true
+    kubectl delete pod -n "$NS" cp-gvisor-check --ignore-not-found --wait=false >/dev/null
+    die "a pod with runtimeClassName gvisor didn't run under gVisor (phase: ${phase:-none}; output and events above). The installer's log: kubectl logs -n kube-system -l app.kubernetes.io/name=cp-gvisor-installer -c install. To deploy without gVisor: sandbox.runtimeClassName \"\""
+  fi
+  kubectl delete pod -n "$NS" cp-gvisor-check --ignore-not-found --wait=false >/dev/null
+  log "a pod runs under gVisor ($(head -1 <<<"$out"))"
+}
+
+# Rehearsal only: the data volume every pod shares (k8s/rehearsal-shared-volume.yaml), as EFS is on
+# staging; the sandbox workers need the API's session files.
+rehearsal_shared_volume() {
+  log "shared data volume (stand-in for EFS)"
+  kubectl apply -f "$HERE/k8s/rehearsal-shared-volume.yaml"
+}
+
+sandbox_check() {  # sandbox_check [primary|recovery|rehearsal]: the workers end to end (k8s/sandbox_check.py)
+  local mode=${1:-primary} expect out rc=0
+  [ "$mode" = rehearsal ] || { load_config; use_cluster "$mode"; }
+  kubectl get deploy -n "$NS" cp-control-plane-sandbox >/dev/null 2>&1 \
+    || die "no sandbox workers here (the chart's sandbox.enabled is off): nothing to check"
+  expect="$(kubectl get deploy -n "$NS" cp-control-plane-sandbox -o jsonpath='{.spec.template.spec.runtimeClassName}')"
+  [ "$expect" = gvisor ] || expect=runc
+  log "sandbox workers ($mode): health, the token, a session's query, import and read on a worker (expect $expect)"
+  kubectl rollout status -n "$NS" deploy/cp-control-plane-sandbox --timeout=5m
+  # In an API pod: the script on stdin, its environment (the token) stays there.
+  out="$(kubectl exec -i -n "$NS" deploy/cp-control-plane-api -c api -- python - "$expect" <"$HERE/k8s/sandbox_check.py" 2>&1)" || rc=$?
+  grep '^SANDBOX-CHECK' <<<"$out" || printf '%s\n' "$out" | tail -20
+  [ "$rc" -eq 0 ] || die "the sandbox workers' check failed (above); kubectl logs -n $NS -l app.kubernetes.io/component=sandbox"
+  log "sandbox workers: passed"
+}
+
 deploy() {
   local mode=$1 image=$2
   if [ "$mode" != rehearsal ]; then
@@ -1768,6 +1847,7 @@ deploy() {
   if [ "$mode" = rehearsal ]; then
     store_standin
     valkey_standin
+    rehearsal_shared_volume
   else
     storage_classes "$mode"
     if eso_on "$mode"; then external_secrets_operator "$mode"; fi
@@ -2770,5 +2850,6 @@ case "$cmd" in
   policies) policies_cmd "${pos[@]}" ;;
   sign) sign_images "$image" ;;
   pg-read-check) pg_read_check_cmd "${arg:-primary}" ;;
-  *) sed -n '2,73p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  sandbox-check) sandbox_check "${arg:-primary}" ;;
+  *) sed -n '2,75p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

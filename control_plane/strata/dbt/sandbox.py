@@ -377,8 +377,10 @@ class LogSink:
 
 
 def run_command(*, settings, ws: Path, project: Path, argv: list[str], sink: LogSink, timeout_s: float,
-                isolation_mode: str, hide: list[str], cpu_s: int | None = None) -> Outcome:
-    """One dbt command in the sandbox. Never raises for what dbt does; the outcome says."""
+                isolation_mode: str, hide: list[str], cpu_s: int | None = None, on_start=None) -> Outcome:
+    """One dbt command in the sandbox. Never raises for what dbt does; the outcome says.
+    `on_start(proc)`, when given, is told the process (a sandbox worker kills its group when the
+    client that asked for the run goes away: control_plane/sandbox.py)."""
     py = dbt_python(settings)
     spec = {"ws": str(ws), "cwd": str(project), "argv": argv, "ns": isolation_mode == "namespace",
             "hide": hide, "limits": {"memory": MEMORY_BYTES, "cpu": int(cpu_s or max(60, int(timeout_s))),
@@ -395,6 +397,8 @@ def run_command(*, settings, ws: Path, project: Path, argv: list[str], sink: Log
     except OSError as exc:
         sink.add(f"strata: dbt could not be started ({exc.strerror or exc})")
         return Outcome(returncode=127)
+    if on_start is not None:
+        on_start(proc)
     timer = threading.Timer(timeout_s, _kill, args=(proc,))
     timer.daemon = True
     timer.start()
@@ -412,6 +416,12 @@ def run_command(*, settings, ws: Path, project: Path, argv: list[str], sink: Log
     out = ws / "out" / "target"
     return Outcome(returncode=rc, timed_out=timed_out, run_results=_read_json(out / "run_results.json"),
                    manifest=_read_json(out / "manifest.json"), elapsed_s=elapsed)
+
+
+def python_models(manifest: dict | None) -> bool:
+    """Whether a run's manifest has Python models (dbt-postgres builds SQL models only)."""
+    return any(isinstance(n, dict) and n.get("language") == "python"
+               for n in ((manifest or {}).get("nodes") or {}).values())
 
 
 def _kill(proc: subprocess.Popen) -> None:
