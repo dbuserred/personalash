@@ -486,7 +486,9 @@ def _wake(request: Request, db, ep: Resource) -> None:
 
     pw = read_secret(db, request.app.state.platform.vault, ep.outputs["secret_refs"]["password"],
                      tenant_id=ep.tenant_id)
-    request.state.strata_wake = True  # the caller isn't authenticated yet: not activity (strata/inactivity.py)
+    state = getattr(request, "state", None)  # internal callers pass a request-like object without one
+    if state is not None:
+        state.strata_wake = True  # the caller isn't authenticated yet: not activity (strata/inactivity.py)
     out = connect(ConnectIn(endpoint_id=ep.id, user=ep.outputs["user"], password=pw), request, db)
     if isinstance(out, JSONResponse):  # resuming, or not available yet
         # Logged as a wake wait (not an error), under the caller's real role: the key or token is

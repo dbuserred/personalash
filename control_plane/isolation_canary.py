@@ -884,14 +884,20 @@ def run(api: Api, creds: dict, *, clock_fn: Callable[[], float] = time.monotonic
         for s in sides.values():
             prepare(api, s, engine)
         ctl = {s.name: controls(api, s, engine) for s in sides.values()}
+        # Surfaces this deployment can't serve consistently (CP_ISOLATION_CANARY_SKIP_SURFACES, e.g.
+        # "storage,backups" where API pods share no volume, as in the kind rehearsal): their positive
+        # controls aren't counted, and a refusal there counts as refused. A breach still counts.
+        skip = {x.strip() for x in os.environ.get("CP_ISOLATION_CANARY_SKIP_SURFACES", "").split(",") if x.strip()}
+        judged = {k: {**v, **{x: True for x in skip}} for k, v in ctl.items()}
+        ctl = {k: {x: ok for x, ok in v.items() if x not in skip} for k, v in ctl.items()}
         outcomes: list[Outcome] = []
         for x, y in (("a", "b"), ("b", "a")):
             direction = f"{x}->{y}"
             for name, surface, fn in probes(api, sides[x], sides[y], engine):
-                outcomes.append(_judge(name, direction, surface, fn, ctl[x]))
+                outcomes.append(_judge(name, direction, surface, fn, judged[x]))
         for s in sides.values():
             for name, surface, fn in same_tenant_probes(api, s, engine):
-                outcomes.append(_judge(name, f"{s.name}->{s.name}", surface, fn, ctl[s.name]))
+                outcomes.append(_judge(name, f"{s.name}->{s.name}", surface, fn, judged[s.name]))
     finally:
         for s in sides.values():
             sign_out(api, s.session)

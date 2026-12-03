@@ -984,7 +984,12 @@ fixtures() {
   # The tenant isolation canary: its tenants made or repaired, then its CronJob. A failed setup
   # doesn't stop the deploy: the runs then report BROKEN (CPIsolationCanaryBroken).
   isolation_canary_setup || true
-  sed "s#__IMAGE__#$1#; s#__PULL__#$2#" "$HERE/k8s/isolation-canary-cronjob.yaml" | kubectl apply -n "$NS" -f -
+  # The rehearsal's API pods share no volume (values-rehearsal.yaml persistence.enabled: false), so
+  # the storage and backups positive controls can't pass there: skip those two controls.
+  local skip=""
+  [ "${3:-}" = rehearsal ] && skip="storage,backups"
+  sed "s#__IMAGE__#$1#; s#__PULL__#$2#; s#__SKIP_SURFACES__#$skip#" "$HERE/k8s/isolation-canary-cronjob.yaml" \
+    | kubectl apply -n "$NS" -f -
 }
 
 # ---- the tenant isolation canary (control_plane/isolation_canary.py; docs/runbooks/isolation-breach.md) ----
@@ -1588,7 +1593,7 @@ deploy() {
   if [ "$mode" = "$WRITER" ]; then
     local pull=IfNotPresent
     [ "$mode" = rehearsal ] && pull=Never
-    fixtures "$image" "$pull"
+    fixtures "$image" "$pull" "$mode"
   else
     kubectl delete cronjob -n "$NS" canary isolation-canary --ignore-not-found >/dev/null  # they probe the writer
   fi

@@ -449,3 +449,25 @@ def test_alerts_runbook_and_scenarios():
     fired = {n for s in scen for n in (s.get("fires") or {})}
     quiet = {n for s in scen for n in (s.get("quiet") or {})}
     assert {"CPIsolationBreach", "CPIsolationCanaryStale", "CPIsolationCanaryBroken"} <= fired & quiet
+
+
+def test_skipped_surfaces_dont_break_the_run_but_breaches_still_count(world, monkeypatch):
+    """Where API pods share no volume (the kind rehearsal), stored files and backups live on one pod
+    each and their positive controls can't pass: CP_ISOLATION_CANARY_SKIP_SURFACES leaves those
+    controls out. A breach on a skipped surface is still a breach."""
+    import control_plane.api.projects as P
+
+    monkeypatch.setenv("CP_ISOLATION_CANARY_SKIP_SURFACES", "storage,backups")
+    real = IC.controls
+
+    def failing(api, side, engine):  # as in the rehearsal: these two controls fail
+        c = real(api, side, engine)
+        return {**c, **{k: False for k in ("storage", "backups") if k in c}}
+
+    monkeypatch.setattr(IC, "controls", failing)
+    rep = IC.run(world["api"], world["creds"])
+    assert rep.passed, rep.lines()
+    assert all("storage" not in c and "backups" not in c for c in rep.controls.values())
+    monkeypatch.setattr(P, "authorize", lambda *a, **k: None)  # a hole: backups reachable across tenants
+    rep = IC.run(world["api"], world["creds"])
+    assert rep.breaches and any(o.surface == "backups" for o in rep.breaches), rep.lines()
