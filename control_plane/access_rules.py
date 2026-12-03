@@ -451,11 +451,15 @@ _add(project("editor"), *[f"{m} {SP}/{p}" for m, p in (
     ("POST", "notebooks"), ("DELETE", "notebooks/{notebook_id}"), ("PATCH", "notebooks/{notebook_id}"),
     ("PUT", "notebooks/{notebook_id}"), ("POST", "notebooks/{notebook_id}:clear-outputs"),
     ("POST", "notebooks/{notebook_id}:duplicate"), ("POST", "notebooks:import"), ("PATCH", "oauth"),
-    ("POST", "oauth/clients"), ("DELETE", "oauth/clients/{client_id}"), ("PATCH", "oauth/clients/{client_id}"),
-    ("POST", "oauth/clients/{client_id}/secret"), ("DELETE", "oauth/grants"), ("POST", "oauth/keys/rotate"),
+    ("DELETE", "oauth/clients/{client_id}"), ("PATCH", "oauth/clients/{client_id}"),
+    ("DELETE", "oauth/grants"), ("POST", "oauth/keys/rotate"),
     ("DELETE", "oauth/keys/{kid}"), ("GET", "pipelines/tables"), ("POST", "pipelines/{pipeline_id}:run"),
     ("DELETE", "terminal/scripts/{name}"), ("PUT", "terminal/scripts/{name}"), ("DELETE", "terminal/variables/{name}"),
     ("PUT", "terminal/variables/{name}"))])
+# A new OAuth app, or a new secret for one: a credential that outlives an operator's grant (PATCH
+# keeps operators, but refuses them a change of redirect URIs: oauth_server/console.py).
+_add(project("editor", minus=("operator_granted",)), f"POST {SP}/oauth/clients",
+     f"POST {SP}/oauth/clients/{{client_id}}/secret")
 # The project's API keys (the service_role key reads and writes everything, and doesn't expire).
 _add(project("editor", minus=("operator_granted",)), f"GET {SP}/api", f"POST {SP}/api:rotate")
 # Agent tokens are made by a person (the token acts for them).
