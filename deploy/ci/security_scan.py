@@ -34,7 +34,7 @@ SEMGREP_BLOCKING = {"ERROR"}
 # What deploy.sh puts in place of each placeholder (representative values of the right type).
 PLACEHOLDERS = {
     "IMAGE": "123456789012.dkr.ecr.us-east-1.amazonaws.com/cp-staging/control-plane:0123456789ab",
-    "ENGINE_IMAGE": "ghcr.io/cloudnative-pg/postgresql:17.12-system-trixie",
+    "ENGINE_IMAGE": "ghcr.io/cloudnative-pg/postgresql:17.12-system-trixie@sha256:3ff66fa8a4f0debce875b8c5d58d6ce7c3218736a976f70d9dd658ffa81698cc",
     "PULL": "IfNotPresent",
     "SUSPEND": "false",
     "SKIP_SURFACES": "",  # the isolation canary's skipped controls (empty on staging)

@@ -182,7 +182,9 @@ def fake(tmp_path):
                    "FAKE_LOG": str(logf), "FAKE_CONFIG": json.dumps(CONFIG), "FAKE_SECRET": json.dumps(SECRET),
                    "FAKE_TAG": tag, "FAKE_DOWN": down, "CP_YES": "1", "CHART_CACHE": str(state / "charts"),
                    # the fake helm writes stand-in charts: unpinned here, pins tested in test_deploy_charts
-                   "CNPG_CHART_SHA256": "", "LBC_CHART_SHA256": "", "ESO_CHART_SHA256": ""}
+                   "CNPG_CHART_SHA256": "", "LBC_CHART_SHA256": "", "ESO_CHART_SHA256": "",
+                   # no Kyverno in the fake cluster: the admission policies are tested in test_admission_policies
+                   "CP_POLICY_MODE": "off"}
             env.pop("GITHUB_ACTIONS", None)
             r = subprocess.run(["bash", str(SCRIPT), *args], env=env, capture_output=True, text=True,
                                **({"input": input} if input is not None else {"stdin": subprocess.DEVNULL}),

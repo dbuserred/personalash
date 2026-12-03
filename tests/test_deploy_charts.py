@@ -60,9 +60,10 @@ def test_a_chart_that_never_downloads_fails_after_five_tries(tmp_path):
 
 
 def test_every_third_party_chart_is_installed_from_the_downloaded_file():
-    for chart in ("cnpg/cloudnative-pg", "external-secrets/external-secrets", "eks/aws-load-balancer-controller"):
+    for chart in ("cnpg/cloudnative-pg", "external-secrets/external-secrets", "eks/aws-load-balancer-controller",
+                  "kyverno/kyverno"):
         assert f"fetch_chart {chart} " in DEPLOY, chart
-    for name in ("cnpg", "external-secrets", "aws-load-balancer-controller"):
+    for name in ("cnpg", "external-secrets", "aws-load-balancer-controller", "kyverno"):
         assert re.search(rf'helm upgrade --install {name} "\$chart"', DEPLOY), name
 
 
@@ -104,13 +105,13 @@ def test_the_default_chart_cache_is_per_user_and_every_chart_passes_its_pin():
     assert 'CHART_CACHE="${CHART_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/cp-charts}"' in DEPLOY
     assert "/tmp/cp-charts" not in DEPLOY
     for chart, var in (("cnpg/cloudnative-pg", "CNPG"), ("external-secrets/external-secrets", "ESO"),
-                       ("eks/aws-load-balancer-controller", "LBC")):
+                       ("eks/aws-load-balancer-controller", "LBC"), ("kyverno/kyverno", "KYVERNO")):
         assert f'fetch_chart {chart} "${var}_CHART_VERSION" "${var}_CHART_SHA256"' in DEPLOY, chart
 
 
 def test_every_chart_has_a_pinned_sha256():
     """Pinned from two independent downloads (CI's rehearsal and staging) that agreed. A Renovate
     bump of a version must update its pin too, or the deploy refuses the new chart."""
-    for var in ("CNPG", "LBC", "ESO"):
+    for var in ("CNPG", "LBC", "ESO", "KYVERNO"):
         m = re.search(rf'^{var}_CHART_SHA256="\$\{{{var}_CHART_SHA256-([0-9a-f]*)\}}"', DEPLOY, re.M)
         assert m and len(m.group(1)) == 64, var

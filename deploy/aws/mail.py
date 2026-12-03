@@ -120,6 +120,18 @@ def _meta(name: str, component: str | None = None) -> dict:
     return {"name": name, "namespace": NS, "labels": labels}
 
 
+# The admission policies' exception for Postfix (deploy/aws/policies/cluster-policies.yaml): the
+# checks its pod skips, and why. The rest (no privilege escalation, every other capability dropped,
+# its image by digest, resource requests) it meets.
+POSTFIX_POLICY_EXCEPTION = {
+    "policies.strata/exception": "run-as-non-root,read-only-root-fs,added-capabilities",
+    "policies.strata/exception-reason": (
+        "Postfix's master process starts as root to chroot its daemons, then drops to the "
+        "postfix user; the image writes its configuration under /etc/postfix at start, and it needs the "
+        "capabilities _pod_security() lists for that (no others, no privilege escalation)"),
+}
+
+
 def _pod_security(root: bool) -> tuple[dict, dict]:
     pod = {"seccompProfile": {"type": "RuntimeDefault"}}
     if not root:
@@ -135,7 +147,7 @@ def _pod_security(root: bool) -> tuple[dict, dict]:
     return pod, ctr
 
 
-def _deployment(name: str, component: str, pod_spec: dict, checksum: str) -> dict:
+def _deployment(name: str, component: str, pod_spec: dict, checksum: str, notes: dict | None = None) -> dict:
     sel = {**PART_OF, "app.kubernetes.io/component": component}
     return {
         "apiVersion": "apps/v1", "kind": "Deployment", "metadata": _meta(name, component),
@@ -144,7 +156,7 @@ def _deployment(name: str, component: str, pod_spec: dict, checksum: str) -> dic
             "selector": {"matchLabels": sel},
             "template": {
                 "metadata": {"labels": {**_meta(name, component)["labels"]},
-                             "annotations": {"checksum/mail": checksum}},
+                             "annotations": {"checksum/mail": checksum, **(notes or {})}},
                 "spec": {"automountServiceAccountToken": False, "enableServiceLinks": False, **pod_spec},
             },
         },
@@ -239,6 +251,7 @@ def postfix(mode: str, s: dict, checksum: str) -> dict:
             "env": [{"name": "DOMAIN", "value": s["domain"]}],
             "securityContext": {"allowPrivilegeEscalation": False,
                                 "capabilities": {"drop": ["ALL"], "add": ["CHOWN", "DAC_OVERRIDE", "FOWNER"]}},
+            "resources": {"requests": {"cpu": "10m", "memory": "16Mi"}, "limits": {"memory": "64Mi"}},
             "volumeMounts": [{"name": "dkim", "mountPath": "/dkim", "readOnly": True},
                              {"name": "dkim-keys", "mountPath": "/etc/opendkim/keys"}],
         })
@@ -259,7 +272,7 @@ def postfix(mode: str, s: dict, checksum: str) -> dict:
     }
     if init:
         spec["initContainers"] = init
-    return _deployment("cp-postfix", "postfix", spec, checksum)
+    return _deployment("cp-postfix", "postfix", spec, checksum, POSTFIX_POLICY_EXCEPTION)
 
 
 def service(component: str, target: int) -> dict:

@@ -358,7 +358,9 @@ jobs:
           engine="$(sed -n 's/^ENGINE_IMAGE="\${ENGINE_IMAGE:-\(.*\)}".*/\1/p' deploy/aws/deploy.sh)"
           # The mail relay's images (deploy.sh mail): MAILPIT_IMAGE and POSTFIX_IMAGE; and the External
           # Secrets Operator's (staging): ESO_IMAGE.
-          engine="$engine $(sed -n 's/^\(MAILPIT\|POSTFIX\|ESO\)_IMAGE="\${[A-Z_]*:-\(.*\)}".*/\2/p' deploy/aws/deploy.sh)"
+          engine="$engine $(sed -n 's/^\(MAILPIT\|POSTFIX\|ESO\|CNPG_OPERATOR\)_IMAGE="\${[A-Z_]*:-\(.*\)}".*/\2/p' deploy/aws/deploy.sh)"
+          # Kyverno's (the admission policies; deploy/aws/policies/kyverno-values.yaml).
+          engine="$engine $(awk '/repository: kyverno\//{r=$2} /tag: v/{if (r) print "ghcr.io/" r ":" $2; r=""}' deploy/aws/policies/kyverno-values.yaml | sort -u)"
           # Monitoring, the staging fixtures and the rehearsal's Valkey (deploy/aws/k8s/valkey.yaml), and
           # the Valkey CI's pytest service and kind deploy use (deploy/ci/valkey.yaml, the same pin).
           monitoring="$(grep -rhoE 'image: [^ {]+' deploy/monitoring deploy/aws/k8s deploy/ci/valkey.yaml 2>/dev/null \
@@ -556,10 +558,10 @@ jobs:
           pip install -q pyyaml
           bash -n deploy/aws/deploy.sh
           python3 -c "import sys,yaml; [list(yaml.safe_load_all(open(f))) for f in sys.argv[1:]]" \
-            deploy/aws/k8s/*.yaml deploy/monitoring/k8s/*.yaml deploy/monitoring/rules/*.yaml
+            deploy/aws/k8s/*.yaml deploy/monitoring/k8s/*.yaml deploy/monitoring/rules/*.yaml deploy/aws/policies/*.yaml
           python3 -m py_compile deploy/aws/k8s/canary.py deploy/aws/mail.py deploy/aws/k8s/restore_drill.py \
-            deploy/aws/external_secrets.py
-          bash -n deploy/aws/shutdown.sh
+            deploy/aws/external_secrets.py deploy/aws/policies.py deploy/ci/provenance.py
+          bash -n deploy/aws/shutdown.sh deploy/ci/sign_image.sh deploy/ci/kind_publish.sh
           python3 -c "import json; json.load(open('renovate.json'))"
       - name: Alert rules (promtool) and Alertmanager config (amtool)
         run: |
@@ -582,6 +584,8 @@ jobs:
     if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      CP_SIGNER_REPOSITORY: ${{ github.repository }}   # whose workflows the provenance must name
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
@@ -602,14 +606,40 @@ jobs:
           cluster_name: cp
           config: deploy/ci/kind.yaml
           wait: 180s
-      - name: Load the image
+          # ---- admission policies: the nodes pull from a local registry (kind-registry:5000, plain
+          # HTTP), where the image is pushed and signed as staging's is in ECR.
+          registry: true
+          registry_image: registry:3.1.2@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
+          registry_name: kind-registry
+          registry_port: 5000
+      # ---- admission policies: sign the image (deploy/ci/sign_image.sh) ---------------------------
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.4
+      - name: Push and sign the image (a key made for this run; staging signs keyless)
+        # Kyverno runs in Enforce here (deploy.sh policies): it admits our image only with a valid
+        # signature and SLSA provenance. Not keyless: a fork's pull request gets no OIDC token, every
+        # PR build would be published in the public Rekor log, and the certificate would name
+        # test.yml, which staging's policy must not trust. A key pair made for this run and trusted by
+        # this cluster only exercises the same checks. An unsigned copy is pushed too, for the
+        # self-test: Enforce must refuse it.
         run: |
-          kind load docker-image control-plane:ci --name cp
-          # kind's nodes have their own copy now; drop the host's and the build cache.
-          docker image rm control-plane:ci && docker builder prune -af >/dev/null
+          image="$(bash deploy/ci/kind_publish.sh control-plane:ci control-plane)"
+          unsigned="$(bash deploy/ci/kind_publish.sh control-plane:ci control-plane-unsigned --unsigned)"
+          {
+            echo "CP_REHEARSAL_IMAGE=$image"
+            echo "CP_REHEARSAL_COSIGN_PUB=$RUNNER_TEMP/cosign.pub"
+            echo "CP_POLICY_UNSIGNED_IMAGE=$unsigned"
+          } >> "$GITHUB_ENV"
+          # The registry has it now; drop the host's copies (every tag, so the layers go) and the build cache.
+          docker image rm control-plane:ci kind-registry:5000/control-plane:ci kind-registry:5000/control-plane-unsigned:ci
+          docker builder prune -af >/dev/null
           df -h /
+      # ---- end of admission policies: sign the image -------------------------------------------
       - name: Deploy (as staging does)
         run: bash deploy/aws/deploy.sh rehearsal
+      - name: Admission policies (Enforce admits our signed image and refuses what it should)
+        run: bash deploy/aws/deploy.sh policies selftest rehearsal
       - name: Verify (as staging does)
         run: bash deploy/aws/deploy.sh verify rehearsal
       - name: Tenant isolation canary (two canary tenants try each other's data; any breach fails)
@@ -644,10 +674,15 @@ jobs:
         run: bash deploy/aws/deploy.sh alerts-check rehearsal --inject
       - name: Availability report
         run: bash deploy/aws/deploy.sh report rehearsal | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Admission policies (nothing that ran is in violation)
+        run: bash deploy/aws/deploy.sh policies report rehearsal --strict | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Diagnostics
         if: failure()
         run: |
           kubectl get pods -A -o wide || true
+          kubectl get clusterpolicy -o wide || true
+          bash deploy/aws/deploy.sh policies report rehearsal || true
+          kubectl logs -n kyverno -l app.kubernetes.io/component=admission-controller --tail=60 --prefix || true
           kubectl get cluster,backup -n cp -o wide || true
           kubectl describe cluster -n cp || true
           kubectl get events -n cp --sort-by=.lastTimestamp | tail -60 || true

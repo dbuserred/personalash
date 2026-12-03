@@ -1,0 +1,105 @@
+# Kyverno (deploy/aws/deploy.sh policies): chart KYVERNO_CHART_VERSION, pinned with its SHA-256 in
+# deploy.sh; these images are that chart's appVersion, by tag and digest (from ghcr.io, not the
+# chart's default registry). Update the tags and digests with the chart: Renovate proposes them
+# together (renovate.json), and tests/test_admission_policies.py checks every image here names the
+# chart's appVersion.
+#
+# Sized for staging's three m7i.large nodes. The admission controller is what a pod waits on
+# (in Enforce, a pod in our namespaces is refused while no replica answers): three replicas, one
+# per zone where it can, at most one disrupted at a time. The background, cleanup and reports
+# controllers only scan and write reports: one each.
+global:
+  image:
+    registry: ghcr.io
+
+config:
+  # The webhooks never see kube-system (the chart's default), so a Kyverno outage never stops a
+  # system pod there; the policies' own matchConditions narrow them to cp, cp-* and cnpg-system.
+  webhooks:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [kube-system]
+
+features:
+  # Exceptions are annotations the policies read (cluster-policies.yaml), not PolicyException
+  # objects: whoever can create one of those could exempt any pod from anything.
+  policyExceptions:
+    enabled: false
+
+crds:
+  migration:
+    image:
+      registry: ghcr.io
+      repository: kyverno/kyverno-cli
+      tag: v1.19.2@sha256:322ec5044d600930cb3af0e56dc33154a2d1d1fba58f4cadad3f47be7e78b11c
+
+admissionController:
+  replicas: 3
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 2
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/component: admission-controller
+          app.kubernetes.io/instance: kyverno
+  initContainer:
+    image:
+      registry: ghcr.io
+      repository: kyverno/kyvernopre
+      tag: v1.19.2@sha256:27f3cc52e628559b56d08363b85316819802086c9808606914f7805a244148f4
+  container:
+    image:
+      registry: ghcr.io
+      repository: kyverno/kyverno
+      tag: v1.19.2@sha256:c8c4dd09e720d2cd7fd24ca73ac28e46651001372f988e0cba3f2f612f04b955
+    resources:
+      requests: {cpu: 100m, memory: 192Mi}
+      limits: {memory: 512Mi}
+
+backgroundController:
+  replicas: 1
+  image:
+    registry: ghcr.io
+    repository: kyverno/background-controller
+    tag: v1.19.2@sha256:c46e124f21ef8a6bb4b48de57106808b1007edcd5ddd4ff7df5d23b9efa60ce2
+  resources:
+    requests: {cpu: 50m, memory: 128Mi}
+    limits: {memory: 384Mi}
+
+cleanupController:
+  replicas: 1
+  image:
+    registry: ghcr.io
+    repository: kyverno/cleanup-controller
+    tag: v1.19.2@sha256:d7340aa7c9315080c3dafa7b765d090ced37353e89e5cd7a3f9ac69e8fb532b2
+  resources:
+    requests: {cpu: 25m, memory: 64Mi}
+    limits: {memory: 256Mi}
+
+reportsController:
+  replicas: 1
+  image:
+    registry: ghcr.io
+    repository: kyverno/reports-controller
+    tag: v1.19.2@sha256:5fb6d3e738050dbce84f60ecabaede7665fbe0578d07c1e8c912443b035e79c3
+  resources:
+    requests: {cpu: 50m, memory: 128Mi}
+    limits: {memory: 384Mi}
+
+webhooksCleanup:
+  image:
+    registry: ghcr.io
+    repository: kyverno/readiness-checker
+    tag: v1.19.2@sha256:02600428e7c956e222f4376413525866ed9fec28e6bcb1222774ce6bf5fc904a
+
+test:
+  image:
+    registry: ghcr.io
+    repository: kyverno/readiness-checker
+    tag: v1.19.2@sha256:02600428e7c956e222f4376413525866ed9fec28e6bcb1222774ce6bf5fc904a

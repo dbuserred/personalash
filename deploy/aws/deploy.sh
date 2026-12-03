@@ -61,6 +61,13 @@
 #                                   the tenant isolation canary (docs/runbooks/isolation-breach.md): run it now
 #                                   and fail on any breach; setup makes or repairs its two canary tenants and
 #                                   their credentials (every deploy of the writer does it too)
+#   deploy/aws/deploy.sh policies [install|report|selftest|remove] [primary|recovery|rehearsal] [--strict]
+#                                   the admission policies (Kyverno; README, "Admission policies"): every deploy
+#                                   installs them (CP_POLICY_MODE: Audit by default in staging, Enforce in CI's
+#                                   rehearsal); report lists what they found (--strict: exit 1 on any);
+#                                   selftest checks Enforce refuses what it should; remove is the emergency stop
+#   deploy/aws/deploy.sh sign --image <tag> [--sbom <cyclonedx.json>]
+#                                   staging workflow: sign the image keyless in both regions' ECR, with provenance
 #
 # The tour, tokens, operator-token, report and console-service always use the region that writes.
 #
@@ -78,7 +85,7 @@ CONFIG_REGION="${CP_CONFIG_REGION:-us-east-1}"   # where to read the deploy conf
 # renovate: datasource=helm registryUrl=https://cloudnative-pg.github.io/charts depName=cloudnative-pg
 CNPG_CHART_VERSION="${CNPG_CHART_VERSION:-0.23.0}"
 CNPG_CHART_SHA256="${CNPG_CHART_SHA256-a7ac3a9b0d5fe754819e0877fb2f1b0921e3f5009a25cbec876f6a147dffbb3e}"  # the .tgz's SHA-256 (fetch_chart); update it with the version. Set empty, a chart is unpinned (a warning)
-ENGINE_IMAGE="${ENGINE_IMAGE:-ghcr.io/cloudnative-pg/postgresql:17.12-system-trixie}"  # major 17: not newer than the image's pg_dump; "system" has barman-cloud for backups, and pgvector
+ENGINE_IMAGE="${ENGINE_IMAGE:-ghcr.io/cloudnative-pg/postgresql:17.12-system-trixie@sha256:3ff66fa8a4f0debce875b8c5d58d6ce7c3218736a976f70d9dd658ffa81698cc}"  # by digest (admission policies); major 17: not newer than the image's pg_dump; "system" has barman-cloud for backups, and pgvector
 # renovate: datasource=helm registryUrl=https://aws.github.io/eks-charts depName=aws-load-balancer-controller
 LBC_CHART_VERSION="${LBC_CHART_VERSION:-1.13.0}"  # eks/aws-load-balancer-controller
 LBC_CHART_SHA256="${LBC_CHART_SHA256-fb73e7ef946419f571ae4bc8b2d15b775e29c9546e638190b2f82ef380404ae6}"
@@ -92,6 +99,18 @@ export MAILPIT_IMAGE POSTFIX_IMAGE
 ESO_CHART_VERSION="${ESO_CHART_VERSION:-2.15.0}"
 ESO_CHART_SHA256="${ESO_CHART_SHA256-ed94d41cc67e392ea45e370345eb491b0fdc21387f1aaaefcf8e2e6c85089e1d}"
 ESO_IMAGE="${ESO_IMAGE:-ghcr.io/external-secrets/external-secrets:v2.15.0@sha256:6888f243e5f8f7592c6d7fae2a5547c9e33531441b47b53807b9093b25a00e31}"
+# ---- admission policies: pins (deploy/aws/policies/, policies() below) ----------------------------
+# The CloudNativePG operator's own image, by digest (the admission policies admit third-party images
+# by digest only): the chart's appVersion, so update it with CNPG_CHART_VERSION.
+CNPG_OPERATOR_IMAGE="${CNPG_OPERATOR_IMAGE:-ghcr.io/cloudnative-pg/cloudnative-pg:1.25.0@sha256:a27779ed10853ed607659ff9c7c51ae30b6b6c3ce204f58a2bf54c5d25e0e188}"
+# Kyverno 1.19.2 (chart 3.9.2, released 2026-10-21); its images are in policies/kyverno-values.yaml.
+# renovate: datasource=helm registryUrl=https://kyverno.github.io/kyverno depName=kyverno
+KYVERNO_CHART_VERSION="${KYVERNO_CHART_VERSION:-3.9.2}"
+KYVERNO_CHART_SHA256="${KYVERNO_CHART_SHA256-f6fe7184544d5e2ee33a77808c09e67aa603ce6560cc197038fde31d727c861e}"
+# The rehearsal's image: control-plane:ci loaded into kind, or (CI) pushed to the kind registry and
+# signed (CP_REHEARSAL_COSIGN_PUB: the public key it was signed with).
+REHEARSAL_REF="${CP_REHEARSAL_IMAGE:-control-plane:ci}"  # ours, not a pin: CI sets the signed copy in the kind registry
+# ---- end of admission policies: pins ---------------------------------------------------------------
 NS=cp
 
 log() { printf '\033[1m==> %s\033[0m\n' "$*"; }
@@ -276,7 +295,10 @@ operator() {
   local chart
   chart="$(fetch_chart cnpg/cloudnative-pg "$CNPG_CHART_VERSION" "$CNPG_CHART_SHA256")" \
     || die "couldn't download the CloudNativePG chart $CNPG_CHART_VERSION (see the warnings above)"
+  # Admission policies: the operator's image by digest, and what it requests (the chart sets none).
   helm upgrade --install cnpg "$chart" \
+    --set-string "image.repository=${CNPG_OPERATOR_IMAGE%%:*}" --set-string "image.tag=${CNPG_OPERATOR_IMAGE#*:}" \
+    --set-string resources.requests.cpu=50m --set-string resources.requests.memory=128Mi \
     --namespace cnpg-system --create-namespace --wait --timeout 10m
 }
 
@@ -781,6 +803,7 @@ ensure_directory_db() {
   kubectl delete pod -n "$NS" cp-dbinit --ignore-not-found >/dev/null
   # The URL goes in on stdin, not --env: a pod's env is readable by anyone who can read the pod.
   printf '%s\n' "$admin_url" | kubectl run cp-dbinit -n "$NS" --rm -i --restart=Never --image="$image" \
+    --override-type=strategic --overrides="$(restricted_pod cp-dbinit)" \
     --command -- sh -c 'read -r URL; psql "$URL?sslmode=require" -tAc "SELECT datname FROM pg_database" | grep -qx cp_directory \
       || psql "$URL?sslmode=require" -c "CREATE DATABASE cp_directory"'
 }
@@ -797,6 +820,7 @@ seed_standby() {  # seed_standby <image> <--if-empty|--replace>
   secret_json "$PRIMARY_REGION" \
     | python3 -c "import json,sys; c=json.load(sys.stdin); u={'primary': c['PRIMARY_STORE_URL'], 'recovery': c['RECOVERY_STORE_URL']}; print(u[sys.argv[1]]); print(u[sys.argv[2]]); print(c['DIRECTORY_URL'])" "$WRITER" "$STANDBY" \
     | kubectl run cp-seed -n "$NS" --rm -i --restart=Never --image="$image" --env=CP_REQUIRE_DB_TLS=1 \
+        --override-type=strategic --overrides="$(restricted_pod cp-seed)" \
         --command -- python -m control_plane seed-recovery "$how"
 }
 
@@ -889,7 +913,10 @@ control_plane() {
   case "$mode" in
     rehearsal)
       values+=(-f "$HERE/values-rehearsal.yaml")
-      sets=() ;;
+      sets=()
+      # From the kind registry (CI: signed, for the admission policies), not loaded into the nodes.
+      [ "$(rehearsal_pull "$image")" = Never ] \
+        || sets=(--set-string "image.repository=$repo" --set-string "image.tag=$tag" --set-string image.pullPolicy=IfNotPresent) ;;
     primary|recovery)
       # Both serve the primary's home region (us-east-1's tenants), whichever region writes for it.
       [ "$mode" = "$WRITER" ] || values+=(-f "$HERE/values-staging-standby.yaml")
@@ -1494,6 +1521,7 @@ mail_check() {  # mail_check [mode] [slot]
       # Port 25 from inside the cluster (through the NAT gateway), to a big provider's MX.
       kubectl delete pod -n "$NS" cp-mail-port25 --ignore-not-found >/dev/null 2>&1 || true
       got="$(kubectl run cp-mail-port25 -n "$NS" --rm -i --restart=Never --quiet --image="$POSTFIX_IMAGE" \
+        --override-type=strategic --overrides="$(restricted_pod cp-mail-port25 65534)" \
         --pod-running-timeout=3m --command -- bash -c \
         'timeout 10 bash -c "exec 3<>/dev/tcp/gmail-smtp-in.l.google.com/25" 2>/dev/null && echo open || echo blocked' 2>/dev/null || true)"
       case "$got" in
@@ -1550,11 +1578,12 @@ deploy() {
     image="$(resolve_image "$mode" "$image")"
     log "$mode region ($(region_of "$mode")): the $([ "$mode" = "$WRITER" ] && echo writer || echo standby)"
   else
-    image="control-plane:ci"
+    image="$REHEARSAL_REF"
     WRITER=rehearsal
   fi
   kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
   [ "$mode" != rehearsal ] && set_topology "$mode"
+  policies "$mode"  # admission policies first: everything after is admitted (or reported) by them
   operator
   if [ "$mode" = rehearsal ]; then
     store_standin
@@ -1592,7 +1621,7 @@ deploy() {
   fi
   if [ "$mode" = "$WRITER" ]; then
     local pull=IfNotPresent
-    [ "$mode" = rehearsal ] && pull=Never
+    [ "$mode" = rehearsal ] && pull="$(rehearsal_pull "$image")"
     fixtures "$image" "$pull" "$mode"
   else
     kubectl delete cronjob -n "$NS" canary isolation-canary --ignore-not-found >/dev/null  # they probe the writer
@@ -1622,7 +1651,7 @@ demo() {
   fi
   [ "$mode" != rehearsal ] && use_writer
   image="$(kubectl get deploy -n "$NS" cp-control-plane-api -o jsonpath='{.spec.template.spec.containers[0].image}')"
-  [ "$mode" = rehearsal ] && pull=Never
+  [ "$mode" = rehearsal ] && pull="$(rehearsal_pull "$image")"
   log "guided tour against $(kubectl config current-context)"
   kubectl create configmap tour -n "$NS" --from-file=tour.py="$ROOT/demo/tour.py" --dry-run=client -o yaml \
     | kubectl apply -f - >/dev/null
@@ -1808,7 +1837,7 @@ run_tour() {  # run_tour <primary|rehearsal> <hide: 0|1|operator> <follow: ""|fo
   local mode=$1 hide=$2 follow=$3 image pull=IfNotPresent
   [ "$mode" != rehearsal ] && use_writer
   image="$(kubectl get deploy -n "$NS" cp-control-plane-api -o jsonpath='{.spec.template.spec.containers[0].image}')"
-  [ "$mode" = rehearsal ] && pull=Never
+  [ "$mode" = rehearsal ] && pull="$(rehearsal_pull "$image")"
   log "verification tour against $(kubectl config current-context)"
   kubectl create configmap tour -n "$NS" --from-file=tour.py="$ROOT/demo/tour.py" --dry-run=client -o yaml | kubectl apply -f -
   kubectl delete job -n "$NS" tour --ignore-not-found
@@ -2339,6 +2368,166 @@ capacity_cmd() {  # capacity <start|status|report|stop> [loadtest.capacity optio
   esac
 }
 
+# ---- admission policies (Kyverno; deploy/aws/policies/, docs/security-scanning.md) ---------------
+# Kyverno admits a pod in cp, cp-* or cnpg-system only if the images we build are signed by our
+# workflow (with SLSA provenance), every other image is pinned by digest, and it runs unprivileged
+# with CPU and memory requests (policies/cluster-policies.yaml says exactly what, and how a pod takes
+# an exception). Staging runs them in Audit (reported, never refused) unless CP_POLICY_MODE=Enforce;
+# the CI rehearsal in Enforce. README, "Admission policies": switching, reports, rolling back.
+
+rehearsal_pull() {  # rehearsal_pull <image>: Never for an image `kind load` put on the nodes, else IfNotPresent
+  case "$1" in */*) echo IfNotPresent ;; *) echo Never ;; esac
+}
+
+restricted_pod() {  # restricted_pod <container> [uid] [annotations JSON]: kubectl run --overrides (strategic) the policies admit
+  local uid=${2:-10001} notes=${3:-} nonroot=true
+  [ -n "$notes" ] || notes='{}'
+  [ "$uid" = 0 ] && nonroot=false
+  printf '{"apiVersion":"v1","metadata":{"annotations":%s},"spec":{"securityContext":{"runAsNonRoot":%s,"runAsUser":%s,"runAsGroup":%s,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"%s","securityContext":{"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]}},"resources":{"requests":{"cpu":"50m","memory":"128Mi"}},"volumeMounts":[{"name":"tmp","mountPath":"/tmp"}]}],"volumes":[{"name":"tmp","emptyDir":{"sizeLimit":"256Mi"}}]}}' \
+    "$notes" "$nonroot" "$uid" "$uid" "$1"
+}
+
+policy_mode() {  # policy_mode <slot>: Audit, Enforce or off (CP_POLICY_MODE; else Enforce in a signed rehearsal, Audit elsewhere)
+  local m="${CP_POLICY_MODE:-}"
+  if [ -z "$m" ]; then
+    m=Audit
+    if [ "$1" = rehearsal ] && [ -n "${CP_REHEARSAL_COSIGN_PUB:-}" ]; then m=Enforce; fi
+  fi
+  case "$m" in
+    Audit|Enforce|off) echo "$m" ;;
+    *) die "CP_POLICY_MODE must be Audit, Enforce or off, not '$m'" ;;
+  esac
+}
+
+policies() {  # policies <slot>: Kyverno and the ClusterPolicies, in the current cluster
+  local slot=$1 mode env=staging chart rendered keep p extra=()
+  mode="$(policy_mode "$slot")"
+  if [ "$mode" = off ]; then
+    log "admission policies: left as they are (CP_POLICY_MODE=off)"
+    return 0
+  fi
+  [ "$slot" = rehearsal ] && env=rehearsal
+  log "admission policies: Kyverno (chart $KYVERNO_CHART_VERSION), $mode ($env)"
+  helm repo add kyverno https://kyverno.github.io/kyverno >/dev/null 2>&1 || true
+  chart="$(fetch_chart kyverno/kyverno "$KYVERNO_CHART_VERSION" "$KYVERNO_CHART_SHA256")" \
+    || die "couldn't download the Kyverno chart $KYVERNO_CHART_VERSION (see the warnings above)"
+  helm upgrade --install kyverno "$chart" --namespace kyverno --create-namespace \
+    -f "$HERE/policies/kyverno-values.yaml" --wait --timeout 10m
+  if [ "$env" = rehearsal ]; then
+    if [ -n "${CP_REHEARSAL_COSIGN_PUB:-}" ]; then
+      extra=(--key "$CP_REHEARSAL_COSIGN_PUB")
+    else
+      extra=(--no-signatures)
+      log "the rehearsal's image isn't signed (no CP_REHEARSAL_COSIGN_PUB): the signature policy is left out"
+    fi
+  fi
+  # kubectl reads the YAML (no PyYAML needed); policies.py sets the mode and the environment.
+  rendered="$(kubectl create --dry-run=client -o json -f "$HERE/policies/cluster-policies.yaml" \
+    | python3 "$HERE/policies.py" render "$mode" "$env" "${extra[@]}")" || die "couldn't render the admission policies"
+  printf '%s\n' "$rendered" | kubectl apply -f -
+  # A policy deploy.sh no longer renders (the signature policy, in a rehearsal without a key) goes.
+  keep="$(printf '%s\n' "$rendered" | python3 -c 'import json,sys; print(" ".join(i["metadata"]["name"] for i in json.load(sys.stdin)["items"]))')"
+  for p in $(kubectl get clusterpolicy -l app.kubernetes.io/managed-by=deploy.sh -o jsonpath='{.items[*].metadata.name}'); do
+    case " $keep " in *" $p "*) ;; *) kubectl delete clusterpolicy "$p" ;; esac
+  done
+  # Ready: Kyverno has registered the policies' webhooks (in Enforce, nothing slips in before).
+  kubectl wait --for=condition=Ready clusterpolicy -l app.kubernetes.io/managed-by=deploy.sh --timeout=3m
+}
+
+policies_report() {  # in the current cluster: the failures the PolicyReports hold (POLICY_STRICT: exit 1 if any)
+  local json mode
+  mode="$(kubectl get clusterpolicy strata-pod-security -o jsonpath='{.metadata.annotations.policies\.strata/mode}' 2>/dev/null || true)"
+  log "admission policies in $(kubectl config current-context): ${mode:-not installed (deploy.sh policies install)}"
+  json="$(kubectl get policyreports.wgpolicyk8s.io -A -o json 2>/dev/null)" \
+    || json="$(kubectl get reports.openreports.io -A -o json 2>/dev/null)" \
+    || die "no policy reports here (is Kyverno installed? deploy.sh policies install)"
+  printf '%s\n' "$json" | python3 "$HERE/policies.py" report ${POLICY_STRICT:+--strict}
+}
+
+policy_try() {  # policy_try <admit|the policy that must refuse it> <what> <image> <overrides>
+  local want=$1 what=$2 out got
+  out="$(kubectl run policy-selftest -n "$NS" --dry-run=server --restart=Never --image="$3" \
+    --override-type=strategic --overrides="$4" --command -- true 2>&1)" && got=admitted || got=refused
+  if { [ "$want" = admit ] && [ "$got" = admitted ]; } || { [ "$want" != admit ] && [ "$got" = refused ] && grep -q "$want" <<<"$out"; }; then
+    echo "  ok: $what: $got"
+    return 0
+  fi
+  echo "  FAILED: $what: $got, wanted ${want/#admit/admitted}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-500)"
+  return 1
+}
+
+policies_selftest() {  # in the current cluster, in Enforce: the policies admit and refuse what they should (server-side dry runs)
+  local mode ours bad=0
+  local why='{"policies.strata/exception":"run-as-non-root","policies.strata/exception-reason":"the self-test: an exception with its reason"}'
+  mode="$(kubectl get clusterpolicy strata-pod-security -o jsonpath='{.metadata.annotations.policies\.strata/mode}' 2>/dev/null || true)"
+  if [ "$mode" != Enforce ]; then
+    log "admission self-test: skipped, the policies are in ${mode:-no mode} (it checks Enforce)"
+    return 0
+  fi
+  ours="$(kubectl get deploy -n "$NS" cp-control-plane-api -o jsonpath='{.spec.template.spec.containers[0].image}')"
+  log "admission self-test (dry runs; nothing is created)"
+  policy_try admit "our signed image, unprivileged" "$ours" "$(restricted_pod policy-selftest)" || bad=1
+  policy_try strata-image-references "a third-party image by tag only" "${ENGINE_IMAGE%@*}" "$(restricted_pod policy-selftest)" || bad=1
+  policy_try strata-pod-security "our image as root" "$ours" "$(restricted_pod policy-selftest 0)" || bad=1
+  policy_try strata-pod-security "as root, an exception without a reason" "$ours" \
+    "$(restricted_pod policy-selftest 0 '{"policies.strata/exception":"run-as-non-root"}')" || bad=1
+  policy_try admit "as root, an exception with its reason" "$ours" "$(restricted_pod policy-selftest 0 "$why")" || bad=1
+  if [ -n "${CP_POLICY_UNSIGNED_IMAGE:-}" ]; then
+    policy_try strata-verify-images "an unsigned image from our registry" "$CP_POLICY_UNSIGNED_IMAGE" \
+      "$(restricted_pod policy-selftest)" || bad=1
+  fi
+  [ "$bad" = 0 ] || die "admission self-test failed (above)"
+  log "admission self-test passed"
+}
+
+policies_cmd() {  # policies [install|report|selftest|remove] [primary|recovery|rehearsal]
+  local sub=${1:-report} slot=${2:-primary} p
+  case "$sub" in primary|recovery|rehearsal) slot=$sub; sub=${2:-report} ;; esac
+  case "$slot" in
+    primary|recovery) load_config; use_cluster "$slot" ;;
+    rehearsal) ;;
+    *) die "policies: no such region '$slot'" ;;
+  esac
+  case "$sub" in
+    install) policies "$slot" ;;
+    report) policies_report ;;
+    selftest) policies_selftest ;;
+    remove)
+      # The emergency stop: nothing is checked any more. Kyverno stays; the next deploy puts the
+      # policies back unless it runs with CP_POLICY_MODE=off (README, "Admission policies").
+      for p in $(kubectl get clusterpolicy -l app.kubernetes.io/managed-by=deploy.sh -o jsonpath='{.items[*].metadata.name}'); do
+        kubectl delete clusterpolicy "$p"
+      done
+      log "admission policies removed from $(kubectl config current-context)" ;;
+    *) die "policies [install|report|selftest|remove] [primary|recovery|rehearsal]" ;;
+  esac
+}
+
+# The staging workflow signs the image it pushed in each region's ECR: ECR replicates the image to
+# the recovery region, and it is signed there too, so Kyverno finds a signature next to it in either.
+sign_images() {  # sign_images <tag>: keyless (GitHub OIDC), with provenance, and the SBOM SIGN_SBOM names
+  local tag=$1 slot region repo digest registry
+  [ -n "$tag" ] || die "sign --image <tag>"
+  load_config
+  repo="$(cfg "c['image_repo']")"
+  for slot in primary recovery; do
+    region="$(region_of "$slot")"
+    registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$region.amazonaws.com"
+    digest=""
+    for _ in $(seq 45); do  # replication takes seconds, at most a few minutes
+      digest="$(aws ecr describe-images --region "$region" --repository-name "$repo" --image-ids imageTag="$tag" \
+        --query 'imageDetails[0].imageDigest' --output text 2>/dev/null || true)"
+      case "$digest" in sha256:*) break ;; esac
+      sleep 20
+    done
+    case "$digest" in sha256:*) ;; *) die "$repo:$tag is not in $region's ECR (yet?)" ;; esac
+    aws ecr get-login-password --region "$region" | docker login --username AWS --password-stdin "$registry" >/dev/null
+    log "signing $registry/$repo:$tag ($digest)"
+    bash "$ROOT/deploy/ci/sign_image.sh" "$registry/$repo@$digest" ${SIGN_SBOM:+--sbom "$SIGN_SBOM"}
+  done
+}
+# ---- end of admission policies ---------------------------------------------------------------------
+
 proxy() {
   if [ -n "${1:-}" ]; then
     load_config
@@ -2362,6 +2551,8 @@ while [ $# -gt 0 ]; do
     -c) query="$2"; shift 2 ;;
     --as-writer) AS_WRITER=1; shift ;;
     --store) STORE_DRILL=1; shift ;;
+    --strict) POLICY_STRICT=1; shift ;;      # policies report: exit 1 on any violation
+    --sbom) SIGN_SBOM="$2"; shift 2 ;;       # sign: the image's CycloneDX SBOM, attested too
     *) arg="$1"; pos+=("$1"); shift ;;
   esac
 done
@@ -2395,5 +2586,7 @@ case "$cmd" in
   rotate) rotate "${arg:-both}" ;;
   restore-drill) restore_drill "${arg:-}" ;;
   isolation-canary) isolation_canary_cmd "${pos[@]}" ;;
-  *) sed -n '2,63p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  policies) policies_cmd "${pos[@]}" ;;
+  sign) sign_images "$image" ;;
+  *) sed -n '2,70p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

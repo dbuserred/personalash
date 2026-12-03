@@ -279,7 +279,7 @@ def test_kube_linter_exceptions_name_an_enforced_check_and_say_why():
                     seen += 1
                     assert key.split("/", 1)[1] in checks, (p.name, key)  # not a stale exception
                     assert isinstance(why, str) and len(why) >= 30, (p.name, key)
-    assert seen >= 10
+    assert seen >= 8  # fewer since the admission policies: the tour's and test Vault's are fixed, not excepted
 
 
 def test_semgrepignore_leaves_shipped_code_in():

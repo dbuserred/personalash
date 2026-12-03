@@ -761,7 +761,8 @@ deploy (the `# renovate:` comments and the `*_IMAGE` pins), and the Terraform pr
 - Nothing merges itself: CI runs on each PR, then a person reads and merges it. The Dependency
   Dashboard issue lists what is waiting.
 - **Chart bumps need their checksum too.** Each chart `deploy.sh` installs is pinned by version and
-  by the SHA-256 of its `.tgz` (`CNPG_CHART_SHA256`, `LBC_CHART_SHA256`, `ESO_CHART_SHA256`), and a
+  by the SHA-256 of its `.tgz` (`CNPG_CHART_SHA256`, `LBC_CHART_SHA256`, `ESO_CHART_SHA256`,
+  `KYVERNO_CHART_SHA256`), and a
   chart that doesn't match is refused. A Renovate PR changes only the version, so its staging
   rehearsal fails with `has sha256 <new>, not the pinned <old>`: check the new release, then put
   `<new>` in the pin on the same PR.
@@ -773,6 +774,92 @@ Renovate then reads `renovate.json` on the default branch; its first PR, if any,
 weekend. To pause it, uninstall the app or set `"enabled": false` in `renovate.json`.
 `tests/test_renovate.py` checks the rules and runs the custom managers' patterns against the files
 they read, since the Renovate CLI isn't run in CI.
+
+## Admission policies
+
+Kyverno (namespace `kyverno`) checks every pod in `cp`, `cp-*` and `cnpg-system` before it runs:
+
+- our image must be signed by the staging workflow on main, with SLSA provenance;
+- every other image must be pinned by digest, and none may be `:latest`;
+- every container must request CPU and memory;
+- pods must run non-root, with no privilege escalation, with every capability dropped and a
+  read-only root filesystem, and without privileged mode, host namespaces or `hostPath`.
+
+A pod may skip a pod-security check only through an annotation that gives a reason. The rules, the
+exceptions and how the image is signed are in
+[docs/security-scanning.md, "Signing and admission"](../../docs/security-scanning.md#signing-and-admission).
+Every deploy installs them first (`deploy.sh policies`): the chart pinned by version and SHA-256,
+three admission replicas spread over the zones, and a PodDisruptionBudget that keeps two.
+
+| | Mode | What it does |
+|---|---|---|
+| Staging | **Audit** (default) | Failures are reported, never refused. The webhooks fail open (`failurePolicy: Ignore`). |
+| Staging with `CP_POLICY_MODE=Enforce` | **Enforce** | Failures are refused. The webhooks fail closed for `cp`, `cp-*` and `cnpg-system` only. A verified pod is pinned to its digest. |
+| CI rehearsal | **Enforce** | Signed with a key made for the run. `policies selftest` and `policies report --strict` must pass. |
+| Anywhere, `CP_POLICY_MODE=off` | (unchanged) | The deploy leaves Kyverno and the policies as they are. |
+
+**Read the reports.** Run `deploy/aws/deploy.sh policies report primary` (or `recovery`, or
+`rehearsal`). It prints each rule's pass, fail, error and skip counts, then every violation: the
+namespace, the kind and name, the rule and the message. `--strict` exits 1 on any violation. Results come
+from two places:
+
+- **admission:** a pod is checked as it is created;
+- **the background scan:** pods already running are scanned within the hour.
+
+The signature check reports at admission only. A deploy restarts the API, so a fresh report has
+its pods. The raw reports are `kubectl get policyreports -n cp -o yaml`. To fix a violation, change
+the workload, or give its pod template an exception and its reason.
+
+**Switch staging from Audit to Enforce:**
+
+1. Deploy in Audit and wait an hour. `deploy.sh policies report primary` and `... recovery` must
+   both show `Violations: 0`.
+   - With `enable_pg_endpoint`, the CloudNativePG poolers still use a pgbouncer image by tag and
+     request no resources. Fix them before you switch.
+   - Check the image you will deploy is signed. See the cosign commands in
+     docs/security-scanning.md.
+2. Under **Settings → Secrets and variables → Actions → Variables**, set `CP_POLICY_MODE` to
+   `Enforce`. The next staging run installs Enforce in both regions. To switch now instead, run
+   `CP_POLICY_MODE=Enforce deploy/aws/deploy.sh policies install primary`, then the same for
+   `recovery`.
+3. Run `deploy/aws/deploy.sh policies selftest primary`. Its dry runs must admit our image, and must
+   refuse a third-party image by tag, root, and an exception without a reason.
+
+**What Enforce risks, and what limits it:**
+
+- **Kyverno down means no new pods in our namespaces.** Its webhooks fail closed, so an
+  outage, or a timeout of more than 10 to 15 seconds, stops new pods in `cp`, `cp-*` and
+  `cnpg-system`. That covers rollouts, a rescheduled API pod, and the engine's failover pods.
+  Limits:
+  - three replicas, one per zone where possible, at most one down in a drain (the PDB);
+  - the webhooks' `matchConditions` limit fail-closed to those namespaces;
+  - `kube-system` and `kyverno` are never sent to the webhooks, so DNS, the CNI, the load balancer
+    controller and Kyverno itself always start;
+  - running pods are never evicted.
+- **Signature checks need the network.** Kyverno reads the signature from ECR and Sigstore's
+  trust root from `tuf-repo-cdn.sigstore.dev`. Both go through the NAT gateway, and results are
+  cached. If either can't be reached, our pods are refused.
+- **Images signed before this existed.** An image tag built before signing was added has no
+  signature, so Enforce refuses it. Re-run the staging workflow's `image` job for that commit
+  (signing is idempotent), or deploy it in Audit.
+- **A failover needs no GitHub.** The image is signed in both regions' ECR at build time, so the
+  standby can be promoted and rolled while GitHub is down.
+- **The engine.** CloudNativePG's operator and the engine image are pinned by digest
+  (`CNPG_OPERATOR_IMAGE`, `ENGINE_IMAGE`). A bump that dropped the digest would be refused, and
+  `tests/test_admission_policies.py` fails it first.
+
+**Roll back** (from least to most drastic):
+
+1. **Back to Audit.** Set the variable to `Audit`, or run
+   `CP_POLICY_MODE=Audit deploy/aws/deploy.sh policies install primary` (then `recovery`).
+   Nothing is refused and the webhooks fail open again.
+2. **Remove the policies.** `deploy/aws/deploy.sh policies remove primary` deletes the
+   ClusterPolicies, and Kyverno drops their webhook rules. The next deploy puts them back unless
+   `CP_POLICY_MODE=off` (set the variable to `off`).
+3. **Kyverno itself is stuck and refusing pods.** Run
+   `kubectl delete validatingwebhookconfiguration,mutatingwebhookconfiguration -l webhook.kyverno.io/managed-by=kyverno`
+   (Kyverno recreates them once it is healthy). Then do step 1 or 2. To uninstall it, run
+   `helm uninstall kyverno -n kyverno`.
 
 ## Stop paying for it
 
@@ -1035,4 +1122,5 @@ images are deleted along with everything else.
 | `edge.py` | The public edge: the load balancer's annotations (CloudFront only, with the secret header), the public address, and pointing CloudFront's origin at the writer's load balancer |
 | `engine_purge.py` | `wipe-projects --purge-engine-backups`: one region's engine archive emptied of everything older than a fresh base backup |
 | `values-staging*.yaml`, `values-rehearsal.yaml` | Chart values for staging, its standby, and the CI rehearsal |
+| `policies/`, `policies.py` | The admission policies (Kyverno's values and the ClusterPolicies) and their renderer and report ([Admission policies](#admission-policies)) |
 | `k8s/` | Tour Job, canary, the isolation canary's CronJob, the restore drill (`restore_drill.py` and its CronJob), the test tenant's Vault, the sample datasets' build and sync Jobs, and the rehearsal's Valkey |

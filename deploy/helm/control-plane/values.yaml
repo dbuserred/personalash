@@ -153,6 +153,8 @@ networkPolicy:
 
 migrations:
   enabled: true        # run `migrate` as a pre-install / pre-upgrade hook
+  resources:           # the admission policies require requests (deploy/aws/policies/)
+    requests: {cpu: 100m, memory: 256Mi}
 
 podAnnotations: {}
 podSecurityContext:
