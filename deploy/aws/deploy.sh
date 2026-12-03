@@ -496,6 +496,7 @@ engine() {
     bootstrap="$(engine_initdb)"
   fi
   log "engine cluster ($mode)"
+  cnpg_queries
   kubectl apply -n "$NS" -f - <<EOF
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
@@ -512,6 +513,12 @@ spec:
   # of imageName together with postgresql.parameters: change them in separate deploys.
   primaryUpdateStrategy: unsupervised
   primaryUpdateMethod: switchover
+  # Metrics: only our queries (deploy/monitoring/cnpg-queries.yaml, applied as cp-cnpg-queries): the
+  # chart's defaults include one that runs in every database (tenants own theirs), and an operator
+  # upgrade doesn't refresh its earlier copy in this namespace, so they are switched off here.
+  monitoring:
+    disableDefaultQueries: true
+    customQueriesConfigMap: [{name: cp-cnpg-queries, key: queries}]
   postgresql:
     parameters: {max_connections: "400"}
   affinity:
@@ -589,9 +596,17 @@ valkey_standin() {
   kubectl rollout status -n "$NS" deploy/valkey --timeout=5m
 }
 
+# The metrics queries every CloudNativePG cluster here uses (engine, store stand-in, restore drill), in
+# place of the operator's defaults: reloaded by the instances when it changes (cnpg.io/reload).
+cnpg_queries() {
+  kubectl create configmap cp-cnpg-queries -n "$NS" --from-file=queries="$ROOT/deploy/monitoring/cnpg-queries.yaml" \
+    --dry-run=client -o yaml | kubectl label --local -f - cnpg.io/reload=true -o yaml | kubectl apply -f - >/dev/null
+}
+
 # Rehearsal only: a one-instance CloudNativePG cluster standing in for RDS.
 store_standin() {
   log "store (stand-in for RDS)"
+  cnpg_queries
   kubectl apply -n "$NS" -f - <<EOF
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
@@ -600,6 +615,9 @@ spec:
   instances: 1
   imageName: $ENGINE_IMAGE
   bootstrap: {initdb: {database: cp, owner: cp}}
+  monitoring:
+    disableDefaultQueries: true
+    customQueriesConfigMap: [{name: cp-cnpg-queries, key: queries}]
   storage: {size: 1Gi}
   resources: {requests: {cpu: 100m, memory: 256Mi}}
 EOF

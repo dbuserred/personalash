@@ -82,10 +82,13 @@ def test_every_metric_the_alert_rules_read_is_produced():
 def test_deploy_installs_it_as_the_operators_default_set():
     body = re.search(r"^operator\(\) \{.*?^\}\n", DEPLOY, re.S | re.M).group(0)
     assert '--set-file "monitoringQueriesConfigMap.queries=$ROOT/deploy/monitoring/cnpg-queries.yaml"' in body
-    # Nothing turns the defaults back on per cluster, or adds queries of its own elsewhere.
+    # Nothing turns the defaults back on per cluster, and the only custom set any cluster names is
+    # ours (cp-cnpg-queries, the same file: deploy.sh cnpg_queries).
     for p in [ROOT / "deploy/aws/deploy.sh", ROOT / "deploy/aws/k8s/restore_drill.py", *ROOT.glob("deploy/**/*.yaml")]:
         text = p.read_text()
-        assert "disableDefaultQueries: false" not in text and "customQueriesConfigMap" not in text, p
+        assert "disableDefaultQueries: false" not in text, p
+        for m in re.finditer(r"customQueriesConfigMap\W+\[\{\W*name\W+([a-z0-9-]+)", text):
+            assert m.group(1) == "cp-cnpg-queries", (p, m.group(1))
         if p != QUERIES_FILE:
             assert "target_databases" not in text, p
 
@@ -129,3 +132,21 @@ def test_the_rendered_chart_carries_exactly_these_queries():
     theirs = next(d for d in yaml.safe_load_all(plain.stdout) if d and d["kind"] == "ConfigMap"
                   and d["metadata"]["name"] == "cnpg-default-monitoring")
     assert "target_databases" in theirs["data"]["queries"]
+
+
+def test_every_cluster_runs_only_our_queries():
+    # An operator upgrade doesn't refresh the copy of its default queries it made in a namespace
+    # earlier (the upgrade rehearsal found 1.25's still there), so every cluster switches the
+    # defaults off and names ours (deploy.sh cnpg_queries) explicitly.
+    import importlib.util
+
+    src = (ROOT / "deploy/aws/deploy.sh").read_text()
+    for name in ("engine", "store"):
+        block = src.split(f"metadata: {{name: {name}}}", 1)[1].split("EOF", 1)[0]
+        assert "disableDefaultQueries: true" in block and "name: cp-cnpg-queries, key: queries" in block, name
+    assert "cnpg_queries\n  kubectl apply -n \"$NS\" -f - <<EOF" in src
+    spec = importlib.util.spec_from_file_location("drill_for_queries", ROOT / "deploy/aws/k8s/restore_drill.py")
+    drill = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(drill)
+    src_drill = (ROOT / "deploy/aws/k8s/restore_drill.py").read_text()
+    assert '"disableDefaultQueries": True' in src_drill and '"name": "cp-cnpg-queries"' in src_drill

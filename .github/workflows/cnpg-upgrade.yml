@@ -157,10 +157,12 @@ jobs:
         run: bash deploy/aws/deploy.sh isolation-canary rehearsal
       - name: After - the exporter runs our queries, as cnpg_metrics_exporter
         run: |
-          kubectl get configmap -n cp cnpg-default-monitoring -o jsonpath='{.data.queries}' > "$RUNNER_TEMP/queries.yaml"
-          if grep -q 'pg_extensions\|target_databases' "$RUNNER_TEMP/queries.yaml"; then
-            echo "the operator copied the chart's default queries, not deploy/monitoring/cnpg-queries.yaml"; exit 1
-          fi
+          # The cluster uses only our queries (deploy.sh cnpg_queries), whatever the operator's own copy holds.
+          [ "$(kubectl get cluster -n cp engine -o jsonpath='{.spec.monitoring.disableDefaultQueries}')" = true ] \
+            || { echo "the engine still runs the operator's default queries"; exit 1; }
+          kubectl get configmap -n cp cp-cnpg-queries -o jsonpath='{.data.queries}' > "$RUNNER_TEMP/queries.yaml"
+          cmp -s "$RUNNER_TEMP/queries.yaml" deploy/monitoring/cnpg-queries.yaml \
+            || { echo "cp-cnpg-queries isn't deploy/monitoring/cnpg-queries.yaml"; exit 1; }
           primary="$(kubectl get cluster -n cp engine -o jsonpath='{.status.currentPrimary}')"
           [ "$(kubectl exec -n cp "$primary" -c postgres -- psql -tAc "SELECT count(*) FROM pg_roles WHERE rolname = 'cnpg_metrics_exporter' AND NOT rolsuper")" = 1 ]
           ip="$(kubectl get pod -n cp "$primary" -o jsonpath='{.status.podIP}')"
