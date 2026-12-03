@@ -337,6 +337,11 @@ class World:
     async def management(self, http, ti: int, eps: list, until: float) -> None:
         tenant = self.tenants[ti]
         tokens = [tenant["token"], *tenant.get("members", [])]
+        # Someone arriving at the dashboard first lists the tenant's projects. Doing it once per tenant
+        # session (as well as at random below) also means every run measures the project list: a run
+        # whose random reads happened to include none failed its budget with nothing measured.
+        if self.running():
+            await self.call(http, "read: project list", "GET", "/v1/projects", token=self.rng.choice(tokens))
         while time.monotonic() < until and self.running():
             tok = {**tenant, "token": self.rng.choice(tokens)}  # the owner, a member or an agent
             await asyncio.sleep(min(self.rng.expovariate(1 / self.a.mgmt_interval_s), max(0.0, until - time.monotonic())))
