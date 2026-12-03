@@ -26,6 +26,7 @@ route answers 503.
 """
 from __future__ import annotations
 
+from starlette.concurrency import run_in_threadpool
 import hashlib
 import json
 import math
@@ -1475,7 +1476,8 @@ async def auth_signup(ref: str, request: Request, db: DB, apikey: Key = None, au
         opts = body.get("options") if isinstance(body.get("options"), dict) else {}
         redirect_to = check_redirect(st, request.query_params.get("redirect_to") or body.get("redirect_to")
                                      or opts.get("email_redirect_to"))
-        return signup_confirming(request, pdb, st, email, password, meta if isinstance(meta, dict) else {}, redirect_to)
+        # The password hash is slow on purpose (tokens.hash_password): never on the event loop.
+        return await run_in_threadpool(signup_confirming, request, pdb, st, email, password, meta if isinstance(meta, dict) else {}, redirect_to)
 
     def go(conn):
         if _fetch_user(conn, "email = %s", email):
@@ -1488,7 +1490,7 @@ async def auth_signup(ref: str, request: Request, db: DB, apikey: Key = None, au
                      (email, tokens.hash_password(password), json.dumps(meta)))
         return _session(pdb, conn, _fetch_user(conn, "email = %s", email))
 
-    return _run(pdb, _owner(pdb), go)
+    return await run_in_threadpool(_run, pdb, _owner(pdb), go)
 
 
 def _credentials(body) -> tuple[str, str]:
@@ -1615,7 +1617,8 @@ async def auth_token(ref: str, request: Request, db: DB, grant_type: str = "pass
               "pkce": lambda conn: pkce_grant(pdb, conn, body)}  # a provider or magic-link sign-in (strata/oauth)
     if grant_type not in grants or not isinstance(body, dict):
         raise errors.InvalidRequest("grant_type must be password, refresh_token or pkce")
-    out = _run(pdb, _owner(pdb), grants[grant_type])
+    # A password grant hashes (slow on purpose): the database work runs off the event loop.
+    out = await run_in_threadpool(_run, pdb, _owner(pdb), grants[grant_type])
     if isinstance(out, errors.ControlPlaneError):
         raise out
     return out
@@ -1772,7 +1775,7 @@ async def admin_create_user(ref: str, request: Request, db: DB, apikey: Key = No
                       body.get("email_confirm") is not False))
         return _user_view(_fetch_user(conn, "email = %s", email))
 
-    return _run(pdb, _owner(pdb), go)
+    return await run_in_threadpool(_run, pdb, _owner(pdb), go)
 
 
 @router.delete("/auth/v1/admin/users/{user_id}", status_code=204)

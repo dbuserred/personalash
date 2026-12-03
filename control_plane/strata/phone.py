@@ -28,6 +28,7 @@ Assurance. A phone code is one factor and SIMs can be swapped: the session is aa
 """
 from __future__ import annotations
 
+from starlette.concurrency import run_in_threadpool
 import hashlib
 import hmac
 import json
@@ -304,7 +305,7 @@ async def update_user(ref: str, request: Request, db: DB):
         password = fields["password"]
         if not isinstance(password, str) or not 6 <= len(password) <= 200:  # the sign-up rule (_credentials)
             raise errors.InvalidRequest("the password must be 6 to 200 characters")
-        new_hash = tokens.hash_password(password)
+        new_hash = await run_in_threadpool(tokens.hash_password, password)  # slow on purpose: off the event loop
     phone = normalize(fields["phone"]) if "phone" in fields else None  # checked before anything is changed
 
     if "data" in fields or new_hash is not None:

@@ -190,6 +190,9 @@ ENV_ACTIONS = frozenset({
     "backup.list", "backup.create", "backup.restore", "backup.download", "backup.coverage", "backup.pitr",
     "environment.read", "environment.secret.read", "environment.secret.write", "operation.read",
     "operation.cancel", "operation.retry", "operation.list", "service.list",
+    # The customer's AWS account and functions (TM-IAM-12 gave them their own actions; they were
+    # project.read). strata/dataplane.require_production_scope keeps them to production's identities.
+    "aws.verify", "aws.call", "aws.storage.write", "functions.invoke", "functions.logs",
 })
 
 def tenant_role(db: Session, principal_id: str, tenant_id: str) -> str | None:
