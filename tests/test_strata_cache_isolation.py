@@ -2,8 +2,8 @@
 test that failed before its fix (docs/threat-model.md TM-CACHE-4, -6, -10, -11, -12).
 
 Like tests/test_strata_cache.py (whose fixtures these use): against a real Valkey when
-CP_TEST_CACHE_URL is set (CI's service, the pinned image, started with deploy/aws/cache.py's
-config), else the in-process stand-in. Tests that need the real server's behaviour (memory, the
+CP_TEST_CACHE_URL is set (CI's service: the pinned image with its default configuration; a test
+that depends on deploy/aws/cache.py's settings applies them itself), else the in-process stand-in. Tests that need the real server's behaviour (memory, the
 single thread, output buffers, HELLO) skip on the stand-in; the rest run on both.
 
   1  the TLS proxy and the server must agree on who signs in (several AUTH clauses in a HELLO,
@@ -409,7 +409,7 @@ def test_the_config_bounds_normal_clients_output_buffers(monkeypatch):
     assert "STRATA_CACHE_MAXMEMORY_STAGING=1gb" in sh and "lim=1536Mi" in sh
 
 
-def test_unread_replies_pile_up_in_the_shared_server(capp):
+def test_unread_replies_pile_up_in_the_shared_server(capp, monkeypatch):
     b = be(capp)
     if not b.real:
         pytest.skip("needs the real server")
@@ -418,6 +418,15 @@ def test_unread_replies_pile_up_in_the_shared_server(capp):
     project_user(b, pid, pw)
     key = f"p:{pid}:big"
     b.admin("SETRANGE", key, str(4 * 1024 * 1024 - 1), "x")
+    # The limits are the server's configuration (deploy/aws/cache.py): CI's Valkey service runs the
+    # image's defaults, so the rendered settings are applied here and restored after.
+    rendered = [ln for ln in conf(monkeypatch, "1gb")
+                if ln.startswith(("client-output-buffer-limit normal", "maxmemory-clients"))]
+    assert any(v.startswith("client-output-buffer-limit") for v in rendered), "cache.py renders no normal limit"
+    saved = {k: b.admin("CONFIG", "GET", k) for k in ("client-output-buffer-limit", "maxmemory-clients")}
+    for v in rendered:
+        name, value = v.split(None, 1)
+        b.admin("CONFIG", "SET", name, value)
     s = raw_conn(os.environ["CP_TEST_CACHE_URL"])
     try:
         s.sendall(pack("AUTH", pid, pw))
@@ -431,6 +440,10 @@ def test_unread_replies_pile_up_in_the_shared_server(capp):
         s.close()
         b.admin("DEL", key)
         b.admin("ACL", "DELUSER", pid)
+        for name, got in saved.items():  # [name, value] as the server reported them
+            vals = [x.decode() if isinstance(x, bytes) else str(x) for x in (got or [])]
+            if len(vals) >= 2:
+                b.admin("CONFIG", "SET", name, vals[1])
 
 
 # ---- 5: an HTTP response is bounded -------------------------------------------------------------------------
