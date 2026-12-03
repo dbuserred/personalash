@@ -532,9 +532,24 @@ engine-pooler-tx engine-pooler-session` shows them. A redeploy keeps the allow-l
 wrote; the controller also writes them again every five minutes.
 
 Certificates: the poolers present the engine cluster's own certificate (CloudNativePG's CA), so
-`sslmode=require` works and `verify-full` doesn't. For `verify-full`, give the poolers a
-certificate for a name you own (a cert-manager certificate in a secret, set as the Pooler's
-`spec.pgbouncer.clientTLSSecret`) and point that name (a CNAME) at the load balancer.
+`sslmode=require` works and `verify-full` doesn't. `require` authenticates no server, and PgBouncer
+has no SCRAM channel binding, so a client's sign-in can be relayed by someone on its network path
+(docs/threat-model.md, TM-PGEP-3). For `verify-full`, give the poolers a certificate for a name you
+own (a cert-manager certificate in a secret, set as the Pooler's `spec.pgbouncer.clientTLSSecret`),
+point that name (a CNAME) at the load balancer, set `CP_PG_ENDPOINT_HOST` (and the session and read
+hosts) to it, and set `CP_PG_ENDPOINT_SSLMODE=verify-full` in the control plane's configuration:
+every connection string then says `sslmode=verify-full`. CloudNativePG's own CA is not handed to
+customers for `verify-ca`: the control plane can't read it and the operator renews it.
+
+Sign-in capacity: PgBouncer runs its auth query as `cp_pooler_auth` in the database each client
+names (CloudNativePG sets no `auth_dbname`), keeping an auth connection per (database, pooler pod).
+The Poolers close idle server connections after 30 s (`server_idle_timeout`), and the control plane
+sizes `cp_pooler_auth`'s connection limit to the databases it may open (20 + databases x 6 pods x 2,
+at most a third of the engine's non-reserved `max_connections`; `endpoint.size_auth_limit`). Every
+sign-in attempt, from any address, opens such a connection before the allow-list is applied
+(TM-PGEP-12), and PgBouncer keeps about 3 kB for every name tried at a database until its pools
+have been idle for `autodb_idle_timeout` (120 s): if you see probing, narrow
+`pg_endpoint_source_cidrs`.
 
 Turn it off: `terraform apply -var enable_pg_endpoint=false`, then deploy: the poolers and their
 load balancers are deleted (every direct connection closes; projects' settings are kept). `shutdown.sh

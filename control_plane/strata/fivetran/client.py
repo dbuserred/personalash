@@ -31,7 +31,7 @@ API = "https://api.fivetran.com/v1"
 HOSTS = ("api.fivetran.com",)
 V2 = "application/json;version=2"
 TIMEOUT_S = 60.0     # Fivetran runs setup tests inside the request
-ID = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+ID = re.compile(r"^[A-Za-z0-9_]{1,64}\Z")
 
 
 class FivetranUnavailable(errors.Unavailable):

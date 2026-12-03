@@ -289,8 +289,10 @@ def test_the_auth_query_answers_only_for_pooler_logins(ec, eapp, world):
             look = lambda u: c.execute("SELECT usename, passwd FROM _cp_pooler.lookup(%s)", (u,)).fetchall()  # noqa: E731
             got = look(info["user"])
             assert got and got[0][0] == info["user"] and got[0][1].startswith("SCRAM-SHA-256$")
+            # Every other name gets the same unusable verifier (no password matches it), so PgBouncer
+            # refuses them all the same way, at pg_hba (TM-PGEP-12): never a real one.
             for u in ("postgres", "cp_test_repl", internal, E.POOLER_AUTH_USER, "nobody"):
-                assert look(u) == [], u
+                assert look(u) == [(u, E.UNUSABLE_VERIFIER)], u
             with pytest.raises(psycopg.Error):
                 c.execute("SELECT passwd FROM pg_shadow")
             c.rollback()
@@ -465,7 +467,8 @@ def test_the_auth_query_runs_in_the_project_database_and_a_planted_schema_is_mov
             conn.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(E.POOLER_AUTH_USER)))
             got = conn.execute("SELECT usename FROM _cp_pooler.lookup(%s)", (direct,)).fetchall()
             assert [r[0] for r in got] == [direct]
-            assert conn.execute("SELECT count(*) FROM _cp_pooler.lookup('postgres')").fetchone()[0] == 0
+            assert conn.execute("SELECT passwd FROM _cp_pooler.lookup('postgres')").fetchall() == \
+                [(E.UNUSABLE_VERIFIER,)]  # the superuser: nothing usable
             with pytest.raises(psycopg.Error):
                 conn.execute("CREATE TABLE public.zz_by_auth (x int)")
         assert b._run("SELECT pg_catalog.has_database_privilege(%s, %s, 'CONNECT')", (E.POOLER_AUTH_USER, db),

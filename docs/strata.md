@@ -2042,7 +2042,10 @@ a browser or a mobile app (use the API keys there).
 
 Click **Reveal password**. Strata shows it once and then forgets it: copy it into your password
 manager or your app's secrets. Lost it? **Rotate password** makes a new one (connections using the
-old one are closed) and shows that one once.
+old one are closed, on the replicas too: Strata keeps closing them there until each replica has
+applied the change, which can take up to its replay delay, typically well under a minute) and shows
+that one once. If a replica can't be confirmed in time, Rotate says so; the new password is in force
+and revealable, and you can rotate again once the replicas have caught up.
 
 ### 3. Say who may connect
 
@@ -2073,16 +2076,24 @@ Two connection strings are shown:
 psql "postgresql://o_..._direct:YOUR-PASSWORD@<host>:5432/b_...?sslmode=require"
 ```
 
-TLS is required (`sslmode=require`); plaintext connections are refused. Each login has a connection
+TLS is required (`sslmode=require`); plaintext connections are refused. `require` encrypts but
+doesn't check who answered: the poolers present the engine cluster's own certificate, and PgBouncer
+can't tie your password exchange to the TLS channel (no SCRAM channel binding), so someone on your
+network path could relay your sign-in. Connect from networks you control (your servers, your office,
+a VPN), not shared Wi-Fi. Where the operator has given the poolers a certificate from a public CA,
+the strings say `sslmode=verify-full` and your client checks it. Each login has a connection
 limit set by your plan (Free 10, Pro 60). Direct connections count as activity: a project with
 connected clients isn't scaled to zero, and a sleeping one wakes when a client connects.
 
 **Turn off** removes the login and closes every direct connection (Fivetran's too). Your data stays.
+The login stops working at once (no password, no rights); if removing it from the engine doesn't
+finish (the page then says `disable_failed`), Strata finishes it in the background.
 
 How it works: PgBouncer (in front of the shared engine) answers only for these per-project logins,
-never for a superuser or a replication role, and lets each in only to its own database, from its own
-project's addresses, over TLS. On a development server (no pooler) the same login works straight
-against the engine and the allow-list is recorded but not enforced; the dialog says so.
+never for a superuser or a replication role (every other name gets the same refusal), and lets each
+in only to its own database, from its own project's addresses, over TLS. Settings you put on your
+database (`ALTER DATABASE ... SET ...`) apply to your sessions, never to the platform's. On a
+development server (no pooler) the same login works straight against the engine and the allow-list is recorded but not enforced; the dialog says so.
 docs/threat-model.md, TM-PGEP-*, has the details.
 
 ### Read-only connections
@@ -2416,7 +2427,9 @@ the Postgres endpoint, so turn that on first (Connect).
 **Use Strata as a Fivetran destination** does three things:
 
   1. creates a loader login that can create schemas of its own and temporary tables in your
-     database, and nothing else (it can't read your tables);
+     database, and nothing else (it can't read your tables). It can't give a schema the name of
+     one of your project's roles (such as your database's owner role, whose sessions look in a
+     schema of their own name first), nor install extensions;
   2. adds Fivetran's addresses for its region to your allow-list;
   3. creates a Fivetran destination (and its group) pointing at your project, and runs Fivetran's
      setup tests. Their results are shown; **Run setup tests** runs them again.

@@ -72,8 +72,8 @@ PER_PASS = 10                 # scheduled runs one controller pass starts at mos
 PLATFORM_SCHEMAS = ("auth", "storage", "strata", "information_schema")
 CURSOR_TYPES = {"timestamp without time zone", "timestamp with time zone", "date", "integer", "bigint",
                 "smallint", "numeric"}
-IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
-NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}$")
+IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
+NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}\Z")
 
 REGIONS = {  # where the primary database is, for the canvas (label, ISO country code)
     "us-east-1": ("US East (N. Virginia)", "US"), "us-east-2": ("US East (Ohio)", "US"),

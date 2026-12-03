@@ -51,6 +51,16 @@ PARAMETERS = {
     "query_wait_timeout": "60",
     "log_connections": "1", "log_disconnections": "1", "log_pooler_errors": "1",
     "max_prepared_statements": "100",     # prepared statements in transaction mode
+    # An idle server connection closes after 30 s (PgBouncer's default is 600). Above all for the
+    # auth query's pools: with no auth_dbname there is one per (project database, pod), each holding a
+    # `cp_pooler_auth` connection, and the role's limit (endpoint.size_auth_limit) must not fill up
+    # with idle ones (TM-PGEP-13). A pool in use keeps reusing its connections; one idle for 30 s
+    # opens a new one on its next transaction.
+    "server_idle_timeout": "30",
+    # PgBouncer keeps a small entry (about 3 kB) for every name tried at a database until that
+    # database's pools have been idle this long; the lookup answers every name (TM-PGEP-12), so a
+    # prober's made-up names are freed 2 minutes after it stops instead of an hour (the default).
+    "autodb_idle_timeout": "120",
 }
 # TLS: CloudNativePG writes PgBouncer's client TLS itself (client_tls_sslmode=prefer, the cluster's
 # certificate) and refuses that parameter from us; plaintext is refused by pg_hba instead, whose first

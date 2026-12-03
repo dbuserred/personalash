@@ -43,7 +43,7 @@ import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from .. import clock
 from ..crypto import Vault
@@ -421,7 +421,7 @@ class SimulatedPostgres:
         r = self.roles.setdefault(role, {})
         r.update(login=True, password=password, database=database, owner_of=owner, read_only=read_only)
 
-    def drop_role(self, role: str, database: str | None = None) -> None:
+    def drop_role(self, role: str, database: str | None = None, reassign_to: str | None = None) -> None:
         self.roles.pop(role, None)
 
     def roles_with_prefix(self, prefix: str) -> list[str]:
@@ -511,6 +511,44 @@ class SimulatedPostgres:
         return n
 
 
+class RoleNotDropped(RuntimeError):
+    """drop_role made the role unusable (no LOGIN, no password, no memberships, no CONNECT, its
+    sessions ended) but couldn't drop it: dropping it again later (the operation's retry, the
+    endpoint controller's pass) finishes the job."""
+
+
+# Every platform session pins these in its startup packet (libpq `options`), TM-PGEP-17. A
+# database's owner (a tenant) may `ALTER DATABASE <its own> SET ...` almost any setting, and
+# Postgres applies those to EVERY new session in that database, the superuser's included: `role` or
+# `session_authorization` (the platform's DDL would run as the tenant: a `_cp_*` schema or function
+# made by "the platform" would be the tenant's), `default_transaction_read_only` or a 1 ms
+# `statement_timeout` (the platform's teardown fails there, for good), `standard_conforming_strings`
+# (a backslash in platform SQL changes meaning), and so on. A setting given at startup outranks a
+# database's (or a role's) default, so these always hold in platform sessions; the tenant's own
+# sessions are left as the tenant configured them.
+PLATFORM_SESSION = {
+    "role": "none",                      # first: session_authorization (below) is applied after it
+    "default_transaction_read_only": "off", "transaction_read_only": "off",
+    "default_transaction_isolation": "read committed", "default_transaction_deferrable": "off",
+    "idle_session_timeout": "0", "exit_on_error": "off", "session_replication_role": "origin",
+    "standard_conforming_strings": "on", "backslash_quote": "safe_encoding", "array_nulls": "on",
+    "check_function_bodies": "on", "row_security": "on", "client_min_messages": "notice",
+    "DateStyle": "ISO", "IntervalStyle": "postgres",
+}
+# (lock_timeout, statement_timeout, idle_in_transaction_session_timeout) of platform sessions: a
+# tenant holding a lock can stall a platform statement for this long at most, never forever.
+PLATFORM_TIMEOUTS = ("30s", "1h", "10min")
+# Removing a role (drop_role): each statement in each database it touches gets 5 s to take its
+# locks and a minute to finish; the sessions holding locks on the objects it must change are then
+# ended and the statement is tried once more (_clear_role_in).
+TEARDOWN_TIMEOUTS = ("5s", "60s", "1min")
+
+
+def _option_value(v: str) -> str:
+    """A value inside libpq's `options`: whitespace and backslashes escaped with a backslash."""
+    return "".join("\\" + ch if ch in " \t\\" else ch for ch in str(v))
+
+
 class RealPostgres:
     def __init__(self, admin_url: str, require_tls: bool = False, public_address: str = ""):
         import psycopg  # noqa: F401  (fail fast if the driver is missing)
@@ -541,16 +579,30 @@ class RealPostgres:
             self._bin = _pg_bin(major)
         return self._bin
 
-    def _run(self, sql: str, params=None, dbname: str | None = None, fetch: bool = False):
+    def options(self, tenant_db: bool, timeouts: tuple[str, str, str] | None = None) -> str:
+        """libpq `options` for a platform session (PLATFORM_SESSION): what a database's own settings
+        can't change. In a tenant's database the platform also runs next to schemas the tenant owns
+        (public): a fixed search_path keeps an unqualified name in platform SQL (format(),
+        pg_namespace...) from resolving to the tenant's own function or temp relation."""
+        lock, statement, idle = timeouts or PLATFORM_TIMEOUTS
+        pins = {**PLATFORM_SESSION, "lock_timeout": lock, "statement_timeout": statement,
+                "idle_in_transaction_session_timeout": idle}
+        user = unquote(urlparse(self.url).username or "")
+        if user:
+            pins["session_authorization"] = user  # the login itself, whatever the database says
+        if tenant_db:
+            pins["search_path"] = "pg_catalog,pg_temp"
+        return " ".join(f"-c {k}={_option_value(v)}" for k, v in pins.items())
+
+    def _tenant_db(self, dbname: str | None) -> bool:
+        return dbname is not None and dbname != (urlparse(self.url).path.lstrip("/") or "postgres")
+
+    def _run(self, sql: str, params=None, dbname: str | None = None, fetch: bool = False,
+             timeouts: tuple[str, str, str] | None = None):
         import psycopg
 
         url = self.url if dbname is None else _with_db(self.url, dbname)
-        # In a tenant's database the platform runs as the superuser next to schemas the tenant owns
-        # (public). A fixed search_path keeps an unqualified name in platform SQL (format(),
-        # pg_namespace...) from resolving to the tenant's own function or temp relation.
-        tenant_db = dbname is not None and dbname != (urlparse(self.url).path.lstrip("/") or "postgres")
-        extra = {"options": "-c search_path=pg_catalog,pg_temp"} if tenant_db else {}
-        with psycopg.connect(url, autocommit=True, **extra) as conn:
+        with psycopg.connect(url, autocommit=True, options=self.options(self._tenant_db(dbname), timeouts)) as conn:
             cur = conn.execute(sql, params)
             return cur.fetchall() if fetch else None
 
@@ -750,33 +802,112 @@ END $$""", dbname=database)
         like = prefix.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%") + "%"
         return [r[0] for r in self._run("SELECT rolname FROM pg_roles WHERE rolname LIKE %s", (like,), fetch=True)]
 
-    def drop_role(self, role: str, database: str | None = None) -> None:
-        if not self._exists("SELECT 1 FROM pg_roles WHERE rolname = %s", role):
-            return
-        self._run("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = %s", (role,))
-        if database and self.database_exists(database):
-            self._run(f'REVOKE ALL ON DATABASE "{database}" FROM "{role}"')
-            self._run(f'DROP OWNED BY "{role}"', dbname=database)
-        # A branch's database is copied from its parent's (CREATE DATABASE ... TEMPLATE), grants
-        # included, so a role can hold privileges in databases other than its own: every database
-        # pg_shdepend names for it, and every database whose ACL names it, is cleared too, or the
-        # DROP ROLE fails ("some objects depend on it") depending on which branch goes first.
+    def disarm_role(self, role: str) -> bool:
+        """Make `role` unusable at once, before anything that could fail or wait: no LOGIN, no
+        password, no membership in any role, no role settings, no privilege on any database, and
+        its sessions ended. False when there is no such role."""
+        from psycopg import sql
+
+        found = self._run("SELECT oid FROM pg_catalog.pg_roles WHERE rolname = %s", (role,), fetch=True)
+        if not found:
+            return False
+        oid, r = found[0][0], sql.Identifier(role)
+        self._run(sql.SQL("ALTER ROLE {} NOLOGIN PASSWORD NULL").format(r))
+        for granted, grantor in self._run(
+                "SELECT g.rolname, b.rolname FROM pg_catalog.pg_auth_members m "
+                "JOIN pg_catalog.pg_roles g ON g.oid OPERATOR(pg_catalog.=) m.roleid "
+                "JOIN pg_catalog.pg_roles b ON b.oid OPERATOR(pg_catalog.=) m.grantor "
+                "WHERE m.member OPERATOR(pg_catalog.=) %s", (oid,), fetch=True):
+            self._run(sql.SQL("REVOKE {} FROM {} GRANTED BY {} CASCADE").format(
+                sql.Identifier(granted), r, sql.Identifier(grantor)))
+        self._run(sql.SQL("ALTER ROLE {} RESET ALL").format(r))
+        for (d,) in self._run("SELECT d.datname FROM pg_catalog.pg_db_role_setting s "
+                              "JOIN pg_catalog.pg_database d ON d.oid OPERATOR(pg_catalog.=) s.setdatabase "
+                              "WHERE s.setrole OPERATOR(pg_catalog.=) %s", (oid,), fetch=True):
+            self._run(sql.SQL("ALTER ROLE {} IN DATABASE {} RESET ALL").format(r, sql.Identifier(d)))
+        self._revoke_databases(role)
+        self._run("SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity "
+                  "WHERE usesysid OPERATOR(pg_catalog.=) %s", (oid,))
+        return True
+
+    def _revoke_databases(self, role: str) -> None:
+        from psycopg import sql
+
+        rows = self._run(
+            "SELECT d.datname FROM pg_catalog.pg_database d, pg_catalog.aclexplode(d.datacl) a "
+            "WHERE a.grantee OPERATOR(pg_catalog.=) (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = %s)",
+            (role,), fetch=True)
+        for other in sorted({r[0] for r in rows}):
+            self._run(sql.SQL("REVOKE ALL ON DATABASE {} FROM {}").format(sql.Identifier(other), sql.Identifier(role)))
+
+    def _role_databases(self, role: str, own: str | None) -> list[str]:
+        """The databases holding something of `role`'s: its own first, then every one pg_shdepend
+        names. A branch's database is copied from its parent's (CREATE DATABASE ... TEMPLATE),
+        grants included, and any tenant may name any role in a grant, a default privilege or a
+        policy in its own database: either way the DROP ROLE fails ("some objects depend on it")
+        until each of those databases is cleared."""
         rows = self._run(
             "SELECT DISTINCT d.datname FROM pg_catalog.pg_shdepend s "
             "JOIN pg_catalog.pg_database d ON d.oid OPERATOR(pg_catalog.=) s.dbid "
             "WHERE s.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_authid'::pg_catalog.regclass "
             "AND s.refobjid OPERATOR(pg_catalog.=) (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = %s) "
-            "AND d.datallowconn", (role,), fetch=True)
-        for (other,) in rows:
-            if other != database:
-                self._run(f'DROP OWNED BY "{role}"', dbname=other)
-        rows = self._run(
-            "SELECT d.datname FROM pg_catalog.pg_database d, pg_catalog.aclexplode(d.datacl) a "
-            "WHERE a.grantee OPERATOR(pg_catalog.=) (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = %s)",
-            (role,), fetch=True)
-        for other in {r[0] for r in rows}:
-            self._run(f'REVOKE ALL ON DATABASE "{other}" FROM "{role}"')
-        self._run(f'DROP ROLE "{role}"')
+            "AND d.datallowconn ORDER BY 1", (role,), fetch=True)
+        out = [own] if own and self.database_exists(own) else []
+        return out + [d for (d,) in rows if d not in out]
+
+    def _clear_role_in(self, database: str, role: str, reassign_to: str | None) -> None:
+        """REASSIGN (in a database `reassign_to` owns) and DROP OWNED, in bounded time: each try has
+        TEARDOWN_TIMEOUTS; when it can't get its locks, the sessions holding locks on the objects it
+        must change (tables granted to the role, with a policy naming it, or owned by it) are ended
+        and it tries once more. Those sessions are the database's own, on objects that name a role
+        being removed."""
+        import psycopg
+        from psycopg import sql
+
+        r = sql.Identifier(role)
+        stmt = sql.SQL("DROP OWNED BY {}").format(r)
+        if reassign_to and self._run("SELECT pg_catalog.pg_get_userbyid(datdba) FROM pg_catalog.pg_database "
+                                     "WHERE datname = %s", (database,), fetch=True) == [(reassign_to,)]:
+            stmt = sql.SQL("REASSIGN OWNED BY {} TO {}; ").format(r, sql.Identifier(reassign_to)) + stmt
+        try:
+            self._run(stmt, dbname=database, timeouts=TEARDOWN_TIMEOUTS)
+            return
+        except (psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled):
+            pass
+        ended = self._run(END_LOCKERS_SQL, (role,), dbname=database, fetch=True, timeouts=TEARDOWN_TIMEOUTS)
+        import logging
+
+        logging.getLogger("control_plane.mercury").warning(
+            "removing role %s: ended %d session(s) in %s holding locks on objects that name it",
+            role, len(ended or []), database)
+        self._run(stmt, dbname=database, timeouts=TEARDOWN_TIMEOUTS)
+
+    def drop_role(self, role: str, database: str | None = None, reassign_to: str | None = None) -> None:
+        """Remove a role: first made unusable (disarm_role), then what it owns or is granted in
+        every database is reassigned (to `reassign_to`, where that role owns the database) or
+        dropped, in bounded time each (_clear_role_in), then DROP ROLE. Settings a tenant put on its
+        own database don't reach these sessions (PLATFORM_SESSION). A failure after the role was
+        disarmed raises RoleNotDropped: the role stays unusable and dropping it again finishes."""
+        import psycopg
+        from psycopg import sql
+
+        if not self.disarm_role(role):
+            return
+        try:
+            for attempt in range(3):
+                for d in self._role_databases(role, database):
+                    self._clear_role_in(d, role, reassign_to)
+                self._revoke_databases(role)
+                try:
+                    self._run(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)),
+                              timeouts=TEARDOWN_TIMEOUTS)
+                    return
+                except psycopg.errors.DependentObjectsStillExist:
+                    if attempt == 2:  # someone keeps granting it things: the next pass tries again
+                        raise
+        except Exception as exc:
+            why = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+            raise RoleNotDropped(f"role {role} can no longer sign in, but dropping it failed: {why}") from exc
 
     def set_login(self, role: str, on: bool) -> None:
         self._run(f'ALTER ROLE "{role}" {"LOGIN" if on else "NOLOGIN"}')
@@ -816,8 +947,11 @@ END $$""", dbname=database)
         which journal entries the dump already contains. The journal itself is not dumped."""
         import psycopg
 
-        env = {**os.environ, **_pg_env(self.url)}
-        with psycopg.connect(_with_db(self.url, name), options="-c search_path=pg_catalog,pg_temp") as conn:
+        # Both sessions (this one, which holds the snapshot while pg_dump runs, and pg_dump's) are the
+        # platform's in the tenant's database: its settings pinned (PLATFORM_SESSION), no time limit.
+        unbounded = (PLATFORM_TIMEOUTS[0], "0", "0")
+        env = {**os.environ, **_pg_env(self.url), "PGOPTIONS": self.options(True, unbounded)}
+        with psycopg.connect(_with_db(self.url, name), options=self.options(True, unbounded)) as conn:
             conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
             snap = conn.execute("SELECT pg_export_snapshot()").fetchone()[0]
             current, at = conn.execute("SELECT pg_current_snapshot()::text, clock_timestamp()").fetchone()
@@ -1060,6 +1194,25 @@ SELECT pg_catalog.has_table_privilege('public', 'pg_catalog.pg_stat_database', '
 """
 
 
+# drop_role, when DROP OWNED couldn't take its locks in time (_clear_role_in): the sessions in this
+# database holding (or queued for) locks on the relations that name the role being removed: granted
+# to it, owned by it, or carrying a policy for it. Ended, so the next try gets its locks.
+END_LOCKERS_SQL = r"""
+WITH me AS (SELECT oid FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) %s),
+     here AS (SELECT oid FROM pg_catalog.pg_database WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database()),
+     dep AS (SELECT s.classid, s.objid FROM pg_catalog.pg_shdepend s, me, here
+              WHERE s.dbid OPERATOR(pg_catalog.=) here.oid AND s.refobjid OPERATOR(pg_catalog.=) me.oid
+                AND s.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_authid'::pg_catalog.regclass),
+     rels AS (SELECT dep.objid AS rel FROM dep WHERE dep.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
+              UNION
+              SELECT p.polrelid FROM dep JOIN pg_catalog.pg_policy p ON p.oid OPERATOR(pg_catalog.=) dep.objid
+               WHERE dep.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_policy'::pg_catalog.regclass)
+SELECT x.pid, pg_catalog.pg_terminate_backend(x.pid)
+  FROM (SELECT DISTINCT l.pid FROM pg_catalog.pg_locks l, here
+         WHERE l.database OPERATOR(pg_catalog.=) here.oid AND l.relation IN (SELECT rel FROM rels)
+           AND l.pid OPERATOR(pg_catalog.<>) pg_catalog.pg_backend_pid()) x
+"""
+
 # The database's owner (the tenant) may create schemas, so a `_cp_*` schema that exists but isn't
 # the superuser's is the tenant's: its functions would run in platform sessions (an event trigger
 # fires on the platform's own DDL too), and its tables' triggers on the platform's writes. Before
@@ -1069,7 +1222,8 @@ RESERVED_SCHEMAS_SQL = r"""
 DO $guard$ DECLARE g record;
 BEGIN
     FOR g IN SELECT n.nspname, v.trg
-               FROM (VALUES ('_cp_pitr', '_cp_pitr_ddl'), ('_cp_vector', '_cp_vector_dims')) v (nsp, trg)
+               FROM (VALUES ('_cp_pitr', '_cp_pitr_ddl'), ('_cp_vector', '_cp_vector_dims'),
+                            ('_cp_fivetran', '_cp_fivetran_guard')) v (nsp, trg)
                JOIN pg_catalog.pg_namespace n ON n.nspname = v.nsp
                LEFT JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
               WHERE NOT coalesce(r.rolsuper, false) LOOP
@@ -1077,7 +1231,7 @@ BEGIN
     END LOOP;
     FOR g IN SELECT n.nspname
                FROM pg_catalog.pg_namespace n LEFT JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
-              WHERE n.nspname IN ('_cp_pitr', '_cp_vector', '_cp_pooler') AND NOT coalesce(r.rolsuper, false) LOOP
+              WHERE n.nspname IN ('_cp_pitr', '_cp_vector', '_cp_pooler', '_cp_fivetran') AND NOT coalesce(r.rolsuper, false) LOOP
         EXECUTE pg_catalog.format('ALTER SCHEMA %I RENAME TO %I', g.nspname,
             g.nspname || '_moved_' || pg_catalog.to_char(pg_catalog.clock_timestamp(), 'YYYYMMDDHH24MISSUS'));
     END LOOP;
