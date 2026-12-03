@@ -27,6 +27,9 @@ SECRET = {"CP_ADMIN_TOKEN": "admin", "CP_MASTER_KEY": "mk", "CP_METRICS_TOKEN": 
           "DIRECTORY_URL": "postgresql://dir", "PRIMARY_STORE_URL": "postgresql://store-use1",
           "RECOVERY_STORE_URL": "postgresql://store-use2", "RECOVERY_ADMIN_URL": "postgresql://admin-use2"}
 
+# The operator image the fake cluster's instances run (deploy.sh's wait_cluster waits for it).
+FAKE_OPERATOR = "ghcr.io/cloudnative-pg/cloudnative-pg:9.9.9@sha256:" + "0" * 64
+
 FAKE_AWS = r'''#!/usr/bin/env python3
 import json, os, sys
 a = sys.argv[1:]
@@ -49,6 +52,8 @@ with open(os.environ["FAKE_LOG"], "a") as f:
     f.write(json.dumps({"ctx": open(os.environ["FAKE_STATE"] + "/current").read().strip()
                         if os.path.exists(os.environ["FAKE_STATE"] + "/current") else "",
                         "helm": sys.argv[1:]}) + "\n")
+if sys.argv[1:2] == ["template"] and "templates/crds/crds.yaml" in sys.argv:  # cnpg_crds_check
+    print("kind: CustomResourceDefinition")
 if sys.argv[1:2] == ["pull"]:  # deploy.sh fetch_chart: write the chart where it was asked for
     a = sys.argv
     name, version, dest = a[2].split("/")[-1], a[a.index("--version") + 1], a[a.index("-d") + 1]
@@ -65,6 +70,8 @@ if "upgrade" in sys.argv and any(x.startswith("region=") for x in sys.argv):  # 
 FAKE_KUBECTL = r'''#!/usr/bin/env python3
 import json, os, sys
 S = os.environ["FAKE_STATE"]
+CRD = {"metadata": {"name": "clusters.postgresql.cnpg.io"}, "spec": {"versions": [{"name": "v1", "served": True,
+       "schema": {"openAPIV3Schema": {"properties": {"spec": {"properties": {"instances": {"type": "integer"}}}}}}}]}}
 a = sys.argv[1:]
 ctx = None
 if "--context" in a:
@@ -125,8 +132,21 @@ elif a[:3] == ["get", "cluster", "engine"] and "demotionToken" in joined:
     print("demotion-token" if st.get("engine_primary", f"{slot}-engine") != f"{slot}-engine" else "", end="")
 elif a[:3] == ["get", "cluster", "engine"] and "currentPrimary" in joined:
     print("engine-1", end="")
+elif a[:2] == ["get", "cluster"] and "json" in a:  # wait_cluster: its instances
+    print(json.dumps({"metadata": {"name": a[2], "namespace": "cp"}, "spec": {"instances": 3}}))
+elif a[:2] == ["get", "pods"] and "json" in a and any("cnpg.io/podRole=instance" in x for x in a):
+    pod = {"metadata": {}, "spec": {"initContainers": [{"name": "bootstrap-controller",
+                                                        "image": os.environ["CNPG_OPERATOR_IMAGE"]}]},
+           "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+    print(json.dumps({"items": [pod] * 3}))
+elif a[:2] == ["create", "--dry-run=client"] and any(x.endswith("crds.yaml") for x in a):  # cnpg_crds_check
+    print(json.dumps({"kind": "List", "items": [CRD]}))
+elif a[:2] == ["get", "crd"]:
+    print(json.dumps({"items": [CRD]}))
 elif a[:3] == ["get", "cluster", "engine"]:
     sys.exit(0 if st.get("engine_exists", True) else 1)
+elif a[0] == "patch" and "cluster" in a and "replica" not in json.loads(a[a.index("-p") + 1])["spec"]:
+    st["engine_rollout"] = json.loads(a[a.index("-p") + 1])["spec"]; save()  # engine_rollout
 elif a[0] == "patch" and "cluster" in a:
     p = json.loads(a[a.index("-p") + 1])["spec"]["replica"]
     token = p["promotionToken"] if "promotionToken" in p else st.get("promotion_token")
@@ -184,7 +204,7 @@ def fake(tmp_path):
                    # the fake helm writes stand-in charts: unpinned here, pins tested in test_deploy_charts
                    "CNPG_CHART_SHA256": "", "LBC_CHART_SHA256": "", "ESO_CHART_SHA256": "",
                    # no Kyverno in the fake cluster: the admission policies are tested in test_admission_policies
-                   "CP_POLICY_MODE": "off", "STRATA_CACHE": "0"}
+                   "CP_POLICY_MODE": "off", "STRATA_CACHE": "0", "CNPG_OPERATOR_IMAGE": FAKE_OPERATOR}
             env.pop("GITHUB_ACTIONS", None)
             r = subprocess.run(["bash", str(SCRIPT), *args], env=env, capture_output=True, text=True,
                                **({"input": input} if input is not None else {"stdin": subprocess.DEVNULL}),

@@ -7,6 +7,7 @@ What tells an operator, before a customer does, that something is wrong, and whe
 | `GET /metrics` on the control plane | Operator metrics in Prometheus format, computed from the regional store, so any API pod answers for the whole region. Needs `CP_METRICS_TOKEN`; without it the endpoint doesn't exist. Nothing in it identifies a tenant. |
 | [`rules/`](rules) | Alert rules: the control plane (`control-plane.yaml`) and the engine (`engine.yaml`, CloudNativePG). Every alert has a severity (`page`, `warning`, `info`) and a `runbook_url`. |
 | [`tests/`](tests) | `scenarios.yaml` says what goes in and whether each alert fires; `generate.py` turns it into a promtool test file. |
+| [`cnpg-queries.yaml`](cnpg-queries.yaml) | The queries every CloudNativePG cluster's exporter runs (`cnpg_pg_*`), installed as the operator's default set in place of the chart's: none runs in a tenant's database (`tests/test_cnpg_monitoring.py`). |
 | [`k8s/monitoring.yaml`](k8s/monitoring.yaml) | Prometheus, Alertmanager and kube-state-metrics for one region (namespace `cp-monitoring`). |
 | [`../../docs/runbooks`](../../docs/runbooks/README.md) | One runbook per alert, and the region-failover and zone-loss procedures. |
 

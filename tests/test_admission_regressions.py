@@ -306,7 +306,7 @@ def test_the_pooler_policy_names_the_pgbouncer_pin():
     assert r["pooler-pod-template"]["validate"]["allowExistingViolations"] is False
     assert "system:serviceaccount:cp:*" in json.dumps(r["controller-changes-pg-hba-only"]["preconditions"])
     try:
-        pol.render(_source(), "Enforce", "staging", pgbouncer="ghcr.io/cloudnative-pg/pgbouncer:1.23.0")
+        pol.render(_source(), "Enforce", "staging", pgbouncer="ghcr.io/cloudnative-pg/pgbouncer:1.26.1")
     except SystemExit:
         pass
     else:
@@ -879,3 +879,82 @@ def test_every_chart_workload_passes_in_enforce(env):
     assert not bad, bad
     for p in pods:
         assert res.get(p["metadata"]["name"]), p["metadata"]["name"]
+
+
+# ---- CloudNativePG: the operator chart and the pods the operator makes pass in Enforce --------------------
+# The operator's own Deployment (the pinned chart, rendered with deploy.sh's settings), and what the
+# operator builds from deploy.sh's Clusters and pg_endpoint.py's Poolers: the instance pods, the
+# initdb, join and recovery jobs' pods, the pooler pods. tests/cnpg_operator_pods.json holds the
+# latter, generated with the pinned operator's own code (pkg/specs, pkg/specs/pgbouncer at its tag;
+# see generated_by) for the engine (rehearsal and staging shapes), the rehearsal's store and the three
+# Poolers; regenerate it when the operator is bumped. Images are filled in with today's pins.
+
+def _cnpg_pin(name: str) -> str:
+    return re.search(rf'^{name}="\$\{{{name}-?:?-?([^}}]+)\}}"', DEPLOY, re.M).group(1)
+
+
+def _cnpg_operator_pods() -> list[dict]:
+    data = json.loads((ROOT / "tests/cnpg_operator_pods.json").read_text())
+    operator = _cnpg_pin("CNPG_OPERATOR_IMAGE")
+    version = operator.split(":", 1)[1].split("@")[0]
+    assert f"CloudNativePG v{version} " in data["generated_by"], "regenerate tests/cnpg_operator_pods.json for " + version
+    text = json.dumps(data["pods"])
+    for k, v in {"__CNPG_OPERATOR_IMAGE__": operator, "__ENGINE_IMAGE__": _cnpg_pin("ENGINE_IMAGE"),
+                 "__PGBOUNCER_IMAGE__": pg_endpoint.PGBOUNCER_IMAGE}.items():
+        text = text.replace(k, v)
+    pods = json.loads(text)
+    assert all("__" not in c["image"] for p in pods for c in p["spec"]["containers"] + p["spec"].get("initContainers", []))
+    return pods
+
+
+def test_the_cnpg_operator_pods_pass_in_enforce():
+    pods = _cnpg_operator_pods()
+    names = {p["metadata"]["name"] for p in pods}
+    assert {"engine-instance", "engine-initdb", "engine-join", "engine-full-recovery", "engine-staging-instance",
+            "store-instance", "engine-pooler-tx-pod", "engine-pooler-session-pod", "engine-pooler-read-pod"} <= names
+    for env in ("staging", "rehearsal"):
+        res = kyverno_results(pods, env=env, policies=OFFLINE)
+        bad = {n: summary(res.get(n, [])) for n in names if not admitted(res.get(n, []))}
+        assert not bad, (env, bad)
+        for n in names:  # each one judged, not skipped
+            assert any(r["result"] == "pass" and r["rule"] == "allowed-registries" for r in res.get(n, [])), (env, n)
+
+
+def _cnpg_chart() -> Path | None:
+    import hashlib
+
+    version, pin = _cnpg_pin("CNPG_CHART_VERSION"), _cnpg_pin("CNPG_CHART_SHA256")
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "cp-charts"
+    for p in (os.environ.get("CNPG_CHART_TGZ"), cache / f"cloudnative-pg-{version}.tgz"):
+        if p and Path(p).is_file() and hashlib.sha256(Path(p).read_bytes()).hexdigest() == pin:
+            return Path(p)
+    return None
+
+
+def test_the_cnpg_operator_chart_passes_in_enforce():
+    """The operator's Deployment as deploy.sh installs it (operator(): its image by digest, requests)."""
+    helm, chart = _tool("HELM_BIN", "helm"), _cnpg_chart()
+    if not (helm and chart):
+        pytest.skip("needs helm (HELM_BIN) and the pinned CloudNativePG chart (CNPG_CHART_TGZ or deploy.sh's cache)")
+    operator = _cnpg_pin("CNPG_OPERATOR_IMAGE")
+    body = re.search(r"^operator\(\) \{.*?^\}\n", DEPLOY, re.S | re.M).group(0)
+    for arg in ('--set-string "image.repository=${CNPG_OPERATOR_IMAGE%%:*}"', '--set-string "image.tag=${CNPG_OPERATOR_IMAGE#*:}"',
+                "--set-string resources.requests.cpu=50m", "--set-string resources.requests.memory=128Mi"):
+        assert arg in body, arg
+    out = subprocess.run([helm, "template", "cnpg", str(chart), "--namespace", "cnpg-system", "--kube-version", "1.34.0",
+                          "--set-string", f"image.repository={operator.split(':', 1)[0]}",
+                          "--set-string", f"image.tag={operator.split(':', 1)[1]}",
+                          "--set-string", "resources.requests.cpu=50m", "--set-string", "resources.requests.memory=128Mi",
+                          "--set-file", f"monitoringQueriesConfigMap.queries={ROOT / 'deploy/monitoring/cnpg-queries.yaml'}"],
+                         capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    docs = [d for d in yaml.safe_load_all(out.stdout) if d]
+    pods = [_pod_of(d, "cnpg-system") for d in docs if d.get("kind") in CONTROLLERS]
+    assert [p["metadata"]["name"] for p in pods] == ["deployment-cnpg-cloudnative-pg"]
+    assert pods[0]["spec"]["containers"][0]["image"] == operator
+    res = kyverno_results(pods, env="staging", policies=OFFLINE)
+    assert admitted(res["deployment-cnpg-cloudnative-pg"]), summary(res["deployment-cnpg-cloudnative-pg"])
+    # 1.30's primary Lease: the operator may delete one left behind (release notes 1.30.2), as the chart grants.
+    role = next(d for d in docs if d["kind"] == "ClusterRole" and d["metadata"]["name"] == "cnpg-cloudnative-pg")
+    leases = next(r for r in role["rules"] if "leases" in r.get("resources", []))
+    assert {"create", "delete", "get", "list", "update", "watch"} <= set(leases["verbs"])

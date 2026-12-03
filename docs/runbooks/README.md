@@ -30,7 +30,7 @@ Alerts are defined in [`deploy/monitoring/rules`](../../deploy/monitoring/rules)
 | CPStrataCacheDown | page | [strata-cache](strata-cache.md) |
 | CPStrataCacheMemoryHigh, CPStrataCacheMeterStale, CPStrataCacheUsersFailing | warning | [strata-cache](strata-cache.md) |
 
-Procedures: [region failover](region-failover.md) · [zone loss](zone-loss.md)
+Procedures: [region failover](region-failover.md) · [zone loss](zone-loss.md) · [CloudNativePG operator upgrade](cnpg-upgrade.md)
 
 ## Severity
 

@@ -392,9 +392,11 @@ def test_the_poolers_start_closed_use_strata_auth_and_require_tls():
         pb = p["spec"]["pgbouncer"]
         assert pb["authQuery"] == "SELECT usename, passwd FROM _cp_pooler.lookup($1)"
         assert pb["authQuerySecret"] == {"name": "engine-pooler-auth"}
-        # CloudNativePG refuses any parameter outside its list (client_tls_sslmode included: it sets
-        # that itself) at admission; TLS is required by pg_hba's leading hostnossl rejects instead.
+        # CloudNativePG refuses any parameter outside its list at admission; of those it accepts, what
+        # it decides itself (client_tls_sslmode, auth_type...) is left to it: TLS is required by
+        # pg_hba's leading hostnossl rejects instead.
         assert set(pb["parameters"]) <= m.CNPG_ALLOWED_PARAMETERS, set(pb["parameters"]) - m.CNPG_ALLOWED_PARAMETERS
+        assert not set(pb["parameters"]) & m.CNPG_OWN_PARAMETERS
         assert pb["pg_hba"][:2] == ["hostnossl all all 0.0.0.0/0 reject", "hostnossl all all ::/0 reject"]
         assert pb["pg_hba"] == PO.HEAD + PO.TAIL  # closed: the rules the controller renders with no project
         svc = p["spec"]["serviceTemplate"]
@@ -427,12 +429,13 @@ def test_kind_gets_no_load_balancer_and_the_endpoint_is_opt_in():
 
 @needs_pg
 def test_the_auth_query_runs_in_the_project_database_and_a_planted_schema_is_moved_aside():
-    """PgBouncer runs its auth_query in the database the client asks for (CloudNativePG's pgbouncer.ini
-    has no auth_dbname, and refuses it as a parameter): without the lookup and the auth user's
-    CONNECT there, no project login could sign in through a pooler ("permission denied for database",
-    the rehearsal's first run with the poolers on). The tenant owns that database, so a `_cp_pooler`
-    it made first, with a function answering for any name, is moved aside: the pooler only ever
-    calls the platform's."""
+    """CloudNativePG before 1.28 set no auth_dbname (and refuses it as a parameter), so PgBouncer ran its
+    auth_query in the database the client asked for: without the lookup and the auth user's CONNECT
+    there, no project login could sign in through a pooler ("permission denied for database", the
+    rehearsal's first run with the poolers on). 1.28+ runs it in `postgres`; the per-database lookup
+    stays, so Poolers still on an older operator's configuration (mid-upgrade) sign in too. The
+    tenant owns that database, so a `_cp_pooler` it made first, with a function answering for any
+    name, is moved aside: the pooler only ever calls the platform's."""
     import psycopg
     from psycopg import sql
 

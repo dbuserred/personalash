@@ -89,6 +89,46 @@ def test_every_image_pin_in_deploy_sh_is_found_with_its_digest():
     assert m["datasourceTemplate"] == "docker"
 
 
+def test_the_pgbouncer_pin_is_found_with_its_digest():
+    """pg_endpoint.py's PGBOUNCER_IMAGE: a Python string over two lines, which no other manager reads."""
+    m = _manager("The PgBouncer image the Poolers run")
+    assert [p.relative_to(ROOT).as_posix() for p in _files(m["managerFilePatterns"][0])] == ["deploy/aws/pg_endpoint.py"]
+    text = (ROOT / "deploy/aws/pg_endpoint.py").read_text()
+    found = [(g["depName"], g["currentValue"], g["currentDigest"]) for rx in m["matchStrings"] for g in _py(rx).finditer(text)]
+    import importlib.util
+    import os
+
+    spec = importlib.util.spec_from_file_location("pg_endpoint_renovate", ROOT / "deploy/aws/pg_endpoint.py")
+    mod = importlib.util.module_from_spec(spec)
+    env = os.environ.pop("PGBOUNCER_IMAGE", None)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        if env is not None:
+            os.environ["PGBOUNCER_IMAGE"] = env
+    name, rest = mod.PGBOUNCER_IMAGE.split(":", 1)
+    tag, _, digest = rest.partition("@")
+    assert found == [(name, tag, digest)]
+    assert m["datasourceTemplate"] == "docker"
+
+
+def test_cloudnative_pg_moves_as_one_and_waits_for_a_person_on_minors():
+    """The chart, the operator image (its appVersion) and its PgBouncer change together; an operator
+    minor restarts every instance, so it waits for approval on the Dependency Dashboard."""
+    rules = CFG["packageRules"]
+    group = next(r for r in rules if r.get("groupName") == "CloudNativePG (chart, operator, PgBouncer)")
+    assert set(group["matchPackageNames"]) == {"cloudnative-pg", "ghcr.io/cloudnative-pg/cloudnative-pg",
+                                               "ghcr.io/cloudnative-pg/pgbouncer"}
+    approval = next(r for r in rules if r.get("dependencyDashboardApproval") is True)
+    assert set(approval["matchUpdateTypes"]) == {"minor", "major"}
+    assert set(approval["matchPackageNames"]) == {"cloudnative-pg", "ghcr.io/cloudnative-pg/cloudnative-pg"}
+    assert rules.index(approval) > next(i for i, r in enumerate(rules) if r.get("matchUpdateTypes") == ["major"])
+    # The rehearsal's from-pins are what staging ran: no manager reads them.
+    for mgr in CFG["customManagers"]:
+        for pattern in mgr["managerFilePatterns"]:
+            assert not re.search(pattern.strip("/"), "deploy/ci/cnpg-upgrade-from.env"), mgr["description"]
+
+
 def test_every_chart_version_has_a_renovate_comment_and_is_found():
     m = _manager("Helm charts deploy.sh installs")
     sh = (ROOT / "deploy/aws/deploy.sh").read_text()

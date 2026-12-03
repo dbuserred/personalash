@@ -232,11 +232,12 @@ def ensure_platform_roles(backend, auth_password: str | None = None) -> None:
     size_auth_limit(backend)
 
 
-# Run as the superuser in `postgres` and in every database a pooler login may open: PgBouncer runs
-# its auth_query in the database the client asked for (CloudNativePG's pgbouncer.ini sets no
-# auth_dbname, and refuses it as a parameter), so each such database needs the function and the
-# auth user's CONNECT there. SECURITY DEFINER, so it can read pg_shadow; its search_path is pinned
-# and every name is qualified. It gives a real verifier only for a role that is a direct member of
+# Run as the superuser in `postgres` and in every database a pooler login may open. CloudNativePG
+# 1.28+ writes `auth_dbname = postgres` into pgbouncer.ini, so PgBouncer runs its auth_query in
+# `postgres`; 1.25 set none (and refuses it as a parameter), and the query ran in the database the
+# client asked for, so each such database has the function and the auth user's CONNECT too: Poolers
+# still on an older operator's configuration (mid-upgrade) keep working. SECURITY DEFINER, so it
+# can read pg_shadow; its search_path is pinned and every name is qualified. It gives a real verifier only for a role that is a direct member of
 # cp_pooler_login, can log in, and is neither a superuser nor a replication role: through the public
 # endpoint no other role can even be tried. For every other name it answers the same unusable
 # verifier (UNUSABLE_VERIFIER: no password matches it), so PgBouncer goes on to pg_hba and refuses
@@ -321,9 +322,10 @@ def ensure_lookup(backend, database: str) -> None:
         size_auth_limit(backend)
 
 
-# cp_pooler_auth's connection limit (TM-PGEP-13). Without auth_dbname PgBouncer keeps an auth pool
-# per (database, pooler pod): each project database where someone signed in recently holds an
-# idle `cp_pooler_auth` connection on every pod the attempts reached, until PgBouncer's
+# cp_pooler_auth's connection limit (TM-PGEP-13). Without auth_dbname (CloudNativePG before 1.28;
+# with it, one auth pool per pooler pod, in `postgres`, and this limit is generous) PgBouncer keeps
+# an auth pool per (database, pooler pod): each project database where someone signed in recently
+# holds an idle `cp_pooler_auth` connection on every pod the attempts reached, until PgBouncer's
 # server_idle_timeout (deploy/aws/pg_endpoint.py PARAMETERS: 30 s) closes it. A fixed limit of 20
 # was reached by twenty project databases x pods, after which every other project's login failed.
 # The limit now follows the databases the auth user may open, for every pod (three Poolers, two

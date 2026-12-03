@@ -41,8 +41,9 @@ import time
 POOLER, TX = "engine-pooler-read", "engine-pooler-tx"
 def lookup_sql() -> str:
     """The pooler's auth_query function (control_plane/strata/pipelines/endpoint.py LOOKUP_SQL), read
-    from the source rather than copied: PgBouncer runs the auth_query in the database the client
-    asks for, so the throwaway database needs it as a project's does (endpoint.ensure_lookup)."""
+    from the source rather than copied. CloudNativePG 1.28+ runs the auth_query in `postgres`
+    (auth_dbname), where the controller installs it; an older operator ran it in the database the
+    client asks for, so the throwaway database gets it too, as a project's does (endpoint.ensure_lookup)."""
     src = (Path(__file__).resolve().parents[2] / "control_plane/strata/pipelines/endpoint.py").read_text()
     for node in ast.parse(src).body:
         if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "LOOKUP_SQL" for t in node.targets):

@@ -95,7 +95,7 @@ def test_the_read_pooler_is_type_ro_and_otherwise_the_same_as_the_transaction_po
     assert rd["pgbouncer"]["authQuery"] == "SELECT usename, passwd FROM _cp_pooler.lookup($1)"
     assert rd["pgbouncer"]["authQuerySecret"] == {"name": "engine-pooler-auth"}
     assert "client_tls_sslmode" not in rd["pgbouncer"]["parameters"]  # CloudNativePG's own; pg_hba refuses plaintext
-    assert set(rd["pgbouncer"]["parameters"]) <= m.CNPG_ALLOWED_PARAMETERS
+    assert set(rd["pgbouncer"]["parameters"]) <= m.CNPG_ALLOWED_PARAMETERS - m.CNPG_OWN_PARAMETERS
     assert rd["pgbouncer"]["pg_hba"] == PO.HEAD + PO.TAIL
     assert rd["instances"] == 2 and rd["template"] == tx["template"]  # sized and pinned as the other two
     assert rd["template"]["spec"]["containers"][0]["image"] == m.PGBOUNCER_IMAGE
@@ -149,7 +149,7 @@ def test_every_pooler_pod_passes_the_cluster_policies(mode):
             assert not c.get("volumeMounts") and not c.get("ports"), (name, c["name"])
     # One pin for all three, and it is the operator's own PgBouncer version.
     assert len({p["spec"]["template"]["spec"]["containers"][0]["image"] for p in poolers}) == 1
-    assert m.PGBOUNCER_IMAGE.startswith("ghcr.io/cloudnative-pg/pgbouncer:1.23.0@sha256:")
+    assert m.PGBOUNCER_IMAGE.startswith("ghcr.io/cloudnative-pg/pgbouncer:1.26.1@sha256:")
 
 
 def test_the_engine_policy_admits_the_read_poolers_pods_by_their_pooler_label():
@@ -696,10 +696,10 @@ def test_the_isolation_canary_probes_the_read_string(settings, monkeypatch):
 
 class LocalPooler(CnpgBouncer):
     """A PgBouncer in front of the standby, configured as CloudNativePG configures the read Pooler
-    (tests/pgbouncer_cnpg.py): auth_query as cp_pooler_auth with NO auth_dbname, so the lookup runs in
-    the database the client asks for, on the standby, as in the cluster; auth_type hba with the
-    controller's rules (then the catch-all rule CloudNativePG appends), TLS offered and required by
-    the rules, transaction mode, the Pooler's parameters. It starts closed."""
+    (tests/pgbouncer_cnpg.py): auth_query as cp_pooler_auth with auth_dbname postgres, so the lookup
+    runs in `postgres` on the standby, as in the cluster; auth_type hba with the controller's rules
+    (then the catch-all rules CloudNativePG appends), TLS offered and required by the rules,
+    transaction mode, the Pooler's parameters. It starts closed."""
 
     def __init__(self, auth_password: str):
         super().__init__(E.POOLER_AUTH_USER, auth_password, PO.rules([]), REPLICA_PORT, name="engine-pooler-read")

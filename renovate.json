@@ -48,6 +48,15 @@
     },
     {
       "customType": "regex",
+      "description": "The PgBouncer image the Poolers run (deploy/aws/pg_endpoint.py PGBOUNCER_IMAGE, split over two lines), by tag and digest",
+      "managerFilePatterns": ["/^deploy/aws/pg_endpoint\\.py$/"],
+      "matchStrings": [
+        "\\(\\s*\"(?<depName>ghcr\\.io/cloudnative-pg/pgbouncer):(?<currentValue>[0-9][A-Za-z0-9._-]*)\"\\s*\"@(?<currentDigest>sha256:[a-f0-9]{64})\"\\)"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
       "description": "image: lines in the manifests (placeholders such as __IMAGE__ don't match)",
       "managerFilePatterns": ["/^deploy/.+\\.ya?ml$/"],
       "matchStrings": [
@@ -148,6 +157,18 @@
       "description": "Kyverno: the chart and its images in one PR (deploy.sh KYVERNO_CHART_VERSION, policies/kyverno-values.yaml); the chart's checksum needs updating by hand",
       "matchPackageNames": ["kyverno", "ghcr.io/kyverno/**"],
       "groupName": "Kyverno (chart and images)"
+    },
+    {
+      "description": "CloudNativePG: the chart, the operator image and its PgBouncer in one PR, every update a person upgrades by docs/runbooks/cnpg-upgrade.md (the chart's checksum and the from-pins of the upgrade rehearsal by hand); minor and major operator releases wait on the Dependency Dashboard",
+      "matchPackageNames": ["cloudnative-pg", "ghcr.io/cloudnative-pg/cloudnative-pg", "ghcr.io/cloudnative-pg/pgbouncer"],
+      "groupName": "CloudNativePG (chart, operator, PgBouncer)",
+      "schedule": ["* * 1-7 * 0,6"]
+    },
+    {
+      "description": "CloudNativePG minor and major releases: approved from the Dependency Dashboard after reading the release notes (an operator upgrade restarts every instance)",
+      "matchPackageNames": ["cloudnative-pg", "ghcr.io/cloudnative-pg/cloudnative-pg"],
+      "matchUpdateTypes": ["minor", "major"],
+      "dependencyDashboardApproval": true
     },
     {
       "description": "The engine stays on Postgres 17: no newer than the image's pg_dump (deploy.sh ENGINE_IMAGE)",

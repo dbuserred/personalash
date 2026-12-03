@@ -541,12 +541,15 @@ hosts) to it, and set `CP_PG_ENDPOINT_SSLMODE=verify-full` in the control plane'
 every connection string then says `sslmode=verify-full`. CloudNativePG's own CA is not handed to
 customers for `verify-ca`: the control plane can't read it and the operator renews it.
 
-Sign-in capacity: PgBouncer runs its auth query as `cp_pooler_auth` in the database each client
-names (CloudNativePG sets no `auth_dbname`), keeping an auth connection per (database, pooler pod).
-The Poolers close idle server connections after 30 s (`server_idle_timeout`), and the control plane
-sizes `cp_pooler_auth`'s connection limit to the databases it may open (20 + databases x 6 pods x 2,
-at most a third of the engine's non-reserved `max_connections`; `endpoint.size_auth_limit`). Every
-sign-in attempt, from any address, opens such a connection before the allow-list is applied
+Sign-in capacity: PgBouncer runs its auth query as `cp_pooler_auth` in `postgres` (CloudNativePG
+1.28+ sets `auth_dbname = postgres`; 1.25 set none, and the query ran in the database each client
+named, with an auth connection per database and pooler pod), keeping an auth connection per pooler
+pod. The control plane still installs the lookup in every project database a pooler login opens,
+so Poolers mid-upgrade (still on an older operator's configuration) sign in too. The Poolers close
+idle server connections after 30 s (`server_idle_timeout`), and the control plane sizes
+`cp_pooler_auth`'s connection limit to the databases it may open (20 + databases x 6 pods x 2, at
+most a third of the engine's non-reserved `max_connections`; `endpoint.size_auth_limit`). Every
+sign-in attempt, from any address, needs such a connection before the allow-list is applied
 (TM-PGEP-12), and PgBouncer keeps about 3 kB for every name tried at a database until its pools
 have been idle for `autodb_idle_timeout` (120 s): if you see probing, narrow
 `pg_endpoint_source_cidrs`.
@@ -563,8 +566,9 @@ On kind (`deploy.sh rehearsal`) the endpoint is off unless `PG_ENDPOINT=1`; then
 with ClusterIP Services (kind has no load balancer).
 
 Every pooler's pods (`pg_endpoint.py`, "the pooler pods") pass the cluster's admission policies:
-PgBouncer is the operator's version pinned by digest (`PGBOUNCER_IMAGE`; update it with the
-operator), each container requests CPU and memory and has a memory limit, and CloudNativePG runs
+PgBouncer is the operator's version pinned by digest (`PGBOUNCER_IMAGE`, PgBouncer 1.26.1 with
+CloudNativePG 1.30.2; update it with the operator: "CloudNativePG upgrades" below), each container
+requests CPU and memory and has a memory limit, and CloudNativePG runs
 them non-root with a read-only root filesystem, no privilege escalation and all capabilities
 dropped (its writable files are on an emptyDir at `/controller`). The init container runs the
 operator's own image, pinned where the operator is installed. Changing the template (as the deploy
@@ -1036,6 +1040,27 @@ weekend. To pause it, uninstall the app or set `"enabled": false` in `renovate.j
 `tests/test_renovate.py` checks the rules and runs the custom managers' patterns against the files
 they read, since the Renovate CLI isn't run in CI.
 
+### CloudNativePG upgrades
+
+The operator (`CNPG_OPERATOR_IMAGE`), its chart (`CNPG_CHART_VERSION`, `CNPG_CHART_SHA256`) and the
+PgBouncer it ships (`pg_endpoint.py` `PGBOUNCER_IMAGE`) move together, in one Renovate PR; a minor
+or major operator release waits for approval on the Dependency Dashboard. Today: CloudNativePG
+1.30.2 (chart 0.29.2), PgBouncer 1.26.1. Upgrade staging by the runbook,
+[docs/runbooks/cnpg-upgrade.md](../../docs/runbooks/cnpg-upgrade.md): writer region first, every
+instance restarts once (replicas, then a switchover), poolers roll, no acknowledged write is lost.
+`.github/workflows/cnpg-upgrade.yml` rehearses exactly that path on kind, from the pins staging
+ran before (`deploy/ci/cnpg-upgrade-from.env`; move them forward once staging has the new ones).
+
+- `deploy.sh` installs the CRDs with the operator (the chart carries them as templates, so `helm
+  upgrade` updates them) and checks the cluster serves the chart's schemas before applying any
+  Cluster or Pooler (`cnpg_crds_check`).
+- The exporter runs our metrics queries (`deploy/monitoring/cnpg-queries.yaml`), not the chart's:
+  since 1.26 the chart's set has a query that runs in every database, tenants' included.
+- In-tree Barman Cloud (`barmanObjectStore`: WAL archive, base backups, the recovery region's
+  replica cluster, restore drills, `wipe-projects --purge-engine-backups`) works in 1.30 and 1.31
+  with a deprecation warning, and is gone in 1.32: move to the Barman Cloud Plugin before
+  1.32 (runbook, "Next: the Barman Cloud Plugin").
+
 ## Admission policies
 
 Kyverno (namespace `kyverno`) checks every pod in `cp`, `cp-*`, `cnpg-system` and
@@ -1127,8 +1152,12 @@ the workload, or give its pod template an exception and its reason.
 - **The engine.** CloudNativePG's operator and the engine image are pinned by digest
   (`CNPG_OPERATOR_IMAGE`, `ENGINE_IMAGE`). A bump that dropped the digest would be refused, and
   `tests/test_admission_policies.py` fails it first. A PgBouncer bump (`pg_endpoint.py`) changes the
-  rendered `strata-poolers`: the same deploy re-applies the Poolers, and until it has, the
-  controller's `pg_hba` patches are refused (it retries).
+  rendered `strata-poolers`: the same deploy re-applies the Poolers right after the operator
+  (before the engine's rolling update, so within a minute or two of the policies), and until it
+  has, the controller's `pg_hba` patches are refused (it retries). The pods the operator makes
+  (instances, initdb, join and recovery jobs, poolers) are checked against the policies in
+  `tests/test_admission_regressions.py` from the pinned operator's own pod builders
+  (`tests/cnpg_operator_pods.json`).
 - **Debugging a pod.** `kubectl debug` adds an ephemeral container, which the policies check: use an
   allowed image by digest and a custom profile that is non-root, read-only, drops every capability
   and keeps seccomp, or debug in Audit.
@@ -1410,4 +1439,6 @@ images are deleted along with everything else.
 | `engine_purge.py` | `wipe-projects --purge-engine-backups`: one region's engine archive emptied of everything older than a fresh base backup |
 | `values-staging*.yaml`, `values-rehearsal.yaml` | Chart values for staging, its standby, and the CI rehearsal |
 | `policies/`, `policies.py` | The admission policies (Kyverno's values and the ClusterPolicies, and the External Secrets Operator's resource requests they require) and their renderer and report ([Admission policies](#admission-policies)) |
+| `../monitoring/cnpg-queries.yaml` | The metrics queries every CloudNativePG cluster's exporter runs, in place of the chart's (none in a tenant's database; [CloudNativePG upgrades](#cloudnativepg-upgrades)) |
+| `../ci/cnpg-upgrade-from.env`, `../ci/cnpg_upgrade_probe.py` | The operator upgrade rehearsal's starting pins (what staging ran before) and its data probe (`.github/workflows/cnpg-upgrade.yml`) |
 | `k8s/` | Tour Job, canary, the isolation canary's CronJob, the restore drill (`restore_drill.py` and its CronJob), the test tenant's Vault, the sample datasets' build and sync Jobs, the rehearsal's Valkey and shared volume, gVisor's RuntimeClass and installer (`gvisor.yaml`, `gvisor-check.yaml`), the sandbox workers' check (`sandbox_check.py`), and Strata Cache (`cache.yaml`: the customers' Valkey, its exporter and TLS proxy) |
