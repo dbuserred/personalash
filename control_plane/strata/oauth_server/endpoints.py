@@ -569,7 +569,9 @@ async def register(ref: str, request: Request, db: DB):
         lim = getattr(st, "strata_oauth_dcr", None)
         if lim is None:
             lim = st.strata_oauth_dcr = AnonymousLimiter(DCR_BURST, DCR_REFILL, name="oauth.dcr")
-        if not await lim.allow_async(f"{proj.id}:{getattr(request.state, 'client_ip', None) or '-'}"):
+        from ...clientip import request_address_key
+
+        if not await lim.allow_async(f"{proj.id}:{request_address_key(request)}"):
             raise OAuthError("slow_down", "too many registrations from this address", 429, {"Retry-After": "120"})
         raw = await request.body()
         if len(raw) > 16 * 1024:

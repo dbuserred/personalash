@@ -295,15 +295,21 @@ _add(tenant("credential", platform=True, plus=("a_publishable",)), "GET /v1/dire
 T = "/v1/tenants/{tenant_id}"
 _add(tenant("member", operator=True, platform=True), f"GET {T}", f"GET {T}/budgets", f"GET {T}/limits",
      f"GET {T}/members")
+# An operator may PATCH the tenant (the matrix's request changes nothing), but never its security settings:
+# enforce_sso and management_access are refused to operators (authz.refuse_operator_lasting, TM-ACCESS-3).
 _add(tenant("admin", operator=True, platform=True), f"PATCH {T}", f"GET {T}/audit", f"GET {T}/offboarding-plan")
 _add(tenant("admin", operator=True), f"GET {T}/audit/export", f"GET {T}/compliance/reports",
      f"GET {T}/compliance/reports/{{report_id}}/download", f"GET {T}/keys", f"POST {T}/limit-requests",
-     f"DELETE {T}/members/{{principal_id}}", f"GET {T}/notification-channels", f"POST {T}/notification-channels",
+     f"DELETE {T}/members/{{principal_id}}", f"GET {T}/notification-channels",
      f"DELETE {T}/notification-channels/{{channel_id}}", f"POST {T}/notification-channels/{{channel_id}}:test",
-     f"GET {T}/placement", f"GET {T}/sso", f"POST {T}/templates", f"GET {T}/transfers", f"POST {T}:upgrade",
-     "POST /v1/projects/{project_id}/transfers", "POST /v1/alerts/{alert_id}/actions")
-# A payg tenant is then refused the feature itself (403, plan entitlement), after authorization.
-_add(tenant("admin", operator=True, refused={401}), f"PUT {T}/keys")
+     f"GET {T}/placement", f"GET {T}/sso", f"POST {T}/templates", f"GET {T}/transfers",
+     "POST /v1/alerts/{alert_id}/actions")
+# What outlives an operator's grant is the tenant's own decision (authz.refuse_operator_lasting,
+# TM-ACCESS-3): giving a project to another tenant, a new destination for its alerts, its plan.
+_add(tenant("admin"), f"POST {T}/notification-channels", f"POST {T}:upgrade", "POST /v1/projects/{project_id}/transfers")
+# Nor swapping its customer-managed key. A payg tenant is then refused the feature itself (403, plan
+# entitlement), after authorization.
+_add(tenant("admin", refused={401}), f"PUT {T}/keys")
 # Creating identities and changing sign-in outlive an operator grant (authz.refuse_operator).
 _add(tenant("admin"), f"POST {T}/agents", f"POST {T}/members", f"PUT {T}/sso", "POST /v1/transfers/{transfer_id}:cancel",
      "POST /v1/templates/{template_id}:deprecate", "DELETE /v1/delegations/{delegation_id}")
@@ -346,11 +352,12 @@ _add(project("viewer"), f"GET {PR}/resources/{{resource_id}}", f"GET {PR}/resour
 # (the matrix's operation doesn't: everyone past the gate gets 409; tests/test_agents_mcp.py).
 _add(project("viewer"), "POST /v1/operations/{op_id}:approve")
 _add(project("viewer", env=True, plus=("platform",)), "GET /v1/alerts/{alert_id}")
-_add(project("editor", env=True), f"POST {PR}/resources", f"GET {PR}/backups/{{backup_id}}/download",
+_add(project("editor", env=True), f"POST {PR}/resources",
      f"POST {PR}/backups/{{backup_id}}:restore", f"PUT {PR}/environments/{{env}}/secrets/{{name}}")
-# Operators never read a tenant's credentials or secrets: a copy outlives the grant (TM-ACCESS-3).
+# Operators never read a tenant's credentials or secrets: a copy outlives the grant (TM-ACCESS-3). A
+# backup's download is the whole database (its users' password hashes and tokens included).
 _add(project("editor", env=True, minus=("operator_granted",)), f"GET {PR}/environments/{{env}}/secrets/{{name}}",
-     f"POST {PR}/resources/{{resource_id}}/credentials:reveal")
+     f"POST {PR}/resources/{{resource_id}}/credentials:reveal", f"GET {PR}/backups/{{backup_id}}/download")
 _add(project("editor"), f"DELETE {PR}/resources/{{resource_id}}", f"PATCH {PR}/resources/{{resource_id}}",
      f"POST {PR}/resources/{{resource_id}}:restore-to-point", f"POST {PR}/resources/{{resource_id}}:resume",
      f"POST {PR}/resources/{{resource_id}}:rotate-credentials", f"POST {PR}/resources/{{resource_id}}:suspend",
@@ -543,5 +550,9 @@ _add(dataplane("service_role"), f"POST {P}/cache/v1", f"POST {P}/cache/v1/pipeli
 
 
 # ==== operators and secrets =================================================================================
-# Decided: operators never read a tenant's credentials or secrets (authz.refuse_operator_secrets): the
-# rules above already exclude operator_granted for these routes, and the code refuses them (TM-ACCESS-3).
+# Decided: operators never read a tenant's credentials or secrets (authz.refuse_operator_secrets: keys,
+# passwords, secret values, a backup's download), and never do anything that outlives their time-limited
+# grant (authz.refuse_operator for identities and sign-in, authz.refuse_operator_lasting for transfers,
+# the customer-managed key, new alert destinations and telemetry exports, security settings and the
+# plan). The rules above exclude operator_granted for these routes, and the code refuses them
+# (TM-ACCESS-3).

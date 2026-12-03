@@ -51,7 +51,8 @@ ACTIONS: list[Action] = [
     # ---- organization
     _A("GetOrganization", "admin", "organization", "Read the organization's settings and offboarding plan",
        ("tenant.read", "tenant.offboarding_plan")),
-    _A("UpdateOrganization", "admin", "organization", "Change the organization's name and policy", ("tenant.update",)),
+    _A("UpdateOrganization", "admin", "organization", "Change the organization's name and policy (and its settings: "
+                                                       "Require MFA)", ("tenant.update",)),
     _A("ChangePlan", "admin", "organization", "Upgrade the organization's plan", ("tenant.upgrade",)),
     _A("DeleteOrganization", "admin", "organization", "Offboard (delete) the organization", ("tenant.offboard",)),
     _A("RequestLimitIncrease", "admin", "organization", "Ask for higher limits", ("limits.request",)),
@@ -60,8 +61,11 @@ ACTIONS: list[Action] = [
        ("placement.read", "residency.read")),
     _A("ManageBudgets", "admin", "organization", "Create budgets", ("budget.create",)),
     _A("GetUsage", "viewer", "project", "Read usage and spend", ("usage.read",)),
-    _A("ManageMembers", "admin", "organization", "Add and remove members", ("member.add", "member.remove")),
-    _A("ManageOwners", "owner-only", "organization", "Add and remove owners", ("member.add_owner", "member.remove_owner")),
+    _A("ManageMembers", "admin", "organization", "Add and remove members, invite people and change members' roles "
+                                                  "(API and the Team page)",
+       ("member.add", "member.remove", "member.invite", "member.change_role")),
+    _A("ManageOwners", "owner-only", "organization", "Add and remove owners, or make a member an owner (API and the "
+                                                     "Team page)", ("member.add_owner", "member.remove_owner")),
     _A("ManageAgents", "admin", "organization", "Register AI agents in the organization", ("agent.register",)),
     _A("ManageServiceIdentities", "owner", "project", "Create service identities for a project",
        ("service_identity.create",)),

@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 
 from .. import clock, errors
 from ..adapters.base import ActionRequest, Snapshot
-from ..authz import EDITOR, OWNER, SYSTEM, VIEWER, audit, authorize, effective_level, require_platform
+from ..authz import EDITOR, OWNER, SYSTEM, VIEWER, Ctx, audit, authorize, effective_level, require_platform
 from ..crypto import new_api_token, new_publishable_key, read_secret
 from ..limits import check, count_live, override
 from ..metering import estimate, period_of, project_plan, summary, tenant_plan
@@ -573,6 +573,14 @@ def _validate_capacity(spec: dict, plan) -> None:
         raise errors.InvalidRequest("scaling thresholds are not customer settings; set min_cu and max_cu only")
 
 
+def _ref_in_environment(db, ctx: Ctx, target) -> bool:
+    """A branch (or backup) a new entity's spec names is in the caller's environment: a backup is
+    in its resource's (in_environment, as GET answers)."""
+    if isinstance(target, Backup):
+        target = db.get(Resource, target.resource_id)
+    return target is not None and in_environment(ctx, target)
+
+
 def _adapter_validate(adapter, proj: Project, res: Resource, parent: Resource | None, plan_name: str) -> None:
     snap = Snapshot(res.id or "res_" + "0" * 20, proj.tenant_id, proj.workspace_id, proj.id, res.parent_id, res.service,
                     res.kind, res.name, res.spec, {}, {}, proj.region, proj.isolation, 0.0, res.generation or 1, {})
@@ -639,12 +647,28 @@ def create_resource(project_id: str, body: ResourceIn, request: Request, db: DB,
                 check(siblings, declared[lname], name=lname, scope=f"project:{proj.id}/service:{body.service}",
                       plan=plan.name)
     spec = dict(body.spec)
-    from ..templates import SYSTEM_SET_FIELDS, reference_problem
+    from ..templates import REFERENCE_FIELDS, SYSTEM_SET_FIELDS, reference_problem
 
     if set(spec) & SYSTEM_SET_FIELDS:
         raise errors.InvalidRequest(f"{sorted(set(spec) & SYSTEM_SET_FIELDS)} is set by the platform",
                                     next_step=f"Restore a backup with POST /v1/projects/{proj.id}/backups/"
                                               "{backup_id}:restore.")
+    if ctx.environment_id:
+        # PRJ-06: an identity bound to one environment copies only from its own environment. The
+        # database a branch hangs under belongs to no environment, so the parent check above lets
+        # it through; the branch it copies is checked here, with the 404 any object of another
+        # environment gets (production's branch is as invisible here as on GET), before
+        # reference_problem, so a real branch elsewhere and a made-up ID answer alike. Every path
+        # that creates a branch for a caller comes through here (the terminal's `branch create`,
+        # the MCP server's create_branch, the CLI).
+        for field in sorted(REFERENCE_FIELDS):
+            ref_id = spec.get(field)
+            if ref_id in (None, ""):
+                continue
+            model = Backup if field == "restore_from_backup" else Resource
+            target = db.get(model, ref_id) if isinstance(ref_id, str) else None
+            if target is None or target.project_id != proj.id or not _ref_in_environment(db, ctx, target):
+                raise errors.NotFound("not found")
     problem = reference_problem(db, tenant_id=proj.tenant_id, project_id=proj.id, kind=body.kind,
                                 parent_id=parent.id, spec=spec)
     if problem:
@@ -1043,6 +1067,11 @@ def download_backup(project_id: str, backup_id: str, request: Request, db: DB, c
 
     p = _p(request)
     proj = _project_for(db, ctx, project_id, EDITOR, "backup.download")
+    from ..authz import refuse_operator_secrets
+
+    # A backup is the whole database: its end users' password hashes and tokens, the app's own
+    # secrets in its tables. A copy outlives the grant, as a revealed key would (TM-ACCESS-3).
+    refuse_operator_secrets(db, ctx, proj.tenant_id, "backup.download")
     from ..keys import require_key
 
     require_key(db, proj.tenant_id)  # CMP-02

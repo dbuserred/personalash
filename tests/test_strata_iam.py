@@ -766,7 +766,7 @@ def test_oauth_app_caps_and_guardrails(c, app, world):
 # ---- every check maps to an action -----------------------------------------------------------------------------
 
 AUTHZ_FUNCS = {"authorize", "require_tenant_admin", "_project_for", "_project", "_op_for", "_proj",
-               "require_production_scope", "_require_owner", "check", "iam_check"}
+               "require_production_scope", "_require_owner", "check", "iam_check", "_iam", "iam_check_member"}
 FSTRING_VALUES = {  # every value the f-string action names take
     "f'{scope_type}.share'": {"workspace.share", "project.share"},
     "f'{scope_type}.unshare'": {"workspace.unshare", "project.unshare"},

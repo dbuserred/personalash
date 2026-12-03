@@ -10,7 +10,7 @@ Level: the least built-in role that holds the action (viewer < editor < owner; a
 | Action | Level | Resource | What | Checks | Enforced at |
 |---|---|---|---|---|---|
 | `strata:GetOrganization` | admin | organization | Read the organization's settings and offboarding plan | `tenant.read`, `tenant.offboarding_plan` | API (/v1, /strata/v1) |
-| `strata:UpdateOrganization` | admin | organization | Change the organization's name and policy | `tenant.update` | API (/v1, /strata/v1) |
+| `strata:UpdateOrganization` | admin | organization | Change the organization's name and policy (and its settings: Require MFA) | `tenant.update` | API (/v1, /strata/v1) |
 | `strata:ChangePlan` | admin | organization | Upgrade the organization's plan | `tenant.upgrade` | API (/v1, /strata/v1) |
 | `strata:DeleteOrganization` | admin | organization | Offboard (delete) the organization | `tenant.offboard` | API (/v1, /strata/v1) |
 | `strata:RequestLimitIncrease` | admin | organization | Ask for higher limits | `limits.request` | API (/v1, /strata/v1) |
@@ -18,8 +18,8 @@ Level: the least built-in role that holds the action (viewer < editor < owner; a
 | `strata:GetPlacement` | viewer | project | See where data is stored (placement, residency) | `placement.read`, `residency.read` | API (/v1, /strata/v1) |
 | `strata:ManageBudgets` | admin | organization | Create budgets | `budget.create` | API (/v1, /strata/v1) |
 | `strata:GetUsage` | viewer | project | Read usage and spend | `usage.read` | API (/v1, /strata/v1) |
-| `strata:ManageMembers` | admin | organization | Add and remove members | `member.add`, `member.remove` | API (/v1, /strata/v1) |
-| `strata:ManageOwners` | owner-only | organization | Add and remove owners | `member.add_owner`, `member.remove_owner` | API (/v1, /strata/v1) |
+| `strata:ManageMembers` | admin | organization | Add and remove members, invite people and change members' roles (API and the Team page) | `member.add`, `member.remove`, `member.invite`, `member.change_role` | API (/v1, /strata/v1) |
+| `strata:ManageOwners` | owner-only | organization | Add and remove owners, or make a member an owner (API and the Team page) | `member.add_owner`, `member.remove_owner` | API (/v1, /strata/v1) |
 | `strata:ManageAgents` | admin | organization | Register AI agents in the organization | `agent.register` | API (/v1, /strata/v1) |
 | `strata:ManageServiceIdentities` | owner | project | Create service identities for a project | `service_identity.create` | API (/v1, /strata/v1) |
 | `strata:ManageAccessGrants` | owner | project | Share a workspace or project with someone, or stop sharing | `workspace.share`, `workspace.unshare`, `project.share`, `project.unshare` | API (/v1, /strata/v1) |

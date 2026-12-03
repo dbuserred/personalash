@@ -96,7 +96,10 @@ def _country_ok(row, phone: str) -> bool:
 
 
 def _ip(request: Request) -> str:
-    return (getattr(request.state, "client_ip", None) or "-")[:64]
+    """The per-address key: an IPv6 client by its /64 (clientip.address_key)."""
+    from ..clientip import request_address_key
+
+    return request_address_key(request)
 
 
 async def _ip_limit(request: Request) -> None:

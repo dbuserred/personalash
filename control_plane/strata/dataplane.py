@@ -1428,7 +1428,9 @@ def _anon_limiters(request: Request):
 def _anon_keys(request: Request) -> tuple[str, str]:
     """(project and address, address): the project's end users from one address have their own
     bucket, whatever other projects' traffic from that address did."""
-    addr = getattr(request.state, "client_ip", None) or "-"
+    from ..clientip import request_address_key
+
+    addr = request_address_key(request)  # an IPv6 client by its /64
     ref = str(request.path_params.get("ref") or "-")[:64]
     return f"{ref}|{addr}", addr
 
@@ -2076,9 +2078,28 @@ def object_without_path(ref: str, bucket: str):
 
 # ---- for the dashboard: /pg/v1 (service key) ------------------------------------------------------------
 
+def _service_first(request: Request, db, ref: str, apikey, authorization) -> None:
+    """The service_role key, checked before ?branch= is looked up or its compute woken: without it the
+    answer is the same 401/403 whatever the branch's name, so branch names can't be listed by
+    guessing, and no branch is resumed (and billed) for a caller without the key. The project's
+    keys are checked as `caller` checks them, without reaching its database."""
+    from types import SimpleNamespace
+
+    from .inactivity import refuse_data_plane
+
+    refuse_data_plane(db, ref)
+    proj = live_project(db, ref)
+    row, secret = project_secret(db, request.app.state.platform, proj, create=False)
+    if row is None or not secret:  # no keys were ever issued: no key can be valid
+        raise errors.Unauthorized("invalid API key", next_step="Use a current key from the project's API page.")
+    _service(SimpleNamespace(secret=secret, project=proj, generation=row.generation,
+                             platform=request.app.state.platform), apikey, authorization)
+
+
 @router.get("/pg/v1/tables")
 def pg_tables(ref: str, request: Request, db: DB, branch: str | None = None, apikey: Key = None,
               authorization: Auth = None):
+    _service_first(request, db, ref, apikey, authorization)
     pdb = project_db(request, db, ref, branch)
     _service(pdb, apikey, authorization)
     return _run(pdb, _owner(pdb), lambda conn: {"tables": _tables(conn)})
@@ -2089,6 +2110,7 @@ async def pg_query(ref: str, request: Request, db: DB, branch: str | None = None
                    authorization: Auth = None):
     """Run SQL as the project's owner (the SQL editor), on `main` or another branch (?branch=).
     Returns the last statement's rows."""
+    _service_first(request, db, ref, apikey, authorization)
     pdb = project_db(request, db, ref, branch)
     _service(pdb, apikey, authorization)
     body = await _body_json(request)
