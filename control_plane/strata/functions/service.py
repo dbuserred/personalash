@@ -50,11 +50,15 @@ def is_owner(db, ctx, proj) -> bool:
     return level >= OWNER
 
 
-def require_owner(db, ctx, proj, what: str) -> None:
+def require_owner(db, ctx, proj, what: str, action: str | None = None) -> None:
+    """`what` is the refusal's wording; the audited action is `action`, or `what` with underscores
+    (an audit action is at most 64 characters: audit_events.action)."""
     if not is_owner(db, ctx, proj):
         from ...authz import deny
 
-        deny(db, ctx, "functions." + what.replace(" ", "_"), "owner-only", proj.tenant_id, proj.id, None)
+        name = "functions." + (action or what.replace(" ", "_"))
+        assert len(name) <= 64, name
+        deny(db, ctx, name, "owner-only", proj.tenant_id, proj.id, None)
         db.commit()
         raise errors.Forbidden(f"only an owner can {what}", policy="owner-only",
                                next_step="Ask an owner of the project to do it.")
@@ -238,7 +242,8 @@ def update(request, db, ctx, proj, fn: StrataFunction, body: dict) -> Operation:
         new_src = body.get("source") is not None and body["source"] != fn.source
         new_env = body.get("env") is not None and dict(body["env"]) != {k: MASK for k in (fn.env_names or [])}
         if new_src or new_env:
-            require_owner(db, ctx, proj, "change the code or environment of a function that has the service_role key")
+            require_owner(db, ctx, proj, "change the code or environment of a function that has the service_role key",
+                          "change_keyed_function")
     changed = []
     if "source" in body and body["source"] is not None:
         src = F.check_source(body["source"])
