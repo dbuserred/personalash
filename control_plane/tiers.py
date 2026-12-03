@@ -91,6 +91,10 @@ STORES: dict[str, StoreTier] = {
     # login role decide who may connect to the project's database from the internet. Losing or
     # rolling it back could reopen an address the owner removed. Access, so Tier 0.
     "strata_pg_endpoints": _t0("strata"),
+    # Strata Cache (strata/cache): the ACL user's generation, the direct password's hash, the
+    # allow-list and the over-quota mark decide who may reach a project's keys. Rolling it back could
+    # bring back a rotated password or a removed address. Access, so Tier 0.
+    "strata_caches": _t0("strata"),
     # IAM (control_plane/iam): policies, attachments, guardrails, tags and AWS trust bindings decide
     # who may do what; a sign-in nonce must stay used after a failover, and a token's context (its
     # AWS principal, its MFA) is part of the credential. Access, so Tier 0.

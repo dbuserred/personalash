@@ -999,6 +999,28 @@
   .vc-fs legend { font-weight: 600; font-size: 13px; margin-bottom: 6px; padding: 0; }
   @media (max-width: 640px) { .vc-item { flex-direction: column; } .vc-acts { justify-content: flex-start; } }
 
+  /* ---------- cache (cache.js) */
+  .tab-cache .card h3 { font-size: 15px; margin-bottom: 8px; }
+  .cache-meter { margin: 12px 0 16px; }
+  .cache-meter .progress { margin: 0 0 6px; max-width: none; height: 8px; }
+  .cache-meter .progress-bar.over { background: var(--danger); }
+  .cache-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .cache-cidrs { display: flex; flex-direction: column; gap: 8px; }
+  .cache-cidr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+  .cache-browser { display: grid; grid-template-columns: minmax(0, 260px) minmax(0, 1fr); gap: 16px; margin-top: 12px; align-items: start; }
+  .cache-keys { display: flex; flex-direction: column; gap: 2px; max-height: 360px; overflow-y: auto; min-width: 0; }
+  .cache-key { background: none; border: 0; padding: 6px 8px; text-align: left; border-radius: var(--radius-sm); color: var(--text); cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cache-key:hover, .cache-key:focus-visible { background: var(--surface-2); }
+  .cache-value { margin: 0; padding: 10px 12px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); max-height: 280px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+  .cache-set { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) 140px auto; gap: 8px; align-items: start; }
+  .tab-cache .row input[type=search] { flex: 1 1 200px; min-width: 0; }
+  @media (max-width: 760px) {
+    .cache-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .cache-browser, .cache-set { grid-template-columns: minmax(0, 1fr); }
+    .cache-cidr { grid-template-columns: minmax(0, 1fr) auto; }
+    .cache-cidr input:nth-child(2) { grid-column: 1; }
+  }
+
   /* ---------- pipelines: the canvas, list, Connect dialog, wizard and Fivetran */
   .pipe-canvas { padding: 0; overflow: hidden; background-color: var(--surface); background-image: radial-gradient(var(--border-strong) 1px, transparent 1px); background-size: 18px 18px; }
   .pipe-canvas-inner { display: grid; grid-template-columns: minmax(220px, 300px) minmax(0, 1fr); gap: 0; align-items: center; padding: 32px 28px; min-height: 220px; }
@@ -1131,6 +1153,7 @@
 <script src="/strata-static/transformations.js"></script>
 <script src="/strata-static/notebooks.js"></script>
 <script src="/strata-static/iam.js"></script>
+<script src="/strata-static/cache.js"></script>
 <script src="/strata-static/app.js"></script>
 </body>
 </html>

@@ -193,6 +193,7 @@ class Controller:
             n += t("vercel", self.vercel_pass)
             n += t("dbt", self.dbt_pass)
             n += t("inactivity", self.inactivity_pass)
+            n += t("cache", self.cache_pass)  # Strata Cache (strata/cache)
             t("deliver", self._deliver)
             t("ship", self._ship)
             from .gateway import sync as sync_gateway
@@ -382,6 +383,18 @@ class Controller:
         except Exception:  # noqa: BLE001
             log.exception("inactivity pass failed")
             return 0
+
+    def cache_pass(self) -> int:
+        """Strata Cache (strata/cache/service.py): the meter (usage, the memory quota) and every
+        project's ACL user re-applied as it should be, at most every CP_STRATA_CACHE_METER_EVERY_S.
+        Never fails the pass."""
+        st = self.p.settings
+        if not self._due("cache", 0 if st.sweep_every_s <= 0 else max(st.strata_cache_meter_every_s,
+                                                                      st.sweep_every_s)):
+            return 0
+        from .strata.cache.service import controller_pass
+
+        return controller_pass(self.p, None if self.cells is None else self._mine)
 
     def assistant_pass(self) -> int:
         """Strata's assistant (strata/assistant.py): summaries of conversations that went idle, and

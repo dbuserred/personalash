@@ -81,6 +81,10 @@ jobs:
       CP_TEST_MERCURY_URL: postgresql://postgres:postgres@localhost:5432/postgres
       # Only the shared-limits tests use it; every other test keeps each app's limits in-process.
       CP_TEST_VALKEY_URL: redis://localhost:6379/0
+      # Strata Cache (tests/test_strata_cache.py): the same server; the tests make the `cp-admin`
+      # ACL user they sign in as (a throwaway password) and touch only the cache's own key prefixes.
+      CP_TEST_CACHE_URL: redis://localhost:6379/0
+      CP_TEST_CACHE_PASSWORD: cache-tests-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -561,7 +565,7 @@ jobs:
             deploy/aws/k8s/*.yaml deploy/monitoring/k8s/*.yaml deploy/monitoring/rules/*.yaml deploy/aws/policies/*.yaml
           python3 -m py_compile deploy/aws/k8s/canary.py deploy/aws/mail.py deploy/aws/k8s/restore_drill.py \
             deploy/aws/external_secrets.py deploy/aws/policies.py deploy/ci/provenance.py \
-            deploy/aws/pg_endpoint.py deploy/aws/pg_read_check.py
+            deploy/aws/pg_endpoint.py deploy/aws/pg_read_check.py deploy/aws/cache.py
           bash -n deploy/aws/shutdown.sh deploy/ci/sign_image.sh deploy/ci/kind_publish.sh
           python3 -c "import json; json.load(open('renovate.json'))"
       - name: Alert rules (promtool) and Alertmanager config (amtool)

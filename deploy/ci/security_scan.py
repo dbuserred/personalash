@@ -59,6 +59,12 @@ PLACEHOLDERS = {
     "CP_NAMESPACE": "cp",
     "RULES_CHECKSUM": "0123456789abcdef",
     "ALERTMANAGER_CHECKSUM": "0123456789abcdef",
+    # Strata Cache (deploy/aws/k8s/cache.yaml; deploy.sh strata_cache)
+    "CACHE_STORAGE_CLASS": "cp-gp3",
+    "CACHE_STORAGE_SIZE": "10Gi",
+    "CACHE_MEMORY_REQUEST": "1280Mi",
+    "CACHE_MEMORY_LIMIT": "1536Mi",
+    "CACHE_PROXY_REPLICAS": "2",
 }
 _PLACEHOLDER = re.compile(r"__([A-Z0-9_]+?)__")
 

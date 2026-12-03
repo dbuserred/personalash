@@ -557,7 +557,17 @@ def _pause_finish(w: W):
               last_activity_at=_ts(row.last_activity_at), restore_until=_ts(row.restore_until))
         w.log(f"project paused for inactivity (no activity since {_date(row.last_activity_at)}); it can be "
               f"restored until {_date(row.restore_until)}", level="warning")
+    _cache_sync(w, proj)
     return {"paused_at": _ts(row.paused_at), "restore_until": _ts(row.restore_until), "backup_ids": row.backup_ids}
+
+
+def _cache_sync(w: W, proj: Project) -> None:
+    """Strata Cache (strata/cache): a paused project's cache user is turned off (its connections
+    closed) and a restored one's back on. Keys are kept. The controller's cache pass converges it
+    if the cache didn't answer now."""
+    from .cache.service import sync_project
+
+    sync_project(w.db, w.p, proj)
 
 
 def _pause_failed(w: W, exc: Exception) -> None:
@@ -613,6 +623,7 @@ def _restore_finish(w: W):
         audit(w.db, SYSTEM, "project.restored", tenant_id=proj.tenant_id, workspace_id=proj.workspace_id,
               project_id=proj.id, operation_id=w.op.id, result="ok")
         w.log("project restored after a pause for inactivity")
+    _cache_sync(w, proj)
     return {"restored": True}
 
 

@@ -37,6 +37,9 @@ config:
   # page only while nothing is delivered (off, capture).
   # Room for scale tests (loadtest/strata_100.py --tenants 1000) beside staging's own tenants.
   CP_MAX_TENANTS_PER_CELL: "5000"
+  # Strata Cache: off on staging until a rehearsal with it on has passed end to end (the deploy
+  # config's strata_cache.enabled turns it on; deploy/aws/README.md, "Strata Cache").
+  CP_STRATA_CACHE: "off"
 
 secrets:
   existingSecret: cp-secrets

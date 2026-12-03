@@ -595,6 +595,106 @@ PY
   rm -rf "$dir"
 }
 
+# ---- Strata Cache (docs/strata.md, "Cache"; README, "Strata Cache"; k8s/cache.yaml, cache.py) ----------
+# The customers' Valkey (AOF on a volume), its exporter and the TLS proxy, in namespace cp-cache. On
+# in the rehearsal (STRATA_CACHE=0 turns it off); on staging only with the deploy config's
+# strata_cache.enabled (off until a rehearsal with it on has passed). Off: nothing is made, the
+# control plane stops offering it, and an existing proxy (and its load balancer) is removed; the
+# cache and its volume are kept, so turning it back on loses nobody's keys. The platform's ACL
+# users' passwords are made once and kept in strata-cache-users; they reach the cache's config as
+# hashes and the control plane through cp-secrets, never a command line.
+STRATA_CACHE_MAXMEMORY_STAGING=1gb     # three m7i.large nodes: 1 GB for every project together
+STRATA_CACHE_MAXMEMORY_REHEARSAL=128mb
+
+strata_cache_on() {  # strata_cache_on <mode>: succeeds if the cache is wanted here
+  if [ "$1" = rehearsal ]; then [ "${STRATA_CACHE:-1}" = 1 ]; else
+    [ "$(cfg "str(bool((c.get('strata_cache') or {}).get('enabled'))).lower()" 2>/dev/null)" = true ]; fi
+}
+
+strata_cache_secret() {  # strata_cache_secret <key>: a platform user's password ("" if none yet)
+  kubectl get secret -n cp-cache strata-cache-users -o "jsonpath={.data.$1}" 2>/dev/null | base64 -d 2>/dev/null || true
+}
+
+strata_cache() {  # strata_cache <mode> <image> <pull>
+  local mode=$1 image=$2 pull=$3 kind=staging maxmemory=$STRATA_CACHE_MAXMEMORY_STAGING class=cp-gp3 size=10Gi
+  local req=1280Mi lim=1536Mi replicas=2 cidrs="" admin proxy exporter dir host=""
+  if ! strata_cache_on "$mode"; then
+    if kubectl get deploy -n cp-cache cache-proxy >/dev/null 2>&1; then
+      log "Strata Cache: off (removing the TLS proxy and its load balancer; the cache and its data are kept)"
+      kubectl delete deploy,service -n cp-cache cache-proxy --ignore-not-found --wait=true --timeout=5m >/dev/null
+    fi
+    STRATA_CACHE_STATE=off
+    return 0
+  fi
+  if [ "$mode" = rehearsal ]; then
+    kind=rehearsal; maxmemory=$STRATA_CACHE_MAXMEMORY_REHEARSAL; class=standard; size=1Gi
+    req=192Mi; lim=256Mi; replicas=1
+  else
+    cidrs="$(cfg "','.join((c.get('strata_cache') or {}).get('source_cidrs') or [])" 2>/dev/null || true)"
+  fi
+  log "Strata Cache ($kind): Valkey, its exporter and the TLS proxy in cp-cache"
+  kubectl create namespace cp-cache --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  admin="$(strata_cache_secret admin)"; proxy="$(strata_cache_secret proxy)"; exporter="$(strata_cache_secret exporter)"
+  [ -n "$admin" ] || admin="$(python3 -c "import secrets;print(secrets.token_urlsafe(32))")"
+  [ -n "$proxy" ] || proxy="$(python3 -c "import secrets;print(secrets.token_urlsafe(32))")"
+  [ -n "$exporter" ] || exporter="$(python3 -c "import secrets;print(secrets.token_urlsafe(32))")"
+  kubectl create secret generic strata-cache-users -n cp-cache \
+    --from-env-file=<(printf 'admin=%s\nproxy=%s\nexporter=%s\n' "$admin" "$proxy" "$exporter") \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  dir="$(mktemp -d)"
+  CACHE_ADMIN_PASSWORD="$admin" CACHE_PROXY_PASSWORD="$proxy" CACHE_EXPORTER_PASSWORD="$exporter" \
+    python3 "$HERE/cache.py" conf "$maxmemory" >"$dir/valkey.conf"
+  kubectl create secret generic strata-cache-config -n cp-cache --from-file=valkey.conf="$dir/valkey.conf" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  # The proxy's Service first: on AWS its load balancer's name goes in the certificate.
+  python3 "$HERE/cache.py" service "$kind" "$cidrs" | kubectl apply -f - >/dev/null
+  if [ "$kind" = staging ]; then
+    log "waiting for the cache proxy's load balancer"
+    for _ in $(seq 60); do
+      kubectl get service -n cp-cache cache-proxy -o json >"$dir/svc.json" 2>/dev/null || echo '{}' >"$dir/svc.json"
+      host="$(python3 "$HERE/cache.py" host "$dir/svc.json")"
+      [ -n "$host" ] && break
+      sleep 5
+    done
+  fi
+  [ -n "$host" ] || host="cache-proxy.cp-cache.svc"
+  strata_cache_tls "$host" "$dir"
+  sed "s#__IMAGE__#$image#; s#__PULL__#$pull#; s#__CACHE_STORAGE_CLASS__#$class#; s#__CACHE_STORAGE_SIZE__#$size#; s#__CACHE_MEMORY_REQUEST__#$req#; s#__CACHE_MEMORY_LIMIT__#$lim#; s#__CACHE_PROXY_REPLICAS__#$replicas#g" \
+    "$HERE/k8s/cache.yaml" | kubectl apply -f - >/dev/null
+  # A changed config (new maxmemory, a user's password) takes a restart; the AOF keeps the keys.
+  kubectl patch statefulset -n cp-cache strata-cache --type merge \
+    -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"cp/config\":\"$(sha256sum "$dir/valkey.conf" | cut -c1-12)\"}}}}}" >/dev/null
+  rm -rf "$dir"
+  kubectl rollout status -n cp-cache statefulset/strata-cache --timeout=10m
+  kubectl rollout status -n cp-cache deploy/cache-proxy --timeout=10m
+  STRATA_CACHE_STATE=on
+  STRATA_CACHE_HOST=$host
+}
+
+strata_cache_tls() {  # strata_cache_tls <host> <dir>: the proxy's CA (kept) and certificate for <host>
+  local host=$1 dir=$2 have
+  have="$(kubectl get secret -n cp-cache strata-cache-tls -o 'jsonpath={.metadata.annotations.cp/host}' 2>/dev/null || true)"
+  if ! kubectl get secret -n cp-cache strata-cache-ca >/dev/null 2>&1; then
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj "/CN=Strata Cache CA" \
+      -keyout "$dir/ca.key" -out "$dir/ca.crt" 2>/dev/null
+    kubectl create secret generic strata-cache-ca -n cp-cache --from-file=ca.key="$dir/ca.key" \
+      --from-file=ca.crt="$dir/ca.crt" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+    have=""
+  fi
+  kubectl get secret -n cp-cache strata-cache-ca -o 'jsonpath={.data.ca\.crt}' | base64 -d >"$dir/ca.crt"
+  STRATA_CACHE_CA_B64="$(base64 -w0 <"$dir/ca.crt")"
+  [ "$have" = "$host" ] && return 0
+  kubectl get secret -n cp-cache strata-cache-ca -o 'jsonpath={.data.ca\.key}' | base64 -d >"$dir/ca.key"
+  printf 'subjectAltName=DNS:%s,DNS:cache-proxy.cp-cache.svc\nextendedKeyUsage=serverAuth\n' "$host" >"$dir/ext.cnf"
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$host" \
+    -keyout "$dir/tls.key" -out "$dir/tls.csr" 2>/dev/null
+  openssl x509 -req -in "$dir/tls.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" -CAcreateserial -days 825 \
+    -extfile "$dir/ext.cnf" -out "$dir/tls.crt" 2>/dev/null
+  kubectl create secret tls strata-cache-tls -n cp-cache --cert="$dir/tls.crt" --key="$dir/tls.key" \
+    --dry-run=client -o yaml | kubectl annotate --local -f - "cp/host=$host" -o yaml | kubectl apply -f - >/dev/null
+  rm -f "$dir/ca.key" "$dir/tls.key"
+}
+
 pg_endpoint_hosts() {  # the NLBs' names, "tx session" ("" until AWS has made them)
   local tx se dir
   dir="$(mktemp -d)"
@@ -711,6 +811,8 @@ control_plane_secret() {
   # The Postgres endpoint's auth_query user (pg_endpoint above): the control plane sets its password.
   local pooler_auth
   pooler_auth="$(secret_field engine-pooler-auth password 2>/dev/null || true)"
+  local cache_admin=""
+  strata_cache_on "$mode" && cache_admin="$(strata_cache_secret admin)"
   env_file() {  # env_file [cluster]: everything, or (cluster) only what is made in the cluster
     [ "${1:-}" = cluster ] || printf 'CP_ADMIN_TOKEN=%s\nCP_MASTER_KEY=%s\nCP_DATABASE_URL=%s\nCP_METRICS_TOKEN=%s\n' \
       "$admin" "$master" "$db" "$metrics"
@@ -722,6 +824,9 @@ control_plane_secret() {
     [ -n "$github" ] && printf '%s' "$github"
     [ -n "$pooler_auth" ] && printf 'CP_PG_POOLER_AUTH_PASSWORD=%s\n' "$pooler_auth"
     [ -n "$valkey" ] && printf 'CP_VALKEY_URL=%s\nCP_VALKEY_TOKEN=%s\n' "$valkey" "$valkey_token"
+    # Strata Cache (strata_cache): the customers' cache and the control plane's own user on it.
+    [ -n "$cache_admin" ] && printf 'CP_STRATA_CACHE_URL=redis://strata-cache.cp-cache.svc:6379/0\nCP_STRATA_CACHE_PASSWORD=%s\n' \
+      "$cache_admin"
     true
   }
   if eso_on "$mode"; then
@@ -1012,6 +1117,14 @@ control_plane() {
     else
       log "the Postgres endpoint's load balancers have no address yet: run the deploy again in a few minutes"
     fi
+  fi
+  # Strata Cache: offered only where strata_cache deployed it (its CA, a public certificate, is shown
+  # to customers for direct TLS connections).
+  if [ "${STRATA_CACHE_STATE:-off}" = on ]; then
+    sets+=(--set-string "config.CP_STRATA_CACHE=on" --set-string "config.CP_STRATA_CACHE_HOST=$STRATA_CACHE_HOST"
+           --set-string "config.CP_STRATA_CACHE_PORT=6380" --set-string "config.CP_STRATA_CACHE_CA_B64=${STRATA_CACHE_CA_B64:-}")
+  else
+    sets+=(--set-string "config.CP_STRATA_CACHE=off")
   fi
   local ingress_file="" url=""
   if [ "$mode" != rehearsal ] && [ -n "$(lb_role "$mode")" ]; then
@@ -1666,6 +1779,7 @@ deploy() {
     engine_own_superuser
   fi
   pg_endpoint "$mode"
+  strata_cache "$mode" "$image" "$([ "$mode" = rehearsal ] && echo Never || echo IfNotPresent)"
   control_plane_secret "$mode"
   if [ "$mode" != rehearsal ] && [ "$mode" = "$WRITER" ]; then
     ensure_directory_db "$image"

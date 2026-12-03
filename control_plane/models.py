@@ -2135,3 +2135,34 @@ class IamTokenContext(Base):
     mfa_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+
+
+# ---- Strata Cache (control_plane/strata/cache) ------------------------------------------------------------
+
+class StrataCache(TimestampMixin, Base):
+    """A project's cache (strata/cache): the Valkey ACL user's generation (the HTTP API's own
+    password is derived from it; a transfer or a rotation bumps it), the customer's password for
+    direct Redis-protocol access (its SHA-256 only, which the server's ACL takes; the password
+    itself is in the secret store by reference only until it is revealed once), direct access and
+    its IP allow-list (off and empty by default), and the meter's last reading (bytes, keys) with
+    whether writes are refused for being over the plan's memory. acl_state is what the server was
+    last given: none | on | off (paused, disabled) | over_quota."""
+    __tablename__ = "strata_caches"
+    project_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    resource_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    generation: Mapped[int] = mapped_column(Integer, default=1)
+    password_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reveal_ref: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    password_set_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    revealed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    direct_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    cidrs: Mapped[list] = mapped_column(JSON, default=list)      # [{"cidr": ..., "label": ...}]
+    used_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
+    keys: Mapped[int] = mapped_column(Integer, default=0)
+    measured_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    over_quota: Mapped[bool] = mapped_column(Boolean, default=False)
+    acl_state: Mapped[str] = mapped_column(String(16), default="none")
+    acl_applied_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)

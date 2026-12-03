@@ -37,7 +37,15 @@ def default_adapters(settings: Settings, vault: Vault) -> list[Adapter]:
     return [MercuryAdapter(vault, settings.data_dir, settings.mercury_admin_url, require_tls=settings.require_db_tls,
                            public_address=settings.mercury_public_address),
             AnalyticsAdapter(vault, settings.data_dir), auth_adapter(), data_api_adapter(), storage_adapter(),
-            WorkspaceAdapter(), ElasticComputeAdapter(), VectorAdapter()]
+            WorkspaceAdapter(), ElasticComputeAdapter(), VectorAdapter(), _cache_adapter()]
+
+
+def _cache_adapter() -> Adapter:
+    # Strata Cache (strata/cache): always registered, so a project's cache can be deleted even after
+    # CP_STRATA_CACHE is turned off; the catalog hides it and enabling is refused while off.
+    from .strata.cache.adapter import CacheAdapter
+
+    return CacheAdapter()
 
 
 def _bind_vector(registry) -> None:
@@ -100,6 +108,16 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
 
         # Strata: with a Teradata system attached, EC is ready only once it answers SELECT 1.
         platform.engine_checks["ec"] = readiness_check
+    # ---- Strata Cache (strata/cache): the adapter reaches the cache through the platform, and the
+    # service is ready only once the project's ACL user exists and signs in.
+    from .strata.cache.adapter import CacheAdapter
+
+    if isinstance(registry._adapters.get("cache"), CacheAdapter):
+        from .strata.cache.service import provision_check as cache_provision_check
+
+        registry._adapters["cache"].bind(platform)
+        platform.engine_checks["cache"] = cache_provision_check
+    # ---- end Strata Cache
     vault.keyring = platform.keyring  # tenant data at rest under the tenant's own key, if it has one
     if directory is not None and not settings.standby:
         from .offboarding import enforce_tombstones
@@ -480,6 +498,11 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
     app.include_router(iam_routes.router)
     app.include_router(strata_iam.router)
     app.include_router(strata_iam_aws.router)
+    # Strata Cache (strata/cache): management under /strata/v1, the HTTP API under /p/{ref}/cache/v1
+    from .strata.cache import routes as strata_cache
+
+    app.include_router(strata_cache.manage)
+    app.include_router(strata_cache.router)
     app.include_router(strata_dataplane.router)
     app.include_router(strata_site.router)
     return app

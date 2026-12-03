@@ -78,6 +78,11 @@ config:
   # Strata's Vercel integration (docs/strata.md, "Vercel"); its client secret is below. Unset: hidden.
   # CP_VERCEL_CLIENT_ID: oac_...
   # CP_VERCEL_INTEGRATION_SLUG: strata-yourcompany
+  # Strata Cache (docs/strata.md, "Cache"; deploy/aws/README.md, "Strata Cache"): off by default.
+  # On, it also needs CP_STRATA_CACHE_URL and CP_STRATA_CACHE_PASSWORD (secrets, below) and, for
+  # direct Redis connections over TLS, CP_STRATA_CACHE_HOST, CP_STRATA_CACHE_PORT and
+  # CP_STRATA_CACHE_CA_FILE. deploy.sh sets it per environment.
+  CP_STRATA_CACHE: "off"
 
 # Outbound email: the SMTP settings can also come from a ConfigMap (envFrom, after the secret), so
 # a mail relay can be switched without a new release. AWS staging's deploy.sh writes cp-mail-env

@@ -634,6 +634,73 @@ Pipelines to customers' S3 buckets run in the controller: when the AWS integrati
 (`aws_integration.tf`), deploy.sh gives the controller the API pods' service account (and so its
 IRSA role) too. Nothing else changes in AWS for pipelines.
 
+## Strata Cache
+
+Projects can enable a Redis-compatible cache (docs/strata.md, "Cache"). It is **off on staging**
+(`enable_strata_cache = false`, so `CP_STRATA_CACHE=off`) and **on in the rehearsal** (kind;
+`STRATA_CACHE=0 deploy.sh rehearsal` turns it off). Turn it on for staging only after a rehearsal
+with it on has passed (CI's `deploy.sh rehearsal`, which then runs the isolation canary's cache
+probes).
+
+What it adds, per region, in its own namespace `cp-cache` (`k8s/cache.yaml`; Pod Security
+`restricted`):
+
+- **one Valkey 8.1** (`valkey/valkey:8.1.11-alpine`, pinned by digest; BSD-3-Clause), a StatefulSet
+  of one with its **append-only file** (`appendfsync everysec`) on a 10 GiB `cp-gp3` volume,
+  `maxmemory 1gb` and `noeviction`, `databases 1`, the `default` user off. Every project shares it,
+  each as its own ACL user limited to `p:<project>:*` (control_plane/strata/cache/acl.py);
+- its **metrics exporter** (`oliver006/redis_exporter:v1.97.0`, pinned by digest; MIT) as a sidecar,
+  signed in as `cp-exporter` (INFO and the like, no keys), scraped as job `strata-cache`;
+- the **TLS proxy** (`deploy/cache-proxy`, two replicas of the control plane's own image) behind an
+  **internet-facing Network Load Balancer** on port 6380, TCP passthrough with **client IP
+  preservation**, so the proxy applies each project's allow-list. TLS ends at the proxy with a
+  certificate from the cluster's own CA (`strata-cache-ca`, made once and kept; customers are
+  shown the CA). The proxy signs in as `cp-proxy`, which may only read who may connect;
+- NetworkPolicies: Valkey (6379) only from the control plane's pods and the proxy, the exporter
+  (9121) only from `cp-monitoring`, no egress at all; the proxy only to Valkey.
+
+Every container runs as non-root with a read-only root filesystem, all capabilities dropped and
+requests and limits set, as the cluster's admission policies require.
+
+Secrets: `deploy.sh` makes the three platform users' passwords once (`strata-cache-users` in
+`cp-cache`), writes `valkey.conf` with their **SHA-256 hashes only** (`cache.py conf`, from
+environment variables, never argv) into `strata-cache-config`, and gives the control plane the
+`cp-admin` password through `cp-secrets` (`CP_STRATA_CACHE_PASSWORD`, with `CP_STRATA_CACHE_URL`).
+Customers' passwords are never on the server in clear either: each project's ACL user holds hashes.
+
+**Cost:** the Valkey pod's 1.25 GiB request on the existing nodes, the 10 GiB volume (about $0.80 a
+month), and **about $16 a month for the load balancer**, plus LCUs.
+
+Turn it on:
+
+```sh
+cd deploy/aws/terraform/staging
+terraform apply -var enable_strata_cache=true
+# optional: only these addresses reach the load balancer at all (projects' lists still apply)
+#   -var 'strata_cache_source_cidrs=["203.0.113.0/24"]'
+cd - && deploy/aws/deploy.sh primary --image <tag>    # and recovery: each region gets its own
+```
+
+The deploy waits for the load balancer's name, puts it in the proxy's certificate and gives it to
+the control plane (`CP_STRATA_CACHE=on`, `CP_STRATA_CACHE_HOST`, `CP_STRATA_CACHE_PORT=6380`,
+`CP_STRATA_CACHE_CA_B64`). A changed `valkey.conf` restarts Valkey; the append-only file keeps the
+keys, and the controller re-creates the projects' ACL users from the store within 30 seconds.
+
+Turn it off: `terraform apply -var enable_strata_cache=false`, then deploy. The control plane stops
+offering it and the proxy and its load balancer are deleted (every direct connection closes). The
+cache and its volume are **kept**, so turning it on again loses no project's keys. `shutdown.sh
+pause` deletes the proxy (and its load balancer); `destroy` deletes the whole namespace with its
+volume.
+
+Each region's cache is its own: a regional failover starts the recovery region's projects with an
+empty cache (it's a cache; the docs say so). Dedicated instances for Pro projects are planned once
+the cluster has room (docs/strata.md, "Cache").
+
+Watch: alerts `CPStrataCacheDown`, `CPStrataCacheMemoryHigh`, `CPStrataCacheMeterStale` and
+`CPStrataCacheUsersFailing` ([runbook](../../docs/runbooks/strata-cache.md)). The proxy logs every
+connection and refusal (project, address, reason; never a password, command or key):
+`kubectl logs -n cp-cache deploy/cache-proxy`.
+
 ## Shared limits
 
 The control plane's rate limits, concurrency caps and the Enterprise MCP tool-list cache
@@ -1198,14 +1265,15 @@ images are deleted along with everything else.
 |---|---|
 | `terraform/bootstrap` | State bucket, GitHub OIDC provider, deploy role |
 | `terraform/modules/region` | One region: VPC, EKS, EFS, KMS, engine backup bucket and role, RDS store, the Valkey for shared limits (`valkey.tf`), the External Secrets Operator's role (`external_secrets.tf`) and the restore drill's (`restore_drill.tf`) |
-| `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, the sample datasets bucket and its roles (`datasets.tf`), the API pods' role for Strata's AWS integration (`aws_integration.tf`), CloudFront, WAF and your own domain's certificate and DNS (`cloudfront.tf`), Amazon SES and email DNS (`mail.tf`), whether the Postgres endpoint is on (`pg_endpoint.tf`), whether each region has a Valkey (`valkey.tf`), the External Secrets Operator (`external_secrets.tf`), restore drills (`restore_drill.tf`), and the uptime check with its alarm and email (`uptime.tf`) |
+| `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, the sample datasets bucket and its roles (`datasets.tf`), the API pods' role for Strata's AWS integration (`aws_integration.tf`), CloudFront, WAF and your own domain's certificate and DNS (`cloudfront.tf`), Amazon SES and email DNS (`mail.tf`), whether the Postgres endpoint is on (`pg_endpoint.tf`), whether Strata Cache is on (`strata_cache.tf`), whether each region has a Valkey (`valkey.tf`), the External Secrets Operator (`external_secrets.tf`), restore drills (`restore_drill.tf`), and the uptime check with its alarm and email (`uptime.tf`) |
 | `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project, rotate secrets, run a restore drill, set up and run the isolation canary |
 | `external_secrets.py` | The External Secrets Operator's `SecretStore` and `ExternalSecret` for each region and role (`deploy.sh` renders them) |
 | `mail.py` | Outbound email: the mail server for each mode (Mailpit, or Postfix to SES or direct), its Service and NetworkPolicy, the control plane's SMTP settings, and `mail check`'s DNS checks (`deploy.sh mail` renders them) |
+| `cache.py` | Strata Cache: `valkey.conf` with the platform users' password hashes, the TLS proxy's Service (a Network Load Balancer on staging) and its address (`deploy.sh strata_cache` renders them; off on staging unless `enable_strata_cache`) |
 | `pg_endpoint.py` | The Postgres endpoint's poolers, load balancer annotations and NetworkPolicy (`deploy.sh` renders them; off unless `enable_pg_endpoint`; the read pooler only with `enable_pg_read_pooler` or `CP_PG_READ_POOLER=on`) |
 | `pg_read_check.py` | `deploy.sh pg-read-check`: the read pooler checked in the cluster (type ro, parity with the transaction pooler, a throwaway login end to end); [Read pooler](#read-pooler) |
 | `edge.py` | The public edge: the load balancer's annotations (CloudFront only, with the secret header), the public address, and pointing CloudFront's origin at the writer's load balancer |
 | `engine_purge.py` | `wipe-projects --purge-engine-backups`: one region's engine archive emptied of everything older than a fresh base backup |
 | `values-staging*.yaml`, `values-rehearsal.yaml` | Chart values for staging, its standby, and the CI rehearsal |
 | `policies/`, `policies.py` | The admission policies (Kyverno's values and the ClusterPolicies) and their renderer and report ([Admission policies](#admission-policies)) |
-| `k8s/` | Tour Job, canary, the isolation canary's CronJob, the restore drill (`restore_drill.py` and its CronJob), the test tenant's Vault, the sample datasets' build and sync Jobs, and the rehearsal's Valkey |
+| `k8s/` | Tour Job, canary, the isolation canary's CronJob, the restore drill (`restore_drill.py` and its CronJob), the test tenant's Vault, the sample datasets' build and sync Jobs, the rehearsal's Valkey, and Strata Cache (`cache.yaml`: the customers' Valkey, its exporter and TLS proxy) |

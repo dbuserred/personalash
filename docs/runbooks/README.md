@@ -27,6 +27,8 @@ Alerts are defined in [`deploy/monitoring/rules`](../../deploy/monitoring/rules)
 | EngineInstancesNotReady, EngineReplicationLag, EngineRecoveryReplicaBehind | warning | [engine-degraded](engine-degraded.md) |
 | EngineArchivingFailing, EngineBackupStale | warning | [engine-backups](engine-backups.md) |
 | EngineReadReplicaLag | warning | [pg-read-replicas](pg-read-replicas.md) |
+| CPStrataCacheDown | page | [strata-cache](strata-cache.md) |
+| CPStrataCacheMemoryHigh, CPStrataCacheMeterStale, CPStrataCacheUsersFailing | warning | [strata-cache](strata-cache.md) |
 
 Procedures: [region failover](region-failover.md) · [zone loss](zone-loss.md)
 

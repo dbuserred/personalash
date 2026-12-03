@@ -52,9 +52,18 @@ class Plan:
     # OAuth apps registered with a Strata project's OAuth server (strata/oauth_server), dynamic
     # registrations included. 0 = no limit.
     max_oauth_clients: int = 0
+    # Strata Cache (strata/cache; docs/strata.md, "Cache"): memory a project's keys may use (refused
+    # writes beyond it), commands a second (HTTP API and TLS together), concurrent Redis-protocol
+    # connections, and one HTTP request's size. Sized for staging's three m7i.large nodes (one
+    # shared 1 GB Valkey): see docs/strata.md for why Pro isn't 1 GB there yet.
+    cache_memory_bytes: int = 30 * 1024 ** 2
+    cache_ops_per_s: int = 1_000
+    cache_connections: int = 30
+    cache_request_bytes: int = 1024 ** 2
 
 
-ALL_SERVICES = frozenset({"mercury", "auth", "data_api", "storage", "analytics", "ec", "vector"})
+ALL_SERVICES = frozenset({"mercury", "auth", "data_api", "storage", "analytics", "ec", "vector",
+                          "cache"})  # cache: offered only with CP_STRATA_CACHE=on (strata/cache)
 
 PLANS: dict[str, Plan] = {
     "free": Plan(
@@ -80,6 +89,8 @@ PLANS: dict[str, Plan] = {
         availability="99.9% monthly for critical management in regions with a qualified recovery "
                      "pair, from Phase 1 (HA-01). None during the private preview.",
         price_multiplier=1.0, enterprise_sso=True, sms_per_day=10_000,
+        cache_memory_bytes=256 * 1024 ** 2, cache_ops_per_s=5_000, cache_connections=250,
+        cache_request_bytes=8 * 1024 ** 2,
     ),
     "committed": Plan(
         "committed", paid=True, compute_cap_cu_s=None, storage_cap_bytes=None,
@@ -91,6 +102,8 @@ PLANS: dict[str, Plan] = {
         services=ALL_SERVICES, restricted_egress=False,
         availability="99.9% monthly for critical management (HA-01), with contract credits.",
         price_multiplier=0.85, customer_managed_keys=True, enterprise_sso=True, sms_per_day=100_000,
+        cache_memory_bytes=1024 ** 3, cache_ops_per_s=10_000, cache_connections=1_000,
+        cache_request_bytes=8 * 1024 ** 2,
     ),
 }
 

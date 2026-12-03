@@ -65,6 +65,19 @@ data:
           # region's engine, which follows the primary through the WAL archive.
           - target_label: engine_role
             replacement: __ENGINE_ROLE__
+      # Strata Cache's Valkey (deploy/aws/k8s/cache.yaml): its exporter's port. No target where the
+      # cache isn't deployed (CPStrataCacheDown then goes by cp_strata_cache_offered).
+      - job_name: strata-cache
+        kubernetes_sd_configs: [{role: pod, namespaces: {names: [cp-cache]}}]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+            regex: strata-cache
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_container_port_name]
+            regex: metrics
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
       - job_name: kube-state-metrics
         static_configs: [{targets: ["kube-state-metrics.cp-monitoring.svc:8080"]}]
       - job_name: prometheus

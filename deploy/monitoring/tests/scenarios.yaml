@@ -313,3 +313,46 @@
     'cnpg_pg_replication_lag{pod="engine-1",engine_role="replica"}': '0+60x30'
     'kube_pod_info{namespace="cp",pod="engine-pooler-read-6d9c-x2k4p"}': '1x30'
   quiet: {EngineReadReplicaLag: 25m}
+
+# Strata Cache (deploy/monitoring/rules/cache.yaml)
+- name: the customers' cache not answering pages, once offered
+  series:
+    'cp_strata_cache_offered': '1x10'
+    'redis_up{job="strata-cache",pod="strata-cache-0"}': '0x10'
+  fires: {CPStrataCacheDown: 5m}
+  quiet: {CPStrataCacheDown: 1m}
+- name: no cache exporter at all while it is offered pages too
+  series:
+    'cp_strata_cache_offered': '1x10'
+  fires: {CPStrataCacheDown: 5m}
+- name: a cache that isn't offered never pages
+  series:
+    'cp_strata_cache_offered': '0x10'
+    'cp_strata_cache_meter_age_seconds': '0+600x10'
+  quiet: {CPStrataCacheDown: 8m, CPStrataCacheMeterStale: 8m}
+- name: a cache that answers does not page
+  series:
+    'cp_strata_cache_offered': '1x10'
+    'redis_up{job="strata-cache",pod="strata-cache-0"}': '1x10'
+  quiet: {CPStrataCacheDown: 8m}
+- name: the cache over 80% of its memory warns
+  series:
+    'redis_memory_used_bytes{job="strata-cache",pod="strata-cache-0"}': '900x20'
+    'redis_memory_max_bytes{job="strata-cache",pod="strata-cache-0"}': '1000x20'
+  fires: {CPStrataCacheMemoryHigh: 15m}
+- name: the cache half full does not
+  series:
+    'redis_memory_used_bytes{job="strata-cache",pod="strata-cache-0"}': '500x20'
+    'redis_memory_max_bytes{job="strata-cache",pod="strata-cache-0"}': '1000x20'
+  quiet: {CPStrataCacheMemoryHigh: 15m}
+- name: a meter that stopped measuring warns
+  series:
+    'cp_strata_cache_offered': '1x30'
+    'cp_strata_cache_meter_age_seconds': '0+60x30'
+  fires: {CPStrataCacheMeterStale: 25m}
+  quiet: {CPStrataCacheMeterStale: 10m}
+- name: cache users the control plane can't fix warn
+  series:
+    'cp_strata_cache_errors': '0 0 2x20'
+  fires: {CPStrataCacheUsersFailing: 20m}
+  quiet: {CPStrataCacheUsersFailing: 10m}
