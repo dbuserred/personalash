@@ -337,9 +337,18 @@ cnpg_crds_check() {  # cnpg_crds_check <chart .tgz>
   kubectl get crd -o json >"$dir/live.json"
   python3 - "$dir/crds.yaml" "$dir/live.json" <<'PY' || { rm -rf "$dir"; die "the CloudNativePG CRDs in the cluster aren't the chart's (above): see docs/runbooks/cnpg-upgrade.md, \"CRDs\""; }
 import json, subprocess, sys
-want = json.loads(subprocess.run(["kubectl", "create", "--dry-run=client", "-o", "json", "-f", sys.argv[1]],
-                                 capture_output=True, text=True, check=True).stdout)
-want = want.get("items", [want])
+out = subprocess.run(["kubectl", "create", "--dry-run=client", "-o", "json", "-f", sys.argv[1]],
+                     capture_output=True, text=True, check=True).stdout
+# kubectl prints one JSON object per document of a multi-document file, one after the other (not a
+# List): read them all, and flatten a List should a kubectl version return one.
+want, dec, i = [], json.JSONDecoder(), 0
+while i < len(out):
+    while i < len(out) and out[i].isspace():
+        i += 1
+    if i == len(out):
+        break
+    obj, i = dec.raw_decode(out, i)
+    want += obj.get("items", [obj]) if obj.get("kind") == "List" else [obj]
 live = {c["metadata"]["name"]: c for c in json.load(open(sys.argv[2]))["items"]}
 
 

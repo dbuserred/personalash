@@ -140,9 +140,10 @@ elif a[:2] == ["get", "pods"] and "json" in a and any("cnpg.io/podRole=instance"
            "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
     print(json.dumps({"items": [pod] * 3}))
 elif a[:2] == ["create", "--dry-run=client"] and any(x.endswith("crds.yaml") for x in a):  # cnpg_crds_check
-    print(json.dumps({"kind": "List", "items": [CRD]}))
+    # Like the real kubectl: one indented JSON object per document of the file, back to back (no List).
+    print(json.dumps(CRD, indent=4)); print(json.dumps(dict(CRD, metadata={"name": "poolers.postgresql.cnpg.io"}), indent=4))
 elif a[:2] == ["get", "crd"]:
-    print(json.dumps({"items": [CRD]}))
+    print(json.dumps({"items": [CRD, dict(CRD, metadata={"name": "poolers.postgresql.cnpg.io"})]}))
 elif a[:3] == ["get", "cluster", "engine"]:
     sys.exit(0 if st.get("engine_exists", True) else 1)
 elif a[0] == "patch" and "cluster" in a and "replica" not in json.loads(a[a.index("-p") + 1])["spec"]:
