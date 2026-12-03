@@ -87,9 +87,13 @@ ENV_NAME="${CP_ENV:-staging}"
 CONFIG_REGION="${CP_CONFIG_REGION:-us-east-1}"   # where to read the deploy config from (it is in both)
 # Charts and images are pinned here; Renovate proposes updates once they are two weeks old
 # (renovate.json reads the "# renovate:" comments and the *_IMAGE pins).
+# CloudNativePG: chart 0.29.2 (2026-11-17), operator 1.30.2 (CNPG_OPERATOR_IMAGE below) and its
+# PgBouncer (deploy/aws/pg_endpoint.py PGBOUNCER_IMAGE) move together, one minor at a time or by
+# the upgrade runbook (docs/runbooks/cnpg-upgrade.md); a bump is rehearsed in place by
+# .github/workflows/cnpg-upgrade.yml from the pins in deploy/ci/cnpg-upgrade-from.env.
 # renovate: datasource=helm registryUrl=https://cloudnative-pg.github.io/charts depName=cloudnative-pg
-CNPG_CHART_VERSION="${CNPG_CHART_VERSION:-0.23.0}"
-CNPG_CHART_SHA256="${CNPG_CHART_SHA256-a7ac3a9b0d5fe754819e0877fb2f1b0921e3f5009a25cbec876f6a147dffbb3e}"  # the .tgz's SHA-256 (fetch_chart); update it with the version. Set empty, a chart is unpinned (a warning)
+CNPG_CHART_VERSION="${CNPG_CHART_VERSION:-0.29.2}"
+CNPG_CHART_SHA256="${CNPG_CHART_SHA256-9df3f074ecaa8af10277ad155899470618ea9a565d7c7c48187bdc7887655960}"  # the .tgz's SHA-256 (fetch_chart); update it with the version. Set empty, a chart is unpinned (a warning)
 ENGINE_IMAGE="${ENGINE_IMAGE:-ghcr.io/cloudnative-pg/postgresql:17.12-system-trixie@sha256:3ff66fa8a4f0debce875b8c5d58d6ce7c3218736a976f70d9dd658ffa81698cc}"  # by digest (admission policies); major 17: not newer than the image's pg_dump; "system" has barman-cloud for backups, and pgvector
 # renovate: datasource=helm registryUrl=https://aws.github.io/eks-charts depName=aws-load-balancer-controller
 LBC_CHART_VERSION="${LBC_CHART_VERSION:-1.13.0}"  # eks/aws-load-balancer-controller
@@ -106,8 +110,9 @@ ESO_CHART_SHA256="${ESO_CHART_SHA256-ed94d41cc67e392ea45e370345eb491b0fdc21387f1
 ESO_IMAGE="${ESO_IMAGE:-ghcr.io/external-secrets/external-secrets:v2.15.0@sha256:6888f243e5f8f7592c6d7fae2a5547c9e33531441b47b53807b9093b25a00e31}"
 # ---- admission policies: pins (deploy/aws/policies/, policies() below) ----------------------------
 # The CloudNativePG operator's own image, by digest (the admission policies admit third-party images
-# by digest only): the chart's appVersion, so update it with CNPG_CHART_VERSION.
-CNPG_OPERATOR_IMAGE="${CNPG_OPERATOR_IMAGE:-ghcr.io/cloudnative-pg/cloudnative-pg:1.25.0@sha256:a27779ed10853ed607659ff9c7c51ae30b6b6c3ce204f58a2bf54c5d25e0e188}"
+# by digest only): the chart's appVersion, so update it with CNPG_CHART_VERSION. 1.30.2, the
+# multi-arch index (2026-11-17).
+CNPG_OPERATOR_IMAGE="${CNPG_OPERATOR_IMAGE:-ghcr.io/cloudnative-pg/cloudnative-pg:1.30.2@sha256:f96f6be3d81ec93819b443c665c575c609342fca840df90d4d87dae314a5b913}"
 # Kyverno 1.19.2 (chart 3.9.2, released 2026-10-21); its images are in policies/kyverno-values.yaml.
 # renovate: datasource=helm registryUrl=https://kyverno.github.io/kyverno depName=kyverno
 KYVERNO_CHART_VERSION="${KYVERNO_CHART_VERSION:-3.9.2}"
@@ -294,17 +299,119 @@ fetch_chart() {  # fetch_chart <repo>/<chart> <version> [sha256]: prints the ver
   printf '%s\n' "$f"
 }
 
+# The operator, its CRDs, RBAC and webhooks, from the pinned chart. The chart carries the CRDs as
+# templates (templates/crds, crds.create: true, each with helm.sh/resource-policy: keep), so this
+# `helm upgrade` updates them with the operator (no `helm upgrade` CRD caveat applies) and an
+# uninstall never deletes them; cnpg_crds_check then proves the cluster serves the chart's schemas
+# before any Cluster or Pooler spec that may use a new field is applied. An operator upgrade
+# restarts every CloudNativePG instance once with the new instance manager (docs/runbooks/
+# cnpg-upgrade.md): replicas first, one at a time, then the primary by switchover (engine_rollout,
+# set before the new operator starts); wait_cluster waits for it.
 operator() {
-  log "CloudNativePG operator $CNPG_CHART_VERSION"
+  log "CloudNativePG operator $CNPG_CHART_VERSION (${CNPG_OPERATOR_IMAGE%@*})"
   helm repo add cnpg https://cloudnative-pg.github.io/charts >/dev/null 2>&1 || true
   local chart
   chart="$(fetch_chart cnpg/cloudnative-pg "$CNPG_CHART_VERSION" "$CNPG_CHART_SHA256")" \
     || die "couldn't download the CloudNativePG chart $CNPG_CHART_VERSION (see the warnings above)"
+  engine_rollout
   # Admission policies: the operator's image by digest, and what it requests (the chart sets none).
+  # Metrics: our own default queries in place of the chart's (deploy/monitoring/cnpg-queries.yaml:
+  # none runs in a tenant's database).
   helm upgrade --install cnpg "$chart" \
     --set-string "image.repository=${CNPG_OPERATOR_IMAGE%%:*}" --set-string "image.tag=${CNPG_OPERATOR_IMAGE#*:}" \
     --set-string resources.requests.cpu=50m --set-string resources.requests.memory=128Mi \
+    --set-file "monitoringQueriesConfigMap.queries=$ROOT/deploy/monitoring/cnpg-queries.yaml" \
     --namespace cnpg-system --create-namespace --wait --timeout 10m
+  cnpg_crds_check "$chart"
+}
+
+# The chart's CRDs, as the API server now serves them: every CRD the chart has exists, serving each
+# of the chart's versions with every field the chart's schema has. A stale CRD (applied by hand, a
+# chart install with crds.create=false) stops the deploy before a spec with fields the old schema
+# would silently prune is applied.
+cnpg_crds_check() {  # cnpg_crds_check <chart .tgz>
+  local dir
+  dir="$(mktemp -d)"
+  helm template cnpg "$1" --namespace cnpg-system --show-only templates/crds/crds.yaml >"$dir/crds.yaml" \
+    || { rm -rf "$dir"; die "couldn't render the CloudNativePG chart's CRDs"; }
+  kubectl get crd -o json >"$dir/live.json"
+  python3 - "$dir/crds.yaml" "$dir/live.json" <<'PY' || { rm -rf "$dir"; die "the CloudNativePG CRDs in the cluster aren't the chart's (above): see docs/runbooks/cnpg-upgrade.md, \"CRDs\""; }
+import json, subprocess, sys
+out = subprocess.run(["kubectl", "create", "--dry-run=client", "-o", "json", "-f", sys.argv[1]],
+                     capture_output=True, text=True, check=True).stdout
+# kubectl prints one JSON object per document of a multi-document file, one after the other (not a
+# List): read them all, and flatten a List should a kubectl version return one.
+want, dec, i = [], json.JSONDecoder(), 0
+while i < len(out):
+    while i < len(out) and out[i].isspace():
+        i += 1
+    if i == len(out):
+        break
+    obj, i = dec.raw_decode(out, i)
+    want += obj.get("items", [obj]) if obj.get("kind") == "List" else [obj]
+live = {c["metadata"]["name"]: c for c in json.load(open(sys.argv[2]))["items"]}
+
+
+def fields(schema, path=""):
+    out = set()
+    if isinstance(schema, dict):
+        for k, v in (schema.get("properties") or {}).items():
+            out |= {f"{path}.{k}"} | fields(v, f"{path}.{k}")
+        out |= fields(schema.get("items"), path + "[]")
+        out |= fields(schema.get("additionalProperties"), path + "{}")
+    return out
+
+
+def versions(crd):
+    return {v["name"]: fields((v.get("schema") or {}).get("openAPIV3Schema")) for v in crd["spec"]["versions"]
+            if v.get("served")}
+
+
+bad = []
+for c in want:
+    name = c["metadata"]["name"]
+    have = live.get(name)
+    if not have:
+        bad.append(f"{name}: missing")
+        continue
+    hv = versions(have)
+    for v, f in versions(c).items():
+        if v not in hv:
+            bad.append(f"{name}: version {v} not served")
+        elif f - hv[v]:
+            bad.append(f"{name} {v}: no {', '.join(sorted(f - hv[v])[:5])}")
+for b in bad:
+    print("  " + b, file=sys.stderr)
+print(f"CloudNativePG CRDs: {len(want) - len(bad)} of {len(want)} as the chart has them", file=sys.stderr)
+sys.exit(1 if bad else 0)
+PY
+  rm -rf "$dir"
+}
+
+# How CloudNativePG rolls the engine's instances, set on an existing engine BEFORE the operator is
+# upgraded (the new operator starts rolling at once, before engine() re-applies the spec): replicas
+# first, then the primary moves by switchover to an already-updated replica (seconds without
+# writes) instead of restarting in place (the default, `restart`: the primary's pod recreated).
+# engine() writes the same two fields.
+engine_rollout() {
+  kubectl get cluster -n "$NS" engine >/dev/null 2>&1 || return 0
+  kubectl patch cluster -n "$NS" engine --type merge \
+    -p '{"spec":{"primaryUpdateStrategy":"unsupervised","primaryUpdateMethod":"switchover"}}' >/dev/null
+}
+
+# A standby region deployed before the writer: CloudNativePG 1.28.3+ makes its metrics exporter's
+# role (cnpg_metrics_exporter) on the writer's primary, and it reaches the standby's replica cluster
+# by replication, so the writer's operator goes first (docs/runbooks/cnpg-upgrade.md). Not a stop:
+# an emergency deploy of the standby must still work while the writer is down.
+writer_operator_check() {  # writer_operator_check <slot>, staging only
+  local mode=$1 img
+  [ "$mode" != "$WRITER" ] || return 0
+  img="$(kubectl --context "cp-$ENV_NAME-$WRITER" --request-timeout=20s get deploy -n cnpg-system cnpg-cloudnative-pg \
+    -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)"
+  if [ -n "$img" ] && [ "$img" != "$CNPG_OPERATOR_IMAGE" ]; then
+    printf 'warning: the %s region (the writer) runs CloudNativePG %s, not %s: upgrade the writer first (docs/runbooks/cnpg-upgrade.md); until it is, this standby'"'"'s engine metrics may be missing\n' \
+      "$WRITER" "${img%@*}" "${CNPG_OPERATOR_IMAGE%@*}" >&2
+  fi
 }
 
 storage_classes() {  # staging only: encrypted gp3 for the engine, EFS for shared files
@@ -389,6 +496,7 @@ engine() {
     bootstrap="$(engine_initdb)"
   fi
   log "engine cluster ($mode)"
+  cnpg_queries
   kubectl apply -n "$NS" -f - <<EOF
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
@@ -399,6 +507,18 @@ spec:
   enableSuperuserAccess: true      # the engine adapter creates databases, roles and grants
   minSyncReplicas: 1               # a commit is on two zones before it is acknowledged (DAT-06)
   maxSyncReplicas: 1
+  # A rolling update (an operator upgrade, a new image) restarts the replicas one at a time, then
+  # moves the primary to an updated replica by switchover, without waiting for a person
+  # (engine_rollout; docs/runbooks/cnpg-upgrade.md). With switchover, CloudNativePG refuses a change
+  # of imageName together with postgresql.parameters: change them in separate deploys.
+  primaryUpdateStrategy: unsupervised
+  primaryUpdateMethod: switchover
+  # Metrics: only our queries (deploy/monitoring/cnpg-queries.yaml, applied as cp-cnpg-queries): the
+  # chart's defaults include one that runs in every database (tenants own theirs), and an operator
+  # upgrade doesn't refresh its earlier copy in this namespace, so they are switched off here.
+  monitoring:
+    disableDefaultQueries: true
+    customQueriesConfigMap: [{name: cp-cnpg-queries, key: queries}]
   postgresql:
     parameters: {max_connections: "400"}
   affinity:
@@ -455,7 +575,10 @@ print("bootstrap: " + json.dumps({"initdb": {
                     "REVOKE CONNECT, TEMPORARY ON DATABASE template1 FROM PUBLIC",
                     "GRANT CONNECT ON DATABASE postgres TO pg_monitor", keep, stats],
     "postInitTemplateSQL": [stats],
-    "postInitApplicationSQL": ["REVOKE CONNECT, TEMPORARY ON DATABASE app FROM PUBLIC", stats],
+    # CloudNativePG's metrics exporter (cnpg_metrics_exporter, in pg_monitor) runs its queries in
+    # the application database: it keeps CONNECT there, no one else does.
+    "postInitApplicationSQL": ["REVOKE CONNECT, TEMPORARY ON DATABASE app FROM PUBLIC",
+                               "GRANT CONNECT ON DATABASE app TO pg_monitor", stats],
 }}))
 PY
 }
@@ -476,9 +599,17 @@ valkey_standin() {
   kubectl rollout status -n "$NS" deploy/valkey --timeout=5m
 }
 
+# The metrics queries every CloudNativePG cluster here uses (engine, store stand-in, restore drill), in
+# place of the operator's defaults: reloaded by the instances when it changes (cnpg.io/reload).
+cnpg_queries() {
+  kubectl create configmap cp-cnpg-queries -n "$NS" --from-file=queries="$ROOT/deploy/monitoring/cnpg-queries.yaml" \
+    --dry-run=client -o yaml | kubectl label --local -f - cnpg.io/reload=true -o yaml | kubectl apply -f - >/dev/null
+}
+
 # Rehearsal only: a one-instance CloudNativePG cluster standing in for RDS.
 store_standin() {
   log "store (stand-in for RDS)"
+  cnpg_queries
   kubectl apply -n "$NS" -f - <<EOF
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
@@ -487,16 +618,44 @@ spec:
   instances: 1
   imageName: $ENGINE_IMAGE
   bootstrap: {initdb: {database: cp, owner: cp}}
+  monitoring:
+    disableDefaultQueries: true
+    customQueriesConfigMap: [{name: cp-cnpg-queries, key: queries}]
   storage: {size: 1Gi}
   resources: {requests: {cpu: 100m, memory: 256Mi}}
 EOF
 }
 
+# Ready, and every instance on this operator's instance manager. Right after an operator upgrade the
+# cluster still reports Ready until the new operator starts its rolling update (each instance pod is
+# recreated with the new image in its bootstrap-controller init container), so Ready alone would let
+# the deploy run on mid-rollout: it waits until spec.instances pods run the pinned operator image
+# and are ready, then for Ready (the switchover done).
 wait_cluster() {
   log "waiting for Postgres cluster $1"
   for _ in $(seq 120); do
     kubectl get cluster -n "$NS" "$1" >/dev/null 2>&1 && break
     sleep 2
+  done
+  local deadline=$((SECONDS + ${CNPG_ROLLOUT_TIMEOUT_S:-2400})) left shown=""
+  while :; do
+    left="$(kubectl get cluster -n "$NS" "$1" -o json 2>/dev/null \
+      | python3 -c 'import json,subprocess,sys
+c = json.load(sys.stdin); want = int(c["spec"].get("instances", 1))
+pods = json.loads(subprocess.run(["kubectl", "get", "pods", "-n", c["metadata"]["namespace"], "-o", "json", "-l",
+                  "cnpg.io/cluster=%s,cnpg.io/podRole=instance" % c["metadata"]["name"]],
+                  capture_output=True, text=True, check=True).stdout)["items"]
+cur = [p for p in pods if not p["metadata"].get("deletionTimestamp")
+       and any(i["name"] == "bootstrap-controller" and i["image"] == sys.argv[1] for i in p["spec"].get("initContainers", []))
+       and any(s["type"] == "Ready" and s["status"] == "True" for s in (p.get("status") or {}).get("conditions", []))]
+print(max(want - len(cur), 0))' "$CNPG_OPERATOR_IMAGE" 2>/dev/null || echo "?")"
+    [ "$left" = 0 ] && break
+    [ "$SECONDS" -lt "$deadline" ] || die "cluster $1: $left instance(s) not on ${CNPG_OPERATOR_IMAGE%@*} or not ready after $(( ${CNPG_ROLLOUT_TIMEOUT_S:-2400} / 60 )) minutes (kubectl get cluster,pods -n $NS; docs/runbooks/cnpg-upgrade.md)"
+    if [ "$left" != "$shown" ]; then
+      log "cluster $1: $left instance(s) still to start on ${CNPG_OPERATOR_IMAGE%@*}"
+      shown=$left
+    fi
+    sleep 10
   done
   kubectl wait -n "$NS" --for=condition=Ready "cluster/$1" --timeout=20m
 }
@@ -1921,8 +2080,16 @@ deploy() {
   fi
   kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
   [ "$mode" != rehearsal ] && set_topology "$mode"
-  policies "$mode"  # admission policies first: everything after is admitted (or reported) by them
+  [ "$mode" = rehearsal ] || writer_operator_check "$mode"
+  # Admission policies first: everything after is admitted (or reported) by them. Then the
+  # operator and its CRDs, before any Cluster or Pooler spec is applied.
+  policies "$mode"
   operator
+  # Poolers an earlier deploy made name the PgBouncer image the policies pinned then; strata-poolers
+  # now names this one's, so (in Enforce) the controller's pg_hba patches are refused until the
+  # Poolers are re-applied. Re-applied here, at once, rather than after the engine's rolling update
+  # (pg_endpoint below applies them again, unchanged).
+  if kubectl get pooler -n "$NS" engine-pooler-tx >/dev/null 2>&1; then pg_endpoint "$mode"; fi
   if [ "$mode" = rehearsal ]; then
     store_standin
     valkey_standin

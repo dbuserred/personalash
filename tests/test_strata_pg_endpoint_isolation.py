@@ -4,8 +4,8 @@ auth user, and through Fivetran's loader to its own owner.
 
 Tenants here are made by the platform's own functions (RealPostgres.ensure_database,
 endpoint.ensure_direct / ensure_loader) on a real engine (CP_TEST_MERCURY_URL); the pooler is a
-PgBouncer configured as CloudNativePG configures a Pooler (tests/pgbouncer_cnpg.py: no auth_dbname,
-so the auth query runs in the project's own database). The replica test needs a streaming standby
+PgBouncer configured as CloudNativePG configures a Pooler (tests/pgbouncer_cnpg.py: auth_dbname
+postgres, so the auth query runs there whatever database the client names). The replica test needs a streaming standby
 (CP_TEST_PG_REPLICA_PORT)."""
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from control_plane.strata.pipelines import endpoint as E
 from control_plane.strata.pipelines import pooler as PO
 from control_plane.strata.teradata.cloud import limits as td_limits
 from tests.conftest import MERCURY_URL
-from tests.pgbouncer_cnpg import PGBOUNCER, CnpgBouncer, deploy_module
+from tests.pgbouncer_cnpg import AUTH_DBNAME, PGBOUNCER, CnpgBouncer, deploy_module
 
 REPLICA_PORT = int(os.environ.get("CP_TEST_PG_REPLICA_PORT") or 0)
 BOUNCER_PORT = int(os.environ.get("CP_TEST_PGBOUNCER_PORT") or 0) or None
@@ -249,8 +249,9 @@ def test_twenty_projects_signing_in_do_not_lock_every_other_project_out():
 
 @needs_bouncer
 def test_idle_auth_connections_close_and_pooled_ones_are_still_reused():
-    """server_idle_timeout (30 s in the Poolers; 1 s here) closes the auth pool's idle connection to a
-    project's database; a login's own server connection is reused while it is busy."""
+    """server_idle_timeout (30 s in the Poolers; 1 s here) closes the auth pool's idle connection; a
+    login's own server connection is reused while it is busy. The auth pool is in `postgres`
+    (CloudNativePG's auth_dbname), never in the project's database."""
     b = backend()
     _reset_auth_user(b)
     t = Tenant(b, "dddd4444")
@@ -261,9 +262,9 @@ def test_idle_auth_connections_close_and_pooled_ones_are_still_reused():
             with pb.connect(t.login, t.password, t.db) as c:
                 pids.add(c.execute("select pg_backend_pid()").fetchone()[0])
         assert len(pids) == 1, "a login's server connection wasn't reused"
-        assert auth_sessions(t.db) >= 1
+        assert auth_sessions(AUTH_DBNAME) >= 1 and auth_sessions(t.db) == 0
         deadline = time.monotonic() + 10
-        while auth_sessions(t.db):
+        while auth_sessions(AUTH_DBNAME):
             assert time.monotonic() < deadline, "the idle auth connection was kept"
             time.sleep(0.2)
     finally:
@@ -680,11 +681,11 @@ def test_an_address_on_no_list_gets_the_same_answer_for_every_name():
 
 
 @needs_bouncer
-@pytest.mark.xfail(strict=True, reason="accepted, documented (TM-PGEP-12): PgBouncer runs the auth query in the "
-                                       "database asked for before pg_hba, so which databases exist (and the auth "
-                                       "user's CONNECT) shows, and each attempt starts a backend; the NLB's source "
-                                       "ranges and the auth user's limit bound it")
-def test_an_address_on_no_list_learns_nothing_about_databases_or_starts_a_backend():
+def test_an_address_on_no_list_learns_nothing_about_databases():
+    """With CloudNativePG's auth_dbname (1.28+: the auth query always runs in `postgres`), a project's
+    database, the cluster's own and one that doesn't exist get the same refusal: which databases
+    exist no longer shows (TM-PGEP-12; under 1.25 the query ran in the database named, and they
+    differed)."""
     b = backend()
     _reset_auth_user(b)
     a = Tenant(b, "aaaa1111")
@@ -694,6 +695,24 @@ def test_an_address_on_no_list_learns_nothing_about_databases_or_starts_a_backen
         store_db = _answer(pb, "o_ffffffffffffffffffff_direct", "postgres")
         missing_db = _answer(pb, "o_ffffffffffffffffffff_direct", "b_doesnotexist")
         assert project_db == store_db == missing_db, (project_db, store_db, missing_db)
+        assert "connected" not in project_db
+    finally:
+        pb.close()
+        a.cleanup()
+
+
+@needs_bouncer
+@pytest.mark.xfail(strict=True, reason="accepted, documented (TM-PGEP-12): PgBouncer runs the auth query before "
+                                       "pg_hba, so an attempt from an address on no list still needs an auth "
+                                       "connection to the engine (in `postgres`, one pool per pooler pod); the "
+                                       "NLB's source ranges and the auth user's limit bound it")
+def test_an_address_on_no_list_starts_no_backend():
+    b = backend()
+    _reset_auth_user(b)
+    a = Tenant(b, "aaaa1111")
+    pb = bouncer(PO.rules([(a.db, [a.login], ["203.0.113.0/24"])]))
+    try:
+        _answer(pb, "o_ffffffffffffffffffff_direct", a.db)
         assert not any("cp_pooler_auth@" in line and "new connection to server" in line
                        for line in pb.log().splitlines())
     finally:

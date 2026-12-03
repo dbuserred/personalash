@@ -365,6 +365,8 @@ jobs:
           # The mail relay's images (deploy.sh mail): MAILPIT_IMAGE and POSTFIX_IMAGE; and the External
           # Secrets Operator's (staging): ESO_IMAGE.
           engine="$engine $(sed -n 's/^\(MAILPIT\|POSTFIX\|ESO\|CNPG_OPERATOR\)_IMAGE="\${[A-Z_]*:-\(.*\)}".*/\2/p' deploy/aws/deploy.sh)"
+          # The endpoint's PgBouncer (deploy/aws/pg_endpoint.py PGBOUNCER_IMAGE, internet-facing).
+          engine="$engine $(python3 -c 'import importlib.util as u; s = u.spec_from_file_location("p", "deploy/aws/pg_endpoint.py"); m = u.module_from_spec(s); s.loader.exec_module(m); print(m.PGBOUNCER_IMAGE)')"
           # Kyverno's (the admission policies; deploy/aws/policies/kyverno-values.yaml).
           engine="$engine $(awk '/repository: kyverno\//{r=$2} /tag: v/{if (r) print "ghcr.io/" r ":" $2; r=""}' deploy/aws/policies/kyverno-values.yaml | sort -u)"
           # Monitoring, the staging fixtures and the rehearsal's Valkey (deploy/aws/k8s/valkey.yaml), and
@@ -564,10 +566,11 @@ jobs:
           pip install -q pyyaml
           bash -n deploy/aws/deploy.sh
           python3 -c "import sys,yaml; [list(yaml.safe_load_all(open(f))) for f in sys.argv[1:]]" \
-            deploy/aws/k8s/*.yaml deploy/monitoring/k8s/*.yaml deploy/monitoring/rules/*.yaml deploy/aws/policies/*.yaml
+            deploy/aws/k8s/*.yaml deploy/monitoring/k8s/*.yaml deploy/monitoring/rules/*.yaml deploy/aws/policies/*.yaml \
+            deploy/monitoring/cnpg-queries.yaml
           python3 -m py_compile deploy/aws/k8s/canary.py deploy/aws/mail.py deploy/aws/k8s/restore_drill.py \
             deploy/aws/external_secrets.py deploy/aws/policies.py deploy/ci/provenance.py \
-            deploy/aws/pg_endpoint.py deploy/aws/pg_read_check.py deploy/aws/cache.py
+            deploy/aws/pg_endpoint.py deploy/aws/pg_read_check.py deploy/aws/cache.py deploy/ci/cnpg_upgrade_probe.py
           bash -n deploy/aws/shutdown.sh deploy/ci/sign_image.sh deploy/ci/kind_publish.sh
           python3 -c "import json; json.load(open('renovate.json'))"
       - name: Alert rules (promtool) and Alertmanager config (amtool)

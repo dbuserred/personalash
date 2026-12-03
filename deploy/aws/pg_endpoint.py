@@ -36,6 +36,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import re
 import sys
 
 POOLERS = (("engine-pooler-tx", "transaction"), ("engine-pooler-session", "session"))
@@ -62,39 +64,62 @@ PARAMETERS = {
     # prober's made-up names are freed 2 minutes after it stops instead of an hour (the default).
     "autodb_idle_timeout": "120",
 }
-# TLS: CloudNativePG writes PgBouncer's client TLS itself (client_tls_sslmode=prefer, the cluster's
-# certificate) and refuses that parameter from us; plaintext is refused by pg_hba instead, whose first
-# rules reject every hostnossl connection (CLOSED) and whose project rules are hostssl only.
-# The parameters CloudNativePG 1.25 accepts (api/v1/pooler_webhook.go,
+# TLS: CloudNativePG writes PgBouncer's client TLS itself (client_tls_sslmode=prefer by default, the
+# cluster's certificate). Since 1.30 it also accepts client_tls_sslmode (and auth_type, auth_user, the
+# TLS ciphers and server_tls_sslmode) as parameters; we set none of them (CNPG_OWN_PARAMETERS):
+# plaintext is refused by pg_hba, whose first rules reject every hostnossl connection (CLOSED) and
+# whose project rules are hostssl only, and auth_type stays CloudNativePG's hba.
+# CloudNativePG's pgbouncer.ini (pkg/management/pgbouncer/config/config.go) also sets
+# `auth_dbname = postgres` (since 1.28; 1.25 set none): the auth query runs in `postgres` whatever
+# database the client names (control_plane/strata/pipelines/endpoint.py installs the lookup there).
+# The parameters CloudNativePG 1.30.2 accepts (internal/webhook/v1/pooler_webhook.go at v1.30.2,
 # AllowedPgbouncerGenericConfigurationParameters); anything else is refused at admission.
 CNPG_ALLOWED_PARAMETERS = frozenset((
-    "application_name_add_host", "autodb_idle_timeout", "cancel_wait_timeout", "client_idle_timeout",
-    "client_login_timeout", "default_pool_size", "disable_pqexec", "dns_max_ttl", "dns_nxdomain_ttl",
+    "application_name_add_host", "auth_type", "auth_user", "autodb_idle_timeout", "cancel_wait_timeout",
+    "client_idle_timeout", "client_login_timeout", "client_tls_ciphers", "client_tls_sslmode",
+    "client_tls13_ciphers", "default_pool_size", "disable_pqexec", "dns_max_ttl", "dns_nxdomain_ttl",
     "idle_transaction_timeout", "ignore_startup_parameters", "listen_backlog", "log_connections",
     "log_disconnections", "log_pooler_errors", "log_stats", "max_client_conn", "max_db_connections",
     "max_packet_size", "max_prepared_statements", "max_user_connections", "min_pool_size", "pkt_buf",
     "query_timeout", "query_wait_timeout", "reserve_pool_size", "reserve_pool_timeout", "sbuf_loopcnt",
     "server_check_delay", "server_check_query", "server_connect_timeout", "server_fast_close",
     "server_idle_timeout", "server_lifetime", "server_login_retry", "server_reset_query",
-    "server_reset_query_always", "server_round_robin", "server_tls_ciphers", "server_tls_protocols",
-    "stats_period", "suspend_timeout", "tcp_defer_accept", "tcp_keepalive", "tcp_keepcnt",
-    "tcp_keepidle", "tcp_keepintvl", "tcp_socket_buffer", "tcp_user_timeout", "track_extra_parameters",
-    "verbose",
+    "server_reset_query_always", "server_round_robin", "server_tls_ciphers", "server_tls13_ciphers",
+    "server_tls_protocols", "server_tls_sslmode", "stats_period", "suspend_timeout", "tcp_defer_accept",
+    "tcp_keepalive", "tcp_keepcnt", "tcp_keepidle", "tcp_keepintvl", "tcp_socket_buffer",
+    "tcp_user_timeout", "track_extra_parameters", "verbose",
 ))
+# Allowed, but CloudNativePG's (or pg_hba's) to decide: PARAMETERS never sets them.
+CNPG_OWN_PARAMETERS = frozenset(("auth_type", "auth_user", "client_tls_sslmode", "server_tls_sslmode"))
 # ---- the pooler pods (deploy/aws/policies: digests, requests, restricted security) ----
-# Every Pooler's pod, from Pooler.spec.template, which CloudNativePG (1.25, pkg/specs/pgbouncer/
-# deployments.go) merges with its own: it keeps our pgbouncer image (it only fills in an empty one)
-# and every container's resources; it sets the pod's and both containers' securityContext itself
-# (non-root uid 998, drop ALL, read-only root, no privilege escalation, RuntimeDefault seccomp:
-# the values below, written here too so the manifest says so); it mounts an emptyDir at /controller
-# (PgBouncer's config, socket and temporary files: /controller/tmp) and the cluster's CA and server
-# certificate as secrets; no host namespaces, no hostPath. The init container `bootstrap-controller`
-# runs the operator's own image (the operator's install pins that, not this file).
-# The PgBouncer image the operator ships with (1.25.0's DefaultPgbouncerImage), pinned by digest
-# (the multi-arch index). Update it with the operator. Not affected by CVE-2025-12819 (< 1.25.1):
-# the auth_query is schema-qualified, lookup() pins its search_path, track_extra_parameters unset.
-PGBOUNCER_IMAGE = ("ghcr.io/cloudnative-pg/pgbouncer:1.23.0"
-                   "@sha256:84d52334c3ea8fa3961c3f34ec50e5c6b12d46ad8aa77f0d1b67ee332768c2d6")
+# Every Pooler's pod, from Pooler.spec.template, which CloudNativePG (1.30, pkg/specs/pgbouncer/
+# deployments.go) merges with its own: it keeps our pgbouncer image (an image in the template wins
+# over spec.pgbouncer.image, an image catalog and the operator's default: internal/controller/
+# pooler_image.go) and every container's resources (the init container gets the Pooler's own only
+# where the template sets none); it sets the pod's and both containers' securityContext itself
+# (non-root uid 998, gid and fsGroup 996, drop ALL, read-only root, not privileged, no privilege
+# escalation, RuntimeDefault seccomp: the values below, written here too so the manifest says so);
+# it mounts an emptyDir at /controller (PgBouncer's config, socket and temporary files:
+# /controller/tmp) and the cluster's CA and server certificate as secrets; no host namespaces, no
+# hostPath. The init container `bootstrap-controller` runs the operator's own image (the operator's
+# install pins that, not this file).
+# The PgBouncer image the operator ships with (1.30.2's DefaultPgbouncerImage, pgbouncer:1.26.1),
+# pinned by digest (the multi-arch index): the 2026-11-12 build (tag 1.26.1-202611121015-trixie),
+# the newest one at least two weeks old; the 1.26.1 tag has since moved to rebuilds of the same
+# PgBouncer package on a newer Debian base, which Renovate proposes once they are two weeks old.
+# Update it with the operator. 1.26.1 fixes the pre-authentication crashes and hangs of 1.23 to
+# 1.26.0 (CVE-2026-6664, -6668, -19888, -107348, -107349) and the SCRAM impersonation
+# CVE-2026-107350. Not affected by CVE-2025-12819 either way: the auth_query is schema-qualified,
+# lookup() pins its search_path, and the engine (Postgres 17) doesn't report search_path, which
+# PgBouncer 1.26 tracks by default only on Postgres 18.
+# PGBOUNCER_IMAGE in the environment replaces it, pinned the same way or refused (the operator
+# upgrade rehearsal first deploys the previous pin: deploy/ci/cnpg-upgrade-from.env).
+PGBOUNCER_IMAGE = os.environ.get("PGBOUNCER_IMAGE") or (
+    "ghcr.io/cloudnative-pg/pgbouncer:1.26.1"
+    "@sha256:6c91fd7383b8b098bc0c3b71dba4e98bd568c0d301b9fc66027fbc23259c6a7d")
+if not re.fullmatch(r"ghcr\.io/cloudnative-pg/pgbouncer:[A-Za-z0-9][A-Za-z0-9._-]*@sha256:[0-9a-f]{64}", PGBOUNCER_IMAGE):
+    raise SystemExit("PGBOUNCER_IMAGE must be ghcr.io/cloudnative-pg/pgbouncer:<tag>@sha256:<digest>, "
+                     f"not {PGBOUNCER_IMAGE!r}")
 SECURITY_CONTEXT = {
     "runAsNonRoot": True, "allowPrivilegeEscalation": False, "privileged": False,
     "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]},

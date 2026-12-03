@@ -88,6 +88,10 @@ def cluster_manifest(cfg: dict) -> dict:
                                   "s3Credentials": {"inheritFromIAMRole": True}, "wal": {"compression": "gzip"}},
         }],
     }
+    # Only the platform's metrics queries (deploy.sh cnpg_queries): never the operator's defaults, one
+    # of which runs in every database, and the restored copy holds every tenant's.
+    spec["monitoring"] = {"disableDefaultQueries": True,
+                          "customQueriesConfigMap": [{"name": "cp-cnpg-queries", "key": "queries"}]}
     if cfg["role_arn"]:
         spec["serviceAccountTemplate"] = {"metadata": {"annotations": {"eks.amazonaws.com/role-arn": cfg["role_arn"]}}}
     return {"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster",

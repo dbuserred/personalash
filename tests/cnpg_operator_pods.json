@@ -1,0 +1,3263 @@
+{
+ "generated_by": "CloudNativePG v1.30.2 pkg/specs (NewInstance, CreatePrimaryJobViaInitdb, JoinReplicaInstance, CreatePrimaryJobViaRecovery) and pkg/specs/pgbouncer (Deployment), for deploy.sh's engine (rehearsal and staging shapes) and store Clusters and pg_endpoint.py's three Poolers; images are placeholders",
+ "pods": [
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "labels": {
+     "app.kubernetes.io/component": "database",
+     "app.kubernetes.io/instance": "engine",
+     "app.kubernetes.io/managed-by": "cloudnative-pg",
+     "app.kubernetes.io/name": "postgresql",
+     "app.kubernetes.io/version": "17",
+     "cnpg.io/cluster": "engine",
+     "cnpg.io/instanceName": "engine-1",
+     "cnpg.io/podRole": "instance"
+    },
+    "name": "engine-instance",
+    "namespace": "cp"
+   },
+   "spec": {
+    "affinity": {
+     "podAntiAffinity": {
+      "requiredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "labelSelector": {
+         "matchExpressions": [
+          {
+           "key": "cnpg.io/cluster",
+           "operator": "In",
+           "values": [
+            "engine"
+           ]
+          },
+          {
+           "key": "cnpg.io/podRole",
+           "operator": "In",
+           "values": [
+            "instance"
+           ]
+          }
+         ]
+        },
+        "topologyKey": "topology.kubernetes.io/zone"
+       }
+      ]
+     }
+    },
+    "containers": [
+     {
+      "command": [
+       "/controller/manager",
+       "instance",
+       "run",
+       "--status-port-tls",
+       "--log-level=info"
+      ],
+      "env": [
+       {
+        "name": "PGDATA",
+        "value": "/var/lib/postgresql/data/pgdata"
+       },
+       {
+        "name": "POD_NAME",
+        "value": "engine-1"
+       },
+       {
+        "name": "NAMESPACE",
+        "value": "cp"
+       },
+       {
+        "name": "CLUSTER_NAME",
+        "value": "engine"
+       },
+       {
+        "name": "PSQL_HISTORY",
+        "value": "/controller/tmp/.psql_history"
+       },
+       {
+        "name": "PGPORT",
+        "value": "5432"
+       },
+       {
+        "name": "PGHOST",
+        "value": "/controller/run"
+       },
+       {
+        "name": "TMPDIR",
+        "value": "/controller/tmp"
+       }
+      ],
+      "image": "__ENGINE_IMAGE__",
+      "livenessProbe": {
+       "httpGet": {
+        "path": "/healthz",
+        "port": 8000,
+        "scheme": "HTTPS"
+       },
+       "periodSeconds": 10,
+       "timeoutSeconds": 5
+      },
+      "name": "postgres",
+      "ports": [
+       {
+        "containerPort": 5432,
+        "name": "postgresql",
+        "protocol": "TCP"
+       },
+       {
+        "containerPort": 9187,
+        "name": "metrics",
+        "protocol": "TCP"
+       },
+       {
+        "containerPort": 8000,
+        "name": "status",
+        "protocol": "TCP"
+       }
+      ],
+      "readinessProbe": {
+       "httpGet": {
+        "path": "/readyz",
+        "port": 8000,
+        "scheme": "HTTPS"
+       },
+       "periodSeconds": 10,
+       "timeoutSeconds": 5
+      },
+      "resources": {
+       "requests": {
+        "cpu": "100m",
+        "memory": "256Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "startupProbe": {
+       "failureThreshold": 360,
+       "httpGet": {
+        "path": "/startupz",
+        "port": 8000,
+        "scheme": "HTTPS"
+       },
+       "periodSeconds": 10,
+       "timeoutSeconds": 5
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "hostname": "engine-1",
+    "initContainers": [
+     {
+      "command": [
+       "/manager",
+       "bootstrap",
+       "/controller/manager",
+       "--log-level=info"
+      ],
+      "image": "__CNPG_OPERATOR_IMAGE__",
+      "name": "bootstrap-controller",
+      "resources": {
+       "requests": {
+        "cpu": "100m",
+        "memory": "256Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "securityContext": {
+     "fsGroup": 26,
+     "runAsGroup": 26,
+     "runAsNonRoot": true,
+     "runAsUser": 26,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "serviceAccountName": "engine",
+    "terminationGracePeriodSeconds": 1800,
+    "volumes": [
+     {
+      "name": "pgdata",
+      "persistentVolumeClaim": {
+       "claimName": "engine-1"
+      }
+     },
+     {
+      "emptyDir": {},
+      "name": "scratch-data"
+     },
+     {
+      "emptyDir": {
+       "medium": "Memory"
+      },
+      "name": "shm"
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "labels": {
+     "app.kubernetes.io/component": "database",
+     "app.kubernetes.io/instance": "engine",
+     "app.kubernetes.io/managed-by": "cloudnative-pg",
+     "app.kubernetes.io/name": "postgresql",
+     "app.kubernetes.io/version": "17",
+     "cnpg.io/cluster": "engine",
+     "cnpg.io/instanceName": "engine-1",
+     "cnpg.io/jobRole": "initdb"
+    },
+    "name": "engine-initdb",
+    "namespace": "cp"
+   },
+   "spec": {
+    "affinity": {
+     "podAntiAffinity": {
+      "requiredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "labelSelector": {
+         "matchExpressions": [
+          {
+           "key": "cnpg.io/cluster",
+           "operator": "In",
+           "values": [
+            "engine"
+           ]
+          },
+          {
+           "key": "cnpg.io/podRole",
+           "operator": "In",
+           "values": [
+            "instance"
+           ]
+          }
+         ]
+        },
+        "topologyKey": "topology.kubernetes.io/zone"
+       }
+      ]
+     }
+    },
+    "containers": [
+     {
+      "command": [
+       "/controller/manager",
+       "instance",
+       "init",
+       "--initdb-flags",
+       "--encoding=UTF8 --lc-collate=C --lc-ctype=C",
+       "--app-db-name",
+       "app",
+       "--app-user",
+       "app",
+       "--log-level=info"
+      ],
+      "env": [
+       {
+        "name": "PGDATA",
+        "value": "/var/lib/postgresql/data/pgdata"
+       },
+       {
+        "name": "POD_NAME",
+        "value": "engine-1-initdb"
+       },
+       {
+        "name": "NAMESPACE",
+        "value": "cp"
+       },
+       {
+        "name": "CLUSTER_NAME",
+        "value": "engine"
+       },
+       {
+        "name": "PSQL_HISTORY",
+        "value": "/controller/tmp/.psql_history"
+       },
+       {
+        "name": "PGPORT",
+        "value": "5432"
+       },
+       {
+        "name": "PGHOST",
+        "value": "/controller/run"
+       },
+       {
+        "name": "TMPDIR",
+        "value": "/controller/tmp"
+       },
+       {
+        "name": "APP_USERNAME",
+        "valueFrom": {
+         "secretKeyRef": {
+          "key": "username",
+          "name": "engine-app",
+          "optional": false
+         }
+        }
+       }
+      ],
+      "image": "__ENGINE_IMAGE__",
+      "name": "initdb",
+      "resources": {
+       "requests": {
+        "cpu": "100m",
+        "memory": "256Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "hostname": "engine-1-initdb",
+    "initContainers": [
+     {
+      "command": [
+       "/manager",
+       "bootstrap",
+       "/controller/manager",
+       "--log-level=info"
+      ],
+      "image": "__CNPG_OPERATOR_IMAGE__",
+      "name": "bootstrap-controller",
+      "resources": {
+       "requests": {
+        "cpu": "100m",
+        "memory": "256Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "restartPolicy": "Never",
+    "securityContext": {
+     "fsGroup": 26,
+     "runAsGroup": 26,
+     "runAsNonRoot": true,
+     "runAsUser": 26,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "serviceAccountName": "engine",
+    "volumes": [
+     {
+      "name": "pgdata",
+      "persistentVolumeClaim": {
+       "claimName": "engine-1"
+      }
+     },
+     {
+      "emptyDir": {},
+      "name": "scratch-data"
+     },
+     {
+      "emptyDir": {
+       "medium": "Memory"
+      },
+      "name": "shm"
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "labels": {
+     "app.kubernetes.io/component": "database",
+     "app.kubernetes.io/instance": "engine",
+     "app.kubernetes.io/managed-by": "cloudnative-pg",
+     "app.kubernetes.io/name": "postgresql",
+     "app.kubernetes.io/version": "17",
+     "cnpg.io/cluster": "engine",
+     "cnpg.io/instanceName": "engine-2",
+     "cnpg.io/jobRole": "join"
+    },
+    "name": "engine-join",
+    "namespace": "cp"
+   },
+   "spec": {
+    "affinity": {
+     "podAntiAffinity": {
+      "requiredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "labelSelector": {
+         "matchExpressions": [
+          {
+           "key": "cnpg.io/cluster",
+           "operator": "In",
+           "values": [
+            "engine"
+           ]
+          },
+          {
+           "key": "cnpg.io/podRole",
+           "operator": "In",
+           "values": [
+            "instance"
+           ]
+          }
+         ]
+        },
+        "topologyKey": "topology.kubernetes.io/zone"
+       }
+      ]
+     }
+    },
+    "containers": [
+     {
+      "command": [
+       "/controller/manager",
+       "instance",
+       "join",
+       "--parent-node",
+       "engine-rw",
+       "--log-level=info"
+      ],
+      "env": [
+       {
+        "name": "PGDATA",
+        "value": "/var/lib/postgresql/data/pgdata"
+       },
+       {
+        "name": "POD_NAME",
+        "value": "engine-2-join"
+       },
+       {
+        "name": "NAMESPACE",
+        "value": "cp"
+       },
+       {
+        "name": "CLUSTER_NAME",
+        "value": "engine"
+       },
+       {
+        "name": "PSQL_HISTORY",
+        "value": "/controller/tmp/.psql_history"
+       },
+       {
+        "name": "PGPORT",
+        "value": "5432"
+       },
+       {
+        "name": "PGHOST",
+        "value": "/controller/run"
+       },
+       {
+        "name": "TMPDIR",
+        "value": "/controller/tmp"
+       }
+      ],
+      "image": "__ENGINE_IMAGE__",
+      "name": "join",
+      "resources": {
+       "requests": {
+        "cpu": "100m",
+        "memory": "256Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "hostname": "engine-2-join",
+    "initContainers": [
+     {
+      "command": [
+       "/manager",
+       "bootstrap",
+       "/controller/manager",
+       "--log-level=info"
+      ],
+      "image": "__CNPG_OPERATOR_IMAGE__",
+      "name": "bootstrap-controller",
+      "resources": {
+       "requests": {
+        "cpu": "100m",
+        "memory": "256Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "restartPolicy": "Never",
+    "securityContext": {
+     "fsGroup": 26,
+     "runAsGroup": 26,
+     "runAsNonRoot": true,
+     "runAsUser": 26,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "serviceAccountName": "engine",
+    "volumes": [
+     {
+      "name": "pgdata",
+      "persistentVolumeClaim": {
+       "claimName": "engine-2"
+      }
+     },
+     {
+      "emptyDir": {},
+      "name": "scratch-data"
+     },
+     {
+      "emptyDir": {
+       "medium": "Memory"
+      },
+      "name": "shm"
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "labels": {
+     "app.kubernetes.io/component": "database",
+     "app.kubernetes.io/instance": "engine",
+     "app.kubernetes.io/managed-by": "cloudnative-pg",
+     "app.kubernetes.io/name": "postgresql",
+     "app.kubernetes.io/version": "17",
+     "cnpg.io/cluster": "engine",
+     "cnpg.io/instanceName": "engine-1",
+     "cnpg.io/jobRole": "full-recovery"
+    },
+    "name": "engine-full-recovery",
+    "namespace": "cp"
+   },
+   "spec": {
+    "affinity": {
+     "podAntiAffinity": {
+      "requiredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "labelSelector": {
+         "matchExpressions": [
+          {
+           "key": "cnpg.io/cluster",
+           "operator": "In",
+           "values": [
+            "engine"
+           ]
+          },
+          {
+           "key": "cnpg.io/podRole",
+           "operator": "In",
+           "values": [
+            "instance"
+           ]
+          }
+         ]
+        },
+        "topologyKey": "topology.kubernetes.io/zone"
+       }
+      ]
+     }
+    },
+    "containers": [
+     {
+      "command": [
+       "/controller/manager",
+       "instance",
+       "restore",
+       "--log-level=info"
+      ],
+      "env": [
+       {
+        "name": "PGDATA",
+        "value": "/var/lib/postgresql/data/pgdata"
+       },
+       {
+        "name": "POD_NAME",
+        "value": "engine-1-full-recovery"
+       },
+       {
+        "name": "NAMESPACE",
+        "value": "cp"
+       },
+       {
+        "name": "CLUSTER_NAME",
+        "value": "engine"
+       },
+       {
+        "name": "PSQL_HISTORY",
+        "value": "/controller/tmp/.psql_history"
+       },
+       {
+        "name": "PGPORT",
+        "value": "5432"
+       },
+       {
+        "name": "PGHOST",
+        "value": "/controller/run"
+       },
+       {
+        "name": "TMPDIR",
+        "value": "/controller/tmp"
+       }
+      ],
+      "image": "__ENGINE_IMAGE__",
+      "name": "full-recovery",
+      "resources": {
+       "requests": {
+        "cpu": "100m",
+        "memory": "256Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "hostname": "engine-1-full-recovery",
+    "initContainers": [
+     {
+      "command": [
+       "/manager",
+       "bootstrap",
+       "/controller/manager",
+       "--log-level=info"
+      ],
+      "image": "__CNPG_OPERATOR_IMAGE__",
+      "name": "bootstrap-controller",
+      "resources": {
+       "requests": {
+        "cpu": "100m",
+        "memory": "256Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "restartPolicy": "Never",
+    "securityContext": {
+     "fsGroup": 26,
+     "runAsGroup": 26,
+     "runAsNonRoot": true,
+     "runAsUser": 26,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "serviceAccountName": "engine",
+    "volumes": [
+     {
+      "name": "pgdata",
+      "persistentVolumeClaim": {
+       "claimName": "engine-1"
+      }
+     },
+     {
+      "emptyDir": {},
+      "name": "scratch-data"
+     },
+     {
+      "emptyDir": {
+       "medium": "Memory"
+      },
+      "name": "shm"
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "labels": {
+     "app.kubernetes.io/component": "pooler",
+     "app.kubernetes.io/instance": "engine",
+     "app.kubernetes.io/managed-by": "cloudnative-pg",
+     "app.kubernetes.io/name": "postgresql",
+     "cnpg.io/cluster": "engine",
+     "cnpg.io/podRole": "pooler",
+     "cnpg.io/poolerName": "engine-pooler-tx",
+     "strata.dev/pg-endpoint": "true"
+    },
+    "name": "engine-pooler-tx-pod",
+    "namespace": "cp"
+   },
+   "spec": {
+    "containers": [
+     {
+      "command": [
+       "/controller/manager",
+       "pgbouncer",
+       "run"
+      ],
+      "env": [
+       {
+        "name": "NAMESPACE",
+        "value": "cp"
+       },
+       {
+        "name": "POOLER_NAME",
+        "value": "engine-pooler-tx"
+       },
+       {
+        "name": "PGUSER",
+        "value": "pgbouncer"
+       },
+       {
+        "name": "PGDATABASE",
+        "value": "pgbouncer"
+       },
+       {
+        "name": "PGHOST",
+        "value": "/controller/run"
+       },
+       {
+        "name": "PSQL_HISTORY",
+        "value": "/controller/tmp/.psql_history"
+       },
+       {
+        "name": "METRICS_PORT_TLS",
+        "value": "false"
+       }
+      ],
+      "image": "__PGBOUNCER_IMAGE__",
+      "name": "pgbouncer",
+      "ports": [
+       {
+        "containerPort": 5432,
+        "name": "pgbouncer"
+       },
+       {
+        "containerPort": 9127,
+        "name": "metrics"
+       }
+      ],
+      "readinessProbe": {
+       "tcpSocket": {
+        "port": 5432
+       },
+       "timeoutSeconds": 5
+      },
+      "resources": {
+       "limits": {
+        "memory": "512Mi"
+       },
+       "requests": {
+        "cpu": "100m",
+        "memory": "128Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       }
+      ]
+     }
+    ],
+    "initContainers": [
+     {
+      "command": [
+       "/manager",
+       "bootstrap",
+       "/controller/manager"
+      ],
+      "image": "__CNPG_OPERATOR_IMAGE__",
+      "name": "bootstrap-controller",
+      "resources": {
+       "limits": {
+        "memory": "128Mi"
+       },
+       "requests": {
+        "cpu": "50m",
+        "memory": "32Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       }
+      ]
+     }
+    ],
+    "securityContext": {
+     "fsGroup": 996,
+     "runAsGroup": 996,
+     "runAsNonRoot": true,
+     "runAsUser": 998,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "serviceAccountName": "engine-pooler-tx",
+    "volumes": [
+     {
+      "name": "ca",
+      "secret": {
+       "secretName": "engine-ca"
+      }
+     },
+     {
+      "name": "server-tls",
+      "secret": {
+       "secretName": "engine-server"
+      }
+     },
+     {
+      "emptyDir": {},
+      "name": "scratch-data"
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "labels": {
+     "app.kubernetes.io/component": "pooler",
+     "app.kubernetes.io/instance": "engine",
+     "app.kubernetes.io/managed-by": "cloudnative-pg",
+     "app.kubernetes.io/name": "postgresql",
+     "cnpg.io/cluster": "engine",
+     "cnpg.io/podRole": "pooler",
+     "cnpg.io/poolerName": "engine-pooler-session",
+     "strata.dev/pg-endpoint": "true"
+    },
+    "name": "engine-pooler-session-pod",
+    "namespace": "cp"
+   },
+   "spec": {
+    "containers": [
+     {
+      "command": [
+       "/controller/manager",
+       "pgbouncer",
+       "run"
+      ],
+      "env": [
+       {
+        "name": "NAMESPACE",
+        "value": "cp"
+       },
+       {
+        "name": "POOLER_NAME",
+        "value": "engine-pooler-session"
+       },
+       {
+        "name": "PGUSER",
+        "value": "pgbouncer"
+       },
+       {
+        "name": "PGDATABASE",
+        "value": "pgbouncer"
+       },
+       {
+        "name": "PGHOST",
+        "value": "/controller/run"
+       },
+       {
+        "name": "PSQL_HISTORY",
+        "value": "/controller/tmp/.psql_history"
+       },
+       {
+        "name": "METRICS_PORT_TLS",
+        "value": "false"
+       }
+      ],
+      "image": "__PGBOUNCER_IMAGE__",
+      "name": "pgbouncer",
+      "ports": [
+       {
+        "containerPort": 5432,
+        "name": "pgbouncer"
+       },
+       {
+        "containerPort": 9127,
+        "name": "metrics"
+       }
+      ],
+      "readinessProbe": {
+       "tcpSocket": {
+        "port": 5432
+       },
+       "timeoutSeconds": 5
+      },
+      "resources": {
+       "limits": {
+        "memory": "512Mi"
+       },
+       "requests": {
+        "cpu": "100m",
+        "memory": "128Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       }
+      ]
+     }
+    ],
+    "initContainers": [
+     {
+      "command": [
+       "/manager",
+       "bootstrap",
+       "/controller/manager"
+      ],
+      "image": "__CNPG_OPERATOR_IMAGE__",
+      "name": "bootstrap-controller",
+      "resources": {
+       "limits": {
+        "memory": "128Mi"
+       },
+       "requests": {
+        "cpu": "50m",
+        "memory": "32Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       }
+      ]
+     }
+    ],
+    "securityContext": {
+     "fsGroup": 996,
+     "runAsGroup": 996,
+     "runAsNonRoot": true,
+     "runAsUser": 998,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "serviceAccountName": "engine-pooler-session",
+    "volumes": [
+     {
+      "name": "ca",
+      "secret": {
+       "secretName": "engine-ca"
+      }
+     },
+     {
+      "name": "server-tls",
+      "secret": {
+       "secretName": "engine-server"
+      }
+     },
+     {
+      "emptyDir": {},
+      "name": "scratch-data"
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "labels": {
+     "app.kubernetes.io/component": "pooler",
+     "app.kubernetes.io/instance": "engine",
+     "app.kubernetes.io/managed-by": "cloudnative-pg",
+     "app.kubernetes.io/name": "postgresql",
+     "cnpg.io/cluster": "engine",
+     "cnpg.io/podRole": "pooler",
+     "cnpg.io/poolerName": "engine-pooler-read",
+     "strata.dev/pg-endpoint": "true"
+    },
+    "name": "engine-pooler-read-pod",
+    "namespace": "cp"
+   },
+   "spec": {
+    "containers": [
+     {
+      "command": [
+       "/controller/manager",
+       "pgbouncer",
+       "run"
+      ],
+      "env": [
+       {
+        "name": "NAMESPACE",
+        "value": "cp"
+       },
+       {
+        "name": "POOLER_NAME",
+        "value": "engine-pooler-read"
+       },
+       {
+        "name": "PGUSER",
+        "value": "pgbouncer"
+       },
+       {
+        "name": "PGDATABASE",
+        "value": "pgbouncer"
+       },
+       {
+        "name": "PGHOST",
+        "value": "/controller/run"
+       },
+       {
+        "name": "PSQL_HISTORY",
+        "value": "/controller/tmp/.psql_history"
+       },
+       {
+        "name": "METRICS_PORT_TLS",
+        "value": "false"
+       }
+      ],
+      "image": "__PGBOUNCER_IMAGE__",
+      "name": "pgbouncer",
+      "ports": [
+       {
+        "containerPort": 5432,
+        "name": "pgbouncer"
+       },
+       {
+        "containerPort": 9127,
+        "name": "metrics"
+       }
+      ],
+      "readinessProbe": {
+       "tcpSocket": {
+        "port": 5432
+       },
+       "timeoutSeconds": 5
+      },
+      "resources": {
+       "limits": {
+        "memory": "512Mi"
+       },
+       "requests": {
+        "cpu": "100m",
+        "memory": "128Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       }
+      ]
+     }
+    ],
+    "initContainers": [
+     {
+      "command": [
+       "/manager",
+       "bootstrap",
+       "/controller/manager"
+      ],
+      "image": "__CNPG_OPERATOR_IMAGE__",
+      "name": "bootstrap-controller",
+      "resources": {
+       "limits": {
+        "memory": "128Mi"
+       },
+       "requests": {
+        "cpu": "50m",
+        "memory": "32Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       }
+      ]
+     }
+    ],
+    "securityContext": {
+     "fsGroup": 996,
+     "runAsGroup": 996,
+     "runAsNonRoot": true,
+     "runAsUser": 998,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "serviceAccountName": "engine-pooler-read",
+    "volumes": [
+     {
+      "name": "ca",
+      "secret": {
+       "secretName": "engine-ca"
+      }
+     },
+     {
+      "name": "server-tls",
+      "secret": {
+       "secretName": "engine-server"
+      }
+     },
+     {
+      "emptyDir": {},
+      "name": "scratch-data"
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "labels": {
+     "app.kubernetes.io/component": "database",
+     "app.kubernetes.io/instance": "engine-staging",
+     "app.kubernetes.io/managed-by": "cloudnative-pg",
+     "app.kubernetes.io/name": "postgresql",
+     "app.kubernetes.io/version": "17",
+     "cnpg.io/cluster": "engine-staging",
+     "cnpg.io/instanceName": "engine-staging-1",
+     "cnpg.io/podRole": "instance"
+    },
+    "name": "engine-staging-instance",
+    "namespace": "cp"
+   },
+   "spec": {
+    "affinity": {
+     "podAntiAffinity": {
+      "requiredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "labelSelector": {
+         "matchExpressions": [
+          {
+           "key": "cnpg.io/cluster",
+           "operator": "In",
+           "values": [
+            "engine-staging"
+           ]
+          },
+          {
+           "key": "cnpg.io/podRole",
+           "operator": "In",
+           "values": [
+            "instance"
+           ]
+          }
+         ]
+        },
+        "topologyKey": "topology.kubernetes.io/zone"
+       }
+      ]
+     }
+    },
+    "containers": [
+     {
+      "command": [
+       "/controller/manager",
+       "instance",
+       "run",
+       "--status-port-tls",
+       "--log-level=info"
+      ],
+      "env": [
+       {
+        "name": "PGDATA",
+        "value": "/var/lib/postgresql/data/pgdata"
+       },
+       {
+        "name": "POD_NAME",
+        "value": "engine-staging-1"
+       },
+       {
+        "name": "NAMESPACE",
+        "value": "cp"
+       },
+       {
+        "name": "CLUSTER_NAME",
+        "value": "engine-staging"
+       },
+       {
+        "name": "PSQL_HISTORY",
+        "value": "/controller/tmp/.psql_history"
+       },
+       {
+        "name": "PGPORT",
+        "value": "5432"
+       },
+       {
+        "name": "PGHOST",
+        "value": "/controller/run"
+       },
+       {
+        "name": "TMPDIR",
+        "value": "/controller/tmp"
+       }
+      ],
+      "image": "__ENGINE_IMAGE__",
+      "livenessProbe": {
+       "httpGet": {
+        "path": "/healthz",
+        "port": 8000,
+        "scheme": "HTTPS"
+       },
+       "periodSeconds": 10,
+       "timeoutSeconds": 5
+      },
+      "name": "postgres",
+      "ports": [
+       {
+        "containerPort": 5432,
+        "name": "postgresql",
+        "protocol": "TCP"
+       },
+       {
+        "containerPort": 9187,
+        "name": "metrics",
+        "protocol": "TCP"
+       },
+       {
+        "containerPort": 8000,
+        "name": "status",
+        "protocol": "TCP"
+       }
+      ],
+      "readinessProbe": {
+       "httpGet": {
+        "path": "/readyz",
+        "port": 8000,
+        "scheme": "HTTPS"
+       },
+       "periodSeconds": 10,
+       "timeoutSeconds": 5
+      },
+      "resources": {
+       "requests": {
+        "cpu": "500m",
+        "memory": "1Gi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "startupProbe": {
+       "failureThreshold": 360,
+       "httpGet": {
+        "path": "/startupz",
+        "port": 8000,
+        "scheme": "HTTPS"
+       },
+       "periodSeconds": 10,
+       "timeoutSeconds": 5
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "hostname": "engine-staging-1",
+    "initContainers": [
+     {
+      "command": [
+       "/manager",
+       "bootstrap",
+       "/controller/manager",
+       "--log-level=info"
+      ],
+      "image": "__CNPG_OPERATOR_IMAGE__",
+      "name": "bootstrap-controller",
+      "resources": {
+       "requests": {
+        "cpu": "500m",
+        "memory": "1Gi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "securityContext": {
+     "fsGroup": 26,
+     "runAsGroup": 26,
+     "runAsNonRoot": true,
+     "runAsUser": 26,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "serviceAccountName": "engine-staging",
+    "terminationGracePeriodSeconds": 1800,
+    "volumes": [
+     {
+      "name": "pgdata",
+      "persistentVolumeClaim": {
+       "claimName": "engine-staging-1"
+      }
+     },
+     {
+      "emptyDir": {},
+      "name": "scratch-data"
+     },
+     {
+      "emptyDir": {
+       "medium": "Memory"
+      },
+      "name": "shm"
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "labels": {
+     "app.kubernetes.io/component": "database",
+     "app.kubernetes.io/instance": "engine-staging",
+     "app.kubernetes.io/managed-by": "cloudnative-pg",
+     "app.kubernetes.io/name": "postgresql",
+     "app.kubernetes.io/version": "17",
+     "cnpg.io/cluster": "engine-staging",
+     "cnpg.io/instanceName": "engine-staging-1",
+     "cnpg.io/jobRole": "initdb"
+    },
+    "name": "engine-staging-initdb",
+    "namespace": "cp"
+   },
+   "spec": {
+    "affinity": {
+     "podAntiAffinity": {
+      "requiredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "labelSelector": {
+         "matchExpressions": [
+          {
+           "key": "cnpg.io/cluster",
+           "operator": "In",
+           "values": [
+            "engine-staging"
+           ]
+          },
+          {
+           "key": "cnpg.io/podRole",
+           "operator": "In",
+           "values": [
+            "instance"
+           ]
+          }
+         ]
+        },
+        "topologyKey": "topology.kubernetes.io/zone"
+       }
+      ]
+     }
+    },
+    "containers": [
+     {
+      "command": [
+       "/controller/manager",
+       "instance",
+       "init",
+       "--initdb-flags",
+       "--encoding=UTF8 --lc-collate=C --lc-ctype=C",
+       "--app-db-name",
+       "app",
+       "--app-user",
+       "app",
+       "--log-level=info"
+      ],
+      "env": [
+       {
+        "name": "PGDATA",
+        "value": "/var/lib/postgresql/data/pgdata"
+       },
+       {
+        "name": "POD_NAME",
+        "value": "engine-staging-1-initdb"
+       },
+       {
+        "name": "NAMESPACE",
+        "value": "cp"
+       },
+       {
+        "name": "CLUSTER_NAME",
+        "value": "engine-staging"
+       },
+       {
+        "name": "PSQL_HISTORY",
+        "value": "/controller/tmp/.psql_history"
+       },
+       {
+        "name": "PGPORT",
+        "value": "5432"
+       },
+       {
+        "name": "PGHOST",
+        "value": "/controller/run"
+       },
+       {
+        "name": "TMPDIR",
+        "value": "/controller/tmp"
+       },
+       {
+        "name": "APP_USERNAME",
+        "valueFrom": {
+         "secretKeyRef": {
+          "key": "username",
+          "name": "engine-staging-app",
+          "optional": false
+         }
+        }
+       }
+      ],
+      "image": "__ENGINE_IMAGE__",
+      "name": "initdb",
+      "resources": {
+       "requests": {
+        "cpu": "500m",
+        "memory": "1Gi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "hostname": "engine-staging-1-initdb",
+    "initContainers": [
+     {
+      "command": [
+       "/manager",
+       "bootstrap",
+       "/controller/manager",
+       "--log-level=info"
+      ],
+      "image": "__CNPG_OPERATOR_IMAGE__",
+      "name": "bootstrap-controller",
+      "resources": {
+       "requests": {
+        "cpu": "500m",
+        "memory": "1Gi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "restartPolicy": "Never",
+    "securityContext": {
+     "fsGroup": 26,
+     "runAsGroup": 26,
+     "runAsNonRoot": true,
+     "runAsUser": 26,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "serviceAccountName": "engine-staging",
+    "volumes": [
+     {
+      "name": "pgdata",
+      "persistentVolumeClaim": {
+       "claimName": "engine-staging-1"
+      }
+     },
+     {
+      "emptyDir": {},
+      "name": "scratch-data"
+     },
+     {
+      "emptyDir": {
+       "medium": "Memory"
+      },
+      "name": "shm"
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "labels": {
+     "app.kubernetes.io/component": "database",
+     "app.kubernetes.io/instance": "engine-staging",
+     "app.kubernetes.io/managed-by": "cloudnative-pg",
+     "app.kubernetes.io/name": "postgresql",
+     "app.kubernetes.io/version": "17",
+     "cnpg.io/cluster": "engine-staging",
+     "cnpg.io/instanceName": "engine-staging-2",
+     "cnpg.io/jobRole": "join"
+    },
+    "name": "engine-staging-join",
+    "namespace": "cp"
+   },
+   "spec": {
+    "affinity": {
+     "podAntiAffinity": {
+      "requiredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "labelSelector": {
+         "matchExpressions": [
+          {
+           "key": "cnpg.io/cluster",
+           "operator": "In",
+           "values": [
+            "engine-staging"
+           ]
+          },
+          {
+           "key": "cnpg.io/podRole",
+           "operator": "In",
+           "values": [
+            "instance"
+           ]
+          }
+         ]
+        },
+        "topologyKey": "topology.kubernetes.io/zone"
+       }
+      ]
+     }
+    },
+    "containers": [
+     {
+      "command": [
+       "/controller/manager",
+       "instance",
+       "join",
+       "--parent-node",
+       "engine-staging-rw",
+       "--log-level=info"
+      ],
+      "env": [
+       {
+        "name": "PGDATA",
+        "value": "/var/lib/postgresql/data/pgdata"
+       },
+       {
+        "name": "POD_NAME",
+        "value": "engine-staging-2-join"
+       },
+       {
+        "name": "NAMESPACE",
+        "value": "cp"
+       },
+       {
+        "name": "CLUSTER_NAME",
+        "value": "engine-staging"
+       },
+       {
+        "name": "PSQL_HISTORY",
+        "value": "/controller/tmp/.psql_history"
+       },
+       {
+        "name": "PGPORT",
+        "value": "5432"
+       },
+       {
+        "name": "PGHOST",
+        "value": "/controller/run"
+       },
+       {
+        "name": "TMPDIR",
+        "value": "/controller/tmp"
+       }
+      ],
+      "image": "__ENGINE_IMAGE__",
+      "name": "join",
+      "resources": {
+       "requests": {
+        "cpu": "500m",
+        "memory": "1Gi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "hostname": "engine-staging-2-join",
+    "initContainers": [
+     {
+      "command": [
+       "/manager",
+       "bootstrap",
+       "/controller/manager",
+       "--log-level=info"
+      ],
+      "image": "__CNPG_OPERATOR_IMAGE__",
+      "name": "bootstrap-controller",
+      "resources": {
+       "requests": {
+        "cpu": "500m",
+        "memory": "1Gi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "restartPolicy": "Never",
+    "securityContext": {
+     "fsGroup": 26,
+     "runAsGroup": 26,
+     "runAsNonRoot": true,
+     "runAsUser": 26,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "serviceAccountName": "engine-staging",
+    "volumes": [
+     {
+      "name": "pgdata",
+      "persistentVolumeClaim": {
+       "claimName": "engine-staging-2"
+      }
+     },
+     {
+      "emptyDir": {},
+      "name": "scratch-data"
+     },
+     {
+      "emptyDir": {
+       "medium": "Memory"
+      },
+      "name": "shm"
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "labels": {
+     "app.kubernetes.io/component": "database",
+     "app.kubernetes.io/instance": "engine-staging",
+     "app.kubernetes.io/managed-by": "cloudnative-pg",
+     "app.kubernetes.io/name": "postgresql",
+     "app.kubernetes.io/version": "17",
+     "cnpg.io/cluster": "engine-staging",
+     "cnpg.io/instanceName": "engine-staging-1",
+     "cnpg.io/jobRole": "full-recovery"
+    },
+    "name": "engine-staging-full-recovery",
+    "namespace": "cp"
+   },
+   "spec": {
+    "affinity": {
+     "podAntiAffinity": {
+      "requiredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "labelSelector": {
+         "matchExpressions": [
+          {
+           "key": "cnpg.io/cluster",
+           "operator": "In",
+           "values": [
+            "engine-staging"
+           ]
+          },
+          {
+           "key": "cnpg.io/podRole",
+           "operator": "In",
+           "values": [
+            "instance"
+           ]
+          }
+         ]
+        },
+        "topologyKey": "topology.kubernetes.io/zone"
+       }
+      ]
+     }
+    },
+    "containers": [
+     {
+      "command": [
+       "/controller/manager",
+       "instance",
+       "restore",
+       "--log-level=info"
+      ],
+      "env": [
+       {
+        "name": "PGDATA",
+        "value": "/var/lib/postgresql/data/pgdata"
+       },
+       {
+        "name": "POD_NAME",
+        "value": "engine-staging-1-full-recovery"
+       },
+       {
+        "name": "NAMESPACE",
+        "value": "cp"
+       },
+       {
+        "name": "CLUSTER_NAME",
+        "value": "engine-staging"
+       },
+       {
+        "name": "PSQL_HISTORY",
+        "value": "/controller/tmp/.psql_history"
+       },
+       {
+        "name": "PGPORT",
+        "value": "5432"
+       },
+       {
+        "name": "PGHOST",
+        "value": "/controller/run"
+       },
+       {
+        "name": "TMPDIR",
+        "value": "/controller/tmp"
+       }
+      ],
+      "image": "__ENGINE_IMAGE__",
+      "name": "full-recovery",
+      "resources": {
+       "requests": {
+        "cpu": "500m",
+        "memory": "1Gi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "hostname": "engine-staging-1-full-recovery",
+    "initContainers": [
+     {
+      "command": [
+       "/manager",
+       "bootstrap",
+       "/controller/manager",
+       "--log-level=info"
+      ],
+      "image": "__CNPG_OPERATOR_IMAGE__",
+      "name": "bootstrap-controller",
+      "resources": {
+       "requests": {
+        "cpu": "500m",
+        "memory": "1Gi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "restartPolicy": "Never",
+    "securityContext": {
+     "fsGroup": 26,
+     "runAsGroup": 26,
+     "runAsNonRoot": true,
+     "runAsUser": 26,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "serviceAccountName": "engine-staging",
+    "volumes": [
+     {
+      "name": "pgdata",
+      "persistentVolumeClaim": {
+       "claimName": "engine-staging-1"
+      }
+     },
+     {
+      "emptyDir": {},
+      "name": "scratch-data"
+     },
+     {
+      "emptyDir": {
+       "medium": "Memory"
+      },
+      "name": "shm"
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "labels": {
+     "app.kubernetes.io/component": "database",
+     "app.kubernetes.io/instance": "store",
+     "app.kubernetes.io/managed-by": "cloudnative-pg",
+     "app.kubernetes.io/name": "postgresql",
+     "app.kubernetes.io/version": "17",
+     "cnpg.io/cluster": "store",
+     "cnpg.io/instanceName": "store-1",
+     "cnpg.io/podRole": "instance"
+    },
+    "name": "store-instance",
+    "namespace": "cp"
+   },
+   "spec": {
+    "affinity": {
+     "podAntiAffinity": {
+      "preferredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "podAffinityTerm": {
+         "labelSelector": {
+          "matchExpressions": [
+           {
+            "key": "cnpg.io/cluster",
+            "operator": "In",
+            "values": [
+             "store"
+            ]
+           },
+           {
+            "key": "cnpg.io/podRole",
+            "operator": "In",
+            "values": [
+             "instance"
+            ]
+           }
+          ]
+         },
+         "topologyKey": "kubernetes.io/hostname"
+        },
+        "weight": 100
+       }
+      ]
+     }
+    },
+    "containers": [
+     {
+      "command": [
+       "/controller/manager",
+       "instance",
+       "run",
+       "--status-port-tls",
+       "--log-level=info"
+      ],
+      "env": [
+       {
+        "name": "PGDATA",
+        "value": "/var/lib/postgresql/data/pgdata"
+       },
+       {
+        "name": "POD_NAME",
+        "value": "store-1"
+       },
+       {
+        "name": "NAMESPACE",
+        "value": "cp"
+       },
+       {
+        "name": "CLUSTER_NAME",
+        "value": "store"
+       },
+       {
+        "name": "PSQL_HISTORY",
+        "value": "/controller/tmp/.psql_history"
+       },
+       {
+        "name": "PGPORT",
+        "value": "5432"
+       },
+       {
+        "name": "PGHOST",
+        "value": "/controller/run"
+       },
+       {
+        "name": "TMPDIR",
+        "value": "/controller/tmp"
+       }
+      ],
+      "image": "__ENGINE_IMAGE__",
+      "livenessProbe": {
+       "httpGet": {
+        "path": "/healthz",
+        "port": 8000,
+        "scheme": "HTTPS"
+       },
+       "periodSeconds": 10,
+       "timeoutSeconds": 5
+      },
+      "name": "postgres",
+      "ports": [
+       {
+        "containerPort": 5432,
+        "name": "postgresql",
+        "protocol": "TCP"
+       },
+       {
+        "containerPort": 9187,
+        "name": "metrics",
+        "protocol": "TCP"
+       },
+       {
+        "containerPort": 8000,
+        "name": "status",
+        "protocol": "TCP"
+       }
+      ],
+      "readinessProbe": {
+       "httpGet": {
+        "path": "/readyz",
+        "port": 8000,
+        "scheme": "HTTPS"
+       },
+       "periodSeconds": 10,
+       "timeoutSeconds": 5
+      },
+      "resources": {
+       "requests": {
+        "cpu": "100m",
+        "memory": "256Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "startupProbe": {
+       "failureThreshold": 360,
+       "httpGet": {
+        "path": "/startupz",
+        "port": 8000,
+        "scheme": "HTTPS"
+       },
+       "periodSeconds": 10,
+       "timeoutSeconds": 5
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "hostname": "store-1",
+    "initContainers": [
+     {
+      "command": [
+       "/manager",
+       "bootstrap",
+       "/controller/manager",
+       "--log-level=info"
+      ],
+      "image": "__CNPG_OPERATOR_IMAGE__",
+      "name": "bootstrap-controller",
+      "resources": {
+       "requests": {
+        "cpu": "100m",
+        "memory": "256Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "securityContext": {
+     "fsGroup": 26,
+     "runAsGroup": 26,
+     "runAsNonRoot": true,
+     "runAsUser": 26,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "serviceAccountName": "store",
+    "terminationGracePeriodSeconds": 1800,
+    "volumes": [
+     {
+      "name": "pgdata",
+      "persistentVolumeClaim": {
+       "claimName": "store-1"
+      }
+     },
+     {
+      "emptyDir": {},
+      "name": "scratch-data"
+     },
+     {
+      "emptyDir": {
+       "medium": "Memory"
+      },
+      "name": "shm"
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "labels": {
+     "app.kubernetes.io/component": "database",
+     "app.kubernetes.io/instance": "store",
+     "app.kubernetes.io/managed-by": "cloudnative-pg",
+     "app.kubernetes.io/name": "postgresql",
+     "app.kubernetes.io/version": "17",
+     "cnpg.io/cluster": "store",
+     "cnpg.io/instanceName": "store-1",
+     "cnpg.io/jobRole": "initdb"
+    },
+    "name": "store-initdb",
+    "namespace": "cp"
+   },
+   "spec": {
+    "affinity": {
+     "podAntiAffinity": {
+      "preferredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "podAffinityTerm": {
+         "labelSelector": {
+          "matchExpressions": [
+           {
+            "key": "cnpg.io/cluster",
+            "operator": "In",
+            "values": [
+             "store"
+            ]
+           },
+           {
+            "key": "cnpg.io/podRole",
+            "operator": "In",
+            "values": [
+             "instance"
+            ]
+           }
+          ]
+         },
+         "topologyKey": "kubernetes.io/hostname"
+        },
+        "weight": 100
+       }
+      ]
+     }
+    },
+    "containers": [
+     {
+      "command": [
+       "/controller/manager",
+       "instance",
+       "init",
+       "--initdb-flags",
+       "--encoding=UTF8 --lc-collate=C --lc-ctype=C",
+       "--app-db-name",
+       "cp",
+       "--app-user",
+       "cp",
+       "--log-level=info"
+      ],
+      "env": [
+       {
+        "name": "PGDATA",
+        "value": "/var/lib/postgresql/data/pgdata"
+       },
+       {
+        "name": "POD_NAME",
+        "value": "store-1-initdb"
+       },
+       {
+        "name": "NAMESPACE",
+        "value": "cp"
+       },
+       {
+        "name": "CLUSTER_NAME",
+        "value": "store"
+       },
+       {
+        "name": "PSQL_HISTORY",
+        "value": "/controller/tmp/.psql_history"
+       },
+       {
+        "name": "PGPORT",
+        "value": "5432"
+       },
+       {
+        "name": "PGHOST",
+        "value": "/controller/run"
+       },
+       {
+        "name": "TMPDIR",
+        "value": "/controller/tmp"
+       },
+       {
+        "name": "APP_USERNAME",
+        "valueFrom": {
+         "secretKeyRef": {
+          "key": "username",
+          "name": "store-app",
+          "optional": false
+         }
+        }
+       }
+      ],
+      "image": "__ENGINE_IMAGE__",
+      "name": "initdb",
+      "resources": {
+       "requests": {
+        "cpu": "100m",
+        "memory": "256Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "hostname": "store-1-initdb",
+    "initContainers": [
+     {
+      "command": [
+       "/manager",
+       "bootstrap",
+       "/controller/manager",
+       "--log-level=info"
+      ],
+      "image": "__CNPG_OPERATOR_IMAGE__",
+      "name": "bootstrap-controller",
+      "resources": {
+       "requests": {
+        "cpu": "100m",
+        "memory": "256Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "restartPolicy": "Never",
+    "securityContext": {
+     "fsGroup": 26,
+     "runAsGroup": 26,
+     "runAsNonRoot": true,
+     "runAsUser": 26,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "serviceAccountName": "store",
+    "volumes": [
+     {
+      "name": "pgdata",
+      "persistentVolumeClaim": {
+       "claimName": "store-1"
+      }
+     },
+     {
+      "emptyDir": {},
+      "name": "scratch-data"
+     },
+     {
+      "emptyDir": {
+       "medium": "Memory"
+      },
+      "name": "shm"
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "labels": {
+     "app.kubernetes.io/component": "database",
+     "app.kubernetes.io/instance": "store",
+     "app.kubernetes.io/managed-by": "cloudnative-pg",
+     "app.kubernetes.io/name": "postgresql",
+     "app.kubernetes.io/version": "17",
+     "cnpg.io/cluster": "store",
+     "cnpg.io/instanceName": "store-2",
+     "cnpg.io/jobRole": "join"
+    },
+    "name": "store-join",
+    "namespace": "cp"
+   },
+   "spec": {
+    "affinity": {
+     "podAntiAffinity": {
+      "preferredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "podAffinityTerm": {
+         "labelSelector": {
+          "matchExpressions": [
+           {
+            "key": "cnpg.io/cluster",
+            "operator": "In",
+            "values": [
+             "store"
+            ]
+           },
+           {
+            "key": "cnpg.io/podRole",
+            "operator": "In",
+            "values": [
+             "instance"
+            ]
+           }
+          ]
+         },
+         "topologyKey": "kubernetes.io/hostname"
+        },
+        "weight": 100
+       }
+      ]
+     }
+    },
+    "containers": [
+     {
+      "command": [
+       "/controller/manager",
+       "instance",
+       "join",
+       "--parent-node",
+       "store-rw",
+       "--log-level=info"
+      ],
+      "env": [
+       {
+        "name": "PGDATA",
+        "value": "/var/lib/postgresql/data/pgdata"
+       },
+       {
+        "name": "POD_NAME",
+        "value": "store-2-join"
+       },
+       {
+        "name": "NAMESPACE",
+        "value": "cp"
+       },
+       {
+        "name": "CLUSTER_NAME",
+        "value": "store"
+       },
+       {
+        "name": "PSQL_HISTORY",
+        "value": "/controller/tmp/.psql_history"
+       },
+       {
+        "name": "PGPORT",
+        "value": "5432"
+       },
+       {
+        "name": "PGHOST",
+        "value": "/controller/run"
+       },
+       {
+        "name": "TMPDIR",
+        "value": "/controller/tmp"
+       }
+      ],
+      "image": "__ENGINE_IMAGE__",
+      "name": "join",
+      "resources": {
+       "requests": {
+        "cpu": "100m",
+        "memory": "256Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "hostname": "store-2-join",
+    "initContainers": [
+     {
+      "command": [
+       "/manager",
+       "bootstrap",
+       "/controller/manager",
+       "--log-level=info"
+      ],
+      "image": "__CNPG_OPERATOR_IMAGE__",
+      "name": "bootstrap-controller",
+      "resources": {
+       "requests": {
+        "cpu": "100m",
+        "memory": "256Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "restartPolicy": "Never",
+    "securityContext": {
+     "fsGroup": 26,
+     "runAsGroup": 26,
+     "runAsNonRoot": true,
+     "runAsUser": 26,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "serviceAccountName": "store",
+    "volumes": [
+     {
+      "name": "pgdata",
+      "persistentVolumeClaim": {
+       "claimName": "store-2"
+      }
+     },
+     {
+      "emptyDir": {},
+      "name": "scratch-data"
+     },
+     {
+      "emptyDir": {
+       "medium": "Memory"
+      },
+      "name": "shm"
+     }
+    ]
+   }
+  },
+  {
+   "apiVersion": "v1",
+   "kind": "Pod",
+   "metadata": {
+    "labels": {
+     "app.kubernetes.io/component": "database",
+     "app.kubernetes.io/instance": "store",
+     "app.kubernetes.io/managed-by": "cloudnative-pg",
+     "app.kubernetes.io/name": "postgresql",
+     "app.kubernetes.io/version": "17",
+     "cnpg.io/cluster": "store",
+     "cnpg.io/instanceName": "store-1",
+     "cnpg.io/jobRole": "full-recovery"
+    },
+    "name": "store-full-recovery",
+    "namespace": "cp"
+   },
+   "spec": {
+    "affinity": {
+     "podAntiAffinity": {
+      "preferredDuringSchedulingIgnoredDuringExecution": [
+       {
+        "podAffinityTerm": {
+         "labelSelector": {
+          "matchExpressions": [
+           {
+            "key": "cnpg.io/cluster",
+            "operator": "In",
+            "values": [
+             "store"
+            ]
+           },
+           {
+            "key": "cnpg.io/podRole",
+            "operator": "In",
+            "values": [
+             "instance"
+            ]
+           }
+          ]
+         },
+         "topologyKey": "kubernetes.io/hostname"
+        },
+        "weight": 100
+       }
+      ]
+     }
+    },
+    "containers": [
+     {
+      "command": [
+       "/controller/manager",
+       "instance",
+       "restore",
+       "--log-level=info"
+      ],
+      "env": [
+       {
+        "name": "PGDATA",
+        "value": "/var/lib/postgresql/data/pgdata"
+       },
+       {
+        "name": "POD_NAME",
+        "value": "store-1-full-recovery"
+       },
+       {
+        "name": "NAMESPACE",
+        "value": "cp"
+       },
+       {
+        "name": "CLUSTER_NAME",
+        "value": "store"
+       },
+       {
+        "name": "PSQL_HISTORY",
+        "value": "/controller/tmp/.psql_history"
+       },
+       {
+        "name": "PGPORT",
+        "value": "5432"
+       },
+       {
+        "name": "PGHOST",
+        "value": "/controller/run"
+       },
+       {
+        "name": "TMPDIR",
+        "value": "/controller/tmp"
+       }
+      ],
+      "image": "__ENGINE_IMAGE__",
+      "name": "full-recovery",
+      "resources": {
+       "requests": {
+        "cpu": "100m",
+        "memory": "256Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "hostname": "store-1-full-recovery",
+    "initContainers": [
+     {
+      "command": [
+       "/manager",
+       "bootstrap",
+       "/controller/manager",
+       "--log-level=info"
+      ],
+      "image": "__CNPG_OPERATOR_IMAGE__",
+      "name": "bootstrap-controller",
+      "resources": {
+       "requests": {
+        "cpu": "100m",
+        "memory": "256Mi"
+       }
+      },
+      "securityContext": {
+       "allowPrivilegeEscalation": false,
+       "capabilities": {
+        "drop": [
+         "ALL"
+        ]
+       },
+       "privileged": false,
+       "readOnlyRootFilesystem": true,
+       "runAsNonRoot": true,
+       "seccompProfile": {
+        "type": "RuntimeDefault"
+       }
+      },
+      "volumeMounts": [
+       {
+        "mountPath": "/var/lib/postgresql/data",
+        "name": "pgdata"
+       },
+       {
+        "mountPath": "/run",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/controller",
+        "name": "scratch-data"
+       },
+       {
+        "mountPath": "/dev/shm",
+        "name": "shm"
+       }
+      ]
+     }
+    ],
+    "restartPolicy": "Never",
+    "securityContext": {
+     "fsGroup": 26,
+     "runAsGroup": 26,
+     "runAsNonRoot": true,
+     "runAsUser": 26,
+     "seccompProfile": {
+      "type": "RuntimeDefault"
+     }
+    },
+    "serviceAccountName": "store",
+    "volumes": [
+     {
+      "name": "pgdata",
+      "persistentVolumeClaim": {
+       "claimName": "store-1"
+      }
+     },
+     {
+      "emptyDir": {},
+      "name": "scratch-data"
+     },
+     {
+      "emptyDir": {
+       "medium": "Memory"
+      },
+      "name": "shm"
+     }
+    ]
+   }
+  }
+ ]
+}
