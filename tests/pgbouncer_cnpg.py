@@ -105,7 +105,10 @@ class CnpgBouncer:
             with socket.socket() as s:
                 if s.connect_ex(("127.0.0.1", self.port)) == 0:
                     break
-            assert time.monotonic() < deadline and self.proc.poll() is None, self.log()
+            if time.monotonic() > deadline or self.proc.poll() is not None:
+                log = self.log()
+                self.close()  # no directory (with the auth user's password file) left behind
+                raise AssertionError(f"PgBouncer didn't start: {log}")
             time.sleep(0.05)
 
     @property
