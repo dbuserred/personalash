@@ -638,6 +638,9 @@ def _project_finalize(w: W):
     from .strata.dataplane import purge
 
     purge(w.db, w.p, proj)  # Strata: the project's API-key secret and stored files
+    from .strata.cache.service import purge as purge_cache
+
+    purge_cache(w.db, w.p, proj.id)  # Strata Cache: its row (keys and ACL user went with the resource)
     from .notify import retire_project_rules
 
     # Its alert rules go with it, and their open alerts are resolved (the channels told), since
@@ -726,6 +729,9 @@ def _offboard_projects(w: W):
             for child in descendants(w, root):
                 tear_down(w, child)
             tear_down(w, root)
+        from .strata.cache.service import purge as purge_cache
+
+        purge_cache(w.db, w.p, proj.id)  # Strata Cache: its row (keys and ACL user went with the resource)
         proj.state, proj.deleted_at, proj.uniq_key = TERMINAL, clock.now(), None
         deleted.append(proj.id)
     from .strata.assistant import purge_tenant as purge_assistant

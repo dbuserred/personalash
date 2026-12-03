@@ -99,3 +99,32 @@ topologySpreadConstraints:
         except: ["fd00:ec2::254/128"]
 {{- end }}
 {{- end -}}
+
+{{/* ---- sandbox workers (sandbox.yaml; control_plane/sandbox.py) ---------------------------------- */}}
+{{/* Their own name label: the policies that admit "the control plane's pods" (Valkey, the mail relay)
+     don't admit them. The engine's policy admits them by this label (deploy/aws/k8s/engine-netpol.yaml). */}}
+{{- define "cp.sandboxSelector" -}}
+app.kubernetes.io/name: control-plane-sandbox
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: sandbox
+{{- end -}}
+{{- define "cp.sandboxLabels" -}}
+{{ include "cp.sandboxSelector" . }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
+{{- end -}}
+{{- define "cp.sandboxSecret" -}}{{ .Values.sandbox.existingSecret | default (printf "%s-sandbox" (include "cp.name" .)) }}{{- end -}}
+
+{{/* The API's and the controller's way to the workers: with it, analytics runners and dbt runs go
+     there (never back to a local process while it is set). */}}
+{{- define "cp.sandboxClientEnv" -}}
+{{- if .Values.sandbox.enabled }}
+- name: CP_SANDBOX_URL
+  value: {{ printf "http://%s-sandbox.%s.svc:%v" (include "cp.name" .) .Release.Namespace .Values.sandbox.port | quote }}
+- name: CP_SANDBOX_TOKEN
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "cp.sandboxSecret" . }}
+      key: token
+{{- end }}
+{{- end -}}

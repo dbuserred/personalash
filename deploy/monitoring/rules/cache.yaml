@@ -1,0 +1,39 @@
+# Strata Cache (docs/strata.md, "Cache"; deploy/aws/k8s/cache.yaml): the customers' Valkey, from its
+# exporter (job strata-cache) and the control plane's own numbers (cp_strata_cache_*). Every rule is
+# quiet where the cache isn't offered (cp_strata_cache_offered 0). See docs/runbooks/strata-cache.md.
+groups:
+  - name: strata-cache
+    rules:
+      - alert: CPStrataCacheDown
+        # Offered, but the exporter can't reach Valkey (redis_up 0), or there is no exporter at all.
+        expr: max(cp_strata_cache_offered) == 1 and on() ((max(redis_up{job="strata-cache"}) or vector(0)) == 0)
+        for: 3m
+        labels: {severity: page}
+        annotations:
+          summary: Strata Cache is offered but its Valkey isn't answering; every project's cache is down.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/strata-cache.md
+      - alert: CPStrataCacheMemoryHigh
+        # noeviction: once full, every project's writes fail (reads still work). Per-project quotas
+        # keep one project from filling it; their sum is what this watches.
+        expr: max(redis_memory_used_bytes{job="strata-cache"}) / max(redis_memory_max_bytes{job="strata-cache"} > 0) > 0.8
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: Strata Cache's Valkey is over 80% of its memory; at 100% every project's writes are refused.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/strata-cache.md
+      - alert: CPStrataCacheMeterStale
+        # The meter (the controller's cache pass) measures every 30 seconds; it also re-applies the
+        # projects' ACL users after a restart and enforces the memory quotas.
+        expr: max(cp_strata_cache_offered) == 1 and on() max(cp_strata_cache_meter_age_seconds) > 600
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: Strata Cache's meter hasn't measured some project for over 10 minutes; quotas and lost ACL users aren't being enforced.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/strata-cache.md
+      - alert: CPStrataCacheUsersFailing
+        expr: max(cp_strata_cache_errors) > 0
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: The control plane can't bring some projects' cache users to their desired state (on, off, read-only).
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/strata-cache.md

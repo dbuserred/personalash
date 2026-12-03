@@ -61,6 +61,18 @@
 #                                   the tenant isolation canary (docs/runbooks/isolation-breach.md): run it now
 #                                   and fail on any breach; setup makes or repairs its two canary tenants and
 #                                   their credentials (every deploy of the writer does it too)
+#   deploy/aws/deploy.sh policies [install|report|selftest|remove] [primary|recovery|rehearsal] [--strict]
+#                                   the admission policies (Kyverno; README, "Admission policies"): every deploy
+#                                   installs them (CP_POLICY_MODE: Audit by default in staging, Enforce in CI's
+#                                   rehearsal); report lists what they found (--strict: exit 1 on any);
+#                                   selftest checks Enforce refuses what it should; remove is the emergency stop
+#   deploy/aws/deploy.sh sign --image <tag> [--sbom <cyclonedx.json>]
+#                                   staging workflow: sign the image keyless in both regions' ECR, with provenance
+#   deploy/aws/deploy.sh pg-read-check [primary|recovery|rehearsal]
+#                                   the Postgres endpoint's read pooler (CP_PG_READ_POOLER) end to end in the
+#                                   cluster: type ro, same rules and TLS, reads from a replica, writes refused
+#   deploy/aws/deploy.sh sandbox-check [primary|recovery|rehearsal]
+#                                   the sandbox workers end to end (gVisor where the chart asks for it)
 #
 # The tour, tokens, operator-token, report and console-service always use the region that writes.
 #
@@ -78,7 +90,7 @@ CONFIG_REGION="${CP_CONFIG_REGION:-us-east-1}"   # where to read the deploy conf
 # renovate: datasource=helm registryUrl=https://cloudnative-pg.github.io/charts depName=cloudnative-pg
 CNPG_CHART_VERSION="${CNPG_CHART_VERSION:-0.23.0}"
 CNPG_CHART_SHA256="${CNPG_CHART_SHA256-a7ac3a9b0d5fe754819e0877fb2f1b0921e3f5009a25cbec876f6a147dffbb3e}"  # the .tgz's SHA-256 (fetch_chart); update it with the version. Set empty, a chart is unpinned (a warning)
-ENGINE_IMAGE="${ENGINE_IMAGE:-ghcr.io/cloudnative-pg/postgresql:17.12-system-trixie}"  # major 17: not newer than the image's pg_dump; "system" has barman-cloud for backups, and pgvector
+ENGINE_IMAGE="${ENGINE_IMAGE:-ghcr.io/cloudnative-pg/postgresql:17.12-system-trixie@sha256:3ff66fa8a4f0debce875b8c5d58d6ce7c3218736a976f70d9dd658ffa81698cc}"  # by digest (admission policies); major 17: not newer than the image's pg_dump; "system" has barman-cloud for backups, and pgvector
 # renovate: datasource=helm registryUrl=https://aws.github.io/eks-charts depName=aws-load-balancer-controller
 LBC_CHART_VERSION="${LBC_CHART_VERSION:-1.13.0}"  # eks/aws-load-balancer-controller
 LBC_CHART_SHA256="${LBC_CHART_SHA256-fb73e7ef946419f571ae4bc8b2d15b775e29c9546e638190b2f82ef380404ae6}"
@@ -92,6 +104,18 @@ export MAILPIT_IMAGE POSTFIX_IMAGE
 ESO_CHART_VERSION="${ESO_CHART_VERSION:-2.15.0}"
 ESO_CHART_SHA256="${ESO_CHART_SHA256-ed94d41cc67e392ea45e370345eb491b0fdc21387f1aaaefcf8e2e6c85089e1d}"
 ESO_IMAGE="${ESO_IMAGE:-ghcr.io/external-secrets/external-secrets:v2.15.0@sha256:6888f243e5f8f7592c6d7fae2a5547c9e33531441b47b53807b9093b25a00e31}"
+# ---- admission policies: pins (deploy/aws/policies/, policies() below) ----------------------------
+# The CloudNativePG operator's own image, by digest (the admission policies admit third-party images
+# by digest only): the chart's appVersion, so update it with CNPG_CHART_VERSION.
+CNPG_OPERATOR_IMAGE="${CNPG_OPERATOR_IMAGE:-ghcr.io/cloudnative-pg/cloudnative-pg:1.25.0@sha256:a27779ed10853ed607659ff9c7c51ae30b6b6c3ce204f58a2bf54c5d25e0e188}"
+# Kyverno 1.19.2 (chart 3.9.2, released 2026-10-21); its images are in policies/kyverno-values.yaml.
+# renovate: datasource=helm registryUrl=https://kyverno.github.io/kyverno depName=kyverno
+KYVERNO_CHART_VERSION="${KYVERNO_CHART_VERSION:-3.9.2}"
+KYVERNO_CHART_SHA256="${KYVERNO_CHART_SHA256-f6fe7184544d5e2ee33a77808c09e67aa603ce6560cc197038fde31d727c861e}"
+# The rehearsal's image: control-plane:ci loaded into kind, or (CI) pushed to the kind registry and
+# signed (CP_REHEARSAL_COSIGN_PUB: the public key it was signed with).
+REHEARSAL_REF="${CP_REHEARSAL_IMAGE:-control-plane:ci}"  # ours, not a pin: CI sets the signed copy in the kind registry
+# ---- end of admission policies: pins ---------------------------------------------------------------
 NS=cp
 
 log() { printf '\033[1m==> %s\033[0m\n' "$*"; }
@@ -276,7 +300,10 @@ operator() {
   local chart
   chart="$(fetch_chart cnpg/cloudnative-pg "$CNPG_CHART_VERSION" "$CNPG_CHART_SHA256")" \
     || die "couldn't download the CloudNativePG chart $CNPG_CHART_VERSION (see the warnings above)"
+  # Admission policies: the operator's image by digest, and what it requests (the chart sets none).
   helm upgrade --install cnpg "$chart" \
+    --set-string "image.repository=${CNPG_OPERATOR_IMAGE%%:*}" --set-string "image.tag=${CNPG_OPERATOR_IMAGE#*:}" \
+    --set-string resources.requests.cpu=50m --set-string resources.requests.memory=128Mi \
     --namespace cnpg-system --create-namespace --wait --timeout 10m
 }
 
@@ -485,19 +512,67 @@ pg_endpoint_on() {  # pg_endpoint_on <mode>: succeeds if the endpoint is wanted 
     [ "$(cfg "str(bool((c.get('pg_endpoint') or {}).get('enabled'))).lower()" 2>/dev/null)" = true ]; fi
 }
 
+# ---- the read pooler (CP_PG_READ_POOLER; docs/strata.md, "Read-only connections") ----
+# A third Pooler, engine-pooler-read (pg_endpoint.py: type ro, the region's replicas), with its own
+# load balancer (about $16 a month per region): opt-in. CP_PG_READ_POOLER=on|off decides when set;
+# otherwise the deploy config's pg_endpoint.read_pooler (staging: Terraform's enable_pg_read_pooler,
+# off by default), and on for a rehearsal. Never without the endpoint itself: off with it.
+pg_read_pooler() {  # pg_read_pooler <mode>: prints on or off
+  local v="${CP_PG_READ_POOLER:-}"
+  if ! pg_endpoint_on "$1"; then echo off; return 0; fi
+  if [ -z "$v" ]; then
+    if [ "$1" = rehearsal ]; then v=on
+    else v="$(cfg "'on' if (c.get('pg_endpoint') or {}).get('read_pooler') else 'off'" 2>/dev/null || echo off)"; fi
+  fi
+  case "$v" in on|off) echo "$v" ;; *) die "CP_PG_READ_POOLER is on or off, not '$v'" ;; esac
+}
+
+pg_read_host() {  # the read pooler's NLB name ("" until AWS has made it)
+  local dir h
+  dir="$(mktemp -d)"
+  kubectl get service -n "$NS" engine-pooler-read -o json >"$dir/rd.json" 2>/dev/null || echo '{}' >"$dir/rd.json"
+  h="$(python3 "$HERE/pg_endpoint.py" host "$dir/rd.json")"
+  rm -rf "$dir"
+  printf '%s\n' "$h"
+}
+
+pg_read_check_cmd() {  # pg_read_check_cmd [primary|recovery|rehearsal]: the read pooler, end to end in the cluster
+  local mode=${1:-primary}
+  case "$mode" in
+    rehearsal) ;;
+    primary|recovery) load_config; use_cluster "$mode" ;;
+    *) die "usage: deploy/aws/deploy.sh pg-read-check [primary|recovery|rehearsal]" ;;
+  esac
+  kubectl get pooler -n "$NS" engine-pooler-read >/dev/null 2>&1 \
+    || die "no read pooler here: deploy with the endpoint and CP_PG_READ_POOLER=on (README, \"Read pooler\")"
+  python3 "$HERE/pg_read_check.py" "$NS" || die "the read pooler check failed (above)"
+  if [ "$mode" != rehearsal ]; then
+    local h; h="$(pg_read_host)"
+    [ -n "$h" ] || die "the read pooler's load balancer has no address yet"
+    log "read pooler: $h (psql \"postgresql://<login>@$h:5432/<database>?sslmode=require\")"
+  fi
+  log "read pooler: every check passed"
+}
+# ---- end of the read pooler ----
+
 pg_endpoint() {  # pg_endpoint <mode>
-  local mode=$1 kind=staging cidrs="" dir
+  local mode=$1 kind=staging cidrs="" dir read
   if ! pg_endpoint_on "$mode"; then
     if kubectl get pooler -n "$NS" engine-pooler-tx >/dev/null 2>&1; then
       log "Postgres endpoint: off (removing the poolers and their load balancers)"
-      kubectl delete pooler -n "$NS" engine-pooler-tx engine-pooler-session --ignore-not-found --wait=true --timeout=5m >/dev/null
+      kubectl delete pooler -n "$NS" engine-pooler-tx engine-pooler-session engine-pooler-read --ignore-not-found --wait=true --timeout=5m >/dev/null
       kubectl delete networkpolicy -n "$NS" engine-pooler --ignore-not-found >/dev/null
     fi
     return 0
   fi
   [ "$mode" = rehearsal ] && kind=rehearsal
   [ "$mode" = rehearsal ] || cidrs="$(cfg "','.join((c.get('pg_endpoint') or {}).get('source_cidrs') or [])" 2>/dev/null || true)"
-  log "Postgres endpoint: poolers ($kind)"
+  read="$(pg_read_pooler "$mode")"
+  log "Postgres endpoint: poolers ($kind; read pooler $read)"
+  if [ "$read" = off ] && kubectl get pooler -n "$NS" engine-pooler-read >/dev/null 2>&1; then
+    log "Postgres endpoint: read pooler off (removing it and its load balancer)"
+    kubectl delete pooler -n "$NS" engine-pooler-read --ignore-not-found --wait=true --timeout=5m >/dev/null
+  fi
   # The auth_query user's password: made once, kept across deploys, never on a command line.
   if ! kubectl get secret -n "$NS" engine-pooler-auth >/dev/null 2>&1; then
     kubectl create secret generic engine-pooler-auth -n "$NS" --type=kubernetes.io/basic-auth \
@@ -510,7 +585,7 @@ pg_endpoint() {  # pg_endpoint <mode>
 import json, subprocess, sys
 out, ns = sys.argv[1], sys.argv[2]
 cur = {}
-for name in ("engine-pooler-tx", "engine-pooler-session"):
+for name in ("engine-pooler-tx", "engine-pooler-session", "engine-pooler-read"):
     r = subprocess.run(["kubectl", "get", "pooler", "-n", ns, name, "-o", "json"], capture_output=True, text=True)
     if r.returncode == 0:
         hba = (json.loads(r.stdout).get("spec", {}).get("pgbouncer") or {}).get("pg_hba")
@@ -518,8 +593,108 @@ for name in ("engine-pooler-tx", "engine-pooler-session"):
             cur[name] = hba
 json.dump(cur, open(out, "w"))
 PY
-  python3 "$HERE/pg_endpoint.py" manifests "$kind" "$dir/hba.json" "$cidrs" | kubectl apply -n "$NS" -f -
+  python3 "$HERE/pg_endpoint.py" manifests "$kind" "$dir/hba.json" "$cidrs" "$read" | kubectl apply -n "$NS" -f -
   rm -rf "$dir"
+}
+
+# ---- Strata Cache (docs/strata.md, "Cache"; README, "Strata Cache"; k8s/cache.yaml, cache.py) ----------
+# The customers' Valkey (AOF on a volume), its exporter and the TLS proxy, in namespace cp-cache. On
+# in the rehearsal (STRATA_CACHE=0 turns it off); on staging only with the deploy config's
+# strata_cache.enabled (off until a rehearsal with it on has passed). Off: nothing is made, the
+# control plane stops offering it, and an existing proxy (and its load balancer) is removed; the
+# cache and its volume are kept, so turning it back on loses nobody's keys. The platform's ACL
+# users' passwords are made once and kept in strata-cache-users; they reach the cache's config as
+# hashes and the control plane through cp-secrets, never a command line.
+STRATA_CACHE_MAXMEMORY_STAGING=1gb     # three m7i.large nodes: 1 GB for every project together
+STRATA_CACHE_MAXMEMORY_REHEARSAL=128mb
+
+strata_cache_on() {  # strata_cache_on <mode>: succeeds if the cache is wanted here
+  if [ "$1" = rehearsal ]; then [ "${STRATA_CACHE:-1}" = 1 ]; else
+    [ "$(cfg "str(bool((c.get('strata_cache') or {}).get('enabled'))).lower()" 2>/dev/null)" = true ]; fi
+}
+
+strata_cache_secret() {  # strata_cache_secret <key>: a platform user's password ("" if none yet)
+  kubectl get secret -n cp-cache strata-cache-users -o "jsonpath={.data.$1}" 2>/dev/null | base64 -d 2>/dev/null || true
+}
+
+strata_cache() {  # strata_cache <mode> <image> <pull>
+  local mode=$1 image=$2 pull=$3 kind=staging maxmemory=$STRATA_CACHE_MAXMEMORY_STAGING class=cp-gp3 size=10Gi
+  local req=1280Mi lim=1536Mi replicas=2 cidrs="" admin proxy exporter dir host=""
+  if ! strata_cache_on "$mode"; then
+    if kubectl get deploy -n cp-cache cache-proxy >/dev/null 2>&1; then
+      log "Strata Cache: off (removing the TLS proxy and its load balancer; the cache and its data are kept)"
+      kubectl delete deploy,service -n cp-cache cache-proxy --ignore-not-found --wait=true --timeout=5m >/dev/null
+    fi
+    STRATA_CACHE_STATE=off
+    return 0
+  fi
+  if [ "$mode" = rehearsal ]; then
+    kind=rehearsal; maxmemory=$STRATA_CACHE_MAXMEMORY_REHEARSAL; class=standard; size=1Gi
+    req=192Mi; lim=256Mi; replicas=1
+  else
+    cidrs="$(cfg "','.join((c.get('strata_cache') or {}).get('source_cidrs') or [])" 2>/dev/null || true)"
+  fi
+  log "Strata Cache ($kind): Valkey, its exporter and the TLS proxy in cp-cache"
+  kubectl create namespace cp-cache --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  admin="$(strata_cache_secret admin)"; proxy="$(strata_cache_secret proxy)"; exporter="$(strata_cache_secret exporter)"
+  [ -n "$admin" ] || admin="$(python3 -c "import secrets;print(secrets.token_urlsafe(32))")"
+  [ -n "$proxy" ] || proxy="$(python3 -c "import secrets;print(secrets.token_urlsafe(32))")"
+  [ -n "$exporter" ] || exporter="$(python3 -c "import secrets;print(secrets.token_urlsafe(32))")"
+  kubectl create secret generic strata-cache-users -n cp-cache \
+    --from-env-file=<(printf 'admin=%s\nproxy=%s\nexporter=%s\n' "$admin" "$proxy" "$exporter") \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  dir="$(mktemp -d)"
+  CACHE_ADMIN_PASSWORD="$admin" CACHE_PROXY_PASSWORD="$proxy" CACHE_EXPORTER_PASSWORD="$exporter" \
+    python3 "$HERE/cache.py" conf "$maxmemory" >"$dir/valkey.conf"
+  kubectl create secret generic strata-cache-config -n cp-cache --from-file=valkey.conf="$dir/valkey.conf" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  # The proxy's Service first: on AWS its load balancer's name goes in the certificate.
+  python3 "$HERE/cache.py" service "$kind" "$cidrs" | kubectl apply -f - >/dev/null
+  if [ "$kind" = staging ]; then
+    log "waiting for the cache proxy's load balancer"
+    for _ in $(seq 60); do
+      kubectl get service -n cp-cache cache-proxy -o json >"$dir/svc.json" 2>/dev/null || echo '{}' >"$dir/svc.json"
+      host="$(python3 "$HERE/cache.py" host "$dir/svc.json")"
+      [ -n "$host" ] && break
+      sleep 5
+    done
+  fi
+  [ -n "$host" ] || host="cache-proxy.cp-cache.svc"
+  strata_cache_tls "$host" "$dir"
+  sed "s#__IMAGE__#$image#; s#__PULL__#$pull#; s#__CACHE_STORAGE_CLASS__#$class#; s#__CACHE_STORAGE_SIZE__#$size#; s#__CACHE_MEMORY_REQUEST__#$req#; s#__CACHE_MEMORY_LIMIT__#$lim#; s#__CACHE_PROXY_REPLICAS__#$replicas#g" \
+    "$HERE/k8s/cache.yaml" | kubectl apply -f - >/dev/null
+  # A changed config (new maxmemory, a user's password) takes a restart; the AOF keeps the keys.
+  kubectl patch statefulset -n cp-cache strata-cache --type merge \
+    -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"cp/config\":\"$(sha256sum "$dir/valkey.conf" | cut -c1-12)\"}}}}}" >/dev/null
+  rm -rf "$dir"
+  kubectl rollout status -n cp-cache statefulset/strata-cache --timeout=10m
+  kubectl rollout status -n cp-cache deploy/cache-proxy --timeout=10m
+  STRATA_CACHE_STATE=on
+  STRATA_CACHE_HOST=$host
+}
+
+strata_cache_tls() {  # strata_cache_tls <host> <dir>: the proxy's CA (kept) and certificate for <host>
+  local host=$1 dir=$2 have
+  have="$(kubectl get secret -n cp-cache strata-cache-tls -o 'jsonpath={.metadata.annotations.cp/host}' 2>/dev/null || true)"
+  if ! kubectl get secret -n cp-cache strata-cache-ca >/dev/null 2>&1; then
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj "/CN=Strata Cache CA" \
+      -keyout "$dir/ca.key" -out "$dir/ca.crt" 2>/dev/null
+    kubectl create secret generic strata-cache-ca -n cp-cache --from-file=ca.key="$dir/ca.key" \
+      --from-file=ca.crt="$dir/ca.crt" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+    have=""
+  fi
+  kubectl get secret -n cp-cache strata-cache-ca -o 'jsonpath={.data.ca\.crt}' | base64 -d >"$dir/ca.crt"
+  STRATA_CACHE_CA_B64="$(base64 -w0 <"$dir/ca.crt")"
+  [ "$have" = "$host" ] && return 0
+  kubectl get secret -n cp-cache strata-cache-ca -o 'jsonpath={.data.ca\.key}' | base64 -d >"$dir/ca.key"
+  printf 'subjectAltName=DNS:%s,DNS:cache-proxy.cp-cache.svc\nextendedKeyUsage=serverAuth\n' "$host" >"$dir/ext.cnf"
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$host" \
+    -keyout "$dir/tls.key" -out "$dir/tls.csr" 2>/dev/null
+  openssl x509 -req -in "$dir/tls.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" -CAcreateserial -days 825 \
+    -extfile "$dir/ext.cnf" -out "$dir/tls.crt" 2>/dev/null
+  kubectl create secret tls strata-cache-tls -n cp-cache --cert="$dir/tls.crt" --key="$dir/tls.key" \
+    --dry-run=client -o yaml | kubectl annotate --local -f - "cp/host=$host" -o yaml | kubectl apply -f - >/dev/null
+  rm -f "$dir/ca.key" "$dir/tls.key"
 }
 
 pg_endpoint_hosts() {  # the NLBs' names, "tx session" ("" until AWS has made them)
@@ -638,6 +813,8 @@ control_plane_secret() {
   # The Postgres endpoint's auth_query user (pg_endpoint above): the control plane sets its password.
   local pooler_auth
   pooler_auth="$(secret_field engine-pooler-auth password 2>/dev/null || true)"
+  local cache_admin=""
+  strata_cache_on "$mode" && cache_admin="$(strata_cache_secret admin)"
   env_file() {  # env_file [cluster]: everything, or (cluster) only what is made in the cluster
     [ "${1:-}" = cluster ] || printf 'CP_ADMIN_TOKEN=%s\nCP_MASTER_KEY=%s\nCP_DATABASE_URL=%s\nCP_METRICS_TOKEN=%s\n' \
       "$admin" "$master" "$db" "$metrics"
@@ -649,6 +826,9 @@ control_plane_secret() {
     [ -n "$github" ] && printf '%s' "$github"
     [ -n "$pooler_auth" ] && printf 'CP_PG_POOLER_AUTH_PASSWORD=%s\n' "$pooler_auth"
     [ -n "$valkey" ] && printf 'CP_VALKEY_URL=%s\nCP_VALKEY_TOKEN=%s\n' "$valkey" "$valkey_token"
+    # Strata Cache (strata_cache): the customers' cache and the control plane's own user on it.
+    [ -n "$cache_admin" ] && printf 'CP_STRATA_CACHE_URL=redis://strata-cache.cp-cache.svc:6379/0\nCP_STRATA_CACHE_PASSWORD=%s\n' \
+      "$cache_admin"
     true
   }
   if eso_on "$mode"; then
@@ -781,6 +961,7 @@ ensure_directory_db() {
   kubectl delete pod -n "$NS" cp-dbinit --ignore-not-found >/dev/null
   # The URL goes in on stdin, not --env: a pod's env is readable by anyone who can read the pod.
   printf '%s\n' "$admin_url" | kubectl run cp-dbinit -n "$NS" --rm -i --restart=Never --image="$image" \
+    --override-type=strategic --overrides="$(restricted_pod cp-dbinit)" \
     --command -- sh -c 'read -r URL; psql "$URL?sslmode=require" -tAc "SELECT datname FROM pg_database" | grep -qx cp_directory \
       || psql "$URL?sslmode=require" -c "CREATE DATABASE cp_directory"'
 }
@@ -797,6 +978,7 @@ seed_standby() {  # seed_standby <image> <--if-empty|--replace>
   secret_json "$PRIMARY_REGION" \
     | python3 -c "import json,sys; c=json.load(sys.stdin); u={'primary': c['PRIMARY_STORE_URL'], 'recovery': c['RECOVERY_STORE_URL']}; print(u[sys.argv[1]]); print(u[sys.argv[2]]); print(c['DIRECTORY_URL'])" "$WRITER" "$STANDBY" \
     | kubectl run cp-seed -n "$NS" --rm -i --restart=Never --image="$image" --env=CP_REQUIRE_DB_TLS=1 \
+        --override-type=strategic --overrides="$(restricted_pod cp-seed)" \
         --command -- python -m control_plane seed-recovery "$how"
 }
 
@@ -889,7 +1071,10 @@ control_plane() {
   case "$mode" in
     rehearsal)
       values+=(-f "$HERE/values-rehearsal.yaml")
-      sets=() ;;
+      sets=()
+      # From the kind registry (CI: signed, for the admission policies), not loaded into the nodes.
+      [ "$(rehearsal_pull "$image")" = Never ] \
+        || sets=(--set-string "image.repository=$repo" --set-string "image.tag=$tag" --set-string image.pullPolicy=IfNotPresent) ;;
     primary|recovery)
       # Both serve the primary's home region (us-east-1's tenants), whichever region writes for it.
       [ "$mode" = "$WRITER" ] || values+=(-f "$HERE/values-staging-standby.yaml")
@@ -919,9 +1104,30 @@ control_plane() {
       sets+=(--set pgEndpoint.enabled=true --set-string "config.CP_PG_ENDPOINT_MODE=pooler"
              --set-string "config.CP_PG_ENDPOINT_HOST=$tx_host" --set-string "config.CP_PG_ENDPOINT_SESSION_HOST=$se_host"
              --set-string "config.CP_PG_ENDPOINT_NAMESPACE=$NS")
+      # The read pooler: patched like the others (the Role names it too); its string is offered once
+      # its load balancer has a name.
+      local read rd_host="" names
+      read="$(pg_read_pooler "$mode")"
+      names="$(python3 "$HERE/pg_endpoint.py" poolers "$read")"
+      # Helm splits --set values at commas: the list as one string needs them escaped.
+      sets+=(--set-string "config.CP_PG_ENDPOINT_POOLERS=${names//,/\\,}" --set "pgEndpoint.poolers={$names}")
+      if [ "$read" = on ]; then
+        if [ "$mode" = rehearsal ]; then rd_host="engine-pooler-read.$NS.svc"; else
+          for _ in $(seq 60); do rd_host="$(pg_read_host)"; [ -n "$rd_host" ] && break; sleep 5; done; fi
+        if [ -n "$rd_host" ]; then sets+=(--set-string "config.CP_PG_ENDPOINT_READ_HOST=$rd_host")
+        else log "the read pooler's load balancer has no address yet: run the deploy again in a few minutes"; fi
+      fi
     else
       log "the Postgres endpoint's load balancers have no address yet: run the deploy again in a few minutes"
     fi
+  fi
+  # Strata Cache: offered only where strata_cache deployed it (its CA, a public certificate, is shown
+  # to customers for direct TLS connections).
+  if [ "${STRATA_CACHE_STATE:-off}" = on ]; then
+    sets+=(--set-string "config.CP_STRATA_CACHE=on" --set-string "config.CP_STRATA_CACHE_HOST=$STRATA_CACHE_HOST"
+           --set-string "config.CP_STRATA_CACHE_PORT=6380" --set-string "config.CP_STRATA_CACHE_CA_B64=${STRATA_CACHE_CA_B64:-}")
+  else
+    sets+=(--set-string "config.CP_STRATA_CACHE=off")
   fi
   local ingress_file="" url=""
   if [ "$mode" != rehearsal ] && [ -n "$(lb_role "$mode")" ]; then
@@ -948,6 +1154,8 @@ control_plane() {
     [ -z "$sec_sum" ] || sets+=(--set-string "podAnnotations.secrets-checksum=$sec_sum")
     if eso_on "$mode"; then sets+=(--set-string "secrets.extraSecrets[0]=cp-secrets-cluster"); fi
   fi
+  # Sandbox workers under gVisor: runsc installed on the nodes, and proven, before the chart uses it.
+  [ "$(sandbox_runtime "${values[@]}" "${sets[@]}")" != gvisor ] || gvisor "$mode"
   local role=writer; [ "$mode" != rehearsal ] && [ "$mode" != "$WRITER" ] && role=standby
   log "control plane ($mode, the $role) $image"
   helm upgrade --install cp "$CHART" -n "$NS" "${values[@]}" "${sets[@]}" --wait --timeout 15m
@@ -984,8 +1192,9 @@ fixtures() {
   # The tenant isolation canary: its tenants made or repaired, then its CronJob. A failed setup
   # doesn't stop the deploy: the runs then report BROKEN (CPIsolationCanaryBroken).
   isolation_canary_setup || true
-  # The rehearsal's API pods share no volume (values-rehearsal.yaml persistence.enabled: false), so
-  # the storage and backups positive controls can't pass there: skip those two controls.
+  # The rehearsal skips the storage and backups positive controls, as it did when its API pods
+  # shared no volume; its shared volume (k8s/rehearsal-shared-volume.yaml) came with the sandbox
+  # workers, and those two controls haven't been proved on it yet.
   local skip=""
   [ "${3:-}" = rehearsal ] && skip="storage,backups"
   sed "s#__IMAGE__#$1#; s#__PULL__#$2#; s#__SKIP_SURFACES__#$skip#" "$HERE/k8s/isolation-canary-cronjob.yaml" \
@@ -1000,11 +1209,15 @@ fixtures() {
 
 isolation_canary_setup() {  # in the current cluster (the writer's)
   local existing creds
+  # The read-only string's probe (where the read pooler runs) needs the canary's own outbound public
+  # addresses (the NAT gateways') on its projects' allow-lists: CP_ISOLATION_CANARY_PG_CIDRS, not a
+  # secret. Unset, that probe isn't set up (setup says so); the others are unaffected.
+  local pg_cidrs="${CP_ISOLATION_CANARY_PG_CIDRS:-}"
   log "isolation canary: the two canary tenants (zz-isolation-canary-a, -b)"
   existing="$(kubectl get secret -n "$NS" cp-isolation-canary -o jsonpath='{.data.credentials\.json}' 2>/dev/null \
     | base64 -d 2>/dev/null || true)"
   if ! creds="$(printf '%s' "$existing" | kubectl exec -i -n "$NS" deploy/cp-control-plane-api -c api -- \
-      python -m control_plane isolation-canary setup)" || [ -z "$creds" ]; then
+      env "CP_ISOLATION_CANARY_PG_CIDRS=$pg_cidrs" python -m control_plane isolation-canary setup)" || [ -z "$creds" ]; then
     log "isolation canary: setup failed (above); runs report BROKEN until it succeeds: deploy/aws/deploy.sh isolation-canary setup"
     return 1
   fi
@@ -1494,6 +1707,7 @@ mail_check() {  # mail_check [mode] [slot]
       # Port 25 from inside the cluster (through the NAT gateway), to a big provider's MX.
       kubectl delete pod -n "$NS" cp-mail-port25 --ignore-not-found >/dev/null 2>&1 || true
       got="$(kubectl run cp-mail-port25 -n "$NS" --rm -i --restart=Never --quiet --image="$POSTFIX_IMAGE" \
+        --override-type=strategic --overrides="$(restricted_pod cp-mail-port25 65534)" \
         --pod-running-timeout=3m --command -- bash -c \
         'timeout 10 bash -c "exec 3<>/dev/tcp/gmail-smtp-in.l.google.com/25" 2>/dev/null && echo open || echo blocked' 2>/dev/null || true)"
       case "$got" in
@@ -1527,6 +1741,80 @@ mail_cmd() {  # mail_cmd <sub> [args]
 
 # ---- commands -----------------------------------------------------------------------------------
 
+# ---- sandbox workers and gVisor (chart: sandbox.*; k8s/gvisor.yaml; docs/strata.md, "Sandbox workers") ----
+# With sandbox.enabled the API and controller send customer code (analytics runners, dbt) to the
+# sandbox worker pods; with sandbox.runtimeClassName gvisor those pods run under gVisor. Before the
+# chart asks for that runtime, the installer puts runsc on the labelled nodes and a pod must start
+# under it, or the deploy stops here with what to do.
+
+sandbox_runtime() {  # sandbox_runtime <helm values and --set args>: the workers' runtimeClassName ("" = runc, or no workers)
+  helm template cp "$CHART" -n "$NS" "$@" --show-only templates/sandbox.yaml 2>/dev/null \
+    | awk '$1 == "runtimeClassName:" {print $2; exit}' || true
+}
+
+gvisor() {  # gvisor <primary|recovery|rehearsal>: runsc on the nodes, and one pod proven to run under it
+  local mode=$1 nodes
+  log "gVisor for the sandbox workers (k8s/gvisor.yaml)"
+  # The nodes it goes on: kind's workers in the rehearsal; every node in staging (a node added later
+  # gets the label, and so gVisor, on the next deploy; until then no worker is scheduled there).
+  if [ "$mode" = rehearsal ]; then
+    mapfile -t nodes < <(kubectl get nodes -l '!node-role.kubernetes.io/control-plane' -o name)
+  else
+    mapfile -t nodes < <(kubectl get nodes -o name)
+  fi
+  [ "${#nodes[@]}" -gt 0 ] || die "no nodes to install gVisor on"
+  kubectl label --overwrite "${nodes[@]}" cp.sandbox/gvisor=true >/dev/null
+  kubectl apply -f "$HERE/k8s/gvisor.yaml"
+  if ! kubectl rollout status -n kube-system ds/cp-gvisor-installer --timeout=8m; then
+    kubectl logs -n kube-system -l app.kubernetes.io/name=cp-gvisor-installer -c install --tail=30 --prefix 2>/dev/null || true
+    die "gVisor's installer didn't finish on every labelled node (its log is above). To deploy without gVisor: sandbox.runtimeClassName \"\" in the values (the workers then run under runc)"
+  fi
+  gvisor_check
+}
+
+gvisor_check() {  # a pod with runtimeClassName gvisor must start, and see gVisor's kernel
+  local phase="" out
+  kubectl delete pod -n "$NS" cp-gvisor-check --ignore-not-found --wait=true >/dev/null
+  kubectl apply -n "$NS" -f "$HERE/k8s/gvisor-check.yaml" >/dev/null
+  for _ in $(seq 90); do
+    phase="$(kubectl get pod -n "$NS" cp-gvisor-check -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+    case "$phase" in Succeeded|Failed) break ;; esac
+    sleep 2
+  done
+  out="$(kubectl logs -n "$NS" cp-gvisor-check 2>/dev/null || true)"
+  if [ "$phase" != Succeeded ] || ! grep -q 'gvisor' <<<"$out"; then
+    printf '%s\n' "$out"
+    kubectl describe pod -n "$NS" cp-gvisor-check 2>/dev/null | sed -n '/^Events:/,$p' | tail -15 || true
+    kubectl delete pod -n "$NS" cp-gvisor-check --ignore-not-found --wait=false >/dev/null
+    die "a pod with runtimeClassName gvisor didn't run under gVisor (phase: ${phase:-none}; output and events above). The installer's log: kubectl logs -n kube-system -l app.kubernetes.io/name=cp-gvisor-installer -c install. To deploy without gVisor: sandbox.runtimeClassName \"\""
+  fi
+  kubectl delete pod -n "$NS" cp-gvisor-check --ignore-not-found --wait=false >/dev/null
+  log "a pod runs under gVisor ($(head -1 <<<"$out"))"
+}
+
+# Rehearsal only: the data volume every pod shares (k8s/rehearsal-shared-volume.yaml), as EFS is on
+# staging; the sandbox workers need the API's session files.
+rehearsal_shared_volume() {
+  log "shared data volume (stand-in for EFS)"
+  kubectl apply -f "$HERE/k8s/rehearsal-shared-volume.yaml"
+}
+
+sandbox_check() {  # sandbox_check [primary|recovery|rehearsal]: the workers end to end (k8s/sandbox_check.py)
+  local mode=${1:-primary} expect out rc=0
+  [ "$mode" = rehearsal ] || { load_config; use_cluster "$mode"; }
+  kubectl get deploy -n "$NS" cp-control-plane-sandbox >/dev/null 2>&1 \
+    || die "no sandbox workers here (the chart's sandbox.enabled is off): nothing to check"
+  expect="$(kubectl get deploy -n "$NS" cp-control-plane-sandbox -o jsonpath='{.spec.template.spec.runtimeClassName}')"
+  [ "$expect" = gvisor ] || expect=runc
+  log "sandbox workers ($mode): health, the token, a session's query, import and read on a worker (expect $expect)"
+  kubectl rollout status -n "$NS" deploy/cp-control-plane-sandbox --timeout=5m
+  # In an API pod: the script on stdin, its environment (the token) stays there.
+  out="$(kubectl exec -i -n "$NS" deploy/cp-control-plane-api -c api -- python - "$expect" <"$HERE/k8s/sandbox_check.py" 2>&1)" || rc=$?
+  grep '^SANDBOX-CHECK' <<<"$out" || printf '%s\n' "$out" | tail -20
+  [ "$rc" -eq 0 ] || die "the sandbox workers' check failed (above); kubectl logs -n $NS -l app.kubernetes.io/component=sandbox"
+  log "sandbox workers: passed"
+}
+
 deploy() {
   local mode=$1 image=$2
   if [ "$mode" != rehearsal ]; then
@@ -1550,15 +1838,17 @@ deploy() {
     image="$(resolve_image "$mode" "$image")"
     log "$mode region ($(region_of "$mode")): the $([ "$mode" = "$WRITER" ] && echo writer || echo standby)"
   else
-    image="control-plane:ci"
+    image="$REHEARSAL_REF"
     WRITER=rehearsal
   fi
   kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
   [ "$mode" != rehearsal ] && set_topology "$mode"
+  policies "$mode"  # admission policies first: everything after is admitted (or reported) by them
   operator
   if [ "$mode" = rehearsal ]; then
     store_standin
     valkey_standin
+    rehearsal_shared_volume
   else
     storage_classes "$mode"
     if eso_on "$mode"; then external_secrets_operator "$mode"; fi
@@ -1570,6 +1860,7 @@ deploy() {
     engine_own_superuser
   fi
   pg_endpoint "$mode"
+  strata_cache "$mode" "$image" "$([ "$mode" = rehearsal ] && rehearsal_pull "$image" || echo IfNotPresent)"
   control_plane_secret "$mode"
   if [ "$mode" != rehearsal ] && [ "$mode" = "$WRITER" ]; then
     ensure_directory_db "$image"
@@ -1592,7 +1883,7 @@ deploy() {
   fi
   if [ "$mode" = "$WRITER" ]; then
     local pull=IfNotPresent
-    [ "$mode" = rehearsal ] && pull=Never
+    [ "$mode" = rehearsal ] && pull="$(rehearsal_pull "$image")"
     fixtures "$image" "$pull" "$mode"
   else
     kubectl delete cronjob -n "$NS" canary isolation-canary --ignore-not-found >/dev/null  # they probe the writer
@@ -1622,7 +1913,7 @@ demo() {
   fi
   [ "$mode" != rehearsal ] && use_writer
   image="$(kubectl get deploy -n "$NS" cp-control-plane-api -o jsonpath='{.spec.template.spec.containers[0].image}')"
-  [ "$mode" = rehearsal ] && pull=Never
+  [ "$mode" = rehearsal ] && pull="$(rehearsal_pull "$image")"
   log "guided tour against $(kubectl config current-context)"
   kubectl create configmap tour -n "$NS" --from-file=tour.py="$ROOT/demo/tour.py" --dry-run=client -o yaml \
     | kubectl apply -f - >/dev/null
@@ -1808,7 +2099,7 @@ run_tour() {  # run_tour <primary|rehearsal> <hide: 0|1|operator> <follow: ""|fo
   local mode=$1 hide=$2 follow=$3 image pull=IfNotPresent
   [ "$mode" != rehearsal ] && use_writer
   image="$(kubectl get deploy -n "$NS" cp-control-plane-api -o jsonpath='{.spec.template.spec.containers[0].image}')"
-  [ "$mode" = rehearsal ] && pull=Never
+  [ "$mode" = rehearsal ] && pull="$(rehearsal_pull "$image")"
   log "verification tour against $(kubectl config current-context)"
   kubectl create configmap tour -n "$NS" --from-file=tour.py="$ROOT/demo/tour.py" --dry-run=client -o yaml | kubectl apply -f -
   kubectl delete job -n "$NS" tour --ignore-not-found
@@ -2339,6 +2630,166 @@ capacity_cmd() {  # capacity <start|status|report|stop> [loadtest.capacity optio
   esac
 }
 
+# ---- admission policies (Kyverno; deploy/aws/policies/, docs/security-scanning.md) ---------------
+# Kyverno admits a pod in cp, cp-* or cnpg-system only if the images we build are signed by our
+# workflow (with SLSA provenance), every other image is pinned by digest, and it runs unprivileged
+# with CPU and memory requests (policies/cluster-policies.yaml says exactly what, and how a pod takes
+# an exception). Staging runs them in Audit (reported, never refused) unless CP_POLICY_MODE=Enforce;
+# the CI rehearsal in Enforce. README, "Admission policies": switching, reports, rolling back.
+
+rehearsal_pull() {  # rehearsal_pull <image>: Never for an image `kind load` put on the nodes, else IfNotPresent
+  case "$1" in */*) echo IfNotPresent ;; *) echo Never ;; esac
+}
+
+restricted_pod() {  # restricted_pod <container> [uid] [annotations JSON]: kubectl run --overrides (strategic) the policies admit
+  local uid=${2:-10001} notes=${3:-} nonroot=true
+  [ -n "$notes" ] || notes='{}'
+  [ "$uid" = 0 ] && nonroot=false
+  printf '{"apiVersion":"v1","metadata":{"annotations":%s},"spec":{"securityContext":{"runAsNonRoot":%s,"runAsUser":%s,"runAsGroup":%s,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"%s","securityContext":{"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]}},"resources":{"requests":{"cpu":"50m","memory":"128Mi"}},"volumeMounts":[{"name":"tmp","mountPath":"/tmp"}]}],"volumes":[{"name":"tmp","emptyDir":{"sizeLimit":"256Mi"}}]}}' \
+    "$notes" "$nonroot" "$uid" "$uid" "$1"
+}
+
+policy_mode() {  # policy_mode <slot>: Audit, Enforce or off (CP_POLICY_MODE; else Enforce in a signed rehearsal, Audit elsewhere)
+  local m="${CP_POLICY_MODE:-}"
+  if [ -z "$m" ]; then
+    m=Audit
+    if [ "$1" = rehearsal ] && [ -n "${CP_REHEARSAL_COSIGN_PUB:-}" ]; then m=Enforce; fi
+  fi
+  case "$m" in
+    Audit|Enforce|off) echo "$m" ;;
+    *) die "CP_POLICY_MODE must be Audit, Enforce or off, not '$m'" ;;
+  esac
+}
+
+policies() {  # policies <slot>: Kyverno and the ClusterPolicies, in the current cluster
+  local slot=$1 mode env=staging chart rendered keep p extra=()
+  mode="$(policy_mode "$slot")"
+  if [ "$mode" = off ]; then
+    log "admission policies: left as they are (CP_POLICY_MODE=off)"
+    return 0
+  fi
+  [ "$slot" = rehearsal ] && env=rehearsal
+  log "admission policies: Kyverno (chart $KYVERNO_CHART_VERSION), $mode ($env)"
+  helm repo add kyverno https://kyverno.github.io/kyverno >/dev/null 2>&1 || true
+  chart="$(fetch_chart kyverno/kyverno "$KYVERNO_CHART_VERSION" "$KYVERNO_CHART_SHA256")" \
+    || die "couldn't download the Kyverno chart $KYVERNO_CHART_VERSION (see the warnings above)"
+  helm upgrade --install kyverno "$chart" --namespace kyverno --create-namespace \
+    -f "$HERE/policies/kyverno-values.yaml" --wait --timeout 10m
+  if [ "$env" = rehearsal ]; then
+    if [ -n "${CP_REHEARSAL_COSIGN_PUB:-}" ]; then
+      extra=(--key "$CP_REHEARSAL_COSIGN_PUB")
+    else
+      extra=(--no-signatures)
+      log "the rehearsal's image isn't signed (no CP_REHEARSAL_COSIGN_PUB): the signature policy is left out"
+    fi
+  fi
+  # kubectl reads the YAML (no PyYAML needed); policies.py sets the mode and the environment.
+  rendered="$(kubectl create --dry-run=client -o json -f "$HERE/policies/cluster-policies.yaml" \
+    | python3 "$HERE/policies.py" render "$mode" "$env" "${extra[@]}")" || die "couldn't render the admission policies"
+  printf '%s\n' "$rendered" | kubectl apply -f -
+  # A policy deploy.sh no longer renders (the signature policy, in a rehearsal without a key) goes.
+  keep="$(printf '%s\n' "$rendered" | python3 -c 'import json,sys; print(" ".join(i["metadata"]["name"] for i in json.load(sys.stdin)["items"]))')"
+  for p in $(kubectl get clusterpolicy -l app.kubernetes.io/managed-by=deploy.sh -o jsonpath='{.items[*].metadata.name}'); do
+    case " $keep " in *" $p "*) ;; *) kubectl delete clusterpolicy "$p" ;; esac
+  done
+  # Ready: Kyverno has registered the policies' webhooks (in Enforce, nothing slips in before).
+  kubectl wait --for=condition=Ready clusterpolicy -l app.kubernetes.io/managed-by=deploy.sh --timeout=3m
+}
+
+policies_report() {  # in the current cluster: the failures the PolicyReports hold (POLICY_STRICT: exit 1 if any)
+  local json mode
+  mode="$(kubectl get clusterpolicy strata-pod-security -o jsonpath='{.metadata.annotations.policies\.strata/mode}' 2>/dev/null || true)"
+  log "admission policies in $(kubectl config current-context): ${mode:-not installed (deploy.sh policies install)}"
+  json="$(kubectl get policyreports.wgpolicyk8s.io -A -o json 2>/dev/null)" \
+    || json="$(kubectl get reports.openreports.io -A -o json 2>/dev/null)" \
+    || die "no policy reports here (is Kyverno installed? deploy.sh policies install)"
+  printf '%s\n' "$json" | python3 "$HERE/policies.py" report ${POLICY_STRICT:+--strict}
+}
+
+policy_try() {  # policy_try <admit|the policy that must refuse it> <what> <image> <overrides>
+  local want=$1 what=$2 out got
+  out="$(kubectl run policy-selftest -n "$NS" --dry-run=server --restart=Never --image="$3" \
+    --override-type=strategic --overrides="$4" --command -- true 2>&1)" && got=admitted || got=refused
+  if { [ "$want" = admit ] && [ "$got" = admitted ]; } || { [ "$want" != admit ] && [ "$got" = refused ] && grep -q "$want" <<<"$out"; }; then
+    echo "  ok: $what: $got"
+    return 0
+  fi
+  echo "  FAILED: $what: $got, wanted ${want/#admit/admitted}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-500)"
+  return 1
+}
+
+policies_selftest() {  # in the current cluster, in Enforce: the policies admit and refuse what they should (server-side dry runs)
+  local mode ours bad=0
+  local why='{"policies.strata/exception":"run-as-non-root","policies.strata/exception-reason":"the self-test: an exception with its reason"}'
+  mode="$(kubectl get clusterpolicy strata-pod-security -o jsonpath='{.metadata.annotations.policies\.strata/mode}' 2>/dev/null || true)"
+  if [ "$mode" != Enforce ]; then
+    log "admission self-test: skipped, the policies are in ${mode:-no mode} (it checks Enforce)"
+    return 0
+  fi
+  ours="$(kubectl get deploy -n "$NS" cp-control-plane-api -o jsonpath='{.spec.template.spec.containers[0].image}')"
+  log "admission self-test (dry runs; nothing is created)"
+  policy_try admit "our signed image, unprivileged" "$ours" "$(restricted_pod policy-selftest)" || bad=1
+  policy_try strata-image-references "a third-party image by tag only" "${ENGINE_IMAGE%@*}" "$(restricted_pod policy-selftest)" || bad=1
+  policy_try strata-pod-security "our image as root" "$ours" "$(restricted_pod policy-selftest 0)" || bad=1
+  policy_try strata-pod-security "as root, an exception without a reason" "$ours" \
+    "$(restricted_pod policy-selftest 0 '{"policies.strata/exception":"run-as-non-root"}')" || bad=1
+  policy_try admit "as root, an exception with its reason" "$ours" "$(restricted_pod policy-selftest 0 "$why")" || bad=1
+  if [ -n "${CP_POLICY_UNSIGNED_IMAGE:-}" ]; then
+    policy_try strata-verify-images "an unsigned image from our registry" "$CP_POLICY_UNSIGNED_IMAGE" \
+      "$(restricted_pod policy-selftest)" || bad=1
+  fi
+  [ "$bad" = 0 ] || die "admission self-test failed (above)"
+  log "admission self-test passed"
+}
+
+policies_cmd() {  # policies [install|report|selftest|remove] [primary|recovery|rehearsal]
+  local sub=${1:-report} slot=${2:-primary} p
+  case "$sub" in primary|recovery|rehearsal) slot=$sub; sub=${2:-report} ;; esac
+  case "$slot" in
+    primary|recovery) load_config; use_cluster "$slot" ;;
+    rehearsal) ;;
+    *) die "policies: no such region '$slot'" ;;
+  esac
+  case "$sub" in
+    install) policies "$slot" ;;
+    report) policies_report ;;
+    selftest) policies_selftest ;;
+    remove)
+      # The emergency stop: nothing is checked any more. Kyverno stays; the next deploy puts the
+      # policies back unless it runs with CP_POLICY_MODE=off (README, "Admission policies").
+      for p in $(kubectl get clusterpolicy -l app.kubernetes.io/managed-by=deploy.sh -o jsonpath='{.items[*].metadata.name}'); do
+        kubectl delete clusterpolicy "$p"
+      done
+      log "admission policies removed from $(kubectl config current-context)" ;;
+    *) die "policies [install|report|selftest|remove] [primary|recovery|rehearsal]" ;;
+  esac
+}
+
+# The staging workflow signs the image it pushed in each region's ECR: ECR replicates the image to
+# the recovery region, and it is signed there too, so Kyverno finds a signature next to it in either.
+sign_images() {  # sign_images <tag>: keyless (GitHub OIDC), with provenance, and the SBOM SIGN_SBOM names
+  local tag=$1 slot region repo digest registry
+  [ -n "$tag" ] || die "sign --image <tag>"
+  load_config
+  repo="$(cfg "c['image_repo']")"
+  for slot in primary recovery; do
+    region="$(region_of "$slot")"
+    registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$region.amazonaws.com"
+    digest=""
+    for _ in $(seq 45); do  # replication takes seconds, at most a few minutes
+      digest="$(aws ecr describe-images --region "$region" --repository-name "$repo" --image-ids imageTag="$tag" \
+        --query 'imageDetails[0].imageDigest' --output text 2>/dev/null || true)"
+      case "$digest" in sha256:*) break ;; esac
+      sleep 20
+    done
+    case "$digest" in sha256:*) ;; *) die "$repo:$tag is not in $region's ECR (yet?)" ;; esac
+    aws ecr get-login-password --region "$region" | docker login --username AWS --password-stdin "$registry" >/dev/null
+    log "signing $registry/$repo:$tag ($digest)"
+    bash "$ROOT/deploy/ci/sign_image.sh" "$registry/$repo@$digest" ${SIGN_SBOM:+--sbom "$SIGN_SBOM"}
+  done
+}
+# ---- end of admission policies ---------------------------------------------------------------------
+
 proxy() {
   if [ -n "${1:-}" ]; then
     load_config
@@ -2362,6 +2813,8 @@ while [ $# -gt 0 ]; do
     -c) query="$2"; shift 2 ;;
     --as-writer) AS_WRITER=1; shift ;;
     --store) STORE_DRILL=1; shift ;;
+    --strict) POLICY_STRICT=1; shift ;;      # policies report: exit 1 on any violation
+    --sbom) SIGN_SBOM="$2"; shift 2 ;;       # sign: the image's CycloneDX SBOM, attested too
     *) arg="$1"; pos+=("$1"); shift ;;
   esac
 done
@@ -2395,5 +2848,9 @@ case "$cmd" in
   rotate) rotate "${arg:-both}" ;;
   restore-drill) restore_drill "${arg:-}" ;;
   isolation-canary) isolation_canary_cmd "${pos[@]}" ;;
-  *) sed -n '2,63p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  policies) policies_cmd "${pos[@]}" ;;
+  sign) sign_images "$image" ;;
+  pg-read-check) pg_read_check_cmd "${arg:-primary}" ;;
+  sandbox-check) sandbox_check "${arg:-primary}" ;;
+  *) sed -n '2,75p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

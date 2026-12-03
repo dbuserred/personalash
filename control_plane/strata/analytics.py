@@ -15,6 +15,11 @@ database (where no tenant-defined macro exists), and only then ATTACH the sessio
 access off and locked, to copy the table in (TM-SANDBOX-2). The CSV is removed afterwards.
 A query that names a shared sample dataset (tpch, tpcds, nyc_taxi) can also read exactly that
 dataset's data files, read-only, and nothing else (TM-SANDBOX-7, control_plane/strata/datasets.py).
+
+With sandbox workers (CP_SANDBOX_URL; control_plane/sandbox.py) the runner process starts in a
+worker pod instead of here: the same RUNNER with the same limits, on the same session file (the data
+volume is shared), optionally under gVisor. Locking, the size cap, compaction and the messages a
+failure gets stay here, so both paths answer alike.
 """
 from __future__ import annotations
 
@@ -326,6 +331,16 @@ def public_error(msg: str, cap: int) -> str:
     return _PATHISH.sub(lambda m: m.group(1) + "…" + m.group(1), msg)
 
 
+def _exec(path: Path, mode: str, stdin: str, fsize: int, timeout: float):
+    """A runner process: on a sandbox worker when CP_SANDBOX_URL is set (an unreachable worker is a
+    retryable 503, never a local process instead), else here."""
+    from .. import sandbox
+
+    if sandbox.enabled():
+        return sandbox.analytics(path, mode, stdin, fsize, timeout)
+    return _spawn(path, mode, stdin, fsize, timeout)
+
+
 def _spawn(path: Path, mode: str, stdin: str, fsize: int, timeout: float):
     # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: this Python running the module's own RUNNER; the statement goes in on stdin
     return subprocess.run([sys.executable, "-I", "-c", RUNNER, path.name, mode, str(THREADS), MEMORY,
@@ -361,9 +376,9 @@ def _stopped(p) -> errors.ControlPlaneError:
 def _compact(path: Path, fsize: int) -> None:
     """Give back the space a stopped or failed statement left at the end of the file."""
     try:
-        _spawn(path, "compact", "", fsize, COMPACT_TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        pass
+        _exec(path, "compact", "", fsize, COMPACT_TIMEOUT_S)
+    except (subprocess.TimeoutExpired, errors.ControlPlaneError):
+        pass  # best effort: the next statement's own compaction tries again
 
 
 def _room(size: int, cap: int, frees_space: bool) -> int:
@@ -389,8 +404,11 @@ def _run(path: Path, mode: str, stdin: str, cap: int = DEFAULT_SESSION_BYTES, li
         fcntl.flock(lf, fcntl.LOCK_EX)  # one process at a time opens a DuckDB file
         size = _size(path)
         fsize = _room(size, cap, mode == "read" or (mode == "query" and (listing or bool(_FREES_SPACE.match(stdin)))))
-        runners = _RUNNERS
-        if not runners.acquire(timeout=RUNNER_WAIT_S):
+        from .. import sandbox
+
+        # On sandbox workers the slots are theirs (sized to their memory): a busy worker answers so.
+        runners = None if sandbox.enabled() else _RUNNERS
+        if runners is not None and not runners.acquire(timeout=RUNNER_WAIT_S):
             raise errors.CapacityExhausted("analytics is at capacity right now", retry_after=5,
                                            next_step="Retry in a few seconds.")
         try:
@@ -398,7 +416,7 @@ def _run(path: Path, mode: str, stdin: str, cap: int = DEFAULT_SESSION_BYTES, li
                                   **({"params": params} if params is not None else {})}) \
                 if mode in ("query", "read") else stdin
             try:
-                p = _spawn(path, mode, payload, fsize, QUERY_TIMEOUT_S)
+                p = _exec(path, mode, payload, fsize, QUERY_TIMEOUT_S)
             except subprocess.TimeoutExpired:
                 if _size(path) > size:
                     _compact(path, fsize)
@@ -411,7 +429,8 @@ def _run(path: Path, mode: str, stdin: str, cap: int = DEFAULT_SESSION_BYTES, li
             if (out is None or "error" in out) and _size(path) > size:
                 _compact(path, fsize)
         finally:
-            runners.release()
+            if runners is not None:
+                runners.release()
     if out is None:
         raise _stopped(p)
     if "error" in out:

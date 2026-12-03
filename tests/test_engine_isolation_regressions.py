@@ -460,6 +460,9 @@ FILE_MARKER = "ISO-DBT-HOST-FILE-0451"
 def dbtapp(request, settings, tmp_path, monkeypatch):
     for k, v in ENV.items():
         monkeypatch.setenv(k, v)
+    from tests import sandbox_worker
+
+    sandbox_worker.follow(request, tmp_path, monkeypatch, dbt_sandbox=request.param)  # CP_TEST_SANDBOX only
     app = create_app(dataclasses.replace(settings, strata_show_links=True, dbt_python=DBT_PY or "",
                                          dbt_work_dir=str(tmp_path / "dbtwork"), dbt_timeout_s=180,
                                          dbt_sandbox=request.param))
@@ -590,6 +593,14 @@ def test_engine_network_policy_admits_only_the_platforms_pods_on_5432():
     assert peers and all(p for p in peers) and all("ipBlock" not in p for p in peers)  # no "from anywhere"
     assert {"podSelector": {"matchLabels": {"app.kubernetes.io/name": "control-plane",
                                             "app.kubernetes.io/instance": "cp"}}} in peers  # API, controller
+    # The sandbox workers (dbt's bridge), by their own name label, which the chart gives them and only them.
+    sandbox = {"app.kubernetes.io/name": "control-plane-sandbox", "app.kubernetes.io/instance": "cp"}
+    assert {"podSelector": {"matchLabels": sandbox}} in peers
+    helpers = (ROOT / "deploy/helm/control-plane/templates/_helpers.tpl").read_text()
+    sel = helpers[helpers.index('define "cp.sandboxSelector"'):]
+    sel = sel[:sel.index("{{- end -}}")]
+    assert "app.kubernetes.io/name: control-plane-sandbox" in sel and "app.kubernetes.io/instance: {{ .Release.Name }}" in sel
+    assert "control-plane-sandbox" not in helpers[helpers.index('define "cp.selector"'):][:200]
     assert {"podSelector": {"matchExpressions": [{"key": "cnpg.io/poolerName", "operator": "Exists"}]}} in peers
     assert {"podSelector": {"matchLabels": {"cnpg.io/cluster": "engine"}}} in peers  # replication, pg_rewind
     assert {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "cnpg-system"}}} in peers

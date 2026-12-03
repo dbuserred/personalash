@@ -22,9 +22,20 @@ variable "pg_endpoint_source_cidrs" {
   }
 }
 
+# The read pooler (docs/strata.md, "Read-only connections"): a third PgBouncer Pooler of type ro,
+# routing to the region's replicas, behind its own load balancer (about $16 a month more per
+# region). Off by default, and only with enable_pg_endpoint. Turn it on in staging once the kind
+# rehearsal (which runs it) passes. deploy.sh's CP_PG_READ_POOLER=on|off overrides this.
+variable "enable_pg_read_pooler" {
+  description = "With enable_pg_endpoint: also a read-only connection string through a PgBouncer Pooler of type ro (the region's replicas), behind its own Network Load Balancer."
+  type        = bool
+  default     = false
+}
+
 locals {
   pg_endpoint_config = {
     enabled      = var.enable_pg_endpoint
     source_cidrs = var.pg_endpoint_source_cidrs
+    read_pooler  = var.enable_pg_endpoint && var.enable_pg_read_pooler
   }
 }

@@ -12,9 +12,6 @@ kind: Deployment
 metadata:
   name: vault
   namespace: cp-testing
-  annotations:
-    ignore-check.kube-linter.io/run-as-non-root: "test fixture (a Vault dev server holding only the test tenant's keys); the upstream image's entrypoint starts as root to drop to its vault user"
-    ignore-check.kube-linter.io/no-read-only-root-fs: "test fixture (a Vault dev server, in memory); the upstream image writes its config and dev token under its home at start"
 spec:
   replicas: 1
   selector:
@@ -23,21 +20,36 @@ spec:
     metadata:
       labels: {app: vault}
     spec:
+      # As Vault's own Helm chart runs this image, as its vault user (uid 100, gid 1000), so the
+      # entrypoint neither changes owners nor switches user (SKIP_CHOWN, SKIP_SETCAP). Dev mode keeps
+      # everything in memory; its token helper writes only to HOME, an emptyDir.
+      securityContext: {runAsNonRoot: true, runAsUser: 100, runAsGroup: 1000, fsGroup: 1000, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: vault
-          image: hashicorp/vault:2.2.2
+          image: hashicorp/vault:2.2.2@sha256:dfa48c2fa2b0099ccb47681ec5c4804bf5aec9d6879ecfee07ad4b92a5427ad6
           args: ["server", "-dev"]
           env:
             - {name: VAULT_DEV_ROOT_TOKEN_ID, value: staging-root}
             - {name: VAULT_DEV_LISTEN_ADDRESS, value: "0.0.0.0:8200"}
             - {name: SKIP_SETCAP, value: "true"}
+            - {name: SKIP_CHOWN, value: "true"}
+            - {name: HOME, value: /home/vault}
           ports:
             - containerPort: 8200
           readinessProbe:
             httpGet: {path: /v1/sys/health, port: 8200}
             periodSeconds: 2
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           resources:
             requests: {cpu: 50m, memory: 64Mi}
+          volumeMounts:
+            - {name: home, mountPath: /home/vault}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: home
+          emptyDir: {sizeLimit: 16Mi}
+        - name: tmp
+          emptyDir: {sizeLimit: 64Mi}
 ---
 apiVersion: v1
 kind: Service

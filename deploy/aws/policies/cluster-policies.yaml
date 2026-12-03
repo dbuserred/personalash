@@ -1,0 +1,494 @@
+# Admission policies (Kyverno; deploy/aws/deploy.sh policies, docs/security-scanning.md "Admission").
+#
+# The source of truth, in Audit mode, as staging runs them by default. deploy/aws/policies.py renders
+# them for a mode and an environment:
+#   CP_POLICY_MODE=Audit    every failure is reported (PolicyReports), nothing is refused, and the
+#                           webhooks fail open (failurePolicy Ignore)
+#   CP_POLICY_MODE=Enforce  failures are refused, image references are rewritten to the verified digest,
+#                           and the webhooks fail closed (failurePolicy Fail) for our namespaces only
+#   staging    our image must carry a keyless Sigstore signature and SLSA provenance from the
+#              staging workflow on main (GitHub OIDC -> Fulcio, Rekor)
+#   rehearsal  the same, signed with the kind rehearsal's one-run key (its public key is passed in)
+#
+# They work by rule, not by a list of today's pods. Every pod in cp, cp-* (cp-monitoring, cp-testing,
+# cp-capacity, and any cp-* namespace added later) and cnpg-system, and in kube-system those labelled
+# policies.strata/managed: "true" (our own installers), must:
+#   - run images we built only if they are signed by our workflow (verify-control-plane-image);
+#   - run every other image by digest (require-digest), never :latest or untagged (disallow-latest);
+#   - run as non-root, without privilege escalation, with every capability dropped (NET_BIND_SERVICE may
+#     be added back), with a read-only root filesystem, and without privileged mode, host namespaces,
+#     host ports or hostPath volumes;
+#   - request CPU and memory for every container.
+# The admission webhooks never see kube-system (the chart's default namespaceSelector, so a Kyverno
+# outage can never block a system pod): there, the background scan reports.
+#
+# An exception is an annotation on the pod (on a Deployment's, Job's or CronJob's pod template),
+# naming the checks it skips and saying why, in at least 20 characters:
+#   policies.strata/exception: "run-as-non-root,read-only-root-fs"
+#   policies.strata/exception-reason: "Postfix's master starts as root to chroot ..."
+# Without a reason long enough, the exception does nothing (and exception-has-reason reports it).
+# The supply-chain checks (signature, digest, :latest) and resource requests have no exception, and
+# privileged, host-namespaces and host-path can be excepted in kube-system only.
+#
+# The rules avoid literal image references (Renovate reads every line under deploy/ that names an image).
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: strata-verify-images
+  annotations:
+    # Pods only, no rules generated for their controllers: in Enforce, mutateDigest pins the pod, not
+    # the Deployment's template, which keeps the tag deploy.sh compares (switchover's pre-checks).
+    pod-policies.kyverno.io/autogen-controllers: none
+    policies.kyverno.io/title: Our images are signed by our workflow, with provenance
+    policies.kyverno.io/description: >-
+      An image from our registries (the staging ECR repositories cp-*, the kind rehearsal's local
+      registry) runs only with a Sigstore signature and a SLSA provenance attestation from the
+      staging workflow on main. Enforce also pins the pod to the digest that was verified.
+spec:
+  background: false
+  webhookConfiguration:
+    failurePolicy: Ignore
+    timeoutSeconds: 15
+    matchConditions:
+      - name: strata-namespaces
+        expression: >-
+          request.namespace == 'cp' || request.namespace.startsWith('cp-') ||
+          request.namespace == 'cnpg-system'
+  rules:
+    - name: verify-control-plane-image
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaces: [cp, "cp-*", cnpg-system]
+      verifyImages:
+        - type: SigstoreBundle
+          failureAction: Audit
+          imageReferences:
+            - "*.dkr.ecr.*.amazonaws.com/cp-*/*"
+            - "kind-registry:5000/*"
+          mutateDigest: false
+          verifyDigest: false
+          required: true
+          useCache: true
+          attestors:
+            - count: 1
+              entries:
+                - keyless:
+                    issuer: https://token.actions.githubusercontent.com
+                    subjectRegExp: '^https://github\.com/dbuserred/personalash/\.github/workflows/staging\.yml@refs/heads/main$'
+                    rekor:
+                      url: https://rekor.sigstore.dev
+          attestations:
+            - type: https://slsa.dev/provenance/v1
+              attestors:
+                - count: 1
+                  entries:
+                    - keyless:
+                        issuer: https://token.actions.githubusercontent.com
+                        subjectRegExp: '^https://github\.com/dbuserred/personalash/\.github/workflows/staging\.yml@refs/heads/main$'
+                        rekor:
+                          url: https://rekor.sigstore.dev
+              conditions:
+                - all:
+                    - key: "{{ buildDefinition.buildType }}"
+                      operator: Equals
+                      value: https://actions.github.io/buildtypes/workflow/v1
+                    - key: "{{ buildDefinition.externalParameters.workflow.repository }}"
+                      operator: Equals
+                      value: https://github.com/dbuserred/personalash
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: strata-image-references
+  annotations:
+    policies.kyverno.io/title: Third-party images by digest, never latest
+    policies.kyverno.io/description: >-
+      An image we did not build runs only by digest (a tag can be moved; a digest cannot). No image
+      runs as :latest or without a tag or digest.
+spec:
+  background: true
+  webhookConfiguration:
+    failurePolicy: Ignore
+    timeoutSeconds: 10
+    matchConditions:
+      - name: strata-namespaces
+        expression: >-
+          request.namespace == 'cp' || request.namespace.startsWith('cp-') ||
+          request.namespace == 'cnpg-system'
+  rules:
+    - name: require-digest
+      match: &scope
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaces: [cp, "cp-*", cnpg-system, kube-system]
+      preconditions:
+        all:
+          - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
+            operator: Equals
+            value: true
+      validate:
+        failureAction: Audit
+        message: >-
+          every third-party image must be pinned by digest (name:tag@sha256:...);
+          resolve the tag's digest and pin both. Images we build are signed instead.
+        foreach:
+          - list: "request.object.spec.[containers, initContainers, ephemeralContainers][]"
+            preconditions:
+              all:
+                - key: "{{ element.image }}"
+                  operator: AnyNotIn
+                  value: ["*.dkr.ecr.*.amazonaws.com/cp-*/*", "kind-registry:5000/*"]
+            deny:
+              conditions:
+                all:
+                  - key: "{{ contains(element.image, '@sha256:') }}"
+                    operator: Equals
+                    value: false
+    - name: disallow-latest
+      match: *scope
+      preconditions:
+        all:
+          - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
+            operator: Equals
+            value: true
+      validate:
+        failureAction: Audit
+        message: "every container names its image's version (a tag and, for a third-party image, its digest), never :latest"
+        foreach:
+          - list: "request.object.spec.[containers, initContainers, ephemeralContainers][]"
+            deny:
+              conditions:
+                any:
+                  - key: "{{ element.image }}"
+                    operator: AnyIn
+                    value: ["*:latest", "*:latest@*"]
+                  - key: "{{ contains(split(element.image, '/')[-1], ':') || contains(element.image, '@') }}"
+                    operator: Equals
+                    value: false
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: strata-resource-requests
+  annotations:
+    policies.kyverno.io/title: Every container requests CPU and memory
+    policies.kyverno.io/description: >-
+      The scheduler places pods by their requests; a container without them can be packed onto a
+      full node and starve its neighbours (the control plane, the engine).
+spec:
+  background: true
+  webhookConfiguration:
+    failurePolicy: Ignore
+    timeoutSeconds: 10
+    matchConditions:
+      - name: strata-namespaces
+        expression: >-
+          request.namespace == 'cp' || request.namespace.startsWith('cp-') ||
+          request.namespace == 'cnpg-system'
+  rules:
+    - name: require-requests
+      match: &scope
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaces: [cp, "cp-*", cnpg-system, kube-system]
+      preconditions:
+        all:
+          - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
+            operator: Equals
+            value: true
+      validate:
+        failureAction: Audit
+        message: "every container (init containers too) sets resources.requests.cpu and resources.requests.memory"
+        foreach:
+          - list: "request.object.spec.[containers, initContainers][]"
+            deny:
+              conditions:
+                # length(to_string(...)): Kyverno turns a request such as cpu "1" into a number,
+                # and comparing a number with "" is an error (the engine's pods were reported as
+                # errors, not checked). A length compares the same whatever the type.
+                any:
+                  - key: "{{ length(to_string(element.resources.requests.cpu || '')) }}"
+                    operator: Equals
+                    value: 0
+                  - key: "{{ length(to_string(element.resources.requests.memory || '')) }}"
+                    operator: Equals
+                    value: 0
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: strata-pod-security
+  annotations:
+    policies.kyverno.io/title: Pods run unprivileged, read-only, non-root
+    policies.kyverno.io/description: >-
+      Non-root, no privilege escalation, every capability dropped (NET_BIND_SERVICE may be added
+      back), a read-only root filesystem; no privileged containers, host namespaces, host ports or
+      hostPath volumes. A pod that cannot comply names the checks it skips, with its reason, in the
+      policies.strata/exception and policies.strata/exception-reason annotations.
+spec:
+  background: true
+  webhookConfiguration:
+    failurePolicy: Ignore
+    timeoutSeconds: 10
+    matchConditions:
+      - name: strata-namespaces
+        expression: >-
+          request.namespace == 'cp' || request.namespace.startsWith('cp-') ||
+          request.namespace == 'cnpg-system'
+  rules:
+    - name: run-as-non-root
+      match: &scope
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaces: [cp, "cp-*", cnpg-system, kube-system]
+      preconditions:
+        all:
+          - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
+            operator: Equals
+            value: true
+        any:
+          - key: run-as-non-root
+            operator: AnyNotIn
+            value: "{{ split(replace_all(request.object.metadata.annotations.\"policies.strata/exception\" || '', ' ', ''), ',') }}"
+          - key: "{{ length(request.object.metadata.annotations.\"policies.strata/exception-reason\" || '') }}"
+            operator: LessThan
+            value: 20
+      validate:
+        failureAction: Audit
+        message: >-
+          every container runs as a non-root user (securityContext.runAsNonRoot: true, and a
+          runAsUser other than 0, on the pod or the container)
+        foreach:
+          - list: "request.object.spec.[containers, initContainers][]"
+            deny:
+              conditions:
+                any:
+                  - key: "{{ not_null(element.securityContext.runAsNonRoot, request.object.spec.securityContext.runAsNonRoot, `false`) }}"
+                    operator: NotEquals
+                    value: true
+                  - key: "{{ not_null(element.securityContext.runAsUser, request.object.spec.securityContext.runAsUser, `-1`) }}"
+                    operator: Equals
+                    value: 0
+    - name: no-privilege-escalation
+      match: *scope
+      preconditions:
+        all:
+          - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
+            operator: Equals
+            value: true
+        any:
+          - key: no-privilege-escalation
+            operator: AnyNotIn
+            value: "{{ split(replace_all(request.object.metadata.annotations.\"policies.strata/exception\" || '', ' ', ''), ',') }}"
+          - key: "{{ length(request.object.metadata.annotations.\"policies.strata/exception-reason\" || '') }}"
+            operator: LessThan
+            value: 20
+      validate:
+        failureAction: Audit
+        message: "every container sets securityContext.allowPrivilegeEscalation: false"
+        foreach:
+          - list: "request.object.spec.[containers, initContainers][]"
+            deny:
+              conditions:
+                any:
+                  - key: "{{ not_null(element.securityContext.allowPrivilegeEscalation, `true`) }}"
+                    operator: NotEquals
+                    value: false
+    - name: drop-all-capabilities
+      match: *scope
+      preconditions:
+        all:
+          - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
+            operator: Equals
+            value: true
+        any:
+          - key: drop-all-capabilities
+            operator: AnyNotIn
+            value: "{{ split(replace_all(request.object.metadata.annotations.\"policies.strata/exception\" || '', ' ', ''), ',') }}"
+          - key: "{{ length(request.object.metadata.annotations.\"policies.strata/exception-reason\" || '') }}"
+            operator: LessThan
+            value: 20
+      validate:
+        failureAction: Audit
+        message: "every container drops every capability (securityContext.capabilities.drop: [ALL])"
+        foreach:
+          - list: "request.object.spec.[containers, initContainers][]"
+            deny:
+              conditions:
+                any:
+                  - key: ALL
+                    operator: AnyNotIn
+                    value: "{{ element.securityContext.capabilities.drop || `[]` }}"
+    - name: added-capabilities
+      match: *scope
+      preconditions:
+        all:
+          - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
+            operator: Equals
+            value: true
+        any:
+          - key: added-capabilities
+            operator: AnyNotIn
+            value: "{{ split(replace_all(request.object.metadata.annotations.\"policies.strata/exception\" || '', ' ', ''), ',') }}"
+          - key: "{{ length(request.object.metadata.annotations.\"policies.strata/exception-reason\" || '') }}"
+            operator: LessThan
+            value: 20
+      validate:
+        failureAction: Audit
+        message: "no container adds back a capability but NET_BIND_SERVICE"
+        foreach:
+          - list: "request.object.spec.[containers, initContainers][]"
+            deny:
+              conditions:
+                any:
+                  - key: "{{ element.securityContext.capabilities.add || `[]` }}"
+                    operator: AnyNotIn
+                    value: [NET_BIND_SERVICE]
+    - name: read-only-root-fs
+      match: *scope
+      preconditions:
+        all:
+          - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
+            operator: Equals
+            value: true
+        any:
+          - key: read-only-root-fs
+            operator: AnyNotIn
+            value: "{{ split(replace_all(request.object.metadata.annotations.\"policies.strata/exception\" || '', ' ', ''), ',') }}"
+          - key: "{{ length(request.object.metadata.annotations.\"policies.strata/exception-reason\" || '') }}"
+            operator: LessThan
+            value: 20
+      validate:
+        failureAction: Audit
+        message: >-
+          every container sets securityContext.readOnlyRootFilesystem: true (mount an emptyDir
+          where it writes, /tmp for example)
+        foreach:
+          - list: "request.object.spec.[containers, initContainers][]"
+            deny:
+              conditions:
+                any:
+                  - key: "{{ not_null(element.securityContext.readOnlyRootFilesystem, `false`) }}"
+                    operator: NotEquals
+                    value: true
+    - name: privileged
+      match: *scope
+      preconditions:
+        all:
+          - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
+            operator: Equals
+            value: true
+        any:
+          - key: privileged
+            operator: AnyNotIn
+            value: "{{ split(replace_all(request.object.metadata.annotations.\"policies.strata/exception\" || '', ' ', ''), ',') }}"
+          - key: "{{ length(request.object.metadata.annotations.\"policies.strata/exception-reason\" || '') }}"
+            operator: LessThan
+            value: 20
+          - key: "{{ request.namespace }}"
+            operator: NotEquals
+            value: kube-system
+      validate:
+        failureAction: Audit
+        message: "no container may run privileged"
+        foreach:
+          - list: "request.object.spec.[containers, initContainers][]"
+            deny:
+              conditions:
+                any:
+                  - key: "{{ not_null(element.securityContext.privileged, `false`) }}"
+                    operator: Equals
+                    value: true
+    - name: host-namespaces
+      match: *scope
+      preconditions:
+        all:
+          - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
+            operator: Equals
+            value: true
+        any:
+          - key: host-namespaces
+            operator: AnyNotIn
+            value: "{{ split(replace_all(request.object.metadata.annotations.\"policies.strata/exception\" || '', ' ', ''), ',') }}"
+          - key: "{{ length(request.object.metadata.annotations.\"policies.strata/exception-reason\" || '') }}"
+            operator: LessThan
+            value: 20
+          - key: "{{ request.namespace }}"
+            operator: NotEquals
+            value: kube-system
+      validate:
+        failureAction: Audit
+        message: "the host's network, PID and IPC namespaces, and host ports, are not allowed"
+        deny:
+          conditions:
+            any:
+              - key: "{{ request.object.spec.hostNetwork || `false` }}"
+                operator: Equals
+                value: true
+              - key: "{{ request.object.spec.hostPID || `false` }}"
+                operator: Equals
+                value: true
+              - key: "{{ request.object.spec.hostIPC || `false` }}"
+                operator: Equals
+                value: true
+              - key: "{{ request.object.spec.[containers, initContainers][].ports[].hostPort || `[]` }}"
+                operator: AnyNotIn
+                value: [0]
+    - name: host-path
+      match: *scope
+      preconditions:
+        all:
+          - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
+            operator: Equals
+            value: true
+        any:
+          - key: host-path
+            operator: AnyNotIn
+            value: "{{ split(replace_all(request.object.metadata.annotations.\"policies.strata/exception\" || '', ' ', ''), ',') }}"
+          - key: "{{ length(request.object.metadata.annotations.\"policies.strata/exception-reason\" || '') }}"
+            operator: LessThan
+            value: 20
+          - key: "{{ request.namespace }}"
+            operator: NotEquals
+            value: kube-system
+      validate:
+        failureAction: Audit
+        message: "hostPath volumes are not allowed (use an emptyDir, a ConfigMap or a PersistentVolumeClaim)"
+        deny:
+          conditions:
+            any:
+              - key: "{{ length(request.object.spec.volumes[?hostPath] || `[]`) }}"
+                operator: GreaterThan
+                value: 0
+    - name: exception-has-reason
+      match: *scope
+      preconditions:
+        all:
+          - key: "{{ request.namespace != 'kube-system' || request.object.metadata.labels.\"policies.strata/managed\" == 'true' }}"
+            operator: Equals
+            value: true
+          - key: "{{ request.object.metadata.annotations.\"policies.strata/exception\" || '' }}"
+            operator: NotEquals
+            value: ""
+      validate:
+        failureAction: Audit
+        message: >-
+          policies.strata/exception names only the checks of strata-pod-security (run-as-non-root,
+          no-privilege-escalation, drop-all-capabilities, added-capabilities, read-only-root-fs,
+          privileged, host-namespaces, host-path), and policies.strata/exception-reason says why in
+          at least 20 characters
+        deny:
+          conditions:
+            any:
+              - key: "{{ length(request.object.metadata.annotations.\"policies.strata/exception-reason\" || '') }}"
+                operator: LessThan
+                value: 20
+              - key: "{{ split(replace_all(request.object.metadata.annotations.\"policies.strata/exception\" || '', ' ', ''), ',') }}"
+                operator: AnyNotIn
+                value: [run-as-non-root, no-privilege-escalation, drop-all-capabilities, added-capabilities,
+                        read-only-root-fs, privileged, host-namespaces, host-path]

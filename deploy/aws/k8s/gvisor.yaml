@@ -1,0 +1,221 @@
+# gVisor for the sandbox workers (docs/strata.md, "Sandbox workers"; deploy/aws/README.md,
+# "Sandbox workers and gVisor"). deploy.sh applies this before the chart when the chart's
+# sandbox.runtimeClassName is "gvisor", labels the nodes (cp.sandbox/gvisor=true), waits for the
+# installer, and starts a check pod under the runtime before it goes on (deploy.sh gvisor).
+#
+# No Terraform: the node groups stay as they are. On each labelled node the installer
+#   1. downloads gVisor's release 20261116.0 (published 2026-11-17) for x86_64 and checks it against
+#      the pinned sha512 of the tarball, then of runsc, its containerd shim and the sentry in it;
+#   2. copies them to /opt/gvisor/<version>/ on the node (links in /usr/local/bin, where containerd
+#      finds the shim), and checks the copies again;
+#   3. adds a runtime handler `runsc` to /etc/containerd/config.toml between two marker lines (both
+#      EKS's AL2023 nodes and kind's write that file, version 2 or 3; a file in AL2023's config.d
+#      import would replace nodeadm's whole CRI section, so not that), with runsc's own settings in
+#      /etc/containerd/runsc.toml: the systrap platform, directfs and a memory-backed root overlay;
+#   4. only if the config changed: checks containerd accepts the new file (`containerd config dump`),
+#      that systemd stops only containerd's own process on a restart (KillMode=process: the shims and
+#      every running container stay), restarts containerd, and checks that every container that ran
+#      before still runs with the same PID. A failure puts the old file back and stops the pod.
+# The DaemonSet updates one node at a time. A node that reboots runs it again (AL2023's nodeadm
+# writes config.toml anew on boot); until it has, a gVisor pod on that node waits.
+#
+# Remove gVisor from a node: unlabel it, delete the lines between the markers in config.toml and
+# restart containerd (pods running under runsc must be gone first); /opt/gvisor can then go.
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+  labels: {app.kubernetes.io/part-of: cp-gvisor}
+handler: runsc
+scheduling:
+  nodeSelector: {cp.sandbox/gvisor: "true"}
+# What the sandbox (sentry, gofer) takes beside the container's own memory and CPU: counted when
+# the pod is scheduled and added to its cgroup's limit.
+overhead:
+  podFixed: {cpu: 50m, memory: 160Mi}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: cp-gvisor-installer
+  namespace: kube-system
+  labels: {app.kubernetes.io/name: cp-gvisor-installer, app.kubernetes.io/part-of: cp-gvisor}
+  annotations:
+    ignore-check.kube-linter.io/privileged-container: "Installs runsc on the node and restarts containerd there (nsenter into PID 1's namespaces): only a privileged container can. Its init container alone; the image is pinned by digest and the release by sha512; kube-system only, on labelled nodes."
+    ignore-check.kube-linter.io/privilege-escalation-container: "Follows from privileged (the init container that installs runsc on the node); the long-running container is unprivileged and cannot escalate."
+    ignore-check.kube-linter.io/run-as-non-root: "The init container writes /opt/gvisor and /etc/containerd on the node and restarts containerd, as root; the long-running container runs as uid 100."
+    ignore-check.kube-linter.io/host-pid: "nsenter -t 1 reaches the node's mount, PID and other namespaces through PID 1, instead of mounting the node's filesystem into the pod."
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: cp-gvisor-installer}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 1}   # one node's containerd restarts at a time
+  template:
+    metadata:
+      # The cluster's admission policies (deploy/aws/policies): a managed pod, with its exceptions
+      # named and explained; such exceptions are admitted in kube-system only.
+      labels: {app.kubernetes.io/name: cp-gvisor-installer, app.kubernetes.io/part-of: cp-gvisor, policies.strata/managed: "true"}
+      annotations:
+        policies.strata/exception: "privileged,host-namespaces,run-as-non-root,no-privilege-escalation,drop-all-capabilities"
+        policies.strata/exception-reason: "The init container installs gVisor's runsc on the node and restarts containerd there through nsenter into PID 1's namespaces (hostPID), as root and privileged; release and image pinned by checksum and digest. The long-running container is unprivileged."
+    spec:
+      nodeSelector: {cp.sandbox/gvisor: "true", kubernetes.io/arch: amd64}
+      tolerations: [{operator: Exists}]
+      priorityClassName: system-node-critical
+      hostPID: true
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 5
+      initContainers:
+        - name: install
+          # curl, busybox's tar (bzip2), sha512sum, awk and nsenter. 8.23.0, pushed 2026-10-28.
+          image: curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              VERSION=20261116.0
+              URL="https://storage.googleapis.com/gvisor/releases/release/$VERSION/x86_64/gvisor.tar.bz2"
+              SHA512_TARBALL=c87d792d5842efb70c38ee822124cfe0821a547715e7abcf3f2b14997cd02784edaa0b91e238ec5c27a25a1b9e00bf98113398eb62a0778d8d20d4e222f8b0e0
+              SHA512_RUNSC=bd4281b101a1c406790b1196401f8b76b9b49146068ec0cfefd416c2a57b9c472478cc646d28d0894f0d515c7464c4072b2007227e65dbb1a69de16ea2325c2a
+              SHA512_SHIM=832440dc5f3066ce4af7d9372c35af922490e39672d68cd3d232be8271876e50cdd53d06cae2748d271e4604c3cc31781ffdae8af97366b2569a4dc03c8953bc
+              SHA512_SENTRY=2267f443bad71d440a0e5b00ab424b77f499975d01bb65eca1113e0da531f6747c46cd64a64c10fff03a67d567d4540566ace2cf7a5e544436b9e258ee221224
+              DEST="/opt/gvisor/$VERSION"
+              CONF=/etc/containerd/config.toml
+              NEW="$CONF.cp-gvisor-new"
+              BACKUP="$CONF.cp-gvisor-backup"
+              W=/work
+
+              log() { echo "cp-gvisor: $*"; }
+              die() { echo "cp-gvisor: ERROR: $*" >&2; exit 1; }
+              host() { nsenter -t 1 -m -u -i -n -p "$@"; }
+              sum() { sha512sum | cut -d' ' -f1; }
+              put() { host sh -c 'umask 022; cat > "$0"' "$1"; }   # stdin to a file on the node
+
+              [ "$(uname -m)" = x86_64 ] || die "only x86_64 is pinned here, not $(uname -m)"
+              host test -f "$CONF" || die "no $CONF on this node"
+              host test -x /usr/bin/containerd -o -x /usr/local/bin/containerd || die "no containerd on this node"
+
+              # 1-2. runsc, the shim and the sentry's binaries, verified, on the node
+              if host test -f "$DEST/.verified" \
+                  && [ "$(host cat "$DEST/runsc" | sum)" = "$SHA512_RUNSC" ] \
+                  && [ "$(host cat "$DEST/containerd-shim-runsc-v1" | sum)" = "$SHA512_SHIM" ] \
+                  && [ "$(host cat "$DEST/gvisor-bin/gvisor_sentry" | sum)" = "$SHA512_SENTRY" ]; then
+                log "gVisor $VERSION is installed"
+              else
+                log "downloading gVisor $VERSION"
+                curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-delay 3 -o "$W/gvisor.tar.bz2" "$URL"
+                [ "$(sum < "$W/gvisor.tar.bz2")" = "$SHA512_TARBALL" ] || die "gvisor.tar.bz2: sha512 differs from the pinned one"
+                mkdir -p "$W/x"
+                tar -xjf "$W/gvisor.tar.bz2" -C "$W/x"
+                [ "$(sum < "$W/x/runsc")" = "$SHA512_RUNSC" ] || die "runsc: sha512 differs"
+                [ "$(sum < "$W/x/containerd-shim-runsc-v1")" = "$SHA512_SHIM" ] || die "containerd-shim-runsc-v1: sha512 differs"
+                [ "$(sum < "$W/x/gvisor-bin/gvisor_sentry")" = "$SHA512_SENTRY" ] || die "gvisor_sentry: sha512 differs"
+                host rm -rf "$DEST.tmp"
+                host mkdir -p "$DEST.tmp/gvisor-bin"
+                (cd "$W/x" && find . -type f) | while read -r f; do
+                  put "$DEST.tmp/${f#./}" < "$W/x/$f"
+                  [ "$(host cat "$DEST.tmp/${f#./}" | sum)" = "$(sum < "$W/x/$f")" ] || die "$f: the copy on the node differs"
+                done
+                host chmod -R 0755 "$DEST.tmp"
+                host touch "$DEST.tmp/.verified"
+                host rm -rf "$DEST"
+                host mv "$DEST.tmp" "$DEST"
+                rm -rf "$W/x" "$W/gvisor.tar.bz2"
+                log "installed in $DEST"
+              fi
+              host ln -sfn "$DEST/runsc" /usr/local/bin/runsc
+              host ln -sfn "$DEST/containerd-shim-runsc-v1" /usr/local/bin/containerd-shim-runsc-v1
+
+              # 3. the runtime handler in containerd's config, and runsc's settings
+              host cat "$CONF" > "$W/old.toml"
+              version="$(awk -F'=' '/^[ \t]*version[ \t]*=/ {gsub(/[ \t]/, "", $2); print $2; exit}' "$W/old.toml")"
+              case "$version" in
+                2) cri='plugins."io.containerd.grpc.v1.cri".containerd.runtimes' ;;
+                3) cri='plugins."io.containerd.cri.v1.runtime".containerd.runtimes' ;;
+                *) die "$CONF is config version '${version:-1}': only versions 2 and 3 are handled" ;;
+              esac
+              systemd=false
+              host containerd -c "$CONF" config dump 2>/dev/null | grep -q 'SystemdCgroup = true' && systemd=true
+              {
+                echo '[runsc_config]'
+                echo '  platform = "systrap"'
+                echo '  directfs = "true"'
+                echo '  overlay2 = "root:self"'
+                if [ "$systemd" = true ]; then echo '  systemd-cgroup = "true"'; fi
+              } > "$W/runsc.toml"
+              put /etc/containerd/runsc.toml < "$W/runsc.toml"
+              awk '/^# BEGIN cp-gvisor/ {skip=1} !skip {print} /^# END cp-gvisor/ {skip=0}' "$W/old.toml" > "$W/new.toml"
+              {
+                echo "# BEGIN cp-gvisor $VERSION (deploy/aws/k8s/gvisor.yaml writes these lines)"
+                echo "[$cri.runsc]"
+                echo '  runtime_type = "io.containerd.runsc.v1"'
+                echo "[$cri.runsc.options]"
+                echo '  TypeUrl = "io.containerd.runsc.v1.options"'
+                echo '  ConfigPath = "/etc/containerd/runsc.toml"'
+                echo '# END cp-gvisor'
+              } >> "$W/new.toml"
+              if cmp -s "$W/old.toml" "$W/new.toml"; then
+                log "containerd already has the runsc handler (gVisor $VERSION; systemd cgroups: $systemd)"
+                exit 0
+              fi
+
+              # 4. a safe restart: only a config containerd accepts, only with KillMode=process
+              put "$NEW" < "$W/new.toml"
+              host containerd -c "$NEW" config dump > "$W/dump.toml" 2> "$W/dump.err" || { cat "$W/dump.err" >&2; host rm -f "$NEW"; die "containerd rejects the new config; nothing changed"; }
+              grep -q 'io.containerd.runsc.v1' "$W/dump.toml" || { host rm -f "$NEW"; die "the runsc handler is missing from containerd's view of the new config; nothing changed"; }
+              killmode="$(host systemctl show -p KillMode containerd)"
+              [ "$killmode" = KillMode=process ] || { host rm -f "$NEW"; die "containerd.service has $killmode: a restart would stop every container on the node; nothing changed"; }
+              tasks() { host ctr -n k8s.io tasks ls 2>/dev/null | awk '$3 == "RUNNING" {print $1, $2}' | sort; }
+              tasks > "$W/before"
+              host cp -p "$CONF" "$BACKUP"
+              host mv "$NEW" "$CONF"
+              log "restarting containerd ($(wc -l < "$W/before") containers running)"
+              up() {
+                i=0
+                while [ $i -lt 60 ]; do
+                  host ctr version > /dev/null 2>&1 && return 0
+                  i=$((i + 1)); sleep 1
+                done
+                return 1
+              }
+              if ! host systemctl restart containerd || ! up; then
+                host cp -p "$BACKUP" "$CONF"
+                host systemctl restart containerd || true
+                die "containerd didn't come back with the new config: the old one is back"
+              fi
+              sleep 5
+              tasks > "$W/after"
+              lost="$(comm -23 "$W/before" "$W/after")"
+              if [ -n "$lost" ]; then
+                echo "$lost" >&2
+                die "containers above stopped or changed across the restart"
+              fi
+              log "containerd restarted with the runsc handler; all $(wc -l < "$W/before") containers kept running (systemd cgroups: $systemd)"
+          securityContext:
+            privileged: true
+            runAsUser: 0
+            readOnlyRootFilesystem: true
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: work, mountPath: /work}
+      containers:
+        # Keeps the pod (and so the DaemonSet's rollout status) up once the install is done.
+        - name: done
+          image: curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
+          command: ["sleep", "2147483647"]
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 100
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: 1m, memory: 8Mi}
+            limits: {memory: 16Mi}
+      volumes:
+        - name: work
+          emptyDir: {sizeLimit: 512Mi}

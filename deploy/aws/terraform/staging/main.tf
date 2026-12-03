@@ -276,6 +276,8 @@ locals {
     }
     # The public Postgres endpoint (pg_endpoint.tf): deploy.sh makes its poolers and load balancers.
     pg_endpoint = local.pg_endpoint_config
+    # Strata Cache (strata_cache.tf): whether deploy.sh makes the customers' Valkey and its TLS proxy.
+    strata_cache = local.strata_cache_config
     # Outbound email (mail.tf): deploy.sh mail <capture|relay|direct>. Names and public values only.
     mail = local.mail_config
     # Shared limits (valkey.tf): whether each region has a Valkey. Its address and token are in the secret.

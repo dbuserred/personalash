@@ -9,7 +9,6 @@ metadata:
   name: tour-live
   annotations:
     ignore-check.kube-linter.io/env-var-secret: "CP_TOUR_HIDE_SECRETS is a switch (1 or 0: whether the tour prints keys), not a secret"
-    ignore-check.kube-linter.io/no-read-only-root-fs: "a short-lived verification run, non-root with every capability dropped; it keeps its state file in /tmp of the container"
   labels: {cp-tour: live}
 spec:
   restartPolicy: Never
@@ -35,11 +34,14 @@ spec:
         # Offboard the tenants earlier runs left behind (and retire their keys).
         - {name: CP_TOUR_CLEANUP, value: "1"}
         - {name: PYTHONUNBUFFERED, value: "1"}
-      securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+      securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
       resources:
         requests: {cpu: 50m, memory: 128Mi}
       volumeMounts:
         - {name: tour, mountPath: /tour}
+        - {name: tmp, mountPath: /tmp}   # its state file (DEMO_STATE); the rest is read-only
   volumes:
     - name: tour
       configMap: {name: tour}
+    - name: tmp
+      emptyDir: {sizeLimit: 64Mi}

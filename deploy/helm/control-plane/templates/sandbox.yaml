@@ -1,0 +1,270 @@
+{{- /*
+Sandbox workers (control_plane/sandbox.py; docs/strata.md, "Sandbox workers"): the pods that run
+customer code, analytics runners (DuckDB) and dbt, for the API and the controller. Off by default
+(sandbox.enabled); on, the API and controller get CP_SANDBOX_URL and send that work here.
+
+What a worker has, and nothing more:
+  - the analytics sessions (read-write) and the sample datasets (read-only), as sub-paths of the
+    data volume: not the backups, sealed data or anything else on it;
+  - one secret, the token the API and controller present (a mounted file, CP_SANDBOX_TOKEN_FILE),
+    and the metrics token if there is one; never the control plane's own secret (no envFrom);
+  - no Kubernetes API token, no service links;
+  - the network: in from the API and controller (and Prometheus) on its port; out to DNS and the
+    engine's Postgres port (dbt's bridge), nothing else (TM-SANDBOX-8);
+  - with sandbox.runtimeClassName (gvisor, deploy/aws/k8s/gvisor.yaml), a gVisor sandbox around it all.
+*/ -}}
+{{- if .Values.sandbox.enabled }}
+{{- if not .Values.persistence.enabled }}
+{{- fail "sandbox.enabled needs persistence.enabled: the workers must see the API's analytics session files (a ReadWriteMany volume)" }}
+{{- end }}
+{{- if not .Values.sandbox.existingSecret }}
+{{- $name := printf "%s-sandbox" (include "cp.name" .) }}
+{{- $old := lookup "v1" "Secret" .Release.Namespace $name }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "cp.sandboxLabels" . | nindent 4 }}
+type: Opaque
+data:
+  # Made once and kept (an upgrade reads it back): the API, the controller and the workers share it.
+  token: {{ if and $old $old.data $old.data.token }}{{ $old.data.token }}{{ else }}{{ randAlphaNum 48 | b64enc }}{{ end }}
+---
+{{- end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "cp.name" . }}-sandbox
+  labels:
+    {{- include "cp.sandboxLabels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "cp.name" . }}-sandbox
+  labels:
+    {{- include "cp.sandboxLabels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "cp.sandboxSelector" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.sandbox.port }}
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "cp.name" . }}-sandbox
+  labels:
+    {{- include "cp.sandboxLabels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.sandbox.replicas }}
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "cp.sandboxSelector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "cp.sandboxSelector" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ toJson .Values.config | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "cp.name" . }}-sandbox
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.sandbox.runtimeClassName }}
+      runtimeClassName: {{ . }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      # In-flight analytics queries (30 s at most) finish; a dbt run still going is stopped, and
+      # the controller reports it interrupted (start it again).
+      terminationGracePeriodSeconds: 45
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: {{ .Values.topologySpread.zoneKey }}
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "cp.sandboxSelector" . | nindent 14 }}
+        - maxSkew: 1
+          topologyKey: {{ .Values.topologySpread.hostKey }}
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "cp.sandboxSelector" . | nindent 14 }}
+      {{- with (.Values.sandbox.nodeSelector | default .Values.nodeSelector) }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (.Values.sandbox.tolerations | default .Values.tolerations) }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        # The two folders the worker mounts, made by the pods' own user if the volume is new (a
+        # sub-path Kubernetes made would be root's, and nobody could write the sessions).
+        - name: folders
+          image: {{ include "cp.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["python", "-c", "import os; [os.makedirs('/volume/' + d, 0o700, exist_ok=True) for d in ('analytics', 'datasets')]"]
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /volume
+      containers:
+        - name: sandbox
+          image: {{ include "cp.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["sandbox-worker"]
+          env:
+            {{- include "cp.env" . | nindent 12 }}
+            - name: CP_DATA_DIR
+              value: /data
+            - name: CP_SANDBOX_PORT
+              value: {{ .Values.sandbox.port | quote }}
+            - name: CP_SANDBOX_TOKEN_FILE
+              value: /var/run/secrets/cp-sandbox/token
+            - name: CP_METRICS_TOKEN_FILE
+              value: /var/run/secrets/cp-metrics/token
+            - name: CP_SANDBOX_DBT_SLOTS
+              value: {{ .Values.sandbox.dbtSlots | quote }}
+            - name: CP_DBT_WORK_DIR
+              value: /tmp/dbt
+          ports:
+            - name: http
+              containerPort: {{ .Values.sandbox.port }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.sandbox.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: data
+              mountPath: /data/analytics
+              subPath: analytics
+            - name: data
+              mountPath: /data/datasets
+              subPath: datasets
+              readOnly: true
+            - name: token
+              mountPath: /var/run/secrets/cp-sandbox
+              readOnly: true
+            - name: metrics-token
+              mountPath: /var/run/secrets/cp-metrics
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "cp.name" . }}-data
+        - name: token
+          secret:
+            secretName: {{ include "cp.sandboxSecret" . }}
+            defaultMode: 0440
+            items: [{key: token, path: token}]
+        - name: metrics-token
+          secret:
+            # Only this one key of the control plane's secret, for Prometheus's scrape (optional).
+            secretName: {{ include "cp.secret" . }}
+            defaultMode: 0440
+            optional: true
+            items: [{key: CP_METRICS_TOKEN, path: token}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "cp.name" . }}-sandbox
+  labels:
+    {{- include "cp.sandboxLabels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.sandbox.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "cp.sandboxSelector" . | nindent 6 }}
+{{- if .Values.networkPolicy.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "cp.name" . }}-sandbox
+  labels:
+    {{- include "cp.sandboxLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "cp.sandboxSelector" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Jobs come from the API and the controller only.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "cp.selector" . | nindent 14 }}
+              app.kubernetes.io/component: api
+        - podSelector:
+            matchLabels:
+              {{- include "cp.selector" . | nindent 14 }}
+              app.kubernetes.io/component: controller
+      ports:
+        - {port: {{ .Values.sandbox.port }}, protocol: TCP}
+    # Prometheus scrapes /metrics (with the metrics token; deploy/monitoring).
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ .Values.sandbox.monitoringNamespace }}}
+          podSelector:
+            matchLabels: {app: prometheus}
+      ports:
+        - {port: {{ .Values.sandbox.port }}, protocol: TCP}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+    # dbt's bridge to the project's database: the engine's Postgres port, nothing else.
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- toYaml .Values.sandbox.engineSelector | nindent 14 }}
+      ports:
+        - {port: 5432, protocol: TCP}
+    {{- with .Values.sandbox.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}
+{{- end }}

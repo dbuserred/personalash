@@ -178,7 +178,7 @@ def reveal_password(project_id: str, request: Request, db: DB, ctx: CTX):
     conn = state.get("connection") or {}
     out = {"password": password, "user": row.login_role, "note": "Shown once. Strata doesn't keep it: store it in "
                                                                 "your password manager now, or rotate for a new one."}
-    for mode in ("transaction", "session"):
+    for mode in ("transaction", "session", "read"):  # read: only where the deployment offers it
         if conn.get(mode):
             c = conn[mode]
             out[mode + "_uri"] = E.uri(row.login_role, c["host"], c["port"], row.database, conn["sslmode"], password)

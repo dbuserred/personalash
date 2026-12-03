@@ -301,6 +301,29 @@ def collect(platform) -> str:
                            "1 when the canary tenant reached its own data on this surface in the newest run.",
                            1 if ok else 0, tenant=tenant, surface=surface)
 
+        # -- Strata Cache (strata/cache; docs/runbooks/strata-cache.md). From the control plane's rows:
+        # the cache's own numbers (memory, clients) come from its exporter (job strata-cache).
+        from .models import StrataCache
+        from .strata.cache.service import offered as cache_offered
+
+        on = cache_offered(s)
+        out.metric("cp_strata_cache_offered", "gauge", "1 when Strata Cache is offered (CP_STRATA_CACHE=on).",
+                   1 if on else 0)
+        by_state = dict(db.execute(select(StrataCache.acl_state, func.count()).group_by(StrataCache.acl_state)).all())
+        for state in ("on", "over_quota", "off", "none"):
+            out.metric("cp_strata_cache_projects", "gauge", "Projects with a cache, by their cache user's state.",
+                       by_state.get(state, 0), state=state)
+        out.metric("cp_strata_cache_used_bytes", "gauge", "Memory the projects' keys use, as last metered.",
+                   db.scalar(select(func.coalesce(func.sum(StrataCache.used_bytes), 0))) or 0)
+        out.metric("cp_strata_cache_errors", "gauge",
+                   "Projects whose cache user the control plane couldn't bring to its desired state.",
+                   db.scalar(select(func.count()).select_from(StrataCache)
+                             .where(StrataCache.last_error.is_not(None))) or 0)
+        oldest = db.scalar(select(func.min(StrataCache.measured_at)))
+        out.metric("cp_strata_cache_meter_age_seconds", "gauge",
+                   "Seconds since the least recently metered project's cache was measured (0: none, or not offered).",
+                   max(0.0, (now - clock.as_utc(oldest)).total_seconds()) if (on and oldest is not None) else 0.0)
+
         # -- size (context for every other number)
         out.metric("cp_tenants", "gauge", "Tenants not deleted.",
                    db.scalar(select(func.count()).select_from(Tenant).where(Tenant.state != "deleted")) or 0)

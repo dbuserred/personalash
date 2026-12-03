@@ -57,12 +57,13 @@
     },
     {
       "customType": "regex",
-      "description": "Images CI runs with docker run (Trivy, promtool, amtool, and the security scanners: Semgrep, gitleaks, kube-linter, OSV-Scanner), by tag and digest",
+      "description": "Images CI runs with docker run (Trivy, promtool, amtool, and the security scanners: Semgrep, gitleaks, kube-linter, OSV-Scanner), and the rehearsal's local registry, by tag and digest",
       "managerFilePatterns": ["/^\\.github/workflows/.+\\.ya?ml$/"],
       "matchStrings": [
         "TRIVY: (?<depName>aquasec/trivy):(?<currentValue>[0-9][A-Za-z0-9._-]*)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?",
         "(?<depName>prom/(?:prometheus|alertmanager)):(?<currentValue>v[0-9][A-Za-z0-9._-]*)",
-        "[A-Z_]+: (?<depName>(?:semgrep/semgrep|zricethezav/gitleaks|stackrox/kube-linter|ghcr\\.io/google/osv-scanner)):(?<currentValue>v?[0-9][A-Za-z0-9._-]*)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?"
+        "[A-Z_]+: (?<depName>(?:semgrep/semgrep|zricethezav/gitleaks|stackrox/kube-linter|ghcr\\.io/google/osv-scanner)):(?<currentValue>v?[0-9][A-Za-z0-9._-]*)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?",
+        "registry_image: (?<depName>registry):(?<currentValue>[0-9][A-Za-z0-9._-]*)@(?<currentDigest>sha256:[a-f0-9]{64})"
       ],
       "datasourceTemplate": "docker"
     },
@@ -74,6 +75,24 @@
       "depNameTemplate": "https://github.com/semgrep/semgrep-rules",
       "currentValueTemplate": "develop",
       "datasourceTemplate": "git-refs"
+    },
+    {
+      "customType": "regex",
+      "description": "Kyverno's images (deploy/aws/policies/kyverno-values.yaml): repository, then tag@digest, in step with the chart",
+      "managerFilePatterns": ["/^deploy/aws/policies/kyverno-values\\.yaml$/"],
+      "matchStrings": [
+        "repository: (?<depName>kyverno/[a-z0-9-]+)\\n\\s+tag: (?<currentValue>v[0-9][A-Za-z0-9._-]*)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "depNameTemplate": "ghcr.io/{{{depName}}}",
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "The cosign release CI signs with (sigstore/cosign-installer's cosign-release)",
+      "managerFilePatterns": ["/^\\.github/workflows/.+\\.ya?ml$/"],
+      "matchStrings": ["cosign-release: (?<currentValue>v[0-9][A-Za-z0-9.]*)"],
+      "depNameTemplate": "sigstore/cosign",
+      "datasourceTemplate": "github-releases"
     },
     {
       "customType": "regex",
@@ -124,6 +143,11 @@
       "matchUpdateTypes": ["major"],
       "labels": ["dependencies", "major"],
       "dependencyDashboardApproval": false
+    },
+    {
+      "description": "Kyverno: the chart and its images in one PR (deploy.sh KYVERNO_CHART_VERSION, policies/kyverno-values.yaml); the chart's checksum needs updating by hand",
+      "matchPackageNames": ["kyverno", "ghcr.io/kyverno/**"],
+      "groupName": "Kyverno (chart and images)"
     },
     {
       "description": "The engine stays on Postgres 17: no newer than the image's pg_dump (deploy.sh ENGINE_IMAGE)",

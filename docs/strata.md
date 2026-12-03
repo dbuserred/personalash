@@ -8,11 +8,11 @@ projects, the Mercury engine and the secret store), so it doubles as an end-to-e
 | | Where |
 |---|---|
 | Website | `/` |
-| Dashboard | `/dashboard` (sign up, organizations, projects, engines, analytics, AI agents, table editor, SQL editor, terminal, Teradata SQL, auth, storage, functions, API docs, logs, reports, alerts, operations) |
+| Dashboard | `/dashboard` (sign up, organizations, projects, engines, analytics, AI agents, table editor, SQL editor, terminal, Teradata SQL, auth, storage, functions, cache, API docs, logs, reports, alerts, operations) |
 | Account API | `/strata/v1` |
-| Each project's API | `/p/<project id>/rest/v1`, `/auth/v1`, `/storage/v1` |
+| Each project's API | `/p/<project id>/rest/v1`, `/auth/v1`, `/storage/v1`, `/cache/v1` |
 | Code | [`control_plane/strata/`](../control_plane/strata) |
-| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_mfa.py`](../tests/test_strata_mfa.py) and [`test_strata_email_verify.py`](../tests/test_strata_email_verify.py) (two-factor sign-in and email confirmation), [`test_strata_password_reset.py`](../tests/test_strata_password_reset.py) (resetting a forgotten password), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver), [`test_strata_teradata_emcp.py`](../tests/test_strata_teradata_emcp.py) (Teradata Enterprise MCP, with a fake server), [`test_strata_github.py`](../tests/test_strata_github.py) (GitHub integration, with a fake GitHub), [`test_strata_terminal.py`](../tests/test_strata_terminal.py) (the terminal), [`test_strata_aws.py`](../tests/test_strata_aws.py) (AWS integration, with botocore's Stubber), [`test_strata_functions.py`](../tests/test_strata_functions.py) (Functions on AWS Lambda, with botocore's Stubber), [`test_strata_iam.py`](../tests/test_strata_iam.py) and [`test_iam_policy_engine.py`](../tests/test_iam_policy_engine.py) (AWS IAM: sign-in and policies), [`test_strata_inactivity_pause.py`](../tests/test_strata_inactivity_pause.py) (inactive Free projects are paused) |
+| Tests | [`tests/test_strata.py`](../tests/test_strata.py), [`test_strata_mfa.py`](../tests/test_strata_mfa.py) and [`test_strata_email_verify.py`](../tests/test_strata_email_verify.py) (two-factor sign-in and email confirmation), [`test_strata_password_reset.py`](../tests/test_strata_password_reset.py) (resetting a forgotten password), [`test_strata_obs.py`](../tests/test_strata_obs.py) (observability), [`test_datasets.py`](../tests/test_datasets.py) (sample datasets), [`test_strata_ec_teradata.py`](../tests/test_strata_ec_teradata.py) (Elastic Compute on Teradata, with a fake driver), [`test_strata_teradata_emcp.py`](../tests/test_strata_teradata_emcp.py) (Teradata Enterprise MCP, with a fake server), [`test_strata_github.py`](../tests/test_strata_github.py) (GitHub integration, with a fake GitHub), [`test_strata_terminal.py`](../tests/test_strata_terminal.py) (the terminal), [`test_strata_aws.py`](../tests/test_strata_aws.py) (AWS integration, with botocore's Stubber), [`test_strata_functions.py`](../tests/test_strata_functions.py) (Functions on AWS Lambda, with botocore's Stubber), [`test_strata_iam.py`](../tests/test_strata_iam.py) and [`test_iam_policy_engine.py`](../tests/test_iam_policy_engine.py) (AWS IAM: sign-in and policies), [`test_strata_inactivity_pause.py`](../tests/test_strata_inactivity_pause.py) (inactive Free projects are paused), [`test_strata_cache.py`](../tests/test_strata_cache.py) (Strata Cache, against a real Valkey with `CP_TEST_CACHE_URL`) |
 
 ## The journey
 
@@ -220,7 +220,8 @@ step, the timeline (`/v1/operations/{id}/events`), and Retry from a failed step.
   - **Isolation:** each query runs in its own process with external access off and locked (no
     files, ATTACH, COPY TO, extensions or URLs). The only files it can read are the read-only
     sample datasets (next section). Limits: 512 MB of memory, 2 threads, 60 s of CPU and 30 s of
-    wall-clock time.
+    wall-clock time. With sandbox workers, that process runs in a pod of its own, optionally
+    under gVisor ("Sandbox workers" below).
 - **Engines:**
   - **Catalog:** every engine the plan includes, with its dependencies and limits.
   - **Enabling:** enabling an engine starts its dependencies first, as one durable workflow;
@@ -235,6 +236,84 @@ step, the timeline (`/v1/operations/{id}/events`), and Retry from a failed step.
 - **Header:** a suspended project shows **Database sleeping** ("Wakes on the next request"), with
   **· Analytics active** when an analytics session is running. A project paused for inactivity
   shows **Paused (inactive)** instead (see the next section).
+
+## Sandbox workers
+
+Customer code runs in a process the control plane starts: an analytics runner (DuckDB) for every
+query, import, dashboard or notebook read and compaction, and dbt for every transformation run.
+Those processes carry their own protections, the same in every mode: rlimits (memory, CPU,
+file size, open files), DuckDB with external access off and locked and `allowed_paths` naming
+exactly the dataset files a query uses, statements vetted before any tenant SQL runs, and dbt's
+confinement (an environment built from nothing, a socket bridge as its only database address,
+user namespaces where the runtime allows them; [dbt.md](dbt.md)). Where that process runs is
+the deployment's choice:
+
+| | Without workers (`CP_SANDBOX_URL` unset) | Sandbox workers (`sandbox.enabled`) | Sandbox workers under gVisor (`sandbox.runtimeClassName: gvisor`) |
+|---|---|---|---|
+| Runs in | the API pod (analytics) or the controller pod (dbt) | `cp-control-plane-sandbox` pods | the same pods, in a gVisor sandbox |
+| A process that escapes its protections reaches | the control plane's secrets (master key, store URL, operator token), its service account and its network | the worker's token and the metrics token, the analytics sessions and the datasets (read-only), DNS and the engine's port | the same, through gVisor's own kernel (the Sentry), not the node's |
+| Startup / query time | baseline | baseline, plus one HTTP request | about 2x (below) |
+
+**How the work gets there.** `python -m control_plane sandbox-worker` serves HTTP on port 8090 to
+the API and the controller only (a NetworkPolicy), one job per connection, each with
+`Authorization: Bearer <token>`: a 48-character secret the chart makes once and keeps
+(`<release>-control-plane-sandbox`, or `sandbox.existingSecret`), compared in constant time;
+anything else is a 401. `POST /v1/analytics` runs one runner job (`query`, `read`, `import` or
+`compact`) on a session file and answers with its exit code and output; `POST /v1/dbt` takes the
+checked project (a tar.gz the worker unpacks again with the same caps), the commands and the
+run's database role, and streams the log and each command's results back as NDJSON, with a
+heartbeat; closing the connection stops the run and kills its process groups. `GET /healthz`
+(the readiness probe) says the runtime (`runc` or `gvisor`), the slots and dbt's isolation mode;
+`GET /metrics` (the metrics token) exports `cp_sandbox_jobs_total{kind,result}`,
+`cp_sandbox_job_seconds_total`, `cp_sandbox_busy_slots`, `cp_sandbox_slots` and
+`cp_sandbox_info{runtime,dbt_isolation}`; Prometheus scrapes it (job `cp-sandbox`).
+
+**What a worker checks.** A session reference is `<tenant>/<session>.duckdb` (both IDs checked)
+under its own analytics folder; an import's CSV is named after that session; every dataset file
+must be under its datasets folder; the limits are bounded. Locking (one process per session
+file), the plan's size cap and compaction after a stopped query stay in the API, so both paths
+answer alike: a runner killed for memory, CPU or time gets the same message as before.
+
+**Files.** The workers mount two sub-paths of the control plane's data volume: `analytics`
+(read-write, the session files) and `datasets` (read-only, the sample datasets' mirror). Nothing
+else on it (backups, sealed data, storage objects). The volume must be ReadWriteMany: EFS on
+AWS staging; in the kind rehearsal a directory every node shares
+(`deploy/aws/k8s/rehearsal-shared-volume.yaml`). The chart refuses `sandbox.enabled` without
+`persistence.enabled`.
+
+**The switch.** With `CP_SANDBOX_URL` set (the chart sets it, and `CP_SANDBOX_TOKEN`, on the API
+and the controller when `sandbox.enabled`), runners and dbt runs go to the workers, never back to
+a local process: a worker that can't be reached is a retryable 503 (`retry_after: 5`), and one
+whose slots are all busy for 10 s is the same "at capacity" answer as before. Unset, everything
+runs locally, as it always did.
+
+**Capacity.** A worker runs `sandbox.dbtSlots` dbt runs at once (1) and fills the rest of its
+memory limit with analytics runners at 768 MB each beside its own 512 MB: the default 3Gi limit
+gives 2 runners and 1 dbt run per worker. Staging runs 2 workers (250m CPU and 1Gi requested
+each); the API's own limit stays 2Gi.
+
+**gVisor.** `sandbox.runtimeClassName: gvisor` runs the workers under gVisor's `runsc` (the
+systrap platform, directfs, a memory-backed root overlay), installed on the nodes by a DaemonSet
+without Terraform changes (`deploy/aws/k8s/gvisor.yaml`; deploy/aws/README.md, "Sandbox workers
+and gVisor"). Measured on a synthetic 41-million-row NYC taxi table (one runner, 2 threads,
+median of 5 after a warm-up; nested virtualization, so EC2 should do better):
+
+| Query | runc | gVisor | |
+|---|---|---|---|
+| `SELECT 1` (a runner's start) | 0.115 s | 0.217 s | 1.9x |
+| `count(*)` | 0.185 s | 0.398 s | 2.2x |
+| group by payment type | 0.343 s | 0.729 s | 2.1x |
+| trips per hour by borough (a join) | 0.653 s | 1.391 s | 2.1x |
+| top 100 by distance (a sort) | 0.348 s | 0.933 s | 2.7x |
+
+Within the 30 s limit either way. Under gVisor, dbt's user namespaces work (gVisor doesn't apply
+the pod's seccomp profile to the sandboxed process, and its own kernel offers them), so dbt runs
+in namespace mode there; under runc, Kubernetes' RuntimeDefault seccomp refuses them and dbt
+runs in process mode, inside the worker pod.
+
+**Turning it off.** `sandbox.enabled: false` and deploy again: the API and controller lose
+`CP_SANDBOX_URL` and run everything locally; nothing is stored on the workers. A dbt run in
+flight when a worker stops fails as interrupted (start it again).
 
 ## Inactive Free projects
 
@@ -1954,6 +2033,8 @@ Two connection strings are shown:
     `LOCAL`) doesn't carry over.
   * **Session pooler**: one server connection for as long as you stay connected. Use it for psql,
     migrations, BI tools and Fivetran.
+  * **Read-only (replicas, same region)**, where your Strata region offers it: see "Read-only
+    connections" below. The other two strings never change when it is offered.
 
 ```sh
 psql "postgresql://o_..._direct:YOUR-PASSWORD@<host>:5432/b_...?sslmode=require"
@@ -1970,6 +2051,228 @@ never for a superuser or a replication role, and lets each in only to its own da
 project's addresses, over TLS. On a development server (no pooler) the same login works straight
 against the engine and the allow-list is recorded but not enforced; the dialog says so.
 docs/threat-model.md, TM-PGEP-*, has the details.
+
+### Read-only connections
+
+Where the operator has turned on the read pooler (deploy/aws/README.md, "Read pooler"), Connect
+shows a third string, **Read-only (replicas, same region)**. It is the same login, the same
+password, the same database and the same allow-list, on its own host name: your reads go to the
+database's replicas in your project's region (the standbys that already keep a copy of every
+change), never to the primary, so a heavy report or a BI tool doesn't compete with your app's
+writes. Nothing changes for the transaction and session strings: reads there still go to the
+primary, and Strata never sends them to a replica.
+
+What to expect:
+
+  * **Eventually consistent.** A replica replays the primary's changes as they come; it is
+    typically less than a second behind. A row you have just written through another string may
+    not be there yet when you read it here. Keep read-after-write (and anything that must see its
+    own writes) on the transaction or session string. The dialog shows how many replicas are
+    streaming and how far behind the furthest one is (`connection.read.replicas` and
+    `connection.read.lag_s` on `GET /strata/v1/projects/{id}/pg-endpoint`).
+  * **Writes are refused.** The replicas are hot standbys: every statement that would change
+    anything fails, with nothing written, as
+
+    ```text
+    ERROR:  cannot execute INSERT in a read-only transaction        (SQLSTATE 25006)
+    ```
+
+    (likewise for `UPDATE`, `DELETE`, `CREATE TABLE`, temporary tables, `SELECT ... FOR UPDATE`
+    and `nextval()`); `SET TRANSACTION READ WRITE` fails with `cannot set transaction read-write
+    mode during recovery`. Drivers report SQLSTATE 25006 as `ReadOnlySqlTransaction` (psycopg)
+    or `read_only_sql_transaction`. Send writes to the transaction or session string.
+  * **Transaction pooling.** Like the transaction string, so session state (prepared statements
+    across transactions, `SET` without `LOCAL`, `LISTEN`) doesn't carry over.
+  * **When no healthy replica is left** (all replicas lost at once, a rare double failure; the
+    engine normally runs two), the read string has nowhere to go: new connections hang until your
+    client's connect timeout (set one, for example `connect_timeout=10`), while the transaction and
+    session strings keep working. It never falls back to the primary on its own.
+  * **Same checks as the other strings.** TLS required, your allow-list, the per-login connection
+    limit (counted on each replica separately from the primary), and Rotate or Turn off ends your sessions on the
+    replicas too.
+
+## Cache
+
+Strata Cache is a Redis-compatible key-value cache for each project: sessions, rate limits, queues,
+leaderboards, anything you'd keep in Redis. It runs on [Valkey](https://valkey.io) 8.1, the Linux
+Foundation's fork of Redis, under the BSD-3-Clause licence (see "Licences" below). There are two
+ways in:
+
+  * the **HTTP API**, `POST /p/<project>/cache/v1`, in Upstash's REST format, so the
+    `@upstash/redis` client works with it unchanged. For your servers and functions.
+  * **Redis over TLS**, for any Redis client (ioredis, redis-py, redis-cli). Off until a project
+    owner turns it on, and then only from the addresses they allow.
+
+Open the project's **Cache** page (or **Engines**, **Cache**, **Enable**). Over the API:
+`POST /v1/projects/<project>/services {"service": "cache"}`, a durable operation like every engine.
+The page then shows how to connect, the usage against your plan, and a small key browser.
+
+Where an operator hasn't turned Cache on (`CP_STRATA_CACHE=off`, the default), it isn't listed and
+can't be enabled.
+
+### Limits
+
+| | Free | Pro | Committed |
+|---|---|---|---|
+| Memory (keys and values) | 30 MB | 256 MB | 1 GB |
+| Commands a second (HTTP and TLS together) | 1,000 | 5,000 | 10,000 |
+| Redis connections at once | 30 | 250 | 1,000 |
+| One HTTP request | 1 MB | 8 MB | 8 MB |
+
+A full cache refuses writes (HTTP `507` with code `cache_full`; over TLS, `NOPERM` on writes) until
+keys are deleted or expire: reads and deletes keep working. Nothing is evicted, so one key is never
+dropped to make room for another. Usage is measured every 30 seconds; between measurements the HTTP
+API counts what each request adds, so a burst can't run far past the quota. Over the commands a
+second, the HTTP API answers `429` and the TLS proxy stops reading your connections until the next
+second.
+
+Usage is recorded for billing as `cache.byte_hours` and `cache.commands` (not priced during the
+preview).
+
+**One shared cache for every plan.** All projects share one Valkey, each in its own key space with
+its own Valkey user (below). A dedicated instance per Pro project is planned ("Pro, later"): on the
+current staging cluster (three m7i.large nodes) a 1 GB instance per Pro project isn't affordable,
+and the per-project user already isolates keys, commands and channels on the server itself.
+
+### The HTTP API
+
+Only the project's **service_role** key is accepted (`Authorization: Bearer <key>` or `apikey:
+<key>`). The anon key and your users' access tokens are refused with `403`
+(`cache-service-role`): the cache has no per-user rules like row-level security, so a key in a
+browser or a mobile app would hand every user every key. Call it from your server or functions.
+
+```sh
+# one command: a JSON array
+curl https://<host>/p/<project>/cache/v1 \
+  -H "Authorization: Bearer $SERVICE_ROLE_KEY" \
+  -d '["SET", "greeting", "hello", "EX", "60"]'
+# {"result":"OK"}
+
+# a pipeline: an array of commands, an array of results
+curl https://<host>/p/<project>/cache/v1/pipeline \
+  -H "Authorization: Bearer $SERVICE_ROLE_KEY" \
+  -d '[["INCR", "visits"], ["GET", "greeting"]]'
+# [{"result":1},{"result":"hello"}]
+
+# a transaction (MULTI/EXEC): /multi-exec, same shape
+```
+
+A command's error is `{"error": "..."}` (in a pipeline, in its place). With the header
+`Upstash-Encoding: base64`, every string in the results comes back base64-encoded (except `OK`),
+for binary values.
+
+```js
+import { Redis } from '@upstash/redis'
+
+const redis = new Redis({
+  url: 'https://<host>/p/<project>/cache/v1',
+  token: process.env.SERVICE_ROLE_KEY,
+})
+await redis.set('greeting', 'hello', { ex: 60 })
+const n = await redis.incr('visits')
+```
+
+Not over HTTP, with the reason in the error: blocking reads (`BLPOP` and the like: poll, or use
+TLS), `SUBSCRIBE` (use TLS), `MULTI`/`EXEC` (use `/multi-exec`), scripts and functions, server and
+connection commands. `KEYS` is refused: use `SCAN 0 MATCH user:*`, which only ever sees your keys.
+
+Keys are your own names (`greeting`); on the server they're `p:<project>:greeting` (the HTTP API
+adds and removes the prefix).
+
+### Redis over TLS
+
+On the **Cache** page, under **Redis over TLS**:
+
+1. **Turn on direct access** (project owner). This makes the project's Valkey user usable from
+   outside, with a password of its own.
+2. **Show password**: shown once and not kept (the reveal is audited,
+   `cache.direct.password.reveal`). Lost it? **Rotate password**: the old one stops working and its
+   connections close; the new one can be shown once.
+3. **Allowed addresses**: nothing can connect until you list your servers' public addresses or
+   ranges (`203.0.113.7`, `203.0.113.0/24`; at most 50). Ranges wider than the Postgres endpoint
+   allows (so never `0.0.0.0/0`) and private ranges are refused. Taking an address off closes its connections.
+
+The username is the project's ID. TLS is required (1.2 or later); the page shows the host, the port
+(6380) and the CA certificate to trust. Over TLS, keys are the server's names: start every key with
+`p:<project>:` (ioredis's `keyPrefix` does it for you); anything else is refused with `NOPERM`.
+
+```js
+// ioredis
+import Redis from 'ioredis'
+import { readFileSync } from 'node:fs'
+
+const redis = new Redis({
+  host: '<cache host>', port: 6380,
+  username: '<project>', password: process.env.CACHE_PASSWORD,
+  tls: { ca: readFileSync('strata-cache-ca.pem') },
+  keyPrefix: 'p:<project>:',
+})
+await redis.set('greeting', 'hello', 'EX', 60)   // the HTTP API's "greeting"
+```
+
+```python
+# redis-py
+import os
+import redis
+
+r = redis.Redis(host="<cache host>", port=6380, username="<project>",
+                password=os.environ["CACHE_PASSWORD"], ssl=True,
+                ssl_ca_certs="strata-cache-ca.pem", decode_responses=True)
+pre = "p:<project>:"
+r.set(pre + "greeting", "hello", ex=60)   # the HTTP API's "greeting"
+```
+
+Over TLS `SCAN`, `KEYS`, `RANDOMKEY`, `DBSIZE`, `INFO`, `CLIENT LIST` and `CLIENT TRACKING` are
+refused (`NOPERM`): Valkey checks a user's key pattern against a command's key arguments only, and
+these take none, so they would show every project's key names (verified on the pinned 8.1.11). To
+list keys, use the HTTP API's `SCAN` or keep an index (a set) of your own. `SUBSCRIBE` and `PUBLISH`
+work on channels starting with `p:<project>:`.
+
+**Turn off direct access** closes every connection; the HTTP API keeps working.
+
+### Isolation
+
+Each project is one Valkey ACL user, named after the project, allowed:
+
+  * keys matching `p:<project>:*` and channels `p:<project>:*`, nothing else;
+  * an explicit list of data commands (strings, hashes, lists, sets, sorted sets, streams,
+    HyperLogLog, geo, pub/sub); nothing that lists the whole keyspace or reveals other connections,
+    no scripts, no `SELECT` (the server has one database), no `CONFIG`, `FLUSHALL`, `DEBUG` or
+    `MODULE`.
+
+The server enforces this for both ways in: the HTTP API signs in as the project's user too (with a
+password only Strata holds), so a key the API got wrong is refused, never another project's. A
+paused project's user is off (nothing works until it is restored); a full one may only read and
+delete. The isolation canary (`POST /v1/platform/isolation-canary`, and the controller every five minutes)
+tries, as project A, to read project B's cache: B's keys by name, `MGET`, `COPY`, `KEYS`, `SCAN` (all, and with B's
+prefix), `RANDOMKEY`, `EVAL`, `INFO` and `CLIENT LIST`, plus B's HTTP API with A's keys and the
+anon key, and checks that A's own reads still work.
+
+### What happens when
+
+| | |
+|---|---|
+| Disable Cache | The keys and the Valkey user are deleted (a durable operation; confirmed with `?confirm=true`). |
+| Project paused (inactivity) | The user is turned off and connections close; restoring turns it back on. The keys stay. |
+| Project transferred | The keys move with it. The HTTP API's internal password changes, direct access is turned off, its password and allow-list are cleared, and every connection closes. The new owner turns it back on. |
+| Project deleted, organization offboarded | The keys and the user are deleted with the project. |
+
+### Licences
+
+  * **Valkey** (`valkey/valkey:8.1.11-alpine`, pinned by digest): BSD-3-Clause, © the Valkey
+    contributors (and Redis Ltd. for code from before the fork). Unmodified; we run the upstream
+    image.
+  * **redis_exporter** (`oliver006/redis_exporter:v1.97.0`, pinned by digest; the cache's metrics):
+    MIT.
+  * The Python client `valkey` (already a dependency for shared limits): MIT.
+  * `@upstash/redis`, ioredis and redis-py appear only in examples; customers install them
+    themselves (MIT).
+
+Neither licence requires anything of customers. BSD-3-Clause asks that redistributions keep the
+copyright notice and that the contributors' names aren't used to endorse the product: we don't
+redistribute the binary (customers use it as a service), and the console calls it "Strata Cache,
+on Valkey", never "Valkey by ...". The operator side is in deploy/aws/README.md, "Strata Cache";
+the alerts' runbook is [docs/runbooks/strata-cache.md](runbooks/strata-cache.md).
 
 ## Pipelines
 

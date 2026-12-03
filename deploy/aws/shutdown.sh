@@ -148,6 +148,10 @@ pause() {
       # too, and the next deploy makes them again (the controller rewrites the allow-lists).
       kubectl delete pooler.postgresql.cnpg.io -n "$NS" --all --ignore-not-found --wait=true --timeout=5m >/dev/null 2>&1 \
         || warn "$slot: couldn't delete the Postgres endpoint's poolers; check the load balancers in $r"
+      # Strata Cache's TLS proxy owns a Network Load Balancer (deploy.sh strata_cache): it goes too,
+      # and the next deploy makes it again. The cache keeps its keys (append-only file on its volume).
+      kubectl delete deployment,service -n cp-cache cache-proxy --ignore-not-found --wait=true --timeout=5m >/dev/null 2>&1 \
+        || warn "$slot: couldn't delete Strata Cache's proxy; check the load balancers in $r"
       # The mail relay (deploy.sh mail) stays stopped until the next deploy starts it again; mail
       # still waiting in Postfix's queue is lost with its pod.
       kubectl scale deployment -n "$NS" -l app.kubernetes.io/part-of=cp-mail --replicas=0 >/dev/null 2>&1 || true
@@ -199,6 +203,9 @@ k8s_cleanup() {  # k8s_cleanup <slot>
   log "$slot: deleting load balancers (ingress)"
   kubectl delete ingress -n "$NS" --all --ignore-not-found --wait=true --timeout=10m >/dev/null 2>&1 || true
   kubectl delete pooler.postgresql.cnpg.io -n "$NS" --all --ignore-not-found --wait=true --timeout=10m >/dev/null 2>&1 || true
+  # Strata Cache (deploy.sh strata_cache): its proxy's load balancer, then the cache and its disk.
+  kubectl delete service -n cp-cache cache-proxy --ignore-not-found --wait=true --timeout=10m >/dev/null 2>&1 || true
+  kubectl delete namespace cp-cache --ignore-not-found --wait=true --timeout=10m >/dev/null 2>&1 || true
   log "$slot: deleting the control plane, the engine and their disks"
   helm uninstall cp -n "$NS" --wait --timeout 10m >/dev/null 2>&1 || true
   # The mail relay and its secrets (deploy.sh mail). The SES identity and its DNS records are

@@ -23,6 +23,10 @@ concurrency:
 
 env:
   CP_CONFIG_REGION: ${{ vars.AWS_PRIMARY_REGION || 'us-east-1' }}
+  # Admission policies (deploy.sh policies): Audit (report only) unless the repository variable
+  # CP_POLICY_MODE says Enforce; the signer they trust is this repository's staging workflow on main.
+  CP_POLICY_MODE: ${{ vars.CP_POLICY_MODE || 'Audit' }}
+  CP_SIGNER_REPOSITORY: ${{ github.repository }}
   # Where alerts go (optional; see docs/runbooks). Unset, alerts stay in Alertmanager.
   ALERT_SLACK_WEBHOOK_URL: ${{ secrets.ALERT_SLACK_WEBHOOK_URL }}
   ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
@@ -54,6 +58,30 @@ jobs:
             docker push "$repo:$tag"
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "image=$repo:$tag" >> "$GITHUB_OUTPUT"
+      # ---- admission policies: sign the image (deploy/ci/sign_image.sh; docs/security-scanning.md) ----
+      # Keyless: this job's GitHub OIDC token (id-token: write, above) gets a short-lived Fulcio
+      # certificate naming .github/workflows/staging.yml@refs/heads/main, the identity the clusters'
+      # admission policy trusts; signatures are logged in Rekor. Re-runs sign nothing twice.
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.4
+      - name: SBOM of the image (CycloneDX), attested with the signature
+        env:
+          TRIVY: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+        run: |
+          image="${{ steps.push.outputs.image }}"
+          docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image"
+          mkdir -p "$RUNNER_TEMP/sbom"
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$RUNNER_TEMP/sbom:/out" \
+            "$TRIVY" image --quiet --format cyclonedx --output /out/control-plane.cdx.json "$image"
+      - name: Sign it, with its SLSA provenance and SBOM, in both regions' ECR
+        run: bash deploy/aws/deploy.sh sign --image "${{ steps.push.outputs.tag }}" --sbom "$RUNNER_TEMP/sbom/control-plane.cdx.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sbom-control-plane-${{ steps.push.outputs.tag }}
+          path: ${{ runner.temp }}/sbom/control-plane.cdx.json
+      # ---- end of admission policies: sign the image ------------------------------------------------
 
   primary:
     needs: image

@@ -3,7 +3,7 @@
 The deployment (deploy/aws/deploy.sh, "pg_endpoint") runs two CloudNativePG Poolers on the engine:
 `engine-pooler-tx` (pool_mode transaction) and `engine-pooler-session` (session), each behind its own
 AWS Network Load Balancer, TCP passthrough with client IP preservation, so PgBouncer itself sees
-the client's address and terminates TLS (client_tls_sslmode=require). Their authentication is
+the client's address and terminates TLS (pg_hba refuses every hostnossl connection). Their authentication is
 Strata's, not CloudNativePG's built-in one:
 
   * auth_query: `SELECT usename, passwd FROM _cp_pooler.lookup($1)` as `cp_pooler_auth`
@@ -20,8 +20,13 @@ Strata's, not CloudNativePG's built-in one:
     A role is let in only to its own project's database and only from that project's ranges; the
     final rejects come before the catch-all rule CloudNativePG appends.
 
-The controller (sync_pass) writes the rules into both Poolers' `spec.pgbouncer.pg_hba` with a merge
-patch through the Kubernetes API (its service account may get and patch those two Poolers only);
+With the read pooler on (deploy.sh CP_PG_READ_POOLER), a third Pooler, `engine-pooler-read` (type ro:
+server connections to the region's replicas only), gets exactly the same rules, auth_query and TLS:
+deploy.sh adds it to settings.pg_endpoint_poolers and to the controller's Role, and the controller
+writes the same lines to every Pooler named there.
+
+The controller (sync_pass) writes the rules into the Poolers' `spec.pgbouncer.pg_hba` with a merge
+patch through the Kubernetes API (its service account may get and patch those Poolers only);
 CloudNativePG reloads PgBouncer without dropping connections. In "direct" mode they are written to
 <data_dir>/pg-endpoint/pg_hba.conf instead, for inspection (nothing enforces them locally).
 
@@ -217,6 +222,8 @@ def sample_activity(platform, backend, mine=None) -> int:
             return 0
         busy = {u for u, c in backend._run("SELECT usename, count(*) FROM pg_catalog.pg_stat_activity "
                                            "WHERE usename = ANY(%s) GROUP BY 1", (list(by_role),), fetch=True) if c}
+        if getattr(platform.settings, "pg_endpoint_read_host", ""):
+            busy |= E.replica_sessions(backend, list(by_role))  # the read pooler's sessions are on the replicas
         woke = 0
         for pid in {by_role[u] for u in busy}:
             from ...mainbranch import main_endpoint

@@ -20,6 +20,7 @@ from ..models import (Backup, Environment, Event, Incident, LogEntry, OperatorGr
                       Resource, Tenant, Workspace)
 from ..states import ACTIVE_COMPUTE, published
 from ..workflows import start_cu, uniq_key
+from ..strata.cache.service import offered as cache_offered, require_offered as cache_require_offered
 from .common import (accept, check_name, conflict_or_replay, get_project, get_resource, get_tenant, get_workspace,
                      in_environment, needs_approval, replay, require_tenant_ready)
 from .deps import CTX, DB, IdemKey
@@ -398,7 +399,8 @@ def list_services(project_id: str, request: Request, db: DB, ctx: CTX):
     catalog = [{"service": a.manifest.service, "display_name": a.manifest.display_name,
                 "entitled": a.manifest.service in plan.services, "dependencies": list(a.manifest.dependencies),
                 "limits": a.manifest.limits.get(plan.name, {}), "enabled": a.manifest.service in enabled}
-               for a in p.registry.all() if a.manifest.service != "workspace"]
+               for a in p.registry.all() if a.manifest.service != "workspace"
+               and (a.manifest.service != "cache" or cache_offered(p.settings))]  # Strata Cache: CP_STRATA_CACHE
     return {"items": list(enabled.values()), "catalog": catalog}
 
 
@@ -426,6 +428,8 @@ def enable_service(project_id: str, body: ServiceIn, request: Request, db: DB, c
     adapter = p.registry.get(body.service)
     if body.service == "workspace":
         raise errors.InvalidRequest("workspace resources are not a project service")
+    if body.service == "cache":  # Strata Cache: only with CP_STRATA_CACHE=on
+        cache_require_offered(p.settings)
     plan = project_plan(db, proj)
     if body.service not in plan.services:
         raise errors.Forbidden(f"{body.service} is not included in the {plan.name} plan", scope=proj.id,

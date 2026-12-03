@@ -308,7 +308,8 @@ def _settings(tmp: str) -> Settings:
         aws_trust_principal_arn="arn:aws:iam::111122223333:role/strata-matrix", pg_endpoint_mode="pooler",
         vercel_client_id="matrix", vercel_client_secret="matrix-secret", vercel_integration_slug="strata-matrix",
         github_client_id="matrix", github_client_secret="matrix-secret", google_client_id="matrix",
-        google_client_secret="matrix-secret")
+        google_client_secret="matrix-secret",
+        strata_cache=True, strata_cache_host="cache.matrix.test")  # Strata Cache (in-process stand-in)
 
 
 @pytest.fixture(scope="module")

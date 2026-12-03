@@ -61,6 +61,25 @@ def _close_apps(monkeypatch):
         app.state.close()
 
 
+@pytest.fixture(autouse=True)
+def _sandbox_worker(request, tmp_path, tmp_path_factory, monkeypatch):
+    """With CP_TEST_SANDBOX set, a sandbox worker for this test, and the API and controller sending
+    analytics runners and dbt runs to it (tests/sandbox_worker.py). Unset: they run locally."""
+    from tests import sandbox_worker
+
+    if not sandbox_worker.MODE or request.node.get_closest_marker("local_sandbox"):
+        monkeypatch.delenv("CP_SANDBOX_URL", raising=False)
+        yield None
+        return
+    w = sandbox_worker.start(tmp_path, tmp_path_factory.getbasetemp(), sandbox_worker.MODE)
+    monkeypatch.setenv("CP_SANDBOX_URL", w.url)
+    monkeypatch.setenv("CP_SANDBOX_TOKEN", w.token)
+    try:
+        yield w
+    finally:
+        w.stop()
+
+
 @pytest.fixture
 def settings(tmp_path):
     if DATABASE_URL:

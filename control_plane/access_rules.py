@@ -471,6 +471,14 @@ _add(project("owner"), *[f"{m} {SP}/{p}" for m, p in (
     ("POST", "pg-endpoint:disable"), ("POST", "pg-endpoint:enable"), ("POST", "pg-endpoint:rotate"), ("POST", "pipelines"),
     ("DELETE", "pipelines/{pipeline_id}"), ("PATCH", "pipelines/{pipeline_id}"))])
 _add(project("owner", foreign_noop=True), f"DELETE {PR}/grants/{{principal_id}}")  # as for workspaces
+# ---- Strata Cache (strata/cache/routes.py): anyone who sees the project sees its cache page (no
+# secret on it); direct Redis access, its allow-list and its password are the owners', as the
+# Postgres endpoint's are. Enabling and disabling the cache is the services API (/v1).
+_add(project("viewer", env=True), f"GET {SP}/cache")
+_add(project("owner"), *[f"{m} {SP}/{p}" for m, p in (
+    ("POST", "cache/direct:enable"), ("POST", "cache/direct:disable"), ("POST", "cache/direct:rotate"),
+    ("PUT", "cache/direct/allow-list"), ("POST", "cache/direct/password:reveal"))])
+# ---- end Strata Cache
 # Vercel links: the organization's owners, who install the integration (strata/vercel/routes.py).
 _add(project("owner", minus=("a_admin",)), f"POST {SP}/vercel/links", f"DELETE {SP}/vercel/links/{{link_id}}",
      f"POST {SP}/vercel/links/{{link_id}}:sync")
@@ -522,6 +530,9 @@ _add(dataplane("user"), f"GET {P}/auth/v1/user", f"PUT {P}/auth/v1/user", f"POST
      f"POST {P}/auth/v1/oauth/authorizations/{{authorization_id}}/consent")
 _add(dataplane("service_role"), f"GET {P}/auth/v1/admin/users", f"POST {P}/auth/v1/admin/users",
      f"DELETE {P}/auth/v1/admin/users/{{user_id}}", f"GET {P}/pg/v1/tables", f"POST {P}/pg/v1/query")
+# Strata Cache's HTTP API: the service_role key only. The anon key and end users' tokens are refused
+# (403): the cache has no per-user rules, so a browser key would read and write every key.
+_add(dataplane("service_role"), f"POST {P}/cache/v1", f"POST {P}/cache/v1/pipeline", f"POST {P}/cache/v1/multi-exec")
 
 
 # ==== operators and secrets =================================================================================

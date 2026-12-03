@@ -8,6 +8,29 @@ def _bool(v: str) -> bool:
     return v.lower() not in ("0", "false", "no", "")
 
 
+def _ca_b64(value: str) -> str:
+    """A PEM given base64-encoded (CP_STRATA_CACHE_CA_B64: one line, for a Helm value), or ""."""
+    import base64
+    import binascii
+
+    try:
+        pem = base64.b64decode(value.strip(), validate=True).decode("ascii") if value.strip() else ""
+    except (binascii.Error, UnicodeDecodeError):
+        return ""
+    return pem if pem.startswith("-----BEGIN CERTIFICATE-----") else ""
+
+
+def _read_optional(path: str) -> str:
+    """A small file's text (a CA certificate), or "" when unset or unreadable."""
+    if not path:
+        return ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read(64 * 1024)
+    except OSError:
+        return ""
+
+
 @dataclass(frozen=True)
 class Settings:
     database_url: str = "sqlite:///./control_plane.db"
@@ -173,6 +196,27 @@ class Settings:
     pg_endpoint_session_port: int = 5432
     pg_endpoint_poolers: tuple[str, ...] = ("engine-pooler-tx", "engine-pooler-session")
     pg_endpoint_namespace: str = "cp"
+    # The read-only string (opt-in; deploy.sh CP_PG_READ_POOLER): the read pooler's address (a
+    # PgBouncer Pooler of type ro: this region's replicas). Unset: no read string is offered, and
+    # the other two never change.
+    pg_endpoint_read_host: str = ""
+    pg_endpoint_read_port: int = 5432
+    # ---- Strata Cache (control_plane/strata/cache; docs/strata.md, "Cache") --------------------------
+    # CP_STRATA_CACHE=on offers a per-project Redis-compatible cache (Valkey). Its own cluster
+    # (CP_STRATA_CACHE_URL, the `cp-admin` ACL user's CP_STRATA_CACHE_PASSWORD), never the platform's
+    # internal Valkey (valkey_url below). On without a URL: an in-process stand-in (development, tests).
+    # The TLS proxy's public address (CP_STRATA_CACHE_HOST/PORT) offers direct Redis-protocol access;
+    # unset, only the HTTP API. CP_STRATA_CACHE_CA_FILE (or CP_STRATA_CACHE_CA_B64, the same PEM
+    # base64-encoded): the CA that signed the proxy's certificate, shown to customers so their
+    # clients can verify it (public, not a secret).
+    strata_cache: bool = False
+    strata_cache_url: str = field(default="", repr=False)
+    strata_cache_password: str = field(default="", repr=False)
+    strata_cache_host: str = ""
+    strata_cache_port: int = 6380
+    strata_cache_ca: str = ""
+    strata_cache_meter_every_s: float = 30.0
+    # ---- end Strata Cache ---------------------------------------------------------------------------
     # Pipelines may write to a directory on this server (destination kind `local`): development,
     # kind and tests only. Unset: off.
     pipelines_local_dir: str = ""
@@ -311,6 +355,17 @@ class Settings:
                                                           "engine-pooler-tx,engine-pooler-session").split(",")
                                       if p.strip()),
             pg_endpoint_namespace=e("CP_PG_ENDPOINT_NAMESPACE", "cp").strip(),
+            pg_endpoint_read_host=e("CP_PG_ENDPOINT_READ_HOST", "").strip(),
+            pg_endpoint_read_port=int(e("CP_PG_ENDPOINT_READ_PORT", "5432")),
+            # Strata Cache (on|off; 1/true/yes also mean on)
+            strata_cache=e("CP_STRATA_CACHE", "off").strip().lower() in ("on", "1", "true", "yes"),
+            strata_cache_url=e("CP_STRATA_CACHE_URL", "").strip(),
+            strata_cache_password=e("CP_STRATA_CACHE_PASSWORD", "").strip(),
+            strata_cache_host=e("CP_STRATA_CACHE_HOST", "").strip(),
+            strata_cache_port=int(e("CP_STRATA_CACHE_PORT", "6380")),
+            strata_cache_ca=(_read_optional(e("CP_STRATA_CACHE_CA_FILE", "").strip())
+                             or _ca_b64(e("CP_STRATA_CACHE_CA_B64", ""))),
+            strata_cache_meter_every_s=float(e("CP_STRATA_CACHE_METER_EVERY_S", "30")),
             pipelines_local_dir=e("CP_PIPELINES_LOCAL_DIR", "").strip(),
             tls_cert_file=e("CP_TLS_CERT", ""),
             tls_key_file=e("CP_TLS_KEY", ""),

@@ -49,6 +49,22 @@ data:
         authorization:
           credentials_file: /etc/prometheus/secrets/metrics-token
         static_configs: [{targets: ["cp-control-plane.cp.svc:8080"]}]
+      # Every sandbox worker (chart: sandbox.enabled; control_plane/sandbox.py): its jobs, their
+      # time and failures, busy slots and its runtime (cp_sandbox_*). None when the workers are off.
+      - job_name: cp-sandbox
+        metrics_path: /metrics
+        authorization:
+          credentials_file: /etc/prometheus/secrets/metrics-token
+        kubernetes_sd_configs: [{role: pod, namespaces: {names: [cp]}}]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_component]
+            regex: sandbox
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_container_port_name]
+            regex: http
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
       # Every engine instance (CloudNativePG exposes metrics on its `metrics` port).
       - job_name: engine
         kubernetes_sd_configs: [{role: pod, namespaces: {names: [cp]}}]
@@ -65,6 +81,19 @@ data:
           # region's engine, which follows the primary through the WAL archive.
           - target_label: engine_role
             replacement: __ENGINE_ROLE__
+      # Strata Cache's Valkey (deploy/aws/k8s/cache.yaml): its exporter's port. No target where the
+      # cache isn't deployed (CPStrataCacheDown then goes by cp_strata_cache_offered).
+      - job_name: strata-cache
+        kubernetes_sd_configs: [{role: pod, namespaces: {names: [cp-cache]}}]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+            regex: strata-cache
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_container_port_name]
+            regex: metrics
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
       - job_name: kube-state-metrics
         static_configs: [{targets: ["kube-state-metrics.cp-monitoring.svc:8080"]}]
       - job_name: prometheus
@@ -87,7 +116,7 @@ spec:
       securityContext: {runAsNonRoot: true, runAsUser: 65534, fsGroup: 65534, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: prometheus
-          image: prom/prometheus:v3.16.0
+          image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
           args:
             - --config.file=/etc/prometheus/prometheus.yml
             - --storage.tsdb.path=/prometheus
@@ -132,7 +161,7 @@ spec:
       securityContext: {runAsNonRoot: true, runAsUser: 65534, fsGroup: 65534, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: alertmanager
-          image: prom/alertmanager:v0.35.0
+          image: prom/alertmanager:v0.35.0@sha256:e638797febd034838eca8b98cdbd46f951e9bf7f178777aa8669167406a9946c
           args:
             - --config.file=/etc/alertmanager/alertmanager.yml
             - --storage.path=/alertmanager
@@ -197,7 +226,7 @@ spec:
       securityContext: {runAsNonRoot: true, runAsUser: 65534, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: kube-state-metrics
-          image: registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.20.0
+          image: registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.20.0@sha256:42cfe3723a5f058171c627537fb57a3ea0f26e4380fa18555a95cb1a1b4cfc5b
           args:
             - --resources=pods,nodes,persistentvolumeclaims,deployments,statefulsets,jobs,cronjobs
           ports: [{containerPort: 8080, name: http}]

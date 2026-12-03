@@ -61,3 +61,6 @@ include = ["control_plane*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "local_sandbox: runs with local analytics/dbt processes even when CP_TEST_SANDBOX sends work to a sandbox worker",
+]

@@ -1,6 +1,8 @@
 # Who may open a Postgres connection to the engine's instances (TM-DATAPLANE-10). deploy.sh applies
 # it with the engine cluster, in staging and the kind rehearsal. Port 5432 only from:
 #   - the control plane's pods (API, controller, migration job): the engine adapter's superuser;
+#   - the sandbox workers (chart: sandbox.enabled; their own name label, control-plane-sandbox):
+#     dbt's bridge to a project's database, with that project's dbt role (never a superuser);
 #   - the public endpoint's PgBouncer poolers (deploy/aws/pg_endpoint.py), which carry the
 #     projects' logins and PgBouncer's auth_query user;
 #   - the engine's own pods: the other instances (streaming replication, pg_rewind) and
@@ -31,6 +33,8 @@ spec:
     - from:
         - podSelector:
             matchLabels: {app.kubernetes.io/name: control-plane, app.kubernetes.io/instance: cp}
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: control-plane-sandbox, app.kubernetes.io/instance: cp}
         - podSelector:
             matchExpressions:
               - {key: cnpg.io/poolerName, operator: Exists}

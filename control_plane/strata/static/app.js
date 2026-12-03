@@ -306,6 +306,17 @@ function errorBox(e, title) {
     return dbModule;
   }
 
+  // Cache: Strata Cache, the project's Redis-compatible cache (cache.js, loaded before this file).
+  let cacheModule = null;
+  function CACHEX() {
+    if (!cacheModule && window.StrataCache) {
+      cacheModule = window.StrataCache({ h: h, mount: mount, icon: icon, cp: cp, dp: dp, busy: busy, toast: toast, modal: modal,
+        confirmBox: confirmBox, errorBox: errorBox, loading: loading, copyBtn: copyBtn, codeBlock: codeBlock, fmtAgo: fmtAgo,
+        fmtBytes: fmtBytes, enc: enc, Halt: Halt, trackOp: trackOp, session: session });
+    }
+    return cacheModule;
+  }
+
   // Organization, Access: IAM policies, guardrails, trust bindings, the simulator (iam.js).
   let iamModule = null;
   function IAMX() {
@@ -2074,7 +2085,7 @@ function errorBox(e, title) {
   const TABS = [
     ['overview', 'Overview', 'home'], ['engines', 'Engines', 'engine'], ['analytics', 'Analytics', 'chart'], ['dashboards', 'Dashboards', 'grid'], ['pipelines', 'Pipelines', 'pipe'], ['transformations', 'Transformations', 'flow'], ['agents', 'AI agents', 'agent'],
     ['tables', 'Table editor', 'table'], ['sql', 'SQL editor', 'sql'], ['notebooks', 'Notebooks', 'docs'], ['database', 'Database', 'database'], ['terminal', 'Terminal', 'terminal'], ['teradata', 'Teradata SQL', 'sql'], ['branches', 'Branches', 'branch'], ['backups', 'Backups', 'backup'],
-    ['auth', 'Authentication', 'users'], ['storage', 'Storage', 'storage'], ['functions', 'Functions', 'bolt'], ['docs', 'API docs', 'docs'],
+    ['auth', 'Authentication', 'users'], ['storage', 'Storage', 'storage'], ['functions', 'Functions', 'bolt'], ['cache', 'Cache', 'gauge'], ['docs', 'API docs', 'docs'],
     ['-obs', 'Observability'], ['logs', 'Logs', 'list'], ['reports', 'Reports', 'gauge'], ['alerts', 'Alerts', 'bell'], ['operations', 'Operations', 'ops'],
     ['-end', ''], ['settings', 'Settings', 'settings']
   ];
@@ -4050,6 +4061,12 @@ function errorBox(e, title) {
     await m.render(ctx, el, my);
   };
 
+  TAB_FN.cache = async function (ctx, el, my) {
+    const m = CACHEX();
+    if (!m) { mount(el, errorBox({ message: "The Cache page didn't load", next_step: 'Reload the page.' })); return; }
+    await m.render(ctx, el, my);
+  };
+
   TAB_FN.storage = async function (ctx, el) {
     const api = await projectApi(ctx);
     let buckets = [], current = null;
@@ -5465,7 +5482,7 @@ function errorBox(e, title) {
         }
         const limits = Object.keys(c.limits || {}).map(function (k) { return fmtLimit(k, c.limits[k]); }).filter(Boolean);
         return h('div', { class: 'engine-card' + (res ? ' on' : '') + (!c.entitled ? ' locked' : '') },
-          h('div', { class: 'engine-top' }, h('div', { class: 'link-icon' }, icon(c.service === 'analytics' ? 'chart' : c.service === 'mercury' ? 'table' : c.service === 'storage' ? 'storage' : c.service === 'auth' ? 'users' : c.service === 'vector' ? 'sparkle' : 'engine')),
+          h('div', { class: 'engine-top' }, h('div', { class: 'link-icon' }, icon(c.service === 'analytics' ? 'chart' : c.service === 'mercury' ? 'table' : c.service === 'storage' ? 'storage' : c.service === 'auth' ? 'users' : c.service === 'vector' ? 'sparkle' : c.service === 'cache' ? 'gauge' : 'engine')),
             h('div', { class: 'grow', style: { minWidth: '0' } }, h('h3', { text: c.service === 'ec' ? c.display_name + ' — Teradata' : c.display_name }), h('div', { class: 'mono small muted', text: c.service === 'ec' ? 'ec · a Strata engine' : c.service })),
             res ? stateBadge(res.state) : h('span', { class: 'badge plain', text: 'Off' })),
           c.service === 'ec' ? h('p', { class: 'small muted', text: "Strata's engine for your Teradata Database: Teradata SQL, and Teradata's tools for AI agents. Not the same as Teradata's own Elastic Compute (the compute clusters formerly called Compute Engine)." }) : null,
@@ -6947,13 +6964,24 @@ function errorBox(e, title) {
         modeSel.querySelectorAll('button').forEach(function (b) { b.classList.toggle('active', b.dataset.mode === mode); b.setAttribute('aria-selected', String(b.dataset.mode === mode)); });
         const x = c[mode] || {};
         mount(detail,
-          h('p', { class: 'small muted', text: mode === 'transaction' ? 'Transaction pooler: best for apps and serverless functions that open many short connections. Session features (prepared statements across transactions, LISTEN, advisory locks held across statements) aren\'t kept between transactions.' : 'Session pooler: one server connection per client connection, for tools that need a whole session (migrations, psql, BI tools, Fivetran).' }),
+          mode === 'read' ? readNote(x) : h('p', { class: 'small muted', text: mode === 'transaction' ? 'Transaction pooler: best for apps and serverless functions that open many short connections. Session features (prepared statements across transactions, LISTEN, advisory locks held across statements) aren\'t kept between transactions.' : 'Session pooler: one server connection per client connection, for tools that need a whole session (migrations, psql, BI tools, Fivetran).' }),
           h('div', { class: 'kv-list' }, field('Host', x.host), field('Port', x.port), field('Database', c.database), field('User', c.user), field('SSL mode', c.sslmode)),
           h('div', { class: 'field mt-s' }, h('label', { text: 'Connection string' }), codeBlock(x.uri, 'Connection string')),
           mode === 'session' ? h('div', { class: 'field' }, h('label', { text: 'psql' }), codeBlock(c.psql, 'psql command')) : null,
           !c.pooled ? h('p', { class: 'small muted', text: 'This server connects you to the engine directly (development mode): the allow-list below is recorded but not enforced here.' }) : null);
       }
-      [['transaction', 'Transaction pooler'], ['session', 'Session pooler']].forEach(function (x) { modeSel.appendChild(h('button', { type: 'button', role: 'tab', 'data-mode': x[0], text: x[1], onclick: function () { mode = x[0]; showMode(); } })); });
+      // The read-only string (replicas): offered only where the deployment runs the read pooler,
+      // and only ever added; the other two never change.
+      function readNote(x) {
+        const lag = x.replicas === 0 ? h('span', { class: 'badge warn', text: 'No healthy replica: unavailable right now' })
+          : (x.replicas ? h('span', { class: 'badge ok', text: x.replicas + (x.replicas === 1 ? ' replica' : ' replicas') + (x.lag_s === null || x.lag_s === undefined ? '' : ' · ' + (x.lag_s < 1 ? 'under 1 s' : x.lag_s.toFixed(1) + ' s') + ' behind') }) : null);
+        return h('div', { class: 'stack-s' },
+          h('p', { class: 'small muted', text: 'Read-only (replicas, same region): reads go to this region\'s replicas, never the primary, so they don\'t compete with your writes. Eventually consistent: typically less than a second behind, so a row you just wrote may not be there yet. Writes are refused ("cannot execute INSERT in a read-only transaction"). Use it for dashboards, reports and BI tools; keep writes and read-after-write on the other two.' }),
+          lag);
+      }
+      const modes = [['transaction', 'Transaction pooler'], ['session', 'Session pooler']];
+      if (c.read) modes.push(['read', 'Read-only (replicas, same region)']);
+      modes.forEach(function (x) { modeSel.appendChild(h('button', { type: 'button', role: 'tab', 'data-mode': x[0], text: x[1], onclick: function () { mode = x[0]; showMode(); } })); });
       showMode();
       // Password: revealed once, then only rotation.
       const pwHost = h('div');

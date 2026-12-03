@@ -1,0 +1,226 @@
+# Strata Cache (docs/strata.md, "Cache"; deploy/aws/README.md, "Strata Cache";
+# docs/runbooks/strata-cache.md): the customers' Valkey, its metrics exporter and the TLS proxy for
+# direct Redis-protocol connections, in their own namespace (cp-cache), apart from the control plane
+# and from the platform's own limits Valkey (k8s/valkey.yaml, ElastiCache on AWS).
+#
+# deploy.sh (strata_cache) fills __IMAGE__ and __PULL__ (the control plane's image runs the proxy),
+# __CACHE_STORAGE_CLASS__, __CACHE_STORAGE_SIZE__, __CACHE_MEMORY_REQUEST__, __CACHE_MEMORY_LIMIT__
+# and __CACHE_PROXY_REPLICAS__, and makes the secrets: strata-cache-config (valkey.conf, the
+# platform's ACL users by hash: deploy/aws/cache.py), strata-cache-users (their passwords, for the
+# exporter and the proxy) and strata-cache-tls (the proxy's certificate). The proxy's Service is
+# made by cache.py (a Network Load Balancer on AWS, ClusterIP on kind).
+#
+# Third-party images are pinned by tag and digest, both at least 14 days old when pinned:
+#   valkey/valkey 8.1.11-alpine (released 2026-10-27; BSD-3-Clause)
+#   oliver006/redis_exporter v1.97.0 (released 2026-11-04; MIT)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cp-cache
+  labels:
+    app.kubernetes.io/part-of: strata-cache
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: strata-cache
+  namespace: cp-cache
+  labels: {app.kubernetes.io/name: strata-cache, app.kubernetes.io/part-of: strata-cache}
+spec:
+  serviceName: strata-cache
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: strata-cache}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: strata-cache, app.kubernetes.io/part-of: strata-cache}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60   # the append-only file is flushed on SIGTERM
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: valkey
+          image: valkey/valkey:8.1.11-alpine@sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a
+          command: ["valkey-server", "/etc/valkey/valkey.conf"]
+          ports:
+            - {containerPort: 6379, name: valkey}
+          readinessProbe:
+            tcpSocket: {port: 6379}
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: 6379}
+            periodSeconds: 20
+            failureThreshold: 6
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: 100m, memory: __CACHE_MEMORY_REQUEST__}
+            limits: {memory: __CACHE_MEMORY_LIMIT__}
+          volumeMounts:
+            - {name: config, mountPath: /etc/valkey, readOnly: true}
+            - {name: data, mountPath: /data}
+        - name: exporter
+          image: oliver006/redis_exporter:v1.97.0@sha256:f5f903fbe77571d455ede0453b084d6840bc62fc105efac001034421cab83b99
+          env:
+            - {name: REDIS_ADDR, value: "redis://localhost:6379"}
+            - {name: REDIS_USER, value: cp-exporter}
+            - name: REDIS_PASSWORD
+              valueFrom: {secretKeyRef: {name: strata-cache-users, key: exporter}}
+          ports:
+            - {containerPort: 9121, name: metrics}
+          securityContext:
+            runAsUser: 59000
+            runAsGroup: 59000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+      volumes:
+        - name: config
+          secret:
+            secretName: strata-cache-config
+            items: [{key: valkey.conf, path: valkey.conf}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: __CACHE_STORAGE_CLASS__
+        resources: {requests: {storage: __CACHE_STORAGE_SIZE__}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: strata-cache
+  namespace: cp-cache
+  labels: {app.kubernetes.io/part-of: strata-cache}
+spec:
+  type: ClusterIP
+  selector: {app.kubernetes.io/name: strata-cache}
+  ports:
+    - {name: valkey, port: 6379}
+    - {name: metrics, port: 9121}
+---
+# The cache: only the control plane's pods (API, controller) and the TLS proxy, on 6379; Prometheus
+# on the exporter's port. Valkey reaches nothing.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: strata-cache
+  namespace: cp-cache
+  labels: {app.kubernetes.io/part-of: strata-cache}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: strata-cache}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: cp}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: control-plane, app.kubernetes.io/instance: cp}
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: cache-proxy}
+      ports:
+        - {port: 6379, protocol: TCP}
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: cp-monitoring}
+      ports:
+        - {port: 9121, protocol: TCP}
+  egress: []
+---
+# The TLS proxy for direct Redis-protocol connections (control_plane/strata/cache/proxy.py): the
+# control plane's image, its own process. It reads who may connect from where from the cache (as
+# cp-proxy) and checks each connection's address before forwarding a byte.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cache-proxy
+  namespace: cp-cache
+  labels: {app.kubernetes.io/name: cache-proxy, app.kubernetes.io/part-of: strata-cache}
+spec:
+  replicas: __CACHE_PROXY_REPLICAS__
+  selector:
+    matchLabels: {app.kubernetes.io/name: cache-proxy}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: cache-proxy, app.kubernetes.io/part-of: strata-cache}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: proxy
+          image: __IMAGE__
+          imagePullPolicy: __PULL__
+          command: ["python", "-m", "control_plane.strata.cache.proxy"]
+          env:
+            - {name: CP_STRATA_CACHE_URL, value: "redis://strata-cache.cp-cache.svc:6379/0"}
+            - {name: CP_STRATA_CACHE_PROXY_LISTEN, value: "0.0.0.0:6380"}
+            - {name: CP_STRATA_CACHE_PROXY_REPLICAS, value: "__CACHE_PROXY_REPLICAS__"}
+            - {name: CP_STRATA_CACHE_TLS_CERT_FILE, value: /etc/strata-cache-tls/tls.crt}
+            - {name: CP_STRATA_CACHE_TLS_KEY_FILE, value: /etc/strata-cache-tls/tls.key}
+            - name: CP_STRATA_CACHE_PROXY_PASSWORD
+              valueFrom: {secretKeyRef: {name: strata-cache-users, key: proxy}}
+          ports:
+            - {containerPort: 6380, name: rediss}
+          readinessProbe:
+            tcpSocket: {port: 6380}
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: tls, mountPath: /etc/strata-cache-tls, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: tls
+          secret: {secretName: strata-cache-tls}
+        - name: tmp
+          emptyDir: {sizeLimit: 16Mi}
+---
+# The proxy: TLS from anywhere (each project's own allow-list is checked in the proxy, on the
+# client's address the load balancer keeps); out, only to the cache and DNS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cache-proxy
+  namespace: cp-cache
+  labels: {app.kubernetes.io/part-of: strata-cache}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: cache-proxy}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - {port: 6380, protocol: TCP}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: strata-cache}
+      ports:
+        - {port: 6379, protocol: TCP}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}

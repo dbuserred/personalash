@@ -58,6 +58,7 @@ Every optional piece is a Terraform variable. What each one adds a month:
 | `enable_waf` | on | WAF in front of CloudFront ([HTTPS](#https)) | $10, plus $0.60 per million requests |
 | `enable_waf_logging` | off | WAF's request log in CloudWatch Logs | per GB logged |
 | `enable_pg_endpoint` | off | two Network Load Balancers per region ([Postgres endpoint](#postgres-endpoint)) | $64 for both regions, plus LCUs |
+| `enable_pg_read_pooler` | off (only with `enable_pg_endpoint`) | a third pooler and Network Load Balancer per region for the read-only string ([Read pooler](#read-pooler)) | $32 for both regions, plus LCUs |
 | `enable_external_secrets` | on | the External Secrets Operator's IAM role per region ([Secrets](#secrets)) | $0 (IAM); its reads are about $0.01 |
 | `enable_restore_drills` | on | a read-only IAM role per region for the weekly [restore drill](#restore-drills) | $0 (IAM); the drills themselves a few cents |
 | `alert_email` / `enable_uptime_checks` | off / on with `alert_email` | a Route 53 health check of the public `/healthz`, a CloudWatch alarm, an SNS email ([Uptime checks](#uptime-checks)) | $2.60–4.85 |
@@ -546,9 +547,159 @@ failing; if you see probing, narrow `pg_endpoint_source_cidrs`.
 On kind (`deploy.sh rehearsal`) the endpoint is off unless `PG_ENDPOINT=1`; then the poolers run
 with ClusterIP Services (kind has no load balancer).
 
+Every pooler's pods (`pg_endpoint.py`, "the pooler pods") pass the cluster's admission policies:
+PgBouncer is the operator's version pinned by digest (`PGBOUNCER_IMAGE`; update it with the
+operator), each container requests CPU and memory and has a memory limit, and CloudNativePG runs
+them non-root with a read-only root filesystem, no privilege escalation and all capabilities
+dropped (its writable files are on an emptyDir at `/controller`). The init container runs the
+operator's own image, pinned where the operator is installed. Changing the template (as the deploy
+that introduced it did) rolls the poolers' pods once: open connections through them close and
+clients reconnect.
+
+### Read pooler
+
+An optional third string, **Read-only (replicas, same region)** (docs/strata.md, "Read-only
+connections"): a third PgBouncer Pooler, `engine-pooler-read`, of CloudNativePG `type: ro`, so its
+server connections go to the engine's `-ro` Service, this region's hot standbys (staging runs three
+instances: one primary, two replicas). Everything else is the transaction pooler's: transaction
+mode, the same PgBouncer image pinned by digest, the same pod hardening and resource requests
+(`pg_endpoint.py`, "the pooler pods"), two instances, the
+same auth_query and `engine-pooler-auth` secret, the same pg_hba (whose leading `hostnossl` rejects are what require TLS)
+(starts closed; the controller writes the same rules into every Pooler it is given), the same
+`strata.dev/pg-endpoint` label (the `engine-pooler` NetworkPolicy) and its own internet-facing NLB
+with the same annotations and `pg_endpoint_source_cidrs`. The engine's policy admits it by its
+`cnpg.io/poolerName` label, as the other two. The transaction and session hostnames and strings
+don't change.
+
+Why `ro` and not `r` (any instance, the primary included): a read string that sometimes lands on
+the primary would accept writes some of the time, and a client couldn't tell when; with `ro` every
+write fails the same way (SQLSTATE 25006) and the primary's connections stay with the writers. The
+price: with no healthy replica the read string has nowhere to go (connections time out) while the
+other two keep working. `EngineSyncStandbyMissing` pages in that case anyway.
+
+**Cost:** one more NLB per region, about **$16 a month** each (about $32 for both regions), plus LCUs;
+its two small pods run on the existing nodes (each requests 100m CPU and 128 MiB, limited to
+512 MiB, like the other poolers' pods). The controller
+also reads `pg_stat_replication` for the page's lag figure (cached 15 s) and, when a login is rotated
+or removed, connects to each replica to end its sessions there.
+
+**Switch.** Off by default, and never without the endpoint (turning the endpoint off removes all
+three poolers). `CP_PG_READ_POOLER=on|off` in the deploy's environment decides when set; otherwise
+Terraform's `enable_pg_read_pooler` (with `enable_pg_endpoint`) for staging, and **on** for a kind
+rehearsal (CI's rehearsal deploys with `PG_ENDPOINT=1` and runs `deploy.sh pg-read-check rehearsal`).
+Turn it on in staging only once that rehearsal passes:
+
+```sh
+cd deploy/aws/terraform/staging
+terraform apply -var enable_pg_endpoint=true -var enable_pg_read_pooler=true
+cd - && deploy/aws/deploy.sh primary --image <tag>    # and recovery
+# or, for one deploy only: CP_PG_READ_POOLER=on deploy/aws/deploy.sh primary --image <tag>
+```
+
+The deploy makes the Pooler, waits for its load balancer's name, adds `engine-pooler-read` to the
+controller's Role and `CP_PG_ENDPOINT_POOLERS`, and gives the control plane
+`CP_PG_ENDPOINT_READ_HOST`; the Connect dialog then shows the third string.
+
+**Verify:**
+
+```sh
+deploy/aws/deploy.sh pg-read-check primary        # in the cluster: type ro, the same rules and TLS,
+                                                  # a throwaway login reads from a replica, a write,
+                                                  # another database, plaintext, the superuser and an
+                                                  # address on no list are refused; then cleaned up
+kubectl -n cp get pooler engine-pooler-read; kubectl -n cp get svc engine-pooler-read
+# From an address on a test project's allow-list, with its login (Connect, Read-only string):
+psql "postgresql://<login>@<read host>:5432/<database>?sslmode=require" \
+  -c 'select pg_is_in_recovery()'                  # t: a replica
+psql "...same..." -c 'create table t (x int)'      # ERROR: cannot execute CREATE TABLE in a read-only transaction
+```
+
+The isolation canary probes it too where it can: set `CP_ISOLATION_CANARY_PG_CIDRS` to the region's
+NAT gateways' public addresses (`/32`s; not secret) for `deploy.sh isolation-canary setup`, and the
+canary projects get a direct login and that allow-list; each run then tries A's login on B's
+database through the read pooler (`pg_read.other_database`) and a write (`pg_read.write_refused`),
+with a positive control that reads A's marker from a replica. Without it, setup says the probe is
+not set up and the other probes run as before.
+
+**Lag:** the page shows the replicas streaming and the furthest one's lag; `EngineReadReplicaLag`
+warns when a standby is over 10 s behind for 5 minutes while the read pooler runs
+([runbook](../../docs/runbooks/pg-read-replicas.md)).
+
+**Roll back:** `terraform apply -var enable_pg_read_pooler=false` (or `CP_PG_READ_POOLER=off`) and
+deploy: the read Pooler and its load balancer are deleted, the controller stops patching it and the
+Connect dialog stops showing the string; connections on it close. The other two strings, and every
+project's allow-list, are untouched.
+
 Pipelines to customers' S3 buckets run in the controller: when the AWS integration is set up
 (`aws_integration.tf`), deploy.sh gives the controller the API pods' service account (and so its
 IRSA role) too. Nothing else changes in AWS for pipelines.
+
+## Strata Cache
+
+Projects can enable a Redis-compatible cache (docs/strata.md, "Cache"). It is **off on staging**
+(`enable_strata_cache = false`, so `CP_STRATA_CACHE=off`) and **on in the rehearsal** (kind;
+`STRATA_CACHE=0 deploy.sh rehearsal` turns it off). Turn it on for staging only after a rehearsal
+with it on has passed (CI's `deploy.sh rehearsal`, which then runs the isolation canary's cache
+probes).
+
+What it adds, per region, in its own namespace `cp-cache` (`k8s/cache.yaml`; Pod Security
+`restricted`):
+
+- **one Valkey 8.1** (`valkey/valkey:8.1.11-alpine`, pinned by digest; BSD-3-Clause), a StatefulSet
+  of one with its **append-only file** (`appendfsync everysec`) on a 10 GiB `cp-gp3` volume,
+  `maxmemory 1gb` and `noeviction`, `databases 1`, the `default` user off. Every project shares it,
+  each as its own ACL user limited to `p:<project>:*` (control_plane/strata/cache/acl.py);
+- its **metrics exporter** (`oliver006/redis_exporter:v1.97.0`, pinned by digest; MIT) as a sidecar,
+  signed in as `cp-exporter` (INFO and the like, no keys), scraped as job `strata-cache`;
+- the **TLS proxy** (`deploy/cache-proxy`, two replicas of the control plane's own image) behind an
+  **internet-facing Network Load Balancer** on port 6380, TCP passthrough with **client IP
+  preservation**, so the proxy applies each project's allow-list. TLS ends at the proxy with a
+  certificate from the cluster's own CA (`strata-cache-ca`, made once and kept; customers are
+  shown the CA). The proxy signs in as `cp-proxy`, which may only read who may connect;
+- NetworkPolicies: Valkey (6379) only from the control plane's pods and the proxy, the exporter
+  (9121) only from `cp-monitoring`, no egress at all; the proxy only to Valkey.
+
+Every container runs as non-root with a read-only root filesystem, all capabilities dropped and
+requests and limits set, as the cluster's admission policies require.
+
+Secrets: `deploy.sh` makes the three platform users' passwords once (`strata-cache-users` in
+`cp-cache`), writes `valkey.conf` with their **SHA-256 hashes only** (`cache.py conf`, from
+environment variables, never argv) into `strata-cache-config`, and gives the control plane the
+`cp-admin` password through `cp-secrets` (`CP_STRATA_CACHE_PASSWORD`, with `CP_STRATA_CACHE_URL`).
+Customers' passwords are never on the server in clear either: each project's ACL user holds hashes.
+
+**Cost:** the Valkey pod's 1.25 GiB request on the existing nodes, the 10 GiB volume (about $0.80 a
+month), and **about $16 a month for the load balancer**, plus LCUs.
+
+Turn it on:
+
+```sh
+cd deploy/aws/terraform/staging
+terraform apply -var enable_strata_cache=true
+# optional: only these addresses reach the load balancer at all (projects' lists still apply)
+#   -var 'strata_cache_source_cidrs=["203.0.113.0/24"]'
+cd - && deploy/aws/deploy.sh primary --image <tag>    # and recovery: each region gets its own
+```
+
+The deploy waits for the load balancer's name, puts it in the proxy's certificate and gives it to
+the control plane (`CP_STRATA_CACHE=on`, `CP_STRATA_CACHE_HOST`, `CP_STRATA_CACHE_PORT=6380`,
+`CP_STRATA_CACHE_CA_B64`). A changed `valkey.conf` restarts Valkey; the append-only file keeps the
+keys, and the controller re-creates the projects' ACL users from the store within 30 seconds.
+
+Turn it off: `terraform apply -var enable_strata_cache=false`, then deploy. The control plane stops
+offering it and the proxy and its load balancer are deleted (every direct connection closes). The
+cache and its volume are **kept**, so turning it on again loses no project's keys. `shutdown.sh
+pause` deletes the proxy (and its load balancer); `destroy` deletes the whole namespace with its
+volume.
+
+Each region's cache is its own: a regional failover starts the recovery region's projects with an
+empty cache (it's a cache; the docs say so). Dedicated instances for Pro projects are planned once
+the cluster has room (docs/strata.md, "Cache").
+
+Watch: alerts `CPStrataCacheDown`, `CPStrataCacheMemoryHigh`, `CPStrataCacheMeterStale` and
+`CPStrataCacheUsersFailing` ([runbook](../../docs/runbooks/strata-cache.md)). The proxy logs every
+connection and refusal (project, address, reason; never a password, command or key):
+`kubectl logs -n cp-cache deploy/cache-proxy`.
 
 ## Shared limits
 
@@ -587,6 +738,60 @@ regional store (as before Valkey), so they stay shared.
 Turn it off: `terraform apply -var enable_valkey=false`, then deploy both regions. The pods restart
 without `CP_VALKEY_URL` and keep their own limits. On kind, `deploy.sh rehearsal` runs a Valkey in
 the cluster instead (`k8s/valkey.yaml`, with a generated token).
+
+## Sandbox workers and gVisor
+
+Customer code (analytics runners and dbt) runs in its own pods, `cp-control-plane-sandbox`, not in
+the API's and the controller's (docs/strata.md, "Sandbox workers"; TM-SANDBOX-8). Staging has
+them **on, under runc**: `sandbox.enabled: true` in `values-staging.yaml`, two workers with 250m
+CPU and 1Gi requested each (3Gi limit: 2 analytics runners and 1 dbt run per worker), on the
+existing nodes. gVisor (`sandbox.runtimeClassName: gvisor`) is proved first in CI: the kind
+rehearsal (`values-rehearsal.yaml`) runs its workers under gVisor and checks them end to end.
+
+**Turn the workers on or off:** `sandbox.enabled` in `values-staging.yaml`, then deploy both
+regions. Off (the rollback): the API and controller lose `CP_SANDBOX_URL` and run runners and dbt
+in their own pods again, as before; nothing is stored on the workers, so nothing is lost. A dbt run
+in flight on a stopped worker fails as interrupted; start it again.
+
+**Turn gVisor on:** `sandbox.runtimeClassName: gvisor`, then deploy. Before the chart, `deploy.sh`:
+
+1. labels the nodes `cp.sandbox/gvisor=true` (every node; a node added later gets it on the next
+   deploy, and no gVisor worker is scheduled on it until then);
+2. applies `k8s/gvisor.yaml`: the `gvisor` RuntimeClass (handler `runsc`, those nodes only, 50m
+   and 160Mi of overhead per pod) and the `cp-gvisor-installer` DaemonSet in `kube-system`, whose
+   privileged init container installs gVisor 20261116.0 (checksums pinned) in
+   `/opt/gvisor/<version>` on the node and adds the `runsc` handler to
+   `/etc/containerd/config.toml`, between `# BEGIN cp-gvisor` and `# END cp-gvisor` (AL2023's and
+   kind's file alike), with runsc's settings in `/etc/containerd/runsc.toml` (systrap, directfs,
+   root overlay in memory). containerd restarts only if that changed, only after it accepts the
+   new file, and only with `KillMode=process`, so running pods keep running: the installer checks
+   every container that ran before still runs with the same PID. One node at a time;
+3. waits for the DaemonSet, then starts `k8s/gvisor-check.yaml` under the runtime and requires
+   gVisor's kernel in its output. If either fails, the deploy stops with the installer's log and
+   how to go on without gVisor (`runtimeClassName: ""`).
+
+**Check it:**
+
+```sh
+deploy/aws/deploy.sh sandbox-check primary   # health, the token, a session's query, import and read on a worker
+kubectl -n cp get pods -l app.kubernetes.io/component=sandbox -o wide
+kubectl -n cp exec deploy/cp-control-plane-sandbox -- uname -r    # 4.19.0-gvisor under gVisor; the node's kernel under runc
+kubectl -n cp exec deploy/cp-control-plane-sandbox -- dmesg       # "Starting gVisor..." under gVisor
+kubectl -n kube-system logs -l app.kubernetes.io/name=cp-gvisor-installer -c install
+```
+
+The workers' `/healthz` also says `"runtime": "gvisor"`, and Prometheus has
+`cp_sandbox_info{runtime="gvisor"}` (job `cp-sandbox`).
+
+**Turn gVisor off:** `sandbox.runtimeClassName: ""` and deploy: the workers restart under runc.
+runsc stays on the nodes, unused. To remove it from a node: `kubectl label node <node>
+cp.sandbox/gvisor-`, delete the lines between the markers in `/etc/containerd/config.toml`, and
+restart containerd once no pod there uses `runsc`.
+
+**Rehearsal (CI):** kind's nodes share one directory of the runner (`deploy/ci/kind.yaml`), which
+`k8s/rehearsal-shared-volume.yaml` makes the control plane's ReadWriteMany data volume in place of
+EFS; `deploy.sh rehearsal` installs gVisor on kind's workers as above, and the workflow runs
+`deploy.sh sandbox-check rehearsal`.
 
 ## Secrets
 
@@ -761,7 +966,8 @@ deploy (the `# renovate:` comments and the `*_IMAGE` pins), and the Terraform pr
 - Nothing merges itself: CI runs on each PR, then a person reads and merges it. The Dependency
   Dashboard issue lists what is waiting.
 - **Chart bumps need their checksum too.** Each chart `deploy.sh` installs is pinned by version and
-  by the SHA-256 of its `.tgz` (`CNPG_CHART_SHA256`, `LBC_CHART_SHA256`, `ESO_CHART_SHA256`), and a
+  by the SHA-256 of its `.tgz` (`CNPG_CHART_SHA256`, `LBC_CHART_SHA256`, `ESO_CHART_SHA256`,
+  `KYVERNO_CHART_SHA256`), and a
   chart that doesn't match is refused. A Renovate PR changes only the version, so its staging
   rehearsal fails with `has sha256 <new>, not the pinned <old>`: check the new release, then put
   `<new>` in the pin on the same PR.
@@ -773,6 +979,92 @@ Renovate then reads `renovate.json` on the default branch; its first PR, if any,
 weekend. To pause it, uninstall the app or set `"enabled": false` in `renovate.json`.
 `tests/test_renovate.py` checks the rules and runs the custom managers' patterns against the files
 they read, since the Renovate CLI isn't run in CI.
+
+## Admission policies
+
+Kyverno (namespace `kyverno`) checks every pod in `cp`, `cp-*` and `cnpg-system` before it runs:
+
+- our image must be signed by the staging workflow on main, with SLSA provenance;
+- every other image must be pinned by digest, and none may be `:latest`;
+- every container must request CPU and memory;
+- pods must run non-root, with no privilege escalation, with every capability dropped and a
+  read-only root filesystem, and without privileged mode, host namespaces or `hostPath`.
+
+A pod may skip a pod-security check only through an annotation that gives a reason. The rules, the
+exceptions and how the image is signed are in
+[docs/security-scanning.md, "Signing and admission"](../../docs/security-scanning.md#signing-and-admission).
+Every deploy installs them first (`deploy.sh policies`): the chart pinned by version and SHA-256,
+three admission replicas spread over the zones, and a PodDisruptionBudget that keeps two.
+
+| | Mode | What it does |
+|---|---|---|
+| Staging | **Audit** (default) | Failures are reported, never refused. The webhooks fail open (`failurePolicy: Ignore`). |
+| Staging with `CP_POLICY_MODE=Enforce` | **Enforce** | Failures are refused. The webhooks fail closed for `cp`, `cp-*` and `cnpg-system` only. A verified pod is pinned to its digest. |
+| CI rehearsal | **Enforce** | Signed with a key made for the run. `policies selftest` and `policies report --strict` must pass. |
+| Anywhere, `CP_POLICY_MODE=off` | (unchanged) | The deploy leaves Kyverno and the policies as they are. |
+
+**Read the reports.** Run `deploy/aws/deploy.sh policies report primary` (or `recovery`, or
+`rehearsal`). It prints each rule's pass, fail, error and skip counts, then every violation: the
+namespace, the kind and name, the rule and the message. `--strict` exits 1 on any violation. Results come
+from two places:
+
+- **admission:** a pod is checked as it is created;
+- **the background scan:** pods already running are scanned within the hour.
+
+The signature check reports at admission only. A deploy restarts the API, so a fresh report has
+its pods. The raw reports are `kubectl get policyreports -n cp -o yaml`. To fix a violation, change
+the workload, or give its pod template an exception and its reason.
+
+**Switch staging from Audit to Enforce:**
+
+1. Deploy in Audit and wait an hour. `deploy.sh policies report primary` and `... recovery` must
+   both show `Violations: 0`.
+   - With `enable_pg_endpoint`, the CloudNativePG poolers still use a pgbouncer image by tag and
+     request no resources. Fix them before you switch.
+   - Check the image you will deploy is signed. See the cosign commands in
+     docs/security-scanning.md.
+2. Under **Settings → Secrets and variables → Actions → Variables**, set `CP_POLICY_MODE` to
+   `Enforce`. The next staging run installs Enforce in both regions. To switch now instead, run
+   `CP_POLICY_MODE=Enforce deploy/aws/deploy.sh policies install primary`, then the same for
+   `recovery`.
+3. Run `deploy/aws/deploy.sh policies selftest primary`. Its dry runs must admit our image, and must
+   refuse a third-party image by tag, root, and an exception without a reason.
+
+**What Enforce risks, and what limits it:**
+
+- **Kyverno down means no new pods in our namespaces.** Its webhooks fail closed, so an
+  outage, or a timeout of more than 10 to 15 seconds, stops new pods in `cp`, `cp-*` and
+  `cnpg-system`. That covers rollouts, a rescheduled API pod, and the engine's failover pods.
+  Limits:
+  - three replicas, one per zone where possible, at most one down in a drain (the PDB);
+  - the webhooks' `matchConditions` limit fail-closed to those namespaces;
+  - `kube-system` and `kyverno` are never sent to the webhooks, so DNS, the CNI, the load balancer
+    controller and Kyverno itself always start;
+  - running pods are never evicted.
+- **Signature checks need the network.** Kyverno reads the signature from ECR and Sigstore's
+  trust root from `tuf-repo-cdn.sigstore.dev`. Both go through the NAT gateway, and results are
+  cached. If either can't be reached, our pods are refused.
+- **Images signed before this existed.** An image tag built before signing was added has no
+  signature, so Enforce refuses it. Re-run the staging workflow's `image` job for that commit
+  (signing is idempotent), or deploy it in Audit.
+- **A failover needs no GitHub.** The image is signed in both regions' ECR at build time, so the
+  standby can be promoted and rolled while GitHub is down.
+- **The engine.** CloudNativePG's operator and the engine image are pinned by digest
+  (`CNPG_OPERATOR_IMAGE`, `ENGINE_IMAGE`). A bump that dropped the digest would be refused, and
+  `tests/test_admission_policies.py` fails it first.
+
+**Roll back** (from least to most drastic):
+
+1. **Back to Audit.** Set the variable to `Audit`, or run
+   `CP_POLICY_MODE=Audit deploy/aws/deploy.sh policies install primary` (then `recovery`).
+   Nothing is refused and the webhooks fail open again.
+2. **Remove the policies.** `deploy/aws/deploy.sh policies remove primary` deletes the
+   ClusterPolicies, and Kyverno drops their webhook rules. The next deploy puts them back unless
+   `CP_POLICY_MODE=off` (set the variable to `off`).
+3. **Kyverno itself is stuck and refusing pods.** Run
+   `kubectl delete validatingwebhookconfiguration,mutatingwebhookconfiguration -l webhook.kyverno.io/managed-by=kyverno`
+   (Kyverno recreates them once it is healthy). Then do step 1 or 2. To uninstall it, run
+   `helm uninstall kyverno -n kyverno`.
 
 ## Stop paying for it
 
@@ -1027,12 +1319,15 @@ images are deleted along with everything else.
 |---|---|
 | `terraform/bootstrap` | State bucket, GitHub OIDC provider, deploy role |
 | `terraform/modules/region` | One region: VPC, EKS, EFS, KMS, engine backup bucket and role, RDS store, the Valkey for shared limits (`valkey.tf`), the External Secrets Operator's role (`external_secrets.tf`) and the restore drill's (`restore_drill.tf`) |
-| `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, the sample datasets bucket and its roles (`datasets.tf`), the API pods' role for Strata's AWS integration (`aws_integration.tf`), CloudFront, WAF and your own domain's certificate and DNS (`cloudfront.tf`), Amazon SES and email DNS (`mail.tf`), whether the Postgres endpoint is on (`pg_endpoint.tf`), whether each region has a Valkey (`valkey.tf`), the External Secrets Operator (`external_secrets.tf`), restore drills (`restore_drill.tf`), and the uptime check with its alarm and email (`uptime.tf`) |
-| `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project, rotate secrets, run a restore drill, set up and run the isolation canary |
+| `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, the sample datasets bucket and its roles (`datasets.tf`), the API pods' role for Strata's AWS integration (`aws_integration.tf`), CloudFront, WAF and your own domain's certificate and DNS (`cloudfront.tf`), Amazon SES and email DNS (`mail.tf`), whether the Postgres endpoint is on (`pg_endpoint.tf`), whether Strata Cache is on (`strata_cache.tf`), whether each region has a Valkey (`valkey.tf`), the External Secrets Operator (`external_secrets.tf`), restore drills (`restore_drill.tf`), and the uptime check with its alarm and email (`uptime.tf`) |
+| `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project, rotate secrets, run a restore drill, set up and run the isolation canary, check the sandbox workers |
 | `external_secrets.py` | The External Secrets Operator's `SecretStore` and `ExternalSecret` for each region and role (`deploy.sh` renders them) |
 | `mail.py` | Outbound email: the mail server for each mode (Mailpit, or Postfix to SES or direct), its Service and NetworkPolicy, the control plane's SMTP settings, and `mail check`'s DNS checks (`deploy.sh mail` renders them) |
-| `pg_endpoint.py` | The Postgres endpoint's poolers, load balancer annotations and NetworkPolicy (`deploy.sh` renders them; off unless `enable_pg_endpoint`) |
+| `cache.py` | Strata Cache: `valkey.conf` with the platform users' password hashes, the TLS proxy's Service (a Network Load Balancer on staging) and its address (`deploy.sh strata_cache` renders them; off on staging unless `enable_strata_cache`) |
+| `pg_endpoint.py` | The Postgres endpoint's poolers, load balancer annotations and NetworkPolicy (`deploy.sh` renders them; off unless `enable_pg_endpoint`; the read pooler only with `enable_pg_read_pooler` or `CP_PG_READ_POOLER=on`) |
+| `pg_read_check.py` | `deploy.sh pg-read-check`: the read pooler checked in the cluster (type ro, parity with the transaction pooler, a throwaway login end to end); [Read pooler](#read-pooler) |
 | `edge.py` | The public edge: the load balancer's annotations (CloudFront only, with the secret header), the public address, and pointing CloudFront's origin at the writer's load balancer |
 | `engine_purge.py` | `wipe-projects --purge-engine-backups`: one region's engine archive emptied of everything older than a fresh base backup |
 | `values-staging*.yaml`, `values-rehearsal.yaml` | Chart values for staging, its standby, and the CI rehearsal |
-| `k8s/` | Tour Job, canary, the isolation canary's CronJob, the restore drill (`restore_drill.py` and its CronJob), the test tenant's Vault, the sample datasets' build and sync Jobs, and the rehearsal's Valkey |
+| `policies/`, `policies.py` | The admission policies (Kyverno's values and the ClusterPolicies) and their renderer and report ([Admission policies](#admission-policies)) |
+| `k8s/` | Tour Job, canary, the isolation canary's CronJob, the restore drill (`restore_drill.py` and its CronJob), the test tenant's Vault, the sample datasets' build and sync Jobs, the rehearsal's Valkey and shared volume, gVisor's RuntimeClass and installer (`gvisor.yaml`, `gvisor-check.yaml`), the sandbox workers' check (`sandbox_check.py`), and Strata Cache (`cache.yaml`: the customers' Valkey, its exporter and TLS proxy) |

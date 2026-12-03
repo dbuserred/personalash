@@ -163,3 +163,30 @@ def test_customers_get_the_public_address_while_the_platform_uses_its_own(settin
         with psycopg.connect(host=backend.host, port=backend.port, dbname=u.path.lstrip("/"), user=u.username,
                              password=u.password) as c:
             assert c.execute("SELECT 1").fetchone() == (1,)
+
+
+def test_a_role_with_grants_copied_into_a_branch_database_still_drops(platform):
+    """A branch's database is a copy of its parent's (CREATE DATABASE ... TEMPLATE), grants included,
+    so an endpoint's role can hold privileges in a database that isn't its own. drop_role cleared
+    only its own, and DROP ROLE then failed ("some objects depend on it", 1 object in the branch's
+    database) whenever the parent's endpoint went before the branch: test_strata_github's preview
+    branches, now and then."""
+    b = platform.registry.get("mercury").backend
+    role, parent, child = "zz_drop_role_e", "zz_drop_role_parent", "zz_drop_role_child"
+    for d in (child, parent):
+        b._run(f'DROP DATABASE IF EXISTS "{d}" WITH (FORCE)')
+    b._run(f'DROP ROLE IF EXISTS "{role}"')
+    try:
+        b._run(f'CREATE ROLE "{role}" LOGIN')
+        b._run(f'CREATE DATABASE "{parent}"')
+        b._run(f'GRANT CONNECT ON DATABASE "{parent}" TO "{role}"')
+        b._run(f'CREATE TABLE public.t (x int); GRANT SELECT ON public.t TO "{role}"; '
+               f'ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO "{role}"', dbname=parent)
+        b._run(f'CREATE DATABASE "{child}" TEMPLATE "{parent}"')
+        b._run(f'GRANT CONNECT ON DATABASE "{child}" TO "{role}"')
+        b.drop_role(role, parent)
+        assert not b._run("SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = %s", (role,), fetch=True)
+    finally:
+        for d in (child, parent):
+            b._run(f'DROP DATABASE IF EXISTS "{d}" WITH (FORCE)')
+        b._run(f'DROP ROLE IF EXISTS "{role}"')

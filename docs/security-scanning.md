@@ -102,6 +102,108 @@ blocking on them would fail unrelated pull requests whenever Debian publishes on
 applies Debian's security updates, so a fix is picked up as soon as Debian ships it. From then on,
 the scan fails until the image is rebuilt with the fix, which every pull request's CI does.
 
+## Signing and admission
+
+Scanning finds what is wrong with an image before it ships. Signing and the admission policies
+make sure that what runs in staging is that image. They also make sure every other image is the
+exact one that was reviewed, running with no more privilege than it needs.
+
+| What | Tool (pinned) | Where it runs | Fails on |
+|---|---|---|---|
+| Signing our image, with its SLSA provenance and SBOM | cosign 3.1.4 (`sigstore/cosign-installer` by commit), `deploy/ci/sign_image.sh` | `staging.yml`, job `image` (keyless); `test.yml`, job `staging-rehearsal` (a key made for the run) | a signature or attestation that can't be made or checked |
+| Admission policies | Kyverno 1.19.2 (chart 3.9.2 by SHA-256, images by digest), `deploy/aws/policies/` | every `deploy.sh` deploy; the CI rehearsal in Enforce | rehearsal: any violation (`deploy.sh policies report rehearsal --strict`) and the self-test |
+
+### How staging signs
+
+After the `image` job pushes `cp-staging/control-plane:<commit>`, it makes a CycloneDX SBOM of the
+image with Trivy. Then it runs `deploy.sh sign`, which runs `deploy/ci/sign_image.sh` once for
+each region's ECR (ECR replicates the image to the recovery region, so it is signed there as well).
+
+- **Keyless.** cosign trades the job's GitHub OIDC token (`id-token: write`) for a Fulcio
+  certificate that lasts ten minutes. The certificate names the workflow:
+  `https://github.com/<owner>/<name>/.github/workflows/staging.yml@refs/heads/main`. No key is
+  stored anywhere, and there is nothing to rotate or leak. Each signature is logged in Rekor, the
+  public transparency log. A signing key in KMS was not used because it would need new Terraform
+  and an IAM grant.
+- **What is attached**, by digest, never by tag, as Sigstore bundles (OCI 1.1 referrers, so the
+  immutable tags are no obstacle):
+  - the signature;
+  - a **SLSA v1 provenance** attestation (`deploy/ci/provenance.py`). It records GitHub's
+    workflow build type, the repository, the workflow, the ref, the commit and the run;
+  - the **SBOM** (CycloneDX). It is attached only up to 5 MB, because Kyverno reads at most
+    10 MB per bundle. Either way it is kept as the `sbom-control-plane-<tag>` artifact.
+- **Re-runs add nothing.** An image whose signature and provenance already verify is left alone.
+  Kyverno reads at most 50 referrers per image.
+- **What becomes public.** Rekor is public. Each entry shows the repository's name, the workflow's
+  path, the commit SHA and the run's ID, though no code. This is accepted for staging (TM-INFRA-13).
+
+To check an image by hand:
+
+```sh
+id="https://github.com/<owner>/<name>/.github/workflows/staging.yml@refs/heads/main"
+img=<account>.dkr.ecr.us-east-1.amazonaws.com/cp-staging/control-plane@sha256:<digest>
+cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity "$id" "$img"
+cosign verify-attestation --type slsaprovenance1 --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity "$id" "$img" | jq -r .payload | base64 -d | jq .predicate.buildDefinition
+```
+
+### Why the rehearsal uses a key of its own
+
+The kind rehearsal (`test.yml`, `staging-rehearsal`) pushes the image it built to a local registry
+(`kind-registry:5000`, plain HTTP). `deploy/ci/kind_publish.sh` signs it there with a cosign key
+pair made for that run in `$RUNNER_TEMP`. The pair is never stored, and nothing is sent to Fulcio
+or Rekor. The cluster's policy trusts only that run's public key. The rehearsal does not sign
+keyless for three reasons:
+
+- a pull request from a fork gets no OIDC token;
+- every pull request's build would be published in the public Rekor log;
+- the certificate would name `test.yml`, which staging's policy must never trust.
+
+The same policy checks still run, in Enforce: a valid signature and SLSA provenance on our image,
+and digests on everything else. An unsigned copy (`control-plane-unsigned`) is pushed too, and
+`deploy.sh policies selftest rehearsal` checks that Enforce refuses it. Without a key, on a laptop
+with `kind load`, the signature policy is left out and the other policies stay.
+
+### The admission policies
+
+`deploy/aws/policies/cluster-policies.yaml` is the source, in Audit mode. `deploy/aws/policies.py`
+renders it for a mode and an environment. The policies apply to pods in `cp`, `cp-*` and
+`cnpg-system`. In `kube-system` they apply only to pods labelled `policies.strata/managed: "true"`
+(our own installers). They check by rule, not against a list of today's pods:
+
+| Policy / rule | Requires | Exception? |
+|---|---|---|
+| `strata-verify-images` / `verify-control-plane-image` | An image from our registries (staging's ECR `cp-*/…`, the rehearsal's `kind-registry:5000`) carries a signature and SLSA provenance from the staging workflow on main (rehearsal: the run's key). In Enforce, the pod is pinned to the verified digest. Pods only, so a Deployment's template keeps its tag. | no |
+| `strata-image-references` / `require-digest` | Every other image is `name:tag@sha256:…` | no |
+| `strata-image-references` / `disallow-latest` | No `:latest`, and no image without a tag | no |
+| `strata-resource-requests` / `require-requests` | CPU and memory requests on every container and init container | no |
+| `strata-pod-security` / `run-as-non-root`, `no-privilege-escalation`, `drop-all-capabilities`, `added-capabilities` (only `NET_BIND_SERVICE` may be added), `read-only-root-fs` | What the names say | yes, with a reason |
+| `strata-pod-security` / `privileged`, `host-namespaces` (network, PID, IPC, host ports), `host-path` | None of these | `kube-system` only, with a reason |
+| `strata-pod-security` / `exception-has-reason` | An exception names only those checks, with a reason of at least 20 characters | n/a |
+
+An exception is two annotations on the pod, or on a Deployment's, Job's or CronJob's pod template:
+
+```yaml
+policies.strata/exception: "run-as-non-root,read-only-root-fs"
+policies.strata/exception-reason: "why, in at least 20 characters"
+```
+
+Without a long enough reason the exception does nothing, and `exception-has-reason` reports it.
+Kyverno's own `PolicyException` objects are turned off: anyone who could create one could exempt
+any pod from anything. Today there is one exception, Postfix (`deploy/aws/mail.py`,
+`POSTFIX_POLICY_EXCEPTION`): its master process starts as root to chroot, and it writes
+`/etc/postfix` at start.
+
+Modes, switching to Enforce, reading the reports and rolling back are in
+[deploy/aws/README.md, "Admission policies"](../deploy/aws/README.md#admission-policies).
+`tests/test_admission_policies.py` checks the following offline:
+
+- the policies parse and render for every mode and environment;
+- every image under `deploy/` is ours or pinned by digest;
+- every exception names real checks and gives a reason;
+- both workflows sign with pinned tools;
+- Kyverno's chart is pinned with its checksum, and its images are the chart's version by digest.
+
 ## Updating the scanners
 
 Renovate (`renovate.json`) keeps every pin current, after the repository's two-week waiting
@@ -111,7 +213,10 @@ period:
 - the actions, by commit;
 - `pip-audit`;
 - the semgrep-rules commit. Renovate may hold this one, because a branch head has no release
-  date. If it does, move `SEMGREP_RULES_REF` by hand to a commit at least two weeks old.
+  date. If it does, move `SEMGREP_RULES_REF` by hand to a commit at least two weeks old;
+- cosign (`cosign-release`) and the rehearsal's registry image;
+- Kyverno: its chart and images, together in one PR. Put the new chart's SHA-256 in
+  `KYVERNO_CHART_SHA256` in that PR.
 
 A new version can bring new rules, so its pull request may fail on findings in code that hasn't
 changed. Fix or suppress those findings in that pull request, as above.

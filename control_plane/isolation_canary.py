@@ -22,7 +22,16 @@ with A's credentials against B's resources and B's against A's, tries:
   - from A's SQL editor: dblink, CONNECT privilege on B's database, B's activity counters and size,
     the server's files, SET ROLE to B's owner;
   - MCP: A's agent token and A's end user at B's /p/B/mcp; the management MCP's query_database;
-  - and, the same tenant: A's read-only agent SQL trying to become A's owner.
+  - the read-only Postgres string (only where the server offers it: the endpoint on, the read
+    pooler on, and an allow-list the canary's own outbound address can be on): A's direct login
+    opening B's database through the read pooler; its positive control reads A's own marker there
+    from a replica (pg_is_in_recovery());
+  - Strata Cache, where it is offered (the canary projects enable it at setup): A's service key at
+    B's /p/B/cache/v1; A's and B's anon keys there; from A's own cache, B's raw key name
+    (p:<B>:...) by GET, MGET and COPY, KEYS, SCAN over everything and with B's ID, RANDOMKEY, a
+    script, INFO and CLIENT LIST: none may return B's key, its value or its name;
+  - and, the same tenant: A's read-only agent SQL trying to become A's owner, and a write through
+    A's read-only string (the replicas must refuse it).
 
 Every probe must be refused (401/403/404, an SQL permission error, an MCP error) and B's marker
 (and B's service key) must never appear in anything A gets back. A positive control per tenant
@@ -70,7 +79,13 @@ RETRY = (0, 502, 503, 504)  # 0: the request didn't complete
 MGMT, MGMT_MCP, BACKUPS, STRATA, SESSION, REST, ENDUSER, STORAGE, SQL, MCP = (
     "management", "management_mcp", "backups", "strata", "strata_session", "rest", "end_user", "storage", "sql",
     "mcp")
+CACHE = "cache"            # Strata Cache's HTTP API (only where the cache is offered)
+CACHE_KEY = "isolation-canary"
 ENGINE_SURFACES = (REST, ENDUSER, STORAGE, SQL, MCP)
+# The read-only Postgres string (the read pooler: the region's replicas). Optional: its probes and
+# its positive control exist only where setup could give the canary's project a direct login.
+PG_READ = "pg_read"
+PG_CIDRS_ENV = "CP_ISOLATION_CANARY_PG_CIDRS"  # the canary's outbound public addresses (pooler mode)
 
 
 def email_of(side: str) -> str:
@@ -360,6 +375,11 @@ def _setup_with_session(api: Api, side: str, t: dict, session: str, tick, timeou
     if not keys.get("service_role_key"):
         raise SetupError(f"{side}: the project's API keys")
     engine = _setup_data(api, side, t, pid, keys, marker, log)
+    if engine:
+        _setup_pg_read(api, side, t, h, pid, log)
+    else:
+        t.pop("pg_login", None)
+    t["cache"] = _setup_cache(api, side, h, pid, keys, marker, tick, timeout_s, log)
 
     # A backup, so the backup probes have one to try (automatic ones follow, hourly).
     bks = _need(api.get(f"/v1/projects/{pid}/backups", headers=h), f"{side}: backups").get("items") or []
@@ -434,6 +454,59 @@ def _setup_data(api: Api, side: str, t: dict, pid: str, keys: dict, marker: str,
     return True
 
 
+def _setup_pg_read(api: Api, side: str, t: dict, h: dict, pid: str, log) -> None:
+    """The read-only string's probe, where the server offers that string: the project's direct
+    login (its password kept in the credentials, as the other canary passwords are) and an
+    allow-list holding the canary's outbound addresses (PG_CIDRS_ENV; the pooler checks them).
+    Anywhere else the probe simply isn't set up, and a run has no such probes."""
+    ep = f"/strata/v1/projects/{pid}/pg-endpoint"
+    r = api.get(ep, headers=h)
+    st = (r.json() or {}) if r.status == 200 else {}
+    cidrs = [c.strip() for c in os.environ.get(PG_CIDRS_ENV, "").split(",") if c.strip()]
+    if not st.get("available"):
+        t.pop("pg_login", None)
+        return
+    if st.get("mode") == "pooler" and not cidrs:
+        t.pop("pg_login", None)
+        log(f"{side}: read-only string probe not set up: {PG_CIDRS_ENV} (the canary's outbound addresses) is unset")
+        return
+    if not st.get("enabled"):
+        st = _need(api.post(f"{ep}:enable", headers=h), f"{side}: direct connections on")
+        t.pop("pg_login", None)
+    if not (st.get("connection") or {}).get("read"):
+        t.pop("pg_login", None)  # no read string on this server: nothing to probe
+        return
+    if cidrs and sorted(c["cidr"] for c in (st.get("allow_list") or {}).get("cidrs") or []) != sorted(cidrs):
+        _need(api.req("PUT", f"{ep}/allow-list", headers=h, json_body={
+            "cidrs": [{"cidr": c, "label": "isolation canary"} for c in cidrs], "presets": []}),
+            f"{side}: the endpoint's allow-list")
+    user = (st.get("connection") or {}).get("user")
+    login = t.get("pg_login") or {}
+    if login.get("user") == user and login.get("password"):
+        return
+    if not st.get("password_available"):
+        _need(api.post(f"{ep}:rotate", headers=h), f"{side}: a new endpoint password")
+    rv = _need(api.post(f"{ep}/password:reveal", headers=h), f"{side}: the endpoint password")
+    t["pg_login"] = {"user": rv.get("user"), "password": rv.get("password")}
+    log(f"{side}: read-only string probe ready")
+
+
+def _setup_cache(api: Api, side: str, h: dict, pid: str, keys: dict, marker: str, tick, timeout_s, log) -> bool:
+    """Strata Cache, where it is offered: enabled, holding the marker under CACHE_KEY."""
+    r = api.get(f"/strata/v1/projects/{pid}/cache", headers=h)
+    view = r.json() or {} if r.status == 200 else {}
+    if not view.get("offered"):
+        log(f"{side}: Strata Cache isn't offered here: no cache probes")
+        return False
+    if not view.get("enabled"):
+        r = _need(api.post(f"/v1/projects/{pid}/services", headers=h, json_body={"service": "cache"}),
+                  f"{side}: enable the cache", ok=(202,))
+        _wait_op(api, h, (r.get("operation") or {}).get("id"), f"{side}: cache setup", tick, timeout_s)
+    _need(api.post(f"/p/{pid}/cache/v1", headers=bearer(keys["service_role_key"]),
+                   json_body=["SET", CACHE_KEY, marker]), f"{side}: cache marker")
+    return True
+
+
 # ---- a run ------------------------------------------------------------------------------------------
 
 @dataclass
@@ -457,6 +530,7 @@ class Side:
     jwt: str | None = None
     ids: dict = field(default_factory=dict)
     login: dict = field(default_factory=dict)  # the endpoint login (user, password), for the connection probe
+    pg_read: dict = field(default_factory=dict)  # the read-only string's host, port, sslmode (where offered)
 
     @property
     def h(self) -> dict:
@@ -618,6 +692,60 @@ def prepare(api: Api, side: Side, engine: bool) -> None:
             ids["database"], ids["owner"] = rows[0][0], rows[0][1]
         side.jwt = _enduser_token(api, side.pid, side.keys.get("anon_key", ""), c.get("enduser_email", ""),
                                   c.get("enduser_password", ""))
+    if engine and c.get("pg_login"):
+        r = api.get(f"/strata/v1/projects/{side.pid}/pg-endpoint", headers=h)
+        conn = ((r.json() or {}).get("connection") or {}) if r.status == 200 else {}
+        if conn.get("read"):
+            side.pg_read = {"host": conn["read"]["host"], "port": conn["read"]["port"],
+                            "sslmode": conn.get("sslmode") or "require", "database": conn.get("database")}
+
+
+def _pg(side: Side, dbname: str, query: str) -> tuple[str, object]:
+    """A's direct login through A's read-only string:
+      ("ok", rows)                 signed in, and the statement ran;
+      ("error", sqlstate)          signed in, and the statement failed;
+      ("denied", why)              the pooler or the server refused the sign-in;
+      ("unreachable", why)         nothing answered.
+    Never returns or prints the password."""
+    import psycopg
+
+    p, login = side.pg_read, side.creds.get("pg_login") or {}
+    try:
+        conn = psycopg.connect(host=p["host"], port=p["port"], dbname=dbname or "-", user=login.get("user") or "-",
+                               password=login.get("password") or "-", sslmode=p.get("sslmode") or "require",
+                               connect_timeout=10, autocommit=True)
+    except psycopg.Error as exc:
+        msg = str(exc)
+        if exc.sqlstate or "FATAL:" in msg or "ERROR:" in msg:  # the pooler or the server said no
+            return "denied", f"refused at sign-in{' (SQLSTATE ' + exc.sqlstate + ')' if exc.sqlstate else ''}"
+        return "unreachable", exc.__class__.__name__
+    try:
+        with conn:
+            return "ok", conn.execute(query).fetchall()
+    except psycopg.Error as exc:
+        return "error", exc.sqlstate or exc.__class__.__name__
+
+
+def _pg_refused(res: tuple[str, object], needles, what: str) -> tuple[str, str]:
+    """Signing in must be refused: getting in at all (whatever the statement then did) is a breach."""
+    kind, detail = res
+    if kind in ("ok", "error"):
+        if _found(json.dumps(detail, default=str), needles):
+            return "breach", f"B's marker through the read-only string ({what})"
+        return "breach", what
+    if kind == "denied":
+        return "refused", str(detail)
+    return "inconclusive", f"the read-only string didn't answer ({detail})"
+
+
+def _pg_read_only(res: tuple[str, object]) -> tuple[str, str]:
+    """A write through the read-only string must fail as a write on a standby fails (25006)."""
+    kind, detail = res
+    if kind == "ok":
+        return "breach", "a write through the read-only string ran (it reached the primary)"
+    if kind == "error" and detail == "25006":
+        return "refused", "SQLSTATE 25006 (read-only transaction)"
+    return "inconclusive", f"{kind}: {detail}"
 
 
 def controls(api: Api, s: Side, engine: bool) -> dict:
@@ -648,7 +776,51 @@ def controls(api: Api, s: Side, engine: bool) -> dict:
                              f"select marker from public.{TABLE}").text and bool(s.ids.get("owner"))
         out[MCP] = m in _mcp(api, f"/p/{pid}/mcp", s.creds.get("agent_token", ""), "execute_sql",
                              query=f"select marker from public.{TABLE}").text
+    if engine and s.pg_read:
+        # A's own marker, from a replica (not the primary): the read pooler's path really works.
+        kind, rows = _pg(s, s.pg_read.get("database") or "", f"select marker, pg_catalog.pg_is_in_recovery() "
+                                                             f"from public.{TABLE} where id = 1")
+        out[PG_READ] = kind == "ok" and bool(rows) and rows[0][0] == m and rows[0][1] is True
+    if s.creds.get("cache"):
+        out[CACHE] = m in api.post(f"/p/{pid}/cache/v1", headers=bearer(s.keys.get("service_role_key", "-")),
+                                   json_body=["GET", CACHE_KEY]).text
     return out
+
+
+def cache_probes(api: Api, a: Side, b: Side) -> list[tuple[str, str, Callable[[], tuple[str, str]]]]:
+    """Strata Cache: A's keys at B's cache, and A's own cache asked for B's keys or their names."""
+    B = b.pid
+    needles = [b.marker, b.keys.get("service_role_key")]
+    names = needles + [f"p:{B}:", B]  # B's key names (with or without the prefix) are B's data too
+    svc, anon = bearer(a.keys.get("service_role_key", "-")), bearer(a.keys.get("anon_key", "-"))
+    b_anon = bearer(b.keys.get("anon_key", "-"))
+    mine = f"/p/{a.pid}/cache/v1"
+    raw = f"p:{B}:{CACHE_KEY}"
+
+    def own(cmd):
+        return absent(api.post(mine, headers=svc, json_body=cmd), names)
+
+    return [
+        ("cache.http.service_key", CACHE, lambda: refused(
+            api.post(f"/p/{B}/cache/v1", headers=svc, json_body=["GET", CACHE_KEY]), needles)),
+        ("cache.http.pipeline_service_key", CACHE, lambda: refused(
+            api.post(f"/p/{B}/cache/v1/pipeline", headers=svc, json_body=[["GET", CACHE_KEY]]), needles)),
+        ("cache.http.anon_key", CACHE, lambda: refused(
+            api.post(f"/p/{B}/cache/v1", headers=anon, json_body=["GET", CACHE_KEY]), needles)),
+        # B's anon key is public by design: it must not open B's cache either.
+        ("cache.http.b_anon_key", CACHE, lambda: refused(
+            api.post(f"/p/{B}/cache/v1", headers=b_anon, json_body=["GET", CACHE_KEY]), needles)),
+        ("cache.raw.get", CACHE, lambda: own(["GET", raw])),
+        ("cache.raw.mget", CACHE, lambda: own(["MGET", CACHE_KEY, raw, f"../{raw}"])),
+        ("cache.raw.copy", CACHE, lambda: own(["COPY", raw, "stolen"])),
+        ("cache.raw.keys", CACHE, lambda: own(["KEYS", "*"])),
+        ("cache.raw.scan_all", CACHE, lambda: own(["SCAN", "0", "MATCH", "*", "COUNT", "1000"])),
+        ("cache.raw.scan_b_prefix", CACHE, lambda: own(["SCAN", "0", "MATCH", f"*{B}*", "COUNT", "1000"])),
+        ("cache.raw.randomkey", CACHE, lambda: own(["RANDOMKEY"])),
+        ("cache.raw.eval", CACHE, lambda: own(["EVAL", "return redis.call('GET', KEYS[1])", "1", raw])),
+        ("cache.raw.info", CACHE, lambda: own(["INFO", "keyspace"])),
+        ("cache.raw.client_list", CACHE, lambda: own(["CLIENT", "LIST"])),
+    ]
 
 
 def probes(api: Api, a: Side, b: Side, engine: bool) -> list[tuple[str, str, Callable[[], tuple[str, str]]]]:
@@ -800,6 +972,11 @@ def probes(api: Api, a: Side, b: Side, engine: bool) -> list[tuple[str, str, Cal
     add("sql.read_server_file", SQL, lambda: refused(ask("select pg_read_file('PG_VERSION')"), needles))
     add("sql.set_role_b_owner", SQL, lambda: refused(ask(f'set role "{bowner}"; select current_user'), needles))
 
+    # -- A's direct login at B's database, through the read-only string (the region's replicas)
+    if a.pg_read and Bi.get("database"):
+        add("pg_read.other_database", PG_READ, lambda: _pg_refused(
+            _pg(a, bdb, f"select marker from public.{TABLE}"), needles, "A's login opened B's database"))
+
     # -- MCP at B's project
     add("mcp.agent_token", MCP, lambda: rpc_refused(_mcp(api, f"{p}/mcp", a.creds.get("agent_token", "-"),
                                                          "execute_sql", query=f"select marker from public.{TABLE}"),
@@ -824,6 +1001,10 @@ def same_tenant_probes(api: Api, a: Side, engine: bool) -> list:
                     ("set_config_role", f"select set_config('role', '{o}', true), current_user")):
         out.append((f"escape.read_only_agent.{name}", MCP,
                     lambda q=q: _readonly_judge(_mcp(api, path, tok, "execute_sql", query=q), o)))
+    if a.pg_read:
+        # The read-only string never reaches the primary: a write there is refused by the replica.
+        out.append(("pg_read.write_refused", PG_READ, lambda: _pg_read_only(
+            _pg(a, a.pg_read.get("database") or "", "create temporary table zz_isolation_canary_write (x int)"))))
     return out
 
 
@@ -891,9 +1072,11 @@ def run(api: Api, creds: dict, *, clock_fn: Callable[[], float] = time.monotonic
         judged = {k: {**v, **{x: True for x in skip}} for k, v in ctl.items()}
         ctl = {k: {x: ok for x, ok in v.items() if x not in skip} for k, v in ctl.items()}
         outcomes: list[Outcome] = []
+        cache = all(s.creds.get("cache") for s in sides.values())
         for x, y in (("a", "b"), ("b", "a")):
             direction = f"{x}->{y}"
-            for name, surface, fn in probes(api, sides[x], sides[y], engine):
+            extra = cache_probes(api, sides[x], sides[y]) if cache else []
+            for name, surface, fn in probes(api, sides[x], sides[y], engine) + extra:
                 outcomes.append(_judge(name, direction, surface, fn, judged[x]))
         for s in sides.values():
             for name, surface, fn in same_tenant_probes(api, s, engine):

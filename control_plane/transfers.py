@@ -91,6 +91,9 @@ TRANSFER_RULES: dict[str, tuple[str, str]] = {
     "StrataDbtJob": (MOVE, "dbt jobs"),
     "StrataDbtRun": (MOVE, "dbt run history; runs in flight end"),
     "StrataProjectActivity": (MOVE, "the activity clock (auto-pause); a project paused for inactivity isn't transferred"),
+    "StrataCache": (MOVE, "the cache and its keys; every way in is reset in the revoke step (new internal "
+                          "password, customer password cleared, direct access off, allow-list cleared, "
+                          "connections closed)"),
     # -- revoke: the source's configuration and credentials
     "Principal": (REVOKE, "project-bound service identities: disabled, credentials revoked"),
     "TelemetryExport": (REVOKE, "the source's OTLP collector: deleted, header secret retired"),
@@ -557,6 +560,12 @@ def _revoke(w: W):
         _rotate_strata_keys(w, proj)
     if x.result.get("drop_endpoint_logins") and not x.result.get("endpoint_logins_dropped"):
         _drop_endpoint_logins(w, proj)
+    if not x.result.get("cache_reset"):
+        # Strata Cache: the source's ways in (its direct password, connections) end; a failure
+        # fails the step, which is retried (strata/cache/service.py transfer_reset).
+        from .strata.cache.service import transfer_reset
+
+        transfer_reset(w.db, w.p, proj)
     rotated = list(x.result.get("rotated", []))
     for r in w.db.scalars(select(Resource).where(Resource.project_id == proj.id, Resource.deleted_at.is_(None))):
         if r.id in rotated or "password" not in r.outputs.get("secret_refs", {}):
@@ -570,6 +579,7 @@ def _revoke(w: W):
         w.emit("credentials.rotated", r)
     x.result = {**x.result, "publishable_key_replaced": True, "strata_keys_rotated": True,
                 "endpoint_logins_dropped": bool(x.result.get("drop_endpoint_logins")), "rotated": rotated,
+                "cache_reset": True,
                 "grants_removed": removed, "service_identities_disabled": disabled}
     return None
 
