@@ -73,6 +73,10 @@
 #                                   cluster: type ro, same rules and TLS, reads from a replica, writes refused
 #   deploy/aws/deploy.sh sandbox-check [primary|recovery|rehearsal]
 #                                   the sandbox workers end to end (gVisor where the chart asks for it)
+#   deploy/aws/deploy.sh netpol-check [primary|recovery]
+#                                   with NetworkPolicies enforced (README, "Turning on NetworkPolicy enforcement"):
+#                                   staging's flows work (ALB, NLBs, engine, Prometheus, ESO, RDS, Valkey) and
+#                                   isolation holds; before enforcement, a baseline (isolation shows OPEN)
 #
 # The tour, tokens, operator-token, report and console-service always use the region that writes.
 #
@@ -1327,8 +1331,8 @@ control_plane() {
       "WARNING: NetworkPolicies are NOT enforced in this cluster, and the sandbox workers (customer code) rely on them:" \
       "  they can reach the node's metadata service (169.254.169.254), the API, Valkey and the Kubernetes API." \
       "  Turn on the VPC CNI's policy agent (terraform/staging: enable_network_policy = true), and set the" \
-      "  nodes' IMDS hop limit to 1 (deploy/aws/README.md, \"Sandbox workers and gVisor\")." \
-      "  deploy.sh sandbox-check fails until a worker can't reach them." >&2
+      "  nodes' IMDS hop limit to 1 (deploy/aws/README.md, \"Turning on NetworkPolicy enforcement\")." \
+      "  deploy.sh sandbox-check fails until a worker can't reach them; deploy.sh netpol-check checks every flow." >&2
   fi
   # ---- end of sandbox: NetworkPolicy enforcement --------------------------------------------------
   local role=writer; [ "$mode" != rehearsal ] && [ "$mode" != "$WRITER" ] && role=standby
@@ -2051,6 +2055,329 @@ sandbox_check() {  # sandbox_check [primary|recovery|rehearsal]: the workers end
   # ---- end of sandbox: network confinement --------------------------------------------------------
   log "sandbox workers: passed"
 }
+
+# ---- NetworkPolicy enforcement: the staging flows, in the cluster (README, "Turning on NetworkPolicy enforcement") ----
+# Every NetworkPolicy is proved in the kind rehearsal, but staging has flows kind doesn't: the ALB
+# and the NLBs (health checks from their own addresses, clients' public addresses kept), RDS,
+# ElastiCache and the peered region's store, S3 and STS, Secrets Manager, and the VPC CNI's own way
+# of enforcing (Services' ClusterIPs matched by the policy's selector, the node's address allowed
+# for kubelet probes). tests/test_netpol_staging_flows.py checks the policies against the flow
+# table; this proves the same flows in a real cluster, after `terraform apply` with
+# enable_network_policy = true. Run before it too: the flows must pass already (a baseline), and
+# the isolation checks show OPEN until enforcement is on. The probes (k8s/netpol_probe.py) print
+# names, addresses and outcomes, never a credential: URLs from a pod's environment stay there.
+NP_NAMESPACES="cp,cp-monitoring,cp-cache,cp-capacity"
+
+np_result() {  # np_result <pass|fail|skip|info> <check> <detail>
+  local r=$1 what=$2 detail=${3:-}
+  case "$r" in
+    pass) printf '  \033[32mPASS\033[0m  %s: %s\n' "$what" "$detail" ;;
+    fail) printf '  \033[1;31mFAIL\033[0m  %s: %s\n' "$what" "$detail"; NP_FAILED+=("$what") ;;
+    skip) printf '  SKIP  %s: %s\n' "$what" "$detail" ;;
+    info) printf '  INFO  %s: %s\n' "$what" "$detail" ;;
+  esac
+}
+
+np_isolation() {  # np_isolation <check> <rc> <detail>: before enforcement, an open path is expected
+  if [ "$2" = 0 ]; then np_result pass "$1" "$3"
+  elif [ "${NP_ENFORCED:-0}" = 0 ]; then
+    printf '  \033[33mOPEN\033[0m  %s: %s (expected until enforcement is on)\n' "$1" "$3"; NP_OPEN+=("$1")
+  else np_result fail "$1" "$3"; fi
+}
+
+np_judge() {  # np_judge <check> <k8s/netpol_probe.py output>: allow results are flows, deny results isolation
+  local what=$1 shown rc=0
+  shown="$(python3 "$HERE/netpol_check.py" show <<<"$2")" || rc=$?
+  shown="$(sed '2,$s/^/        /' <<<"$shown")"
+  if [ $((rc & 4)) -ne 0 ]; then np_result fail "$what" "$shown"; return; fi
+  if [ $((rc & 1)) -ne 0 ]; then np_result fail "$what" "$shown"
+  elif [ $((rc & 2)) -ne 0 ]; then np_isolation "$what" 1 "$shown"
+  else np_result pass "$what" "$shown"; fi
+}
+
+np_exec_probe() {  # np_exec_probe <namespace> <pod|deploy/name> <container> <probe specs...>
+  local ns=$1 target=$2 ctr=$3
+  shift 3
+  kubectl exec -i -n "$ns" "$target" -c "$ctr" -- python - probe "$@" <"$HERE/k8s/netpol_probe.py" 2>&1 || true
+}
+
+np_load_balancers() {  # np_load_balancers <region>: every TargetGroupBinding's targets healthy
+  local region=$1 lines kind name arn health out rc
+  lines="$(kubectl get targetgroupbindings.elbv2.k8s.aws -A -o json 2>/dev/null | python3 "$HERE/netpol_check.py" tgbs || true)"
+  if [ -z "$lines" ]; then
+    np_result skip "load balancers' health checks" "no TargetGroupBindings (no load balancer controller role yet?)"
+    return 0
+  fi
+  while read -r kind name arn; do
+    [ -n "$arn" ] || continue
+    health="$(aws elbv2 describe-target-health --region "$region" --target-group-arn "$arn" --output json 2>/dev/null || echo '{}')"
+    rc=0
+    out="$(printf '[{"name":"%s","arn":"%s","health":%s}]' "$name" "$arn" "$health" | python3 "$HERE/netpol_check.py" target-health)" || rc=$?
+    case "$kind" in
+      alb-api) kind="ALB -> API pods (8080, IP targets)" ;;
+      nlb-pooler) kind="NLB -> pooler $name (5432, client IP kept)" ;;
+      nlb-cache) kind="NLB -> cache proxy (6380, client IP kept)" ;;
+      *) kind="load balancer -> $name" ;;
+    esac
+    if [ "$rc" = 0 ]; then np_result pass "$kind" "$out"; else np_result fail "$kind" "$out"; fi
+  done <<<"$lines"
+}
+
+np_nlb_sources() {  # np_nlb_sources <namespace> <service> <port> <cidrs, comma-separated> <region>
+  local dir groups out rc=0
+  dir="$(mktemp -d)"
+  kubectl get service -n "$1" "$2" -o json >"$dir/svc.json" 2>/dev/null || echo '{}' >"$dir/svc.json"
+  aws elbv2 describe-load-balancers --region "$5" --output json >"$dir/lbs.json" 2>/dev/null || echo '{}' >"$dir/lbs.json"
+  groups="$(printf '{"service":%s,"lbs":%s}' "$(cat "$dir/svc.json")" "$(cat "$dir/lbs.json")" | python3 "$HERE/netpol_check.py" nlb-groups)"
+  if [ -n "$groups" ]; then
+    # shellcheck disable=SC2086  # security group ids are words
+    aws ec2 describe-security-groups --region "$5" --group-ids $groups --output json >"$dir/sgs.json" 2>/dev/null || echo '{}' >"$dir/sgs.json"
+  else
+    echo '{}' >"$dir/sgs.json"
+  fi
+  out="$(printf '{"service":%s,"lbs":%s,"sgs":%s}' "$(cat "$dir/svc.json")" "$(cat "$dir/lbs.json")" "$(cat "$dir/sgs.json")" \
+    | python3 "$HERE/netpol_check.py" nlb-sources "$3" "${4:--}")" || rc=$?
+  rm -rf "$dir"
+  if [ "$rc" = 0 ]; then np_result pass "who may reach $1/$2 (allowed CIDRs only)" "$out"
+  else np_result fail "who may reach $1/$2 (allowed CIDRs only)" "$out"; fi
+}
+
+np_cronjob_run() {  # np_cronjob_run <cronjob> <check>: one run now, from the CronJob (4 minutes at most)
+  local job status=""
+  kubectl get cronjob -n "$NS" "$1" >/dev/null 2>&1 || { np_result skip "$2" "no $1 CronJob here"; return 0; }
+  job="netpol-check-$1-$(date +%s)"
+  kubectl create job -n "$NS" "$job" --from="cronjob/$1" >/dev/null
+  for _ in $(seq 48); do
+    status="$(kubectl get job -n "$NS" "$job" -o jsonpath='{.status.conditions[?(@.status=="True")].type}' 2>/dev/null || true)"
+    case "$status" in *Complete*|*Failed*) break ;; esac
+    sleep 5
+  done
+  case "$status" in
+    *Complete*) np_result pass "$2" "job $job completed" ;;
+    *) np_result fail "$2" "job $job: ${status:-still running after 4 minutes} (kubectl logs -n $NS job/$job)"; return 0 ;;
+  esac
+  kubectl delete job -n "$NS" "$job" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+}
+
+np_probe_pod() {  # np_probe_pod <image> <probe specs...>: a throwaway pod no policy admits anywhere
+  local image=$1 pod phase="" out
+  shift
+  pod="netpol-check-probe-$(date +%s)"
+  kubectl run "$pod" -n "$NS" --restart=Never --image="$image" --labels=cp-netpol-check=probe \
+    --override-type=strategic --overrides="$(restricted_pod "$pod")" \
+    --command -- python -c "$(cat "$HERE/k8s/netpol_probe.py")" probe "$@" >/dev/null 2>&1 || { echo "the probe pod wasn't admitted"; return 0; }
+  for _ in $(seq 60); do
+    phase="$(kubectl get pod -n "$NS" "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+    case "$phase" in Succeeded|Failed) break ;; esac
+    sleep 2
+  done
+  out="$(kubectl logs -n "$NS" "$pod" 2>&1 || true)"
+  kubectl delete pod -n "$NS" "$pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  printf '%s\n' "$out"
+}
+
+netpol_check() {  # netpol_check [primary|recovery]
+  local mode=${1:-primary} role region ours out rc instances primary n url code cidrs jobs addrs
+  case "$mode" in primary|recovery) ;; *) die "usage: deploy/aws/deploy.sh netpol-check [primary|recovery]" ;; esac
+  load_config
+  load_topology lenient
+  use_cluster "$mode"
+  region="$(region_of "$mode")"
+  role=standby; [ "$mode" = "$WRITER" ] && role=writer
+  NP_FAILED=(); NP_OPEN=(); NP_ENFORCED=0
+  log "netpol-check: the $mode region ($region, the $role), staging's flows and isolation"
+
+  # -- the policy agent ---------------------------------------------------------------------------
+  if netpol_enforced; then
+    NP_ENFORCED=1
+    np_result pass "enforcement" "the VPC CNI's network policy agent is on"
+    if kubectl rollout status ds/aws-node -n kube-system --timeout=3m >/dev/null 2>&1; then
+      np_result pass "policy agent" "aws-node ready on every node (vpc-cni add-on $(aws eks describe-addon --region "$region" \
+        --cluster-name "$(cfg "c['regions']['$mode']['cluster']")" --addon-name vpc-cni --query addon.addonVersion --output text 2>/dev/null || echo '?'))"
+    else
+      np_result fail "policy agent" "aws-node isn't ready everywhere: kubectl -n kube-system get pods -l k8s-app=aws-node"
+    fi
+    rc=0
+    out="$(printf '{"policies":%s,"endpoints":%s}' "$(kubectl get networkpolicy -A -o json)" \
+      "$(kubectl get policyendpoints.networking.k8s.aws -A -o json 2>/dev/null || echo '{}')" \
+      | python3 "$HERE/netpol_check.py" policy-endpoints "$NP_NAMESPACES")" || rc=$?
+    if [ "$rc" = 0 ]; then np_result pass "policies with the agents" "$out"; else np_result fail "policies with the agents" "$out"; fi
+  else
+    np_result info "enforcement" "OFF (Terraform enable_network_policy = false): a baseline run; isolation checks show OPEN"
+  fi
+
+  # -- every pod ready: kubelet probes come from the node, which the agent always admits ---------------
+  rc=0
+  out="$(kubectl get pods -A -o json | python3 "$HERE/netpol_check.py" not-ready \
+    "$NP_NAMESPACES,cp-testing,cnpg-system,external-secrets,kyverno,kube-system")" || rc=$?
+  if [ "$rc" = 0 ]; then np_result pass "pods ready (kubelet probes)" "$out"; else np_result fail "pods ready (kubelet probes)" "$out"; fi
+
+  # -- the load balancers: health checks from their own addresses, then who may reach them ----------
+  np_load_balancers "$region"
+  if [ "$role" = writer ]; then
+    url="$(public_url "$mode" 2>/dev/null || true)"
+    if [ -z "$url" ]; then
+      np_result skip "public address -> CloudFront -> ALB -> API" "no public address yet"
+    else
+      code="$(curl -sS -o /dev/null -w '%{http_code}' -m 20 "$url/healthz" 2>/dev/null || true)"
+      if [ "$code" = 200 ]; then np_result pass "public address -> CloudFront -> ALB -> API" "$url/healthz: 200"
+      else np_result fail "public address -> CloudFront -> ALB -> API" "$url/healthz: ${code:-no answer}"; fi
+    fi
+  else
+    np_result skip "public address -> CloudFront -> ALB -> API" "the standby: CloudFront follows the writer (its ALB's targets are above)"
+  fi
+  if pg_endpoint_on "$mode"; then
+    cidrs="$(cfg "','.join((c.get('pg_endpoint') or {}).get('source_cidrs') or [])" 2>/dev/null || true)"
+    for n in $(python3 "$HERE/pg_endpoint.py" poolers "$(pg_read_pooler "$mode")" | tr ',' ' '); do
+      np_nlb_sources "$NS" "$n" 5432 "$cidrs" "$region"
+    done
+  fi
+  if strata_cache_on "$mode"; then
+    cidrs="$(cfg "','.join((c.get('strata_cache') or {}).get('source_cidrs') or [])" 2>/dev/null || true)"
+    np_nlb_sources cp-cache cache-proxy 6380 "$cidrs" "$region"
+  fi
+
+  # -- the engine: replication inside the region, the archive across regions, the operator ----------
+  instances="$(kubectl get cluster -n "$NS" engine -o jsonpath='{.spec.instances}' 2>/dev/null || echo 0)"
+  rc=0
+  out="$(kubectl get cluster -n "$NS" engine -o json 2>/dev/null | python3 "$HERE/netpol_check.py" engine "$role")" || rc=$?
+  if [ "$rc" = 0 ]; then np_result pass "engine (operator -> instances 8000; S3 archive)" "$out"
+  else np_result fail "engine (operator -> instances 8000; S3 archive)" "$out"; fi
+  primary="$(kubectl get cluster -n "$NS" engine -o jsonpath='{.status.currentPrimary}' 2>/dev/null || true)"
+  if [ -n "$primary" ]; then
+    n="$(kubectl exec -n "$NS" "$primary" -c postgres -- psql -U postgres -tAc \
+      "SELECT (SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming') || CASE WHEN pg_is_in_recovery() THEN ' t' ELSE ' f' END" 2>/dev/null || true)"
+    read -r out code <<<"$n"
+    if [ -n "$out" ] && [ "$out" -ge $((instances - 1)) ] 2>/dev/null; then
+      if [ "$role" = writer ]; then np_result pass "engine replication (instance <-> instance 5432)" "$out replicas streaming from $primary"
+      elif [ "$code" = t ]; then np_result pass "engine replication (instance <-> instance 5432)" "$out replicas streaming from $primary, which follows the writer's archive (S3)"
+      else np_result fail "engine replication (instance <-> instance 5432)" "$primary isn't in recovery in the standby region"; fi
+    else
+      np_result fail "engine replication (instance <-> instance 5432)" "${out:-?} of $((instances - 1)) replicas streaming from $primary"
+    fi
+  else
+    np_result fail "engine replication (instance <-> instance 5432)" "no current primary"
+  fi
+
+  # -- admission webhooks (CloudNativePG's, Kyverno's): the API server reaches them ----------------
+  ours="$(kubectl get deploy -n "$NS" cp-control-plane-api -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)"
+  if kubectl annotate --dry-run=server --overwrite -n "$NS" cluster/engine "cp/netpol-check=$(date +%s)" >/dev/null 2>&1 \
+      && kubectl run netpol-check-dryrun -n "$NS" --dry-run=server --restart=Never --image="$ours" \
+        --override-type=strategic --overrides="$(restricted_pod netpol-check-dryrun)" --command -- true >/dev/null 2>&1; then
+    np_result pass "admission webhooks" "a server-side dry run of the engine and of a pod went through"
+  else
+    np_result fail "admission webhooks" "a server-side dry run failed: kubectl get validatingwebhookconfigurations,mutatingwebhookconfigurations"
+  fi
+
+  # -- monitoring: Prometheus scrapes everything it should --------------------------------------------
+  jobs="cp-api:1 engine:$instances kube-state-metrics:1 prometheus:1"
+  kubectl get deploy -n "$NS" cp-control-plane-sandbox >/dev/null 2>&1 && jobs="$jobs cp-sandbox:1"
+  kubectl get statefulset -n cp-cache strata-cache >/dev/null 2>&1 && jobs="$jobs strata-cache:1"
+  rc=0
+  # shellcheck disable=SC2086  # job:min words
+  out="$(kubectl exec -i -n "$NS" deploy/cp-control-plane-api -c api -- python - prometheus \
+    http://prometheus.cp-monitoring.svc:9090 $jobs <"$HERE/k8s/netpol_probe.py" 2>&1)" || rc=$?
+  out="$(grep '^NETPOL-PROM' <<<"$out" || tail -3 <<<"$out")"
+  if [ "$rc" = 0 ]; then np_result pass "Prometheus -> its targets" "${out#NETPOL-PROM }"; else np_result fail "Prometheus -> its targets" "${out#NETPOL-PROM }"; fi
+
+  # -- External Secrets Operator -> Secrets Manager (IRSA: STS) ----------------------------------------
+  if eso_on "$mode"; then
+    if ( external_secrets_refresh ) >/dev/null 2>&1; then np_result pass "External Secrets Operator -> Secrets Manager" "cp-secrets synced just now ($(eso_status))"
+    else np_result fail "External Secrets Operator -> Secrets Manager" "no sync in 5 minutes ($(eso_status))"; fi
+  else
+    np_result skip "External Secrets Operator -> Secrets Manager" "not used here (enable_external_secrets)"
+  fi
+
+  # -- the control plane's pods: what they reach (RDS, the peered store, Valkey, S3/STS, the cluster) --
+  local api_specs=("dns=dns:engine-rw.$NS.svc:allow" "engine=engine-rw.$NS.svc:5432:allow"
+    "store=env:CP_DATABASE_URL:allow" "peer-region-store=env:CP_REPLICA_URL:allow" "directory=env:CP_DIRECTORY_URL:allow"
+    "valkey=env:CP_VALKEY_URL:allow" "sts=sts.$region.amazonaws.com:443:allow" "s3=s3.$region.amazonaws.com:443:allow"
+    "kubernetes-api=kubernetes.default.svc:443:allow" "prometheus=prometheus.cp-monitoring.svc:9090:allow"
+    "imds=169.254.169.254:80:deny")
+  kubectl get svc -n "$NS" cp-control-plane-sandbox >/dev/null 2>&1 && api_specs+=("sandbox=cp-control-plane-sandbox.$NS.svc:8090:allow")
+  kubectl get svc -n "$NS" cp-mail >/dev/null 2>&1 && api_specs+=("mail=cp-mail.$NS.svc:587:allow")
+  kubectl get svc -n "$NS" engine-pooler-tx >/dev/null 2>&1 && api_specs+=("pooler=engine-pooler-tx.$NS.svc:5432:allow")
+  kubectl get svc -n cp-cache strata-cache >/dev/null 2>&1 && api_specs+=("cache=strata-cache.cp-cache.svc:6379:allow")
+  kubectl get svc -n cp-cache cache-proxy >/dev/null 2>&1 && api_specs+=("cache-proxy=cache-proxy.cp-cache.svc:6380:allow")
+  np_judge "API pod -> its dependencies (and not the metadata service)" \
+    "$(np_exec_probe "$NS" deploy/cp-control-plane-api api "${api_specs[@]}")"
+  np_judge "controller pod -> its dependencies (and not the metadata service)" \
+    "$(np_exec_probe "$NS" deploy/cp-control-plane-controller controller "dns=dns:engine-rw.$NS.svc:allow" \
+       "engine=engine-rw.$NS.svc:5432:allow" "store=env:CP_DATABASE_URL:allow" "kubernetes-api=kubernetes.default.svc:443:allow" \
+       "sts=sts.$region.amazonaws.com:443:allow" "imds=169.254.169.254:80:deny")"
+
+  # -- Strata Cache's TLS proxy: the cache and DNS, nothing else -------------------------------------
+  if kubectl get deploy -n cp-cache cache-proxy >/dev/null 2>&1; then
+    np_judge "cache proxy -> the cache only" "$(np_exec_probe cp-cache deploy/cache-proxy proxy \
+      "dns=dns:strata-cache.cp-cache.svc:allow" "cache=strata-cache.cp-cache.svc:6379:allow" \
+      "api=cp-control-plane.$NS.svc:8080:deny" "engine=engine-rw.$NS.svc:5432:deny" "imds=169.254.169.254:80:deny")"
+  fi
+
+  # -- a pod no policy admits: the engine, the workers, the relay and the cache refuse it ---------------
+  if [ -n "$ours" ]; then
+    local probe_specs=("api=cp-control-plane.$NS.svc:8080:allow" "dns=dns:engine-rw.$NS.svc:allow"
+      "engine=engine-rw.$NS.svc:5432:deny" "engine-replicas=engine-ro.$NS.svc:5432:deny")
+    kubectl get svc -n "$NS" cp-control-plane-sandbox >/dev/null 2>&1 && probe_specs+=("sandbox=cp-control-plane-sandbox.$NS.svc:8090:deny" "sandbox-dbt=cp-control-plane-sandbox-dbt.$NS.svc:8090:deny")
+    kubectl get svc -n "$NS" cp-mail >/dev/null 2>&1 && probe_specs+=("mail=cp-mail.$NS.svc:587:deny")
+    kubectl get svc -n cp-cache strata-cache >/dev/null 2>&1 && probe_specs+=("cache=strata-cache.cp-cache.svc:6379:deny")
+    np_judge "an unknown pod in $NS (tenant isolation)" "$(np_probe_pod "$ours" "${probe_specs[@]}")"
+  fi
+
+  # -- the sandbox workers: nothing (analytics), DNS and the engine only (dbt) --------------------------
+  if kubectl get deploy -n "$NS" cp-control-plane-sandbox >/dev/null 2>&1; then
+    rc=0
+    out="$( (sandbox_check "$mode") 2>&1)" || rc=$?
+    np_isolation "sandbox workers (deploy.sh sandbox-check)" "$rc" \
+      "$(grep -E '^SANDBOX-(CHECK|PROBE)|error:' <<<"$out" | cut -c1-400 | sed '2,$s/^/        /')"
+    # And what sandbox-check doesn't try: the platform's other services, by address (no DNS there).
+    # shellcheck disable=SC2207  # name=address:port words
+    addrs=($(kubectl exec -i -n "$NS" deploy/cp-control-plane-api -c api -- python - resolve \
+      "prometheus=prometheus.cp-monitoring.svc:9090" "mail=cp-mail.$NS.svc:587" "cache=strata-cache.cp-cache.svc:6379" \
+      "valkey=env:CP_VALKEY_URL" "store=env:CP_DATABASE_URL" "sts=sts.$region.amazonaws.com:443" \
+      "kubernetes-api=kubernetes.default.svc:443" "pooler=engine-pooler-tx.$NS.svc:5432" <"$HERE/k8s/netpol_probe.py" 2>/dev/null || true))
+    local a deny=()
+    for a in "${addrs[@]}"; do deny+=("$a:deny"); done
+    np_judge "analytics worker -> nothing" "$(np_exec_probe "$NS" deploy/cp-control-plane-sandbox sandbox \
+      "dns=dns:engine-rw.$NS.svc:deny" "imds=169.254.169.254:80:deny" "${deny[@]}")"
+    deny=()
+    for a in "${addrs[@]}"; do case "$a" in pooler=*) ;; *) deny+=("$a:deny") ;; esac; done
+    np_judge "dbt worker -> DNS and the engine only" "$(np_exec_probe "$NS" deploy/cp-control-plane-sandbox-dbt sandbox \
+      "dns=dns:engine-rw.$NS.svc:allow" "engine=engine-rw.$NS.svc:5432:allow" "imds=169.254.169.254:80:deny" "${deny[@]}")"
+  else
+    np_result skip "sandbox workers" "none here (the chart's sandbox.enabled)"
+  fi
+
+  # -- the canaries (the writer): the API through its Service, as every five minutes ----------------
+  if [ "$role" = writer ]; then
+    np_cronjob_run canary "uptime canary -> API Service"
+    np_cronjob_run isolation-canary "tenant isolation canary -> API Service"
+  fi
+
+  # -- what our policies leave alone -----------------------------------------------------------------
+  out="$(kubectl get networkpolicy -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}' 2>/dev/null \
+    | grep -E '^(kube-system|kyverno|external-secrets|cnpg-system)/' || true)"
+  if [ -z "$out" ]; then
+    np_result pass "kube-system, kyverno, external-secrets, cnpg-system" "no NetworkPolicy there (CoreDNS, the LB controller, metrics-server, gVisor's installer, Kyverno -> Sigstore/ECR, the operators are untouched)"
+  else
+    np_result info "kube-system, kyverno, external-secrets, cnpg-system" "NetworkPolicies there aren't deploy.sh's: $(tr '\n' ' ' <<<"$out")"
+  fi
+  if kubectl top nodes >/dev/null 2>&1; then np_result pass "metrics-server (the HPA's metrics)" "kubectl top nodes answers"
+  else np_result skip "metrics-server (the HPA's metrics)" "kubectl top nodes doesn't answer (is metrics-server installed?)"; fi
+  np_result info "restore drill (S3)" "its pods have no NetworkPolicy; to prove the path end to end: deploy/aws/deploy.sh restore-drill $mode (about 15 minutes)"
+
+  echo
+  if [ "${#NP_FAILED[@]}" -gt 0 ]; then
+    printf '\033[1;31m%s\033[0m\n' "netpol-check ($mode): ${#NP_FAILED[@]} failed: ${NP_FAILED[*]}" \
+      "  If staging is broken, turn enforcement off again: deploy/aws/README.md, \"Turning on NetworkPolicy enforcement\", rollback." >&2
+    exit 1
+  fi
+  if [ "$NP_ENFORCED" = 1 ]; then
+    log "netpol-check ($mode): every check passed with NetworkPolicies enforced"
+  else
+    log "netpol-check ($mode): baseline passed; ${#NP_OPEN[@]} isolation checks are OPEN until enforcement is on (Terraform enable_network_policy = true)"
+  fi
+}
+# ---- end of NetworkPolicy enforcement ---------------------------------------------------------------
 
 deploy() {
   local mode=$1 image=$2
@@ -3114,5 +3441,6 @@ case "$cmd" in
   sign) sign_images "$image" ;;
   pg-read-check) pg_read_check_cmd "${arg:-primary}" ;;
   sandbox-check) sandbox_check "${arg:-primary}" ;;
-  *) sed -n '2,75p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  netpol-check) netpol_check "${arg:-primary}" ;;
+  *) sed -n '2,79p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

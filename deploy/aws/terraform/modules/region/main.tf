@@ -92,10 +92,13 @@ module "eks" {
     kube-proxy = {}
     # With enable_network_policy, the VPC CNI's network policy agent enforces the NetworkPolicies
     # deploy.sh and the chart make (the mail relay, the monitoring stack, the API). Without it,
-    # EKS accepts NetworkPolicies but doesn't enforce them.
+    # EKS accepts NetworkPolicies but doesn't enforce them. The setting is always sent, "true" or
+    # "false": null for false isn't certain to undo a configuration the add-on already has, so turning
+    # enforcement back off (deploy/aws/README.md, "Turning on NetworkPolicy enforcement", rollback)
+    # could leave it on.
     vpc-cni = {
       before_compute       = true
-      configuration_values = var.enable_network_policy ? jsonencode({ enableNetworkPolicy = "true" }) : null
+      configuration_values = jsonencode({ enableNetworkPolicy = var.enable_network_policy ? "true" : "false" })
     }
     eks-pod-identity-agent = {}
     aws-ebs-csi-driver     = { service_account_role_arn = module.ebs_csi_irsa.iam_role_arn }

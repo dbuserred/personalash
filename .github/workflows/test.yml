@@ -570,9 +570,16 @@ jobs:
             deploy/monitoring/cnpg-queries.yaml
           python3 -m py_compile deploy/aws/k8s/canary.py deploy/aws/mail.py deploy/aws/k8s/restore_drill.py \
             deploy/aws/external_secrets.py deploy/aws/policies.py deploy/ci/provenance.py \
-            deploy/aws/pg_endpoint.py deploy/aws/pg_read_check.py deploy/aws/cache.py deploy/ci/cnpg_upgrade_probe.py
+            deploy/aws/pg_endpoint.py deploy/aws/pg_read_check.py deploy/aws/cache.py deploy/ci/cnpg_upgrade_probe.py \
+            deploy/aws/netpol_check.py deploy/aws/k8s/netpol_probe.py
           bash -n deploy/aws/shutdown.sh deploy/ci/sign_image.sh deploy/ci/kind_publish.sh
           python3 -c "import json; json.load(open('renovate.json'))"
+      - name: Staging's flows against every NetworkPolicy (the VPC CNI's enforcement)
+        run: |
+          # Here helm is certain (setup-helm above): the chart's policies are rendered, never skipped.
+          # --noconftest: this test needs only PyYAML, not the control plane's test fixtures.
+          pip install -q pytest pyyaml
+          CP_NETPOL_REQUIRE_HELM=1 python3 -m pytest -q --noconftest -p no:cacheprovider tests/test_netpol_staging_flows.py
       - name: Alert rules (promtool) and Alertmanager config (amtool)
         run: |
           python3 deploy/monitoring/tests/generate.py /w/deploy/monitoring/rules > /tmp/rules_test.yaml
