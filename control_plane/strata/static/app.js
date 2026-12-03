@@ -6947,13 +6947,24 @@ function errorBox(e, title) {
         modeSel.querySelectorAll('button').forEach(function (b) { b.classList.toggle('active', b.dataset.mode === mode); b.setAttribute('aria-selected', String(b.dataset.mode === mode)); });
         const x = c[mode] || {};
         mount(detail,
-          h('p', { class: 'small muted', text: mode === 'transaction' ? 'Transaction pooler: best for apps and serverless functions that open many short connections. Session features (prepared statements across transactions, LISTEN, advisory locks held across statements) aren\'t kept between transactions.' : 'Session pooler: one server connection per client connection, for tools that need a whole session (migrations, psql, BI tools, Fivetran).' }),
+          mode === 'read' ? readNote(x) : h('p', { class: 'small muted', text: mode === 'transaction' ? 'Transaction pooler: best for apps and serverless functions that open many short connections. Session features (prepared statements across transactions, LISTEN, advisory locks held across statements) aren\'t kept between transactions.' : 'Session pooler: one server connection per client connection, for tools that need a whole session (migrations, psql, BI tools, Fivetran).' }),
           h('div', { class: 'kv-list' }, field('Host', x.host), field('Port', x.port), field('Database', c.database), field('User', c.user), field('SSL mode', c.sslmode)),
           h('div', { class: 'field mt-s' }, h('label', { text: 'Connection string' }), codeBlock(x.uri, 'Connection string')),
           mode === 'session' ? h('div', { class: 'field' }, h('label', { text: 'psql' }), codeBlock(c.psql, 'psql command')) : null,
           !c.pooled ? h('p', { class: 'small muted', text: 'This server connects you to the engine directly (development mode): the allow-list below is recorded but not enforced here.' }) : null);
       }
-      [['transaction', 'Transaction pooler'], ['session', 'Session pooler']].forEach(function (x) { modeSel.appendChild(h('button', { type: 'button', role: 'tab', 'data-mode': x[0], text: x[1], onclick: function () { mode = x[0]; showMode(); } })); });
+      // The read-only string (replicas): offered only where the deployment runs the read pooler,
+      // and only ever added; the other two never change.
+      function readNote(x) {
+        const lag = x.replicas === 0 ? h('span', { class: 'badge warn', text: 'No healthy replica: unavailable right now' })
+          : (x.replicas ? h('span', { class: 'badge ok', text: x.replicas + (x.replicas === 1 ? ' replica' : ' replicas') + (x.lag_s === null || x.lag_s === undefined ? '' : ' · ' + (x.lag_s < 1 ? 'under 1 s' : x.lag_s.toFixed(1) + ' s') + ' behind') }) : null);
+        return h('div', { class: 'stack-s' },
+          h('p', { class: 'small muted', text: 'Read-only (replicas, same region): reads go to this region\'s replicas, never the primary, so they don\'t compete with your writes. Eventually consistent: typically less than a second behind, so a row you just wrote may not be there yet. Writes are refused ("cannot execute INSERT in a read-only transaction"). Use it for dashboards, reports and BI tools; keep writes and read-after-write on the other two.' }),
+          lag);
+      }
+      const modes = [['transaction', 'Transaction pooler'], ['session', 'Session pooler']];
+      if (c.read) modes.push(['read', 'Read-only (replicas, same region)']);
+      modes.forEach(function (x) { modeSel.appendChild(h('button', { type: 'button', role: 'tab', 'data-mode': x[0], text: x[1], onclick: function () { mode = x[0]; showMode(); } })); });
       showMode();
       // Password: revealed once, then only rotation.
       const pwHost = h('div');

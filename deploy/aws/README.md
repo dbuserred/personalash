@@ -58,6 +58,7 @@ Every optional piece is a Terraform variable. What each one adds a month:
 | `enable_waf` | on | WAF in front of CloudFront ([HTTPS](#https)) | $10, plus $0.60 per million requests |
 | `enable_waf_logging` | off | WAF's request log in CloudWatch Logs | per GB logged |
 | `enable_pg_endpoint` | off | two Network Load Balancers per region ([Postgres endpoint](#postgres-endpoint)) | $64 for both regions, plus LCUs |
+| `enable_pg_read_pooler` | off (only with `enable_pg_endpoint`) | a third pooler and Network Load Balancer per region for the read-only string ([Read pooler](#read-pooler)) | $32 for both regions, plus LCUs |
 | `enable_external_secrets` | on | the External Secrets Operator's IAM role per region ([Secrets](#secrets)) | $0 (IAM); its reads are about $0.01 |
 | `enable_restore_drills` | on | a read-only IAM role per region for the weekly [restore drill](#restore-drills) | $0 (IAM); the drills themselves a few cents |
 | `alert_email` / `enable_uptime_checks` | off / on with `alert_email` | a Route 53 health check of the public `/healthz`, a CloudWatch alarm, an SNS email ([Uptime checks](#uptime-checks)) | $2.60–4.85 |
@@ -545,6 +546,89 @@ failing; if you see probing, narrow `pg_endpoint_source_cidrs`.
 
 On kind (`deploy.sh rehearsal`) the endpoint is off unless `PG_ENDPOINT=1`; then the poolers run
 with ClusterIP Services (kind has no load balancer).
+
+Every pooler's pods (`pg_endpoint.py`, "the pooler pods") pass the cluster's admission policies:
+PgBouncer is the operator's version pinned by digest (`PGBOUNCER_IMAGE`; update it with the
+operator), each container requests CPU and memory and has a memory limit, and CloudNativePG runs
+them non-root with a read-only root filesystem, no privilege escalation and all capabilities
+dropped (its writable files are on an emptyDir at `/controller`). The init container runs the
+operator's own image, pinned where the operator is installed. Changing the template (as the deploy
+that introduced it did) rolls the poolers' pods once: open connections through them close and
+clients reconnect.
+
+### Read pooler
+
+An optional third string, **Read-only (replicas, same region)** (docs/strata.md, "Read-only
+connections"): a third PgBouncer Pooler, `engine-pooler-read`, of CloudNativePG `type: ro`, so its
+server connections go to the engine's `-ro` Service, this region's hot standbys (staging runs three
+instances: one primary, two replicas). Everything else is the transaction pooler's: transaction
+mode, the same PgBouncer image pinned by digest, the same pod hardening and resource requests
+(`pg_endpoint.py`, "the pooler pods"), two instances, the
+same auth_query and `engine-pooler-auth` secret, `client_tls_sslmode=require`, the same pg_hba
+(starts closed; the controller writes the same rules into every Pooler it is given), the same
+`strata.dev/pg-endpoint` label (the `engine-pooler` NetworkPolicy) and its own internet-facing NLB
+with the same annotations and `pg_endpoint_source_cidrs`. The engine's policy admits it by its
+`cnpg.io/poolerName` label, as the other two. The transaction and session hostnames and strings
+don't change.
+
+Why `ro` and not `r` (any instance, the primary included): a read string that sometimes lands on
+the primary would accept writes some of the time, and a client couldn't tell when; with `ro` every
+write fails the same way (SQLSTATE 25006) and the primary's connections stay with the writers. The
+price: with no healthy replica the read string has nowhere to go (connections time out) while the
+other two keep working. `EngineSyncStandbyMissing` pages in that case anyway.
+
+**Cost:** one more NLB per region, about **$16 a month** each (about $32 for both regions), plus LCUs;
+its two small pods run on the existing nodes (each requests 100m CPU and 128 MiB, limited to
+512 MiB, like the other poolers' pods). The controller
+also reads `pg_stat_replication` for the page's lag figure (cached 15 s) and, when a login is rotated
+or removed, connects to each replica to end its sessions there.
+
+**Switch.** Off by default, and never without the endpoint (turning the endpoint off removes all
+three poolers). `CP_PG_READ_POOLER=on|off` in the deploy's environment decides when set; otherwise
+Terraform's `enable_pg_read_pooler` (with `enable_pg_endpoint`) for staging, and **on** for a kind
+rehearsal (CI's rehearsal deploys with `PG_ENDPOINT=1` and runs `deploy.sh pg-read-check rehearsal`).
+Turn it on in staging only once that rehearsal passes:
+
+```sh
+cd deploy/aws/terraform/staging
+terraform apply -var enable_pg_endpoint=true -var enable_pg_read_pooler=true
+cd - && deploy/aws/deploy.sh primary --image <tag>    # and recovery
+# or, for one deploy only: CP_PG_READ_POOLER=on deploy/aws/deploy.sh primary --image <tag>
+```
+
+The deploy makes the Pooler, waits for its load balancer's name, adds `engine-pooler-read` to the
+controller's Role and `CP_PG_ENDPOINT_POOLERS`, and gives the control plane
+`CP_PG_ENDPOINT_READ_HOST`; the Connect dialog then shows the third string.
+
+**Verify:**
+
+```sh
+deploy/aws/deploy.sh pg-read-check primary        # in the cluster: type ro, the same rules and TLS,
+                                                  # a throwaway login reads from a replica, a write,
+                                                  # another database, plaintext, the superuser and an
+                                                  # address on no list are refused; then cleaned up
+kubectl -n cp get pooler engine-pooler-read; kubectl -n cp get svc engine-pooler-read
+# From an address on a test project's allow-list, with its login (Connect, Read-only string):
+psql "postgresql://<login>@<read host>:5432/<database>?sslmode=require" \
+  -c 'select pg_is_in_recovery()'                  # t: a replica
+psql "...same..." -c 'create table t (x int)'      # ERROR: cannot execute CREATE TABLE in a read-only transaction
+```
+
+The isolation canary probes it too where it can: set `CP_ISOLATION_CANARY_PG_CIDRS` to the region's
+NAT gateways' public addresses (`/32`s; not secret) for `deploy.sh isolation-canary setup`, and the
+canary projects get a direct login and that allow-list; each run then tries A's login on B's
+database through the read pooler (`pg_read.other_database`) and a write (`pg_read.write_refused`),
+with a positive control that reads A's marker from a replica. Without it, setup says the probe is
+not set up and the other probes run as before.
+
+**Lag:** the page shows the replicas streaming and the furthest one's lag; `EngineReadReplicaLag`
+warns when a standby is over 10 s behind for 5 minutes while the read pooler runs
+([runbook](../../docs/runbooks/pg-read-replicas.md)).
+
+**Roll back:** `terraform apply -var enable_pg_read_pooler=false` (or `CP_PG_READ_POOLER=off`) and
+deploy: the read Pooler and its load balancer are deleted, the controller stops patching it and the
+Connect dialog stops showing the string; connections on it close. The other two strings, and every
+project's allow-list, are untouched.
 
 Pipelines to customers' S3 buckets run in the controller: when the AWS integration is set up
 (`aws_integration.tf`), deploy.sh gives the controller the API pods' service account (and so its
@@ -1118,7 +1202,8 @@ images are deleted along with everything else.
 | `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project, rotate secrets, run a restore drill, set up and run the isolation canary |
 | `external_secrets.py` | The External Secrets Operator's `SecretStore` and `ExternalSecret` for each region and role (`deploy.sh` renders them) |
 | `mail.py` | Outbound email: the mail server for each mode (Mailpit, or Postfix to SES or direct), its Service and NetworkPolicy, the control plane's SMTP settings, and `mail check`'s DNS checks (`deploy.sh mail` renders them) |
-| `pg_endpoint.py` | The Postgres endpoint's poolers, load balancer annotations and NetworkPolicy (`deploy.sh` renders them; off unless `enable_pg_endpoint`) |
+| `pg_endpoint.py` | The Postgres endpoint's poolers, load balancer annotations and NetworkPolicy (`deploy.sh` renders them; off unless `enable_pg_endpoint`; the read pooler only with `enable_pg_read_pooler` or `CP_PG_READ_POOLER=on`) |
+| `pg_read_check.py` | `deploy.sh pg-read-check`: the read pooler checked in the cluster (type ro, parity with the transaction pooler, a throwaway login end to end); [Read pooler](#read-pooler) |
 | `edge.py` | The public edge: the load balancer's annotations (CloudFront only, with the secret header), the public address, and pointing CloudFront's origin at the writer's load balancer |
 | `engine_purge.py` | `wipe-projects --purge-engine-backups`: one region's engine archive emptied of everything older than a fresh base backup |
 | `values-staging*.yaml`, `values-rehearsal.yaml` | Chart values for staging, its standby, and the CI rehearsal |

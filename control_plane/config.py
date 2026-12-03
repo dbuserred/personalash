@@ -173,6 +173,11 @@ class Settings:
     pg_endpoint_session_port: int = 5432
     pg_endpoint_poolers: tuple[str, ...] = ("engine-pooler-tx", "engine-pooler-session")
     pg_endpoint_namespace: str = "cp"
+    # The read-only string (opt-in; deploy.sh CP_PG_READ_POOLER): the read pooler's address (a
+    # PgBouncer Pooler of type ro: this region's replicas). Unset: no read string is offered, and
+    # the other two never change.
+    pg_endpoint_read_host: str = ""
+    pg_endpoint_read_port: int = 5432
     # Pipelines may write to a directory on this server (destination kind `local`): development,
     # kind and tests only. Unset: off.
     pipelines_local_dir: str = ""
@@ -311,6 +316,8 @@ class Settings:
                                                           "engine-pooler-tx,engine-pooler-session").split(",")
                                       if p.strip()),
             pg_endpoint_namespace=e("CP_PG_ENDPOINT_NAMESPACE", "cp").strip(),
+            pg_endpoint_read_host=e("CP_PG_ENDPOINT_READ_HOST", "").strip(),
+            pg_endpoint_read_port=int(e("CP_PG_ENDPOINT_READ_PORT", "5432")),
             pipelines_local_dir=e("CP_PIPELINES_LOCAL_DIR", "").strip(),
             tls_cert_file=e("CP_TLS_CERT", ""),
             tls_key_file=e("CP_TLS_KEY", ""),

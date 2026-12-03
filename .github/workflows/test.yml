@@ -560,7 +560,8 @@ jobs:
           python3 -c "import sys,yaml; [list(yaml.safe_load_all(open(f))) for f in sys.argv[1:]]" \
             deploy/aws/k8s/*.yaml deploy/monitoring/k8s/*.yaml deploy/monitoring/rules/*.yaml deploy/aws/policies/*.yaml
           python3 -m py_compile deploy/aws/k8s/canary.py deploy/aws/mail.py deploy/aws/k8s/restore_drill.py \
-            deploy/aws/external_secrets.py deploy/aws/policies.py deploy/ci/provenance.py
+            deploy/aws/external_secrets.py deploy/aws/policies.py deploy/ci/provenance.py \
+            deploy/aws/pg_endpoint.py deploy/aws/pg_read_check.py
           bash -n deploy/aws/shutdown.sh deploy/ci/sign_image.sh deploy/ci/kind_publish.sh
           python3 -c "import json; json.load(open('renovate.json'))"
       - name: Alert rules (promtool) and Alertmanager config (amtool)
@@ -637,6 +638,10 @@ jobs:
           df -h /
       # ---- end of admission policies: sign the image -------------------------------------------
       - name: Deploy (as staging does)
+        # With the Postgres endpoint, so its three PgBouncer poolers (the read pooler, type ro, is on
+        # in a rehearsal: CP_PG_READ_POOLER) run here before staging turns them on.
+        env:
+          PG_ENDPOINT: "1"
         run: bash deploy/aws/deploy.sh rehearsal
       - name: Admission policies (Enforce admits our signed image and refuses what it should)
         run: bash deploy/aws/deploy.sh policies selftest rehearsal
@@ -644,6 +649,8 @@ jobs:
         run: bash deploy/aws/deploy.sh verify rehearsal
       - name: Tenant isolation canary (two canary tenants try each other's data; any breach fails)
         run: bash deploy/aws/deploy.sh isolation-canary rehearsal
+      - name: The read pooler (type ro; the same rules and TLS; reads from a replica, writes refused)
+        run: bash deploy/aws/deploy.sh pg-read-check rehearsal
       - name: Shared limits (every API replica uses the one Valkey)
         run: |
           for pod in $(kubectl -n cp get pods -l app.kubernetes.io/component=api --field-selector=status.phase=Running \

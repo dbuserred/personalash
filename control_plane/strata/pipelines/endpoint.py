@@ -31,6 +31,15 @@ Modes (settings.pg_endpoint_mode): "pooler" in a deployment (PgBouncer behind a 
 balancer; the controller writes the allow-list into the poolers), "direct" locally, on kind and in
 tests: the same roles and grants, the client connects to the engine itself, and the allow-list is
 rendered to a file only (nothing enforces it there). Unset: the feature is off.
+
+The read-only string (opt-in per deployment: settings.pg_endpoint_read_host, deploy.sh's
+CP_PG_READ_POOLER): the same login, the same database, the same allow-list, through a third
+PgBouncer whose server connections go to the region's hot standbys (CloudNativePG Pooler of type
+ro). Reads there are eventually consistent (typically under a second behind); every write is
+refused by the standby ("cannot execute INSERT in a read-only transaction", SQLSTATE 25006). The
+other two strings never route there. A login's sessions on the replicas end with it: rotating the
+password or turning the endpoint off waits (briefly) for each replica to replay the change, then
+ends the login's sessions there too (`on_replicas`).
 """
 from __future__ import annotations
 
@@ -39,12 +48,17 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
+import os
 import re
 import secrets
+import time
 from functools import lru_cache
 from pathlib import Path
 
 from ... import clock, errors
+
+log = logging.getLogger("control_plane.strata.pg_endpoint")
 
 POOLER_GROUP = "cp_pooler_login"     # membership = may log in through the public pooler
 POOLER_AUTH_USER = "cp_pooler_auth"  # PgBouncer's auth_query user: EXECUTE on the lookup only
@@ -328,8 +342,10 @@ def drop_login(backend, role: str, database: str | None, owner: str | None) -> N
     schemas: the data stays the project's), its grants go, then the role."""
     from psycopg import sql
 
-    if not backend._run("SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = %s", (role,), fetch=True):
+    found = backend._run("SELECT oid FROM pg_catalog.pg_roles WHERE rolname = %s", (role,), fetch=True)
+    if not found:
         return
+    oid = found[0][0]
     backend._run("SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE usename = %s",
                  (role,))
     if database and backend.database_exists(database):
@@ -339,11 +355,133 @@ def drop_login(backend, role: str, database: str | None, owner: str | None) -> N
         backend._run(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)), dbname=database)
         backend._run(sql.SQL("REVOKE ALL ON DATABASE {} FROM {}").format(sql.Identifier(database), sql.Identifier(role)))
     backend._run(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+    on_replicas(backend, role, oid)  # the read pooler's sessions, once the replicas have dropped it too
 
 
 def terminate(backend, role: str) -> None:
     backend._run("SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE usename = %s",
                  (role,))
+    on_replicas(backend, role)
+
+
+# ---- the read-only string: the region's replicas -------------------------------------------------------
+
+# Physical standbys streaming from this engine (a logical walsender is connected to a database; a
+# physical one isn't). The lag is replay_lag; Postgres shows NULL there once a standby has caught
+# up and nothing new was written, which is no lag at all when nothing is left to replay.
+REPLICAS_SQL = """
+SELECT pg_catalog.host(r.client_addr), r.state, EXTRACT(epoch FROM r.replay_lag)::float8,
+       pg_catalog.pg_wal_lsn_diff(CASE WHEN pg_catalog.pg_is_in_recovery() THEN pg_catalog.pg_last_wal_replay_lsn()
+                                       ELSE pg_catalog.pg_current_wal_lsn() END, r.replay_lsn)::float8
+  FROM pg_catalog.pg_stat_replication r JOIN pg_catalog.pg_stat_activity a ON a.pid OPERATOR(pg_catalog.=) r.pid
+ WHERE a.datname IS NULL
+"""
+WAL_NOW_SQL = ("SELECT (CASE WHEN pg_catalog.pg_is_in_recovery() THEN pg_catalog.pg_last_wal_replay_lsn() "
+               "ELSE pg_catalog.pg_current_wal_lsn() END)::text")
+REPLICA_STATUS_TTL_S = 15.0
+CATCH_UP_S = 5.0
+_replica_status: dict = {}
+
+
+def replicas(backend) -> list[dict]:
+    """The engine's streaming standbys, as its primary sees them (pg_stat_replication)."""
+    out = []
+    for addr, state, lag, behind in backend._run(REPLICAS_SQL, fetch=True) or []:
+        lag_s = lag if lag is not None else (0.0 if behind is not None and behind <= 0 else None)
+        out.append({"address": addr, "streaming": state == "streaming", "lag_s": lag_s, "behind_bytes": behind})
+    return out
+
+
+def replica_status(backend) -> dict:
+    """For the read string: how many replicas stream from the primary and how far behind the
+    furthest is, in seconds (None: not known). Cached for a few seconds; never raises."""
+    key, now = id(backend), time.monotonic()
+    hit = _replica_status.get(key)
+    if hit and now - hit[0] < REPLICA_STATUS_TTL_S:
+        return dict(hit[1])
+    try:
+        rs = [r for r in replicas(backend) if r["streaming"]]
+        lags = [r["lag_s"] for r in rs if r["lag_s"] is not None]
+        st = {"replicas": len(rs), "lag_s": round(max(lags), 3) if lags else None}
+    except Exception:  # noqa: BLE001 - the page shows "unknown"; the string itself still works
+        log.warning("could not read the engine's replication status", exc_info=True)
+        st = {"replicas": None, "lag_s": None}
+    _replica_status[key] = (now, st)
+    return dict(st)
+
+
+def replica_port(backend) -> int:
+    """Where each replica listens: the engine's own port (every CloudNativePG instance listens on
+    the same one), unless CP_PG_ENDPOINT_REPLICA_PORT says otherwise (a local test's standby)."""
+    return int(os.environ.get("CP_PG_ENDPOINT_REPLICA_PORT") or getattr(backend, "port", 5432))
+
+
+def _replica_conn(backend, address: str):
+    import psycopg
+
+    # The admin URL's credentials and TLS, at the replica's own address (the control plane may reach
+    # every engine instance: k8s/engine-netpol.yaml).
+    return psycopg.connect(backend.url, host=address, port=replica_port(backend), autocommit=True, connect_timeout=5)
+
+
+def on_replicas(backend, role: str, role_oid: int | None = None) -> int:
+    """End `role`'s sessions on every streaming replica as well (where the read pooler's server
+    connections are). First each replica is given a few seconds to replay what the primary has
+    written so far, so the new password (or the role's removal) is in force there before the
+    sessions end and a client can't sign straight back in with the old one. Sessions are found by
+    the role's OID (`role_oid`, taken before a DROP ROLE: once the drop is replayed their usename
+    reads NULL). Best effort: a replica that can't be reached is logged (it isn't serving the read
+    pooler either). Returns how many replicas were done."""
+    if not hasattr(backend, "url"):
+        return 0
+    try:
+        addrs = [r["address"] for r in replicas(backend) if r["streaming"] and r["address"]]
+        if not addrs:
+            return 0
+        if role_oid is None:
+            found = backend._run("SELECT oid FROM pg_catalog.pg_roles WHERE rolname = %s", (role,), fetch=True)
+            if not found:
+                return 0
+            role_oid = found[0][0]
+        target = backend._run(WAL_NOW_SQL, fetch=True)[0][0]
+    except Exception:  # noqa: BLE001
+        log.warning("could not list the engine's replicas to end %s's sessions there", role, exc_info=True)
+        return 0
+    done = 0
+    for addr in addrs:
+        try:
+            with _replica_conn(backend, addr) as c:
+                deadline = time.monotonic() + CATCH_UP_S
+                while not c.execute("SELECT COALESCE(pg_catalog.pg_last_wal_replay_lsn() >= %s::pg_lsn, true)",
+                                    (target,)).fetchone()[0]:
+                    if time.monotonic() > deadline:
+                        log.warning("replica %s hasn't replayed %s yet; ending %s's sessions there anyway", addr,
+                                    target, role)
+                        break
+                    time.sleep(0.1)
+                c.execute("SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity "
+                          "WHERE usesysid = %s::oid", (int(role_oid),))
+                done += 1
+        except Exception:  # noqa: BLE001
+            log.warning("could not end %s's sessions on the replica at %s", role, addr)
+    return done
+
+
+def replica_sessions(backend, roles: list[str]) -> set[str]:
+    """Which of `roles` have sessions on any replica (read-only connections are activity too)."""
+    busy: set[str] = set()
+    if not roles or not hasattr(backend, "url"):
+        return busy
+    for r in replicas(backend):
+        if not (r["streaming"] and r["address"]):
+            continue
+        try:
+            with _replica_conn(backend, r["address"]) as c:
+                busy |= {u for (u,) in c.execute("SELECT DISTINCT usename FROM pg_catalog.pg_stat_activity "
+                                                  "WHERE usename = ANY(%s)", (list(roles),)).fetchall()}
+        except Exception:  # noqa: BLE001
+            log.warning("could not sample sessions on the replica at %s", r["address"])
+    return busy
 
 
 # ---- the project's row ------------------------------------------------------------------------------------
@@ -375,15 +513,27 @@ def retire_reveal(db, row) -> None:
 
 
 def addresses(settings, backend) -> dict:
-    """Where clients connect: the transaction and session poolers (pooler mode), or the engine."""
+    """Where clients connect: the transaction and session poolers (pooler mode), or the engine; and,
+    when the deployment offers it, the read pooler (the region's replicas). The read address is
+    only ever added: it never replaces either of the other two."""
     if mode(settings) == "pooler":
         tx = (settings.pg_endpoint_host, settings.pg_endpoint_port)
         se = (settings.pg_endpoint_session_host or settings.pg_endpoint_host, settings.pg_endpoint_session_port)
-        return {"transaction": tx, "session": se, "sslmode": "require", "pooled": True}
-    host = settings.pg_endpoint_host or backend.public_host
-    port = settings.pg_endpoint_port if settings.pg_endpoint_host else backend.public_port
-    ssl = "require" if backend.sslmode else "prefer"
-    return {"transaction": (host, port), "session": (host, port), "sslmode": ssl, "pooled": False}
+        out = {"transaction": tx, "session": se, "sslmode": "require", "pooled": True}
+    else:
+        host = settings.pg_endpoint_host or backend.public_host
+        port = settings.pg_endpoint_port if settings.pg_endpoint_host else backend.public_port
+        ssl = "require" if backend.sslmode else "prefer"
+        out = {"transaction": (host, port), "session": (host, port), "sslmode": ssl, "pooled": False}
+    if getattr(settings, "pg_endpoint_read_host", ""):
+        out["read"] = (settings.pg_endpoint_read_host, settings.pg_endpoint_read_port)
+    return out
+
+
+READ_NOTE = ("Read-only (replicas, same region): reads from this region's replicas, never the primary. "
+             "Eventually consistent: typically less than a second behind, so a row you just wrote may "
+             "not be there yet. Writes are refused (cannot execute ... in a read-only transaction). "
+             "Unavailable while no replica is healthy; the other two strings keep working.")
 
 
 def uri(user: str, host: str, port: int, database: str, sslmode: str, password: str = "[YOUR-PASSWORD]") -> str:
@@ -413,6 +563,11 @@ def view(settings, backend, row, proj) -> dict:
             "transaction": {"host": th, "port": tp, "uri": uri(row.login_role, th, tp, row.database, a["sslmode"])},
             "session": {"host": sh, "port": sp, "uri": uri(row.login_role, sh, sp, row.database, a["sslmode"])},
             "psql": f"psql \"{uri(row.login_role, sh, sp, row.database, a['sslmode'])}\""}
+        if a.get("read"):
+            rh, rp = a["read"]
+            out["connection"]["read"] = {
+                "host": rh, "port": rp, "uri": uri(row.login_role, rh, rp, row.database, a["sslmode"]),
+                "read_only": True, "consistency": "eventual", "note": READ_NOTE, **replica_status(backend)}
     return out
 
 

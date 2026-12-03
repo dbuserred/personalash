@@ -45,7 +45,9 @@ controller:
 
 # A project's public Postgres endpoint (docs/strata.md, "Connect with a Postgres client"): with it,
 # the controller may get and patch the two PgBouncer Poolers deploy.sh makes (nothing else), to
-# write the projects' allow-lists, and mounts its service-account token for that.
+# write the projects' allow-lists, and mounts its service-account token for that. With the read
+# pooler on (CP_PG_READ_POOLER), deploy.sh adds engine-pooler-read to `poolers` (and to the
+# controller's CP_PG_ENDPOINT_POOLERS); off, it isn't named at all.
 pgEndpoint:
   enabled: false
   poolers: [engine-pooler-tx, engine-pooler-session]

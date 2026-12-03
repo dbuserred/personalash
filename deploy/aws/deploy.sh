@@ -68,6 +68,9 @@
 #                                   selftest checks Enforce refuses what it should; remove is the emergency stop
 #   deploy/aws/deploy.sh sign --image <tag> [--sbom <cyclonedx.json>]
 #                                   staging workflow: sign the image keyless in both regions' ECR, with provenance
+#   deploy/aws/deploy.sh pg-read-check [primary|recovery|rehearsal]
+#                                   the Postgres endpoint's read pooler (CP_PG_READ_POOLER) end to end in the
+#                                   cluster: type ro, same rules and TLS, reads from a replica, writes refused
 #
 # The tour, tokens, operator-token, report and console-service always use the region that writes.
 #
@@ -507,19 +510,67 @@ pg_endpoint_on() {  # pg_endpoint_on <mode>: succeeds if the endpoint is wanted 
     [ "$(cfg "str(bool((c.get('pg_endpoint') or {}).get('enabled'))).lower()" 2>/dev/null)" = true ]; fi
 }
 
+# ---- the read pooler (CP_PG_READ_POOLER; docs/strata.md, "Read-only connections") ----
+# A third Pooler, engine-pooler-read (pg_endpoint.py: type ro, the region's replicas), with its own
+# load balancer (about $16 a month per region): opt-in. CP_PG_READ_POOLER=on|off decides when set;
+# otherwise the deploy config's pg_endpoint.read_pooler (staging: Terraform's enable_pg_read_pooler,
+# off by default), and on for a rehearsal. Never without the endpoint itself: off with it.
+pg_read_pooler() {  # pg_read_pooler <mode>: prints on or off
+  local v="${CP_PG_READ_POOLER:-}"
+  if ! pg_endpoint_on "$1"; then echo off; return 0; fi
+  if [ -z "$v" ]; then
+    if [ "$1" = rehearsal ]; then v=on
+    else v="$(cfg "'on' if (c.get('pg_endpoint') or {}).get('read_pooler') else 'off'" 2>/dev/null || echo off)"; fi
+  fi
+  case "$v" in on|off) echo "$v" ;; *) die "CP_PG_READ_POOLER is on or off, not '$v'" ;; esac
+}
+
+pg_read_host() {  # the read pooler's NLB name ("" until AWS has made it)
+  local dir h
+  dir="$(mktemp -d)"
+  kubectl get service -n "$NS" engine-pooler-read -o json >"$dir/rd.json" 2>/dev/null || echo '{}' >"$dir/rd.json"
+  h="$(python3 "$HERE/pg_endpoint.py" host "$dir/rd.json")"
+  rm -rf "$dir"
+  printf '%s\n' "$h"
+}
+
+pg_read_check_cmd() {  # pg_read_check_cmd [primary|recovery|rehearsal]: the read pooler, end to end in the cluster
+  local mode=${1:-primary}
+  case "$mode" in
+    rehearsal) ;;
+    primary|recovery) load_config; use_cluster "$mode" ;;
+    *) die "usage: deploy/aws/deploy.sh pg-read-check [primary|recovery|rehearsal]" ;;
+  esac
+  kubectl get pooler -n "$NS" engine-pooler-read >/dev/null 2>&1 \
+    || die "no read pooler here: deploy with the endpoint and CP_PG_READ_POOLER=on (README, \"Read pooler\")"
+  python3 "$HERE/pg_read_check.py" "$NS" || die "the read pooler check failed (above)"
+  if [ "$mode" != rehearsal ]; then
+    local h; h="$(pg_read_host)"
+    [ -n "$h" ] || die "the read pooler's load balancer has no address yet"
+    log "read pooler: $h (psql \"postgresql://<login>@$h:5432/<database>?sslmode=require\")"
+  fi
+  log "read pooler: every check passed"
+}
+# ---- end of the read pooler ----
+
 pg_endpoint() {  # pg_endpoint <mode>
-  local mode=$1 kind=staging cidrs="" dir
+  local mode=$1 kind=staging cidrs="" dir read
   if ! pg_endpoint_on "$mode"; then
     if kubectl get pooler -n "$NS" engine-pooler-tx >/dev/null 2>&1; then
       log "Postgres endpoint: off (removing the poolers and their load balancers)"
-      kubectl delete pooler -n "$NS" engine-pooler-tx engine-pooler-session --ignore-not-found --wait=true --timeout=5m >/dev/null
+      kubectl delete pooler -n "$NS" engine-pooler-tx engine-pooler-session engine-pooler-read --ignore-not-found --wait=true --timeout=5m >/dev/null
       kubectl delete networkpolicy -n "$NS" engine-pooler --ignore-not-found >/dev/null
     fi
     return 0
   fi
   [ "$mode" = rehearsal ] && kind=rehearsal
   [ "$mode" = rehearsal ] || cidrs="$(cfg "','.join((c.get('pg_endpoint') or {}).get('source_cidrs') or [])" 2>/dev/null || true)"
-  log "Postgres endpoint: poolers ($kind)"
+  read="$(pg_read_pooler "$mode")"
+  log "Postgres endpoint: poolers ($kind; read pooler $read)"
+  if [ "$read" = off ] && kubectl get pooler -n "$NS" engine-pooler-read >/dev/null 2>&1; then
+    log "Postgres endpoint: read pooler off (removing it and its load balancer)"
+    kubectl delete pooler -n "$NS" engine-pooler-read --ignore-not-found --wait=true --timeout=5m >/dev/null
+  fi
   # The auth_query user's password: made once, kept across deploys, never on a command line.
   if ! kubectl get secret -n "$NS" engine-pooler-auth >/dev/null 2>&1; then
     kubectl create secret generic engine-pooler-auth -n "$NS" --type=kubernetes.io/basic-auth \
@@ -532,7 +583,7 @@ pg_endpoint() {  # pg_endpoint <mode>
 import json, subprocess, sys
 out, ns = sys.argv[1], sys.argv[2]
 cur = {}
-for name in ("engine-pooler-tx", "engine-pooler-session"):
+for name in ("engine-pooler-tx", "engine-pooler-session", "engine-pooler-read"):
     r = subprocess.run(["kubectl", "get", "pooler", "-n", ns, name, "-o", "json"], capture_output=True, text=True)
     if r.returncode == 0:
         hba = (json.loads(r.stdout).get("spec", {}).get("pgbouncer") or {}).get("pg_hba")
@@ -540,7 +591,7 @@ for name in ("engine-pooler-tx", "engine-pooler-session"):
             cur[name] = hba
 json.dump(cur, open(out, "w"))
 PY
-  python3 "$HERE/pg_endpoint.py" manifests "$kind" "$dir/hba.json" "$cidrs" | kubectl apply -n "$NS" -f -
+  python3 "$HERE/pg_endpoint.py" manifests "$kind" "$dir/hba.json" "$cidrs" "$read" | kubectl apply -n "$NS" -f -
   rm -rf "$dir"
 }
 
@@ -946,6 +997,18 @@ control_plane() {
       sets+=(--set pgEndpoint.enabled=true --set-string "config.CP_PG_ENDPOINT_MODE=pooler"
              --set-string "config.CP_PG_ENDPOINT_HOST=$tx_host" --set-string "config.CP_PG_ENDPOINT_SESSION_HOST=$se_host"
              --set-string "config.CP_PG_ENDPOINT_NAMESPACE=$NS")
+      # The read pooler: patched like the others (the Role names it too); its string is offered once
+      # its load balancer has a name.
+      local read rd_host="" names
+      read="$(pg_read_pooler "$mode")"
+      names="$(python3 "$HERE/pg_endpoint.py" poolers "$read")"
+      sets+=(--set-string "config.CP_PG_ENDPOINT_POOLERS=$names" --set "pgEndpoint.poolers={$names}")
+      if [ "$read" = on ]; then
+        if [ "$mode" = rehearsal ]; then rd_host="engine-pooler-read.$NS.svc"; else
+          for _ in $(seq 60); do rd_host="$(pg_read_host)"; [ -n "$rd_host" ] && break; sleep 5; done; fi
+        if [ -n "$rd_host" ]; then sets+=(--set-string "config.CP_PG_ENDPOINT_READ_HOST=$rd_host")
+        else log "the read pooler's load balancer has no address yet: run the deploy again in a few minutes"; fi
+      fi
     else
       log "the Postgres endpoint's load balancers have no address yet: run the deploy again in a few minutes"
     fi
@@ -1027,11 +1090,15 @@ fixtures() {
 
 isolation_canary_setup() {  # in the current cluster (the writer's)
   local existing creds
+  # The read-only string's probe (where the read pooler runs) needs the canary's own outbound public
+  # addresses (the NAT gateways') on its projects' allow-lists: CP_ISOLATION_CANARY_PG_CIDRS, not a
+  # secret. Unset, that probe isn't set up (setup says so); the others are unaffected.
+  local pg_cidrs="${CP_ISOLATION_CANARY_PG_CIDRS:-}"
   log "isolation canary: the two canary tenants (zz-isolation-canary-a, -b)"
   existing="$(kubectl get secret -n "$NS" cp-isolation-canary -o jsonpath='{.data.credentials\.json}' 2>/dev/null \
     | base64 -d 2>/dev/null || true)"
   if ! creds="$(printf '%s' "$existing" | kubectl exec -i -n "$NS" deploy/cp-control-plane-api -c api -- \
-      python -m control_plane isolation-canary setup)" || [ -z "$creds" ]; then
+      env "CP_ISOLATION_CANARY_PG_CIDRS=$pg_cidrs" python -m control_plane isolation-canary setup)" || [ -z "$creds" ]; then
     log "isolation canary: setup failed (above); runs report BROKEN until it succeeds: deploy/aws/deploy.sh isolation-canary setup"
     return 1
   fi
@@ -2588,5 +2655,6 @@ case "$cmd" in
   isolation-canary) isolation_canary_cmd "${pos[@]}" ;;
   policies) policies_cmd "${pos[@]}" ;;
   sign) sign_images "$image" ;;
-  *) sed -n '2,70p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  pg-read-check) pg_read_check_cmd "${arg:-primary}" ;;
+  *) sed -n '2,73p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

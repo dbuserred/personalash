@@ -26,6 +26,7 @@ Alerts are defined in [`deploy/monitoring/rules`](../../deploy/monitoring/rules)
 | EngineSyncStandbyMissing | page | [engine-degraded](engine-degraded.md) |
 | EngineInstancesNotReady, EngineReplicationLag, EngineRecoveryReplicaBehind | warning | [engine-degraded](engine-degraded.md) |
 | EngineArchivingFailing, EngineBackupStale | warning | [engine-backups](engine-backups.md) |
+| EngineReadReplicaLag | warning | [pg-read-replicas](pg-read-replicas.md) |
 
 Procedures: [region failover](region-failover.md) · [zone loss](zone-loss.md)
 

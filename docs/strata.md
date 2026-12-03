@@ -1954,6 +1954,8 @@ Two connection strings are shown:
     `LOCAL`) doesn't carry over.
   * **Session pooler**: one server connection for as long as you stay connected. Use it for psql,
     migrations, BI tools and Fivetran.
+  * **Read-only (replicas, same region)**, where your Strata region offers it: see "Read-only
+    connections" below. The other two strings never change when it is offered.
 
 ```sh
 psql "postgresql://o_..._direct:YOUR-PASSWORD@<host>:5432/b_...?sslmode=require"
@@ -1970,6 +1972,45 @@ never for a superuser or a replication role, and lets each in only to its own da
 project's addresses, over TLS. On a development server (no pooler) the same login works straight
 against the engine and the allow-list is recorded but not enforced; the dialog says so.
 docs/threat-model.md, TM-PGEP-*, has the details.
+
+### Read-only connections
+
+Where the operator has turned on the read pooler (deploy/aws/README.md, "Read pooler"), Connect
+shows a third string, **Read-only (replicas, same region)**. It is the same login, the same
+password, the same database and the same allow-list, on its own host name: your reads go to the
+database's replicas in your project's region (the standbys that already keep a copy of every
+change), never to the primary, so a heavy report or a BI tool doesn't compete with your app's
+writes. Nothing changes for the transaction and session strings: reads there still go to the
+primary, and Strata never sends them to a replica.
+
+What to expect:
+
+  * **Eventually consistent.** A replica replays the primary's changes as they come; it is
+    typically less than a second behind. A row you have just written through another string may
+    not be there yet when you read it here. Keep read-after-write (and anything that must see its
+    own writes) on the transaction or session string. The dialog shows how many replicas are
+    streaming and how far behind the furthest one is (`connection.read.replicas` and
+    `connection.read.lag_s` on `GET /strata/v1/projects/{id}/pg-endpoint`).
+  * **Writes are refused.** The replicas are hot standbys: every statement that would change
+    anything fails, with nothing written, as
+
+    ```text
+    ERROR:  cannot execute INSERT in a read-only transaction        (SQLSTATE 25006)
+    ```
+
+    (likewise for `UPDATE`, `DELETE`, `CREATE TABLE`, temporary tables, `SELECT ... FOR UPDATE`
+    and `nextval()`); `SET TRANSACTION READ WRITE` fails with `cannot set transaction read-write
+    mode during recovery`. Drivers report SQLSTATE 25006 as `ReadOnlySqlTransaction` (psycopg)
+    or `read_only_sql_transaction`. Send writes to the transaction or session string.
+  * **Transaction pooling.** Like the transaction string, so session state (prepared statements
+    across transactions, `SET` without `LOCAL`, `LISTEN`) doesn't carry over.
+  * **When no healthy replica is left** (all replicas lost at once, a rare double failure; the
+    engine normally runs two), the read string has nowhere to go: new connections hang until your
+    client's connect timeout (set one, for example `connect_timeout=10`), while the transaction and
+    session strings keep working. It never falls back to the primary on its own.
+  * **Same checks as the other strings.** TLS required, your allow-list, the per-login connection
+    limit (counted on each replica separately from the primary), and Rotate or Turn off ends your sessions on the
+    replicas too.
 
 ## Pipelines
 

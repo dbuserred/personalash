@@ -292,3 +292,24 @@
   series:
     'cnpg_pg_replication_lag{pod="engine-1",engine_role="replica"}': '1800+60x40'
   fires: {EngineRecoveryReplicaBehind: 20m}
+- name: replicas 15 s behind the read pooler warn after 5 minutes
+  series:
+    'cnpg_pg_replication_lag{pod="engine-2"}': '15x20'
+    'kube_pod_info{namespace="cp",pod="engine-pooler-read-6d9c-x2k4p"}': '1x20'
+  fires: {EngineReadReplicaLag: 7m}
+  quiet: {EngineReadReplicaLag: 3m}
+- name: replicas under a second behind the read pooler do not
+  series:
+    'cnpg_pg_replication_lag{pod="engine-2"}': '0.4x20'
+    'kube_pod_info{namespace="cp",pod="engine-pooler-read-6d9c-x2k4p"}': '1x20'
+  quiet: {EngineReadReplicaLag: 15m}
+- name: lagging replicas with no read pooler are not this alert's
+  series:
+    'cnpg_pg_replication_lag{pod="engine-2"}': '15x20'
+    'kube_pod_info{namespace="cp",pod="engine-pooler-tx-7f8b-q9w2e"}': '1x20'
+  quiet: {EngineReadReplicaLag: 15m}
+- name: the recovery region's archive replica is not the read pooler's
+  series:
+    'cnpg_pg_replication_lag{pod="engine-1",engine_role="replica"}': '0+60x30'
+    'kube_pod_info{namespace="cp",pod="engine-pooler-read-6d9c-x2k4p"}': '1x30'
+  quiet: {EngineReadReplicaLag: 25m}

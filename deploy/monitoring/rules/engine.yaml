@@ -28,6 +28,17 @@ groups:
         annotations:
           summary: An engine standby is more than 30 seconds behind the primary.
           runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/engine-degraded.md
+      # The read-only connection string (deploy.sh CP_PG_READ_POOLER: engine-pooler-read, a Pooler of
+      # type ro) reads from these standbys, and customers are told "typically under a second
+      # behind": 10 seconds for 5 minutes is far outside that. Only where the read pooler runs (its
+      # pods, from kube-state-metrics); without one nobody reads from the standbys.
+      - alert: EngineReadReplicaLag
+        expr: max(cnpg_pg_replication_lag{engine_role!="replica"}) > 10 and on() count(kube_pod_info{namespace="cp", pod=~"engine-pooler-read-.+"}) > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: The replicas behind the read-only connection string are more than 10 seconds behind the primary.
+          runbook_url: https://github.com/dbuserred/personalash/blob/main/docs/runbooks/pg-read-replicas.md
       # The recovery region's replica follows the primary through the WAL archive, so its lag (the
       # time since it last replayed a transaction) grows whenever the primary is quiet; the canary
       # writes every 5 minutes, so more than 30 minutes means it has stopped following.
