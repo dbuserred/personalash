@@ -1480,7 +1480,7 @@ def connect(body: ConnectIn, request: Request, db: DB):
         db.commit()
         raise inactivity.paused_error(row, proj)
     res.last_activity_at = clock.now()
-    if res.project_id and not getattr(request.state, "strata_wake", False):
+    if res.project_id and not getattr(getattr(request, "state", None), "strata_wake", False):
         # A direct connection is activity; a data-plane request's wake is counted by the request itself.
         inactivity.touch_in(db, p, res.project_id, "postgres")
     if res.state in ACTIVE_COMPUTE:
