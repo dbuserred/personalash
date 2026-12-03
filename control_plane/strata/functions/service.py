@@ -3,8 +3,9 @@ changing a function (each change is a deploy operation), invoking it, and readin
 
 Who may do what (TM-FN-*): viewers see the functions (not their code's secrets: custom environment
 values are masked); editors create, change, deploy, invoke, read logs and delete; only an owner may
-give a function the service_role key or a public (AuthType NONE) Function URL. Everything but the
-reads calls require_production_scope: a function runs against the project's production API.
+give a function the service_role key (or change the code or environment of one that has it) or a
+public (AuthType NONE) Function URL. Everything but the reads calls require_production_scope: a
+function runs against the project's production API.
 """
 from __future__ import annotations
 
@@ -66,7 +67,8 @@ def aws_status(request, db, proj) -> dict:
     c = aws_owned(db, proj.id, proj.tenant_id)
     out = {"configured": bool(s.aws_trust_principal_arn), "connected": False, "status": None, "account_id": None,
            "default_region": None, "regions": [], "functions_enabled": False,
-           "settings_path": "settings#aws", "execution_role": F.execution_role(proj.id), "prefix": F.prefix(proj.id)}
+           "settings_path": "settings#aws", "execution_role": F.execution_role(proj.id),
+           "key_execution_role": F.execution_role(proj.id, service_role=True), "prefix": F.prefix(proj.id)}
     if c is not None:
         out.update(connected=bool(c.role_arn), status=c.status, account_id=c.account_id,
                    default_region=c.default_region, regions=list(c.regions or []),
@@ -230,6 +232,13 @@ def update(request, db, ctx, proj, fn: StrataFunction, body: dict) -> Operation:
         require_owner(db, ctx, proj, "make a function's URL public")
     if body.get("service_role") and not fn.service_role:
         require_owner(db, ctx, proj, "give a function the service_role key")
+    if fn.service_role and body.get("service_role") is not False:
+        # Its code runs as the role that reads the key (TM-FN-9): new code, or a new environment
+        # (NODE_OPTIONS, PYTHONSTARTUP... are code too), is the owner's to give it.
+        new_src = body.get("source") is not None and body["source"] != fn.source
+        new_env = body.get("env") is not None and dict(body["env"]) != {k: MASK for k in (fn.env_names or [])}
+        if new_src or new_env:
+            require_owner(db, ctx, proj, "change the code or environment of a function that has the service_role key")
     changed = []
     if "source" in body and body["source"] is not None:
         src = F.check_source(body["source"])

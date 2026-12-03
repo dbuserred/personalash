@@ -604,6 +604,9 @@ def delete_binding(tenant_id: str, binding_id: str, db: DB, ctx: CTX):
     for a in db.scalars(select(IamAttachment).where(IamAttachment.target_type == "binding",
                                                     IamAttachment.target_id == b.id)):
         db.delete(a)
+    from ..assistant import purge_binding
+
+    purge_binding(db, b.id, b.principal_id)  # its AWS sessions' private assistant data (TM-AI-6)
     db.delete(b)
     _changed(db, ctx, tenant_id, "iam.binding.delete", binding_id=binding_id)
     return {"deleted": True}

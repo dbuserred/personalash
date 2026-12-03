@@ -1688,7 +1688,21 @@ read-mostly list is allowed:
 
 An owner can tick **Allow any operation the role permits**: then editors can call anything the role
 allows (audited). Results are paginated up to 1,000 items and 1 MB. Secret-looking fields
-(`SecretString`, `SecretAccessKey`, passwords…) are hidden unless an owner adds `--reveal`.
+(`SecretString`, `SecretAccessKey`, passwords, tokens, KMS `Plaintext`, an SSM `SecureString`'s
+`Value`…) are hidden unless an owner adds `--reveal`; environments (a Lambda function's
+`Environment.Variables`, an ECS task's `environment`, CodeBuild's `environmentVariables`…) show their
+names, not their values.
+
+`lambda` and `logs` operations reach **this project's functions only**: functions (and layers) named
+`strata-<project short id>-*` in the connected account, log groups `/aws/lambda/strata-<project short
+id>-*`. `list-functions` and `describe-log-groups` list this project's; anything else answers "isn't
+one of this project's resources", whether it exists or not, and operations that name no function of
+the project (event source mappings, `get-query-results`, …) aren't available here. No operation may
+set a function's execution role (`--role`): Strata picks it.
+
+With [IAM policies](#aws-iam), `aws` commands are `strata:CallAws` (all of them, reads too; one that
+changes something also needs the editor role), `storage put` is `strata:WriteAwsStorage`: a
+read-only policy (`strata:Get*`, `strata:List*`, `strata:Describe*`) refuses them.
 
 ### 3. Link a bucket, import a CSV
 
@@ -1764,12 +1778,35 @@ connect AWS, create your first function, invoke it.
 What the Functions option adds to the template, and nothing more:
 
 - a role **`StrataFunctionsExecution-<project>`** that your functions run as. Only Lambda can use
-  it; it has AWS's `AWSLambdaBasicExecutionRole` (writing its own logs) and may read one secret,
-  `strata/<project id>/service_role`, which exists only if an owner turns the service_role key on;
+  it; it has AWS's `AWSLambdaBasicExecutionRole` (writing its own logs), nothing else;
+- a role **`StrataFunctionsWithKey-<project>`**, the same plus reading one secret,
+  `strata/<project id>/service_role` (which exists only if an owner turns the service_role key on).
+  Only the functions an owner gave the key run as it; Strata picks the role, nobody else can;
 - on the `StrataAccess-*` role, an inline policy `StrataFunctions`: `lambda:*` on functions named
-  `strata-<project short id>-*` only, `iam:PassRole` on that execution role only (and only to
+  `strata-<project short id>-*` only, `iam:PassRole` on those two execution roles only (and only to
   Lambda), CloudWatch Logs reads on `/aws/lambda/strata-<project short id>-*`, EventBridge rules
   `strata-<project short id>-*` (schedules), and that one Secrets Manager secret.
+
+The **Functions** preset is only that: the role gets no account-wide policy (`lambda:ListFunctions`
+and `lambda:GetAccountSettings` are the two permissions on `*`, because IAM can't scope them), so
+several projects can share one AWS account without seeing each other's functions. Want Strata to
+read more of the account (S3 buckets to link, EC2…)? Pick the read-only preset and tick **Allow
+Functions** instead.
+
+**Connected before December 2026?** Update the stack once (as below, with the template downloaded
+again):
+
+1. The Functions preset's role loses `ReadOnlyAccess`. If you used `aws` commands or linked
+   resources beyond your functions with it, switch to the read-only preset with **Allow Functions**
+   first.
+2. `StrataFunctionsExecution-<project>` loses the service_role secret, and
+   `StrataFunctionsWithKey-<project>` is created. Functions you gave the key keep running as the old
+   role until they are deployed again, and can't read the key in between: right after updating the
+   stack, open each of them and choose **Deploy again** (Strata moves a function to its role on every
+   deploy). Functions without the key need nothing.
+3. If you manage the roles yourself (not with the template): remove `secretsmanager:GetSecretValue`
+   from `StrataFunctionsExecution-<project>`, create `StrataFunctionsWithKey-<project>` with it, and
+   allow `iam:PassRole` on both (condition `iam:PassedToService` = `lambda.amazonaws.com`).
 
 **Already connected?** Your role keeps working as it is. Tick **Allow Functions**, choose **Update
 the template**, download it, and in CloudFormation choose your stack, **Update**, **Replace existing
@@ -1806,7 +1843,14 @@ changes nothing in AWS: Strata compares the zip's SHA-256 with Lambda's.
 **The service_role key** bypasses row-level security, so only an owner can give it to a function
 (the Scheduled job template uses it if it's there). Strata puts it in your AWS Secrets Manager as
 `strata/<project id>/service_role`; the function reads it at run time with the AWS SDK the runtime
-already has. After rotating your API keys, deploy the function again.
+already has. After rotating your API keys, deploy the function again. Such a function runs as
+`StrataFunctionsWithKey-<project>`, the only role that may read the secret, so its code and
+environment are the owner's too: an editor may deploy it again, test it, read its logs, turn the key
+off or delete it, but not change its code or variables. Every other function runs as
+`StrataFunctionsExecution-<project>`, which can't read the key.
+
+With [IAM policies](#aws-iam), testing a function is `strata:InvokeFunction` and reading its logs
+`strata:ReadFunctionLogs` (in the console, the terminal and the assistant alike).
 
 ### 3. Test it
 
@@ -2562,6 +2606,15 @@ What a binding can check, and its limits:
   meet them exist; and set **Strata tags** on the binding (`strata:PrincipalTag/<key>`) for policies.
 - **IAM users** (long-lived keys) only when the binding says so; the root user and federated-user
   sessions never.
+- **Private data per AWS session**: everyone signing in through a binding is one Strata identity
+  for permissions, but the assistant's conversations, private memories (`/memories/me`), records
+  and pending approvals belong to the AWS session identity (`aws:userid`: the role's ID and the
+  session name; an IAM user's ID), so Alice and Bob through one role don't see each other's.
+  Whoever may assume the role picks the session name: pin it in the role's trust policy
+  (`"StringEquals": {"sts:RoleSessionName": "${aws:username}"}`), or use IAM Identity Center,
+  which names sessions after the person. Data from before this (kept per binding) is visible to no
+  session; it expires with the usual retention, and deleting the binding deletes it and its
+  sessions' data.
 - **Postgres**: there is no Postgres wire endpoint in Strata yet (projects are reached through the
   REST API, `/pg/v1/query` and MCP), so there's no IAM database auth token like RDS's. When a wire
   endpoint exists, the same exchange can mint a 15-minute password for a role mapped from the binding.
@@ -2576,7 +2629,11 @@ an IAM trust binding (permissions or permissions boundary) or an OAuth app (a ca
 - **Actions**: `strata:<Verb><Noun>`, e.g. `strata:GetProject`, `strata:DeleteProject`,
   `strata:ExecuteSql`, `strata:RevealKeys`, `strata:RestoreBackup`, `strata:ManageMembers`; wildcards
   (`strata:Get*`). The full list, and which check each one is: [iam-actions.md](iam-actions.md)
-  (also `GET /v1/iam/actions`).
+  (also `GET /v1/iam/actions`). What Strata does in your own AWS account and on an Enterprise MCP
+  server has its own actions, none of them a `Get`/`List`/`Describe`: `strata:CallAws`,
+  `strata:WriteAwsStorage`, `strata:InvokeFunction`, `strata:ReadFunctionLogs`,
+  `strata:InvokeEnterpriseMcpWriteTool` (a tool that isn't read-only; every tool also needs
+  `strata:InvokeEnterpriseMcpTool`).
 - **Resources**: `arn:strata:<region>:<org-id>:project/<project-id>`, `…:workspace/<id>`,
   `…:organization/<org-id>`, wildcards. Nothing finer than a project: no check in Strata names a
   table, branch or bucket (row-level security is how a project limits its own end users).

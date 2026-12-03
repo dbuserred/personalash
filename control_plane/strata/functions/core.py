@@ -39,7 +39,8 @@ MAX_RESULT = 1024 ** 2         # an invocation's result, as shown
 MAX_LOG_MINUTES = 24 * 60
 MAX_LOG_EVENTS = 500
 MAX_LOG_MESSAGE = 4096
-EXECUTION_ROLE_PREFIX = "StrataFunctionsExecution-"
+EXECUTION_ROLE_PREFIX = "StrataFunctionsExecution-"   # every function: its own logs, nothing else
+KEY_ROLE_PREFIX = "StrataFunctionsWithKey-"           # functions an owner gave the service_role key
 UPDATE_STACK = ("Update your stack: an owner opens Settings, Integrations, AWS, ticks Functions (or picks the "
                 "Functions preset), downloads the template again and updates the CloudFormation stack with it.")
 
@@ -69,12 +70,15 @@ def check_name(name: str) -> str:
     return name
 
 
-def execution_role(project_id: str) -> str:
-    return EXECUTION_ROLE_PREFIX + short(project_id)
+def execution_role(project_id: str, service_role: bool = False) -> str:
+    """The role a function runs as: StrataFunctionsExecution-<short> (its logs only), or, for a
+    function an owner gave the service_role key, StrataFunctionsWithKey-<short>, the only role that
+    may read the project's service_role secret (TM-FN-9)."""
+    return (KEY_ROLE_PREFIX if service_role else EXECUTION_ROLE_PREFIX) + short(project_id)
 
 
-def execution_role_arn(partition: str, account: str, project_id: str) -> str:
-    return f"arn:{partition}:iam::{account}:role/{execution_role(project_id)}"
+def execution_role_arn(partition: str, account: str, project_id: str, service_role: bool = False) -> str:
+    return f"arn:{partition}:iam::{account}:role/{execution_role(project_id, service_role)}"
 
 
 def secret_name(project_id: str) -> str:
@@ -237,40 +241,47 @@ def report(log_tail: str) -> dict:
 def template_additions(project_id: str) -> tuple[dict, dict, list]:
     """(resources, outputs, StrataAccess policy statements) that give the template Functions:
 
-      * StrataFunctionsExecution-<short>: the role the functions run as. Lambda may assume it; it has
-        AWSLambdaBasicExecutionRole (its own logs) and may read one secret, this project's
-        strata/<project>/service_role, nothing else;
+      * StrataFunctionsExecution-<short>: the role functions run as. Lambda may assume it; it has
+        AWSLambdaBasicExecutionRole (its own logs), nothing else;
+      * StrataFunctionsWithKey-<short>: the role of the functions an owner gave the service_role
+        key: the same, and it may read one secret, this project's strata/<project>/service_role.
+        Strata alone picks a function's role (by that owner-only setting); no request names one;
       * on the StrataAccess role, an inline policy: lambda:* on strata-<short>-* functions only,
-        iam:PassRole on that execution role only (and only to Lambda), CloudWatch Logs reads on
-        /aws/lambda/strata-<short>-*, EventBridge rules strata-<short>-*, and the one secret."""
+        iam:PassRole on those two execution roles only (and only to Lambda), CloudWatch Logs reads
+        on /aws/lambda/strata-<short>-*, EventBridge rules strata-<short>-*, and the one secret."""
     s = short(project_id)
     fn = {"Fn::Sub": "arn:${AWS::Partition}:lambda:*:${AWS::AccountId}:function:strata-" + s + "-*"}
     logs = {"Fn::Sub": "arn:${AWS::Partition}:logs:*:${AWS::AccountId}:log-group:/aws/lambda/strata-" + s + "-*"}
     rule = {"Fn::Sub": "arn:${AWS::Partition}:events:*:${AWS::AccountId}:rule/strata-" + s + "-*"}
     secret = {"Fn::Sub": "arn:${AWS::Partition}:secretsmanager:*:${AWS::AccountId}:secret:strata/" + project_id
                          + "/service_role-*"}
-    role = {
-        "Type": "AWS::IAM::Role",
-        "Properties": {
-            "RoleName": execution_role(project_id),
-            "Description": f"Strata functions of project {project_id} run as this role (their own logs only)",
+
+    def exec_role(service_role: bool) -> dict:
+        props = {
+            "RoleName": execution_role(project_id, service_role),
+            "Description": (f"Strata functions of project {project_id} that an owner gave the service_role key run "
+                            "as this role (their own logs, and that one secret)") if service_role else
+                           f"Strata functions of project {project_id} run as this role (their own logs only)",
             "AssumeRolePolicyDocument": {"Version": "2012-10-17", "Statement": [
                 {"Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"}, "Action": "sts:AssumeRole"}]},
             "ManagedPolicyArns": [{"Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/service-role/"
                                               "AWSLambdaBasicExecutionRole"}],
-            "Policies": [{"PolicyName": "StrataServiceRoleSecret", "PolicyDocument": {
-                "Version": "2012-10-17", "Statement": [
-                    {"Effect": "Allow", "Action": "secretsmanager:GetSecretValue", "Resource": secret}]}}],
             "Tags": [{"Key": "strata-project", "Value": project_id}],
-        },
-    }
+        }
+        if service_role:
+            props["Policies"] = [{"PolicyName": "StrataServiceRoleSecret", "PolicyDocument": {
+                "Version": "2012-10-17", "Statement": [
+                    {"Effect": "Allow", "Action": "secretsmanager:GetSecretValue", "Resource": secret}]}}]
+        return {"Type": "AWS::IAM::Role", "Properties": props}
+
     statements = [
         {"Sid": "StrataFunctionsList", "Effect": "Allow", "Action": ["lambda:ListFunctions", "lambda:GetAccountSettings"],
          "Resource": "*"},
         {"Sid": "StrataFunctionsManage", "Effect": "Allow", "Action": "lambda:*",
          "Resource": [fn, {"Fn::Sub": "arn:${AWS::Partition}:lambda:*:${AWS::AccountId}:function:strata-" + s + "-*:*"}]},
         {"Sid": "StrataFunctionsPassRole", "Effect": "Allow", "Action": "iam:PassRole",
-         "Resource": {"Fn::GetAtt": ["StrataFunctionsExecutionRole", "Arn"]},
+         "Resource": [{"Fn::GetAtt": ["StrataFunctionsExecutionRole", "Arn"]},
+                      {"Fn::GetAtt": ["StrataFunctionsWithKeyRole", "Arn"]}],
          "Condition": {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}}},
         {"Sid": "StrataFunctionsLogs", "Effect": "Allow",
          "Action": ["logs:FilterLogEvents", "logs:GetLogEvents", "logs:DescribeLogStreams"],
@@ -284,8 +295,11 @@ def template_additions(project_id: str) -> tuple[dict, dict, list]:
                     "secretsmanager:DeleteSecret", "secretsmanager:TagResource"], "Resource": secret},
     ]
     outputs = {"FunctionsExecutionRoleArn": {"Description": "The role Strata's functions run as.",
-                                             "Value": {"Fn::GetAtt": ["StrataFunctionsExecutionRole", "Arn"]}}}
-    return {"StrataFunctionsExecutionRole": role}, outputs, statements
+                                             "Value": {"Fn::GetAtt": ["StrataFunctionsExecutionRole", "Arn"]}},
+               "FunctionsWithKeyRoleArn": {"Description": "The role of functions an owner gave the service_role key.",
+                                           "Value": {"Fn::GetAtt": ["StrataFunctionsWithKeyRole", "Arn"]}}}
+    return {"StrataFunctionsExecutionRole": exec_role(False), "StrataFunctionsWithKeyRole": exec_role(True)}, \
+        outputs, statements
 
 
 def add_to_template(doc: dict, project_id: str) -> dict:

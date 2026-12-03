@@ -819,7 +819,9 @@ def test_every_mcp_and_assistant_tool_maps_to_an_action():
     from control_plane.strata import agents, assistant
 
     names = {s["name"] for s in agents.tool_specs("read_write", "on", [])} | {"tdmcp_anything", "teradata_query"}
-    names |= {t["name"] for t in assistant._anthropic_tools("on", [])}
+    # Every tool: with Functions (and the dbt tools, always offered) too.
+    names |= {t["name"] for t in assistant._anthropic_tools("on", [], functions=True)}
+    assert {"list_functions", "invoke_function", "deploy_function", "get_function_logs", "dbt_trigger_run"} <= names
     missing = sorted(n for n in names if C.for_tool(n) is None)
     assert not missing, missing
 

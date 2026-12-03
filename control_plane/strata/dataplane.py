@@ -1842,8 +1842,18 @@ def delete_bucket(ref: str, bucket: str, request: Request, db: DB, apikey: Key =
     who = caller(pdb, apikey, authorization)
 
     def go(conn):
+        # Empty means no file at all, not none the caller's policies show it: deleting the bucket
+        # would cascade to every file in it and leave their bytes on disk (TM-STORAGE-1). Checked
+        # as the owner (row-level security doesn't hide rows from it), under the lock every upload
+        # holds to commit, so no file arrives between the check and the delete. Then the delete
+        # itself as the caller, under its policies.
+        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- the project's owner role, a name the platform generated
+        conn.execute(f'SET LOCAL ROLE "{pdb.owner}"')
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext('strata.storage.quota'))")
         if conn.execute("SELECT 1 FROM storage.objects WHERE bucket_id = %s LIMIT 1", (bucket,)).fetchone():
             raise errors.Conflict("the bucket isn't empty", next_step="Delete its files first.")
+        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- db_role maps the caller's role onto one of the project's four platform-made role names
+        conn.execute(f'SET LOCAL ROLE "{pdb.db_role(who.role)}"')
         if not conn.execute("DELETE FROM storage.buckets WHERE id = %s", (bucket,)).rowcount:
             raise errors.NotFound("bucket not found")
 

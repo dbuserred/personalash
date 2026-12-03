@@ -70,7 +70,21 @@ SENSITIVE = frozenset({
     "SecretString", "SecretBinary", "SecretAccessKey", "SessionToken", "Password", "MasterUserPassword",
     "PrivateKey", "PrivateKeyMaterial", "KeyMaterial", "ClientSecret", "AuthToken", "Token", "Credentials",
     "AccessKeySecret", "UserData", "PasswordData", "CertificateChain",
+    # KMS decrypt / generate-data-key, Secrets Manager get-random-password, Redshift and IAM
+    # credentials, ECR / CodeArtifact authorization tokens, Cognito sign-in results.
+    "Plaintext", "RandomPassword", "DbPassword", "ServicePassword", "AuthorizationToken", "IdToken", "AccessToken",
+    "RefreshToken", "SecretKey", "ApiKeyValue",
 })
+SENSITIVE_LOWER = frozenset(k.lower() for k in SENSITIVE)
+# (parent field, field): secret-holding only under that parent. A Lambda function's code and layer
+# downloads are presigned URLs (bearer links to the code, for minutes).
+SENSITIVE_IN = frozenset({("Code", "Location"), ("Content", "Location")})
+# Environments: the names stay, every value is masked (TM-FN-4: a function's environment holds its
+# secrets). (parent, field), or (None, field) under any parent: Lambda's Environment.Variables
+# (get-function-configuration, get-function, list-functions), ECS and Batch container
+# `environment`, CodeBuild and Amplify `environmentVariables`, Glue connection properties.
+ENV_FIELDS = frozenset({("Environment", "Variables"), (None, "environment"), (None, "environmentVariables"),
+                        (None, "EnvironmentVariables"), (None, "ConnectionProperties")})
 
 SERVICE = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
 OPERATION = re.compile(r"^[a-z0-9][a-z0-9-]{0,80}$")

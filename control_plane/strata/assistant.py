@@ -256,7 +256,14 @@ def _sha(args) -> str:
 
 def owner_of(db, ctx) -> str:
     """The person a conversation (or memory) belongs to: their Strata account, so it follows
-    them across devices and organization tokens; otherwise the calling principal."""
+    them across devices and organization tokens; for an AWS IAM sign-in, the AWS session identity
+    (not the trust binding, which everyone signing in through it shares: TM-AI-6); otherwise the
+    calling principal."""
+    from ..iam.enforce import aws_session_owner
+
+    aws = aws_session_owner(db, ctx)
+    if aws is not None:
+        return aws
     if ctx.principal_id and ctx.tenant_id:
         acc = db.scalar(select(StrataMembership.account_id).where(
             StrataMembership.principal_id == ctx.principal_id, StrataMembership.tenant_id == ctx.tenant_id))
@@ -407,6 +414,22 @@ def purge_owner(db, owner_id: str) -> None:
     _delete_conversations(db, list(db.scalars(select(Conv.id).where(Conv.owner_id == owner_id))))
     M.purge_owner(db, owner_id)
     M.purge_events(db, owner_id=owner_id)
+
+
+def purge_binding(db, binding_id: str, principal_id: str) -> None:
+    """A deleted AWS IAM trust binding's private assistant data: every AWS session's that signed in
+    through it (aws_session_owner keys), and what was kept under the binding's own principal before
+    owners were AWS sessions (TM-AI-6)."""
+    from ..iam.enforce import aws_session_prefix
+    from ..models import StrataAiEvent as Event
+
+    like = aws_session_prefix(binding_id) + "%"
+    owners = {principal_id}
+    owners |= set(db.scalars(select(Conv.owner_id).where(Conv.owner_id.like(like)).distinct()))
+    owners |= set(db.scalars(select(M.Memory.owner_id).where(M.Memory.owner_id.like(like)).distinct()))
+    owners |= set(db.scalars(select(Event.owner_id).where(Event.owner_id.like(like)).distinct()))
+    for o in owners:
+        purge_owner(db, o)
 
 
 CONVERSATION_RETENTION_DAYS = 365
@@ -846,7 +869,7 @@ class _Run:
             else:
                 out = call_tool(self.request, db, None if _no_pdb(name) else self.pdb(),
                                 self.proj, name, args, mode="read_only", actor="assistant",
-                                environment_id=self.ctx.environment_id)
+                                environment_id=self.ctx.environment_id, iam_ctx=self.ctx)
             self._finish(call, "done", out)
             if name not in TRUSTED_READS:
                 self.tainted = True
@@ -1002,7 +1025,7 @@ class _Run:
             else:
                 out = call_tool(self.request, db, None if _no_pdb(c.name) else self.pdb(), self.proj,
                                 c.name, args, mode="read_write", actor="assistant",
-                                environment_id=self.ctx.environment_id)
+                                environment_id=self.ctx.environment_id, iam_ctx=self.ctx)
             c = db.get(Call, c.id)
             self._finish(c, "done", out)
             audit(db, self.ctx, f"assistant.{c.name}", tenant_id=self.proj.tenant_id, project_id=self.proj.id,

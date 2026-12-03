@@ -109,21 +109,30 @@ def authorize(db, platform, token: str, project_id: str, client_ip: str | None, 
     return ctx, proj
 
 
+def history_owner(db, ctx) -> str:
+    """Whose history a command goes into: the person (principal); for an AWS IAM sign-in, the AWS
+    session identity, never the trust binding everyone signing in through it shares (TM-AI-6)."""
+    from ...iam.enforce import aws_session_owner
+
+    return aws_session_owner(db, ctx) or ctx.principal_id
+
+
 def _remember(app, ctx, project_id: str, line: str) -> None:
     """Keep the line (redacted, never its output) in the person's history, capped. A line that
     starts with a space isn't kept (like a shell's ignorespace)."""
     if not line.strip() or line.startswith(" "):
         return
     with app.state.platform.sessions() as db:
-        db.add(StrataTerminalHistory(tenant_id=ctx.tenant_id, project_id=project_id, principal_id=ctx.principal_id,
+        who = history_owner(db, ctx)
+        db.add(StrataTerminalHistory(tenant_id=ctx.tenant_id, project_id=project_id, principal_id=who,
                                      command=T.redact(line.strip())[:2000]))
         db.flush()
         keep = db.scalars(select(StrataTerminalHistory.id).where(
-            StrataTerminalHistory.principal_id == ctx.principal_id, StrataTerminalHistory.project_id == project_id)
+            StrataTerminalHistory.principal_id == who, StrataTerminalHistory.project_id == project_id)
             .order_by(StrataTerminalHistory.id.desc()).offset(HISTORY_KEEP).limit(1)).first()
         if keep is not None:
             db.execute(delete(StrataTerminalHistory).where(
-                StrataTerminalHistory.principal_id == ctx.principal_id, StrataTerminalHistory.project_id == project_id,
+                StrataTerminalHistory.principal_id == who, StrataTerminalHistory.project_id == project_id,
                 StrataTerminalHistory.id <= keep).execution_options(synchronize_session=False))
         db.commit()
 
@@ -202,7 +211,7 @@ async def terminal_ws(websocket: WebSocket, project_id: str):
         with platform.sessions() as db:
             ctx, proj = authorize(db, platform, str(token or ""), project_id, ip, request_id=uuid.uuid4().hex)
             db.commit()
-            return ctx, proj.name, _history(db, ctx.principal_id, project_id, 200)
+            return ctx, proj.name, _history(db, history_owner(db, ctx), project_id, 200)
 
     try:
         ctx, pname, hist = await run_in_threadpool(check, first.get("token"))
@@ -563,7 +572,7 @@ def get_history(project_id: str, db: DB, ctx: CTX, limit: int = 200):
     from ...authz import VIEWER
 
     proj = _proj(db, ctx, project_id, VIEWER, "project.read")
-    return {"items": _history(db, ctx.principal_id, proj.id, max(1, min(limit, HISTORY_KEEP)))}
+    return {"items": _history(db, history_owner(db, ctx), proj.id, max(1, min(limit, HISTORY_KEEP)))}
 
 
 @router.delete("/projects/{project_id}/terminal/history")
@@ -571,7 +580,7 @@ def clear_history(project_id: str, db: DB, ctx: CTX):
     from ...authz import VIEWER
 
     proj = _proj(db, ctx, project_id, VIEWER, "project.read")
-    db.execute(delete(StrataTerminalHistory).where(StrataTerminalHistory.principal_id == ctx.principal_id,
+    db.execute(delete(StrataTerminalHistory).where(StrataTerminalHistory.principal_id == history_owner(db, ctx),
                                                    StrataTerminalHistory.project_id == proj.id))
     db.commit()
     return {"cleared": True}

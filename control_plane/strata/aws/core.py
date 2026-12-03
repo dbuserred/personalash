@@ -115,10 +115,12 @@ def trust_policy(principal: str, external_id: str, project_id: str) -> dict:
     }
 
 
-PRESETS = {"readonly": "ReadOnlyAccess", "poweruser": "PowerUserAccess",
-           # Functions: read-only, plus (functions=True) strata/functions' execution role and
-           # permissions on this project's strata-<short>-* Lambda functions only.
-           "functions": "ReadOnlyAccess"}
+PRESETS = {"readonly": "ReadOnlyAccess", "poweruser": "PowerUserAccess"}
+# The Functions preset has no account-wide managed policy: only strata/functions' execution roles and
+# the permissions on this project's strata-<short>-* functions, log groups, rules and secret (what
+# IAM can scope to them; lambda:ListFunctions and lambda:GetAccountSettings take "*"), so one AWS
+# account can serve several projects without one reading another's functions (TM-AWS-11).
+NARROW_PRESETS = frozenset({"functions"})
 # The template's optional PermissionsBoundary parameter: empty, or a managed policy's ARN.
 BOUNDARY_PATTERN = r"^$|^arn:aws(-us-gov|-cn)?:iam::(aws|\d{12}):policy/[A-Za-z0-9+=,.@_/-]{1,512}$"
 
@@ -143,6 +145,8 @@ def template(principal: str, external_id: str, project_id: str, project_name: st
     }
     if preset in PRESETS:
         role["Properties"]["ManagedPolicyArns"] = [{"Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/" + PRESETS[preset]}]
+    elif preset in NARROW_PRESETS:
+        pass  # add_to_template below gives it its project-scoped permissions
     else:
         role["Properties"]["Policies"] = [{"PolicyName": "StrataAccess", "PolicyDocument": json.loads(custom_policy or
                                            '{"Version": "2012-10-17", "Statement": []}')}]
@@ -348,20 +352,47 @@ def _jsonable(v, depth=0):
     return v
 
 
-def mask(v, found: set):
-    """Replace secret-holding fields' values (catalog.SENSITIVE) with a mask; names them in `found`."""
+MASK = "******** (hidden: --reveal shows it)"
+
+
+def _empty(x) -> bool:
+    return x is None or x == "" or x == [] or x == {}
+
+
+def mask(v, found: set, parent: str = ""):
+    """Replace secret-holding fields' values with a mask; names them in `found` (catalog.SENSITIVE
+    by name, any case; catalog.SENSITIVE_IN by name under a parent; the values of the environment
+    maps and lists in catalog.ENV_FIELDS, keeping their names; an SSM SecureString's Value)."""
     if isinstance(v, dict):
         out = {}
+        secure = str(v.get("Type") or v.get("type") or "") == "SecureString"
         for k, x in v.items():
-            if k in catalog.SENSITIVE and x not in (None, "", [], {}):
-                found.add(k)
-                out[k] = "******** (hidden: --reveal shows it)"
+            key = str(k)
+            if _empty(x):
+                out[k] = x
+            elif key.lower() in catalog.SENSITIVE_LOWER or (parent, key) in catalog.SENSITIVE_IN \
+                    or (secure and key in ("Value", "value")):
+                found.add(f"{parent}.{key}" if (parent, key) in catalog.SENSITIVE_IN else key)
+                out[k] = MASK
+            elif (parent, key) in catalog.ENV_FIELDS or (None, key) in catalog.ENV_FIELDS:
+                found.add(f"{parent}.{key}" if parent else key)
+                out[k] = _mask_env(x)
             else:
-                out[k] = mask(x, found)
+                out[k] = mask(x, found, key)
         return out
     if isinstance(v, list):
-        return [mask(x, found) for x in v]
+        return [mask(x, found, parent) for x in v]
     return v
+
+
+def _mask_env(x):
+    """An environment: {NAME: value} or [{name, value}, ...]; the names stay, the values don't."""
+    if isinstance(x, dict):
+        return {k: MASK for k in x}
+    if isinstance(x, list):
+        return [{k: (MASK if str(k).lower() == "value" and not _empty(val) else val) for k, val in item.items()}
+                if isinstance(item, dict) else MASK for item in x]
+    return MASK
 
 
 def _bounded(result) -> tuple[object, bool]:
@@ -451,8 +482,11 @@ def _s3_uri(uri: str) -> tuple[str, str]:
 
 def call(settings, conn, creds: dict, service: str, operation: str, *, args: list[str] | None = None,
          params: dict | None = None, region: str | None = None, max_items: int = MAX_ITEMS,
-         body: bytes | None = None, reveal: bool = False) -> dict:
-    """One AWS operation with the assumed role. The caller has checked the allow-list and access."""
+         body: bytes | None = None, reveal: bool = False, scope=None) -> dict:
+    """One AWS operation with the assumed role. The caller has checked the allow-list and access.
+    `scope` (confine.Scope): Lambda and CloudWatch Logs operations reach the project's own
+    functions only (aws/confine.py)."""
+    from . import confine
     from botocore import xform_name
     from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError, UnknownServiceError
 
@@ -499,6 +533,8 @@ def call(settings, conn, creds: dict, service: str, operation: str, *, args: lis
             validate_parameters(p, op_model.input_shape)
         elif p:
             raise errors.InvalidRequest(f"{service} {operation} takes no parameters")
+        if scope is not None:
+            p = confine.check(service, operation, p, scope, read_only=not catalog.mutating(service, operation))
         py = xform_name(op)
         if service == "s3" and operation == "put-object":
             if body is None:
@@ -544,6 +580,8 @@ def call(settings, conn, creds: dict, service: str, operation: str, *, args: lis
                 out.pop("NextToken", None)
         else:
             out = getattr(client, py)(**p)
+        if scope is not None:
+            out = confine.filter_output(service, operation, out, scope)
         return _finish(meta, out, reveal)
     except ParamValidationError as exc:
         raise errors.InvalidRequest(str(exc).replace("\n", " ")[:500]) from None

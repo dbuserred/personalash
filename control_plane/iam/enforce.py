@@ -144,6 +144,37 @@ def token_context(db, credential_id: str | None) -> dict | None:
     return out
 
 
+def aws_session_owner(db, ctx) -> str | None:
+    """Whose private data (assistant conversations, memories, events, approvals; terminal history)
+    a request made with an AWS IAM sign-in's token is: the individual AWS session identity the
+    token was issued to (its trust binding and aws:userid, the role's unique ID and session name or
+    the IAM user's ID), never the binding's principal, which everyone signing in through the binding
+    shares (TM-AI-6). A key of 32 characters that starts with the binding's (aws_session_prefix);
+    None for every other caller."""
+    import hashlib
+
+    if ctx.kind != "service":
+        return None
+    tc = token_context(db, getattr(ctx, "credential_id", None))
+    if tc is not None and tc.get("source") == "iam":
+        who = f"{tc.get('binding_id')}\x00{tc.get('userid') or tc.get('arn')}"
+        return aws_session_prefix(tc.get("binding_id")) + hashlib.sha256(who.encode()).hexdigest()[:20]
+    from ..models import Principal
+
+    p = db.get(Principal, ctx.principal_id) if ctx.principal_id else None
+    if p is not None and p.auth_source == "aws":
+        # A binding's identity whose sign-in record is gone: that one token's, nobody else's.
+        return "aws_" + hashlib.sha256(f"credential\x00{ctx.credential_id}".encode()).hexdigest()[:28]
+    return None
+
+
+def aws_session_prefix(binding_id: str | None) -> str:
+    """What every aws_session_owner key of one trust binding starts with (to purge them with it)."""
+    import hashlib
+
+    return "aws_" + hashlib.sha256(str(binding_id).encode()).hexdigest()[:8]
+
+
 # ---- who, what, where ---------------------------------------------------------------------------------
 
 @dataclass

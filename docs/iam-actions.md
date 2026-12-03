@@ -89,6 +89,12 @@ Level: the least built-in role that holds the action (viewer < editor < owner; a
 | `strata:RunTransformations` | editor | project | Start a dbt run (console, terminal, or the assistant after approval) | `dbt.run`, `tool.dbt_trigger_run` | console; terminal; assistant |
 | `strata:ReadTransformations` | viewer | project | Read dbt jobs, runs and lineage (assistant) | `tool.dbt_list_jobs`, `tool.dbt_last_run`, `tool.dbt_model_lineage` | assistant |
 | `strata:ManageVercelLinks` | owner | project | Link and unlink Vercel projects (writes the project's keys into Vercel) | `strata.vercel.link`, `strata.vercel.unlink` | console (/strata/v1/projects/{id}/vercel) |
+| `strata:CallAws` | editor | project | Call an AWS operation with the project's role (/aws/call, the terminal's aws command; any operation, reads too) and verify the role. Operations that change something also need the editor role itself | `aws.call`, `aws.verify` | console; terminal (/strata/v1/projects/{id}/aws) |
+| `strata:WriteAwsStorage` | editor | project | Write a file into a linked S3 bucket (storage put) | `aws.storage.write` | console; terminal (/strata/v1/projects/{id}/aws/storage) |
+| `strata:ListFunctions` | viewer | project | List the project's functions (the list_functions tool) | `tool.list_functions` | assistant |
+| `strata:InvokeFunction` | editor | project | Invoke a function (runs code in the customer's AWS account) | `functions.invoke`, `tool.invoke_function` | console; terminal; assistant |
+| `strata:ReadFunctionLogs` | editor | project | Read a function's CloudWatch logs | `functions.logs`, `tool.get_function_logs` | console; terminal; assistant |
+| `strata:InvokeEnterpriseMcpWriteTool` | editor | project | Call an Enterprise MCP tool that isn't read-only (also needs strata:InvokeEnterpriseMcpTool) | `tool.tdmcp_write`, `ec.emcp.write_tool` | MCP; assistant; console; terminal |
 | `strata:CallDataApi` | viewer | project | An OAuth app's tokens call the project's REST API and storage | `oauth.api` | data plane (OAuth access tokens) |
 | `strata:CallMcpServer` | viewer | project | An OAuth app's tokens call the project's MCP server | `oauth.mcp` | data plane (OAuth access tokens) |
 | `strata:ListPolicies` | admin | organization | Read policies, attachments, guardrails and trust bindings (never limited by guardrails) | `iam.read` | console (/strata/v1/orgs/{id}/iam) |

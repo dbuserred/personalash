@@ -363,9 +363,21 @@ def create_app(settings: Settings | None = None, adapters: list[Adapter] | None 
         from fastapi.responses import HTMLResponse
 
         html = (Path(__file__).parent / "static" / "console.html").read_text()
-        return HTMLResponse(html, headers={"Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline' "
-                                                                       "'self'; style-src 'unsafe-inline' 'self'",
+        # Its script is a file (console.js): no inline script runs on the page, so an injected
+        # one doesn't either. Inline styles stay allowed (style attributes, not code).
+        return HTMLResponse(html, headers={"Content-Security-Policy": "default-src 'self'; script-src 'self'; "
+                                                                       "style-src 'unsafe-inline' 'self'; "
+                                                                       "frame-ancestors 'none'; base-uri 'none'",
                                            "X-Frame-Options": "DENY"})
+
+    @app.get("/console.js", include_in_schema=False)
+    def console_js():
+        from pathlib import Path
+
+        from fastapi.responses import Response
+
+        return Response((Path(__file__).parent / "static" / "console.js").read_bytes(), media_type="text/javascript",
+                        headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"})
 
     @app.get("/metrics", include_in_schema=False)
     def metrics(request: Request):

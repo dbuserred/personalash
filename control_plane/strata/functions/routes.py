@@ -6,8 +6,8 @@
   PATCH  .../functions/{name}               change code, environment, URL, schedule... and deploy (editors)
   POST   .../functions/{name}:deploy        deploy again as it is (editors), e.g. after updating the stack
   DELETE .../functions/{name}               delete it in AWS, then here (editors)
-  POST   .../functions/{name}:invoke        invoke once with a JSON payload (editors)
-  GET    .../functions/{name}/logs          CloudWatch Logs, the last N minutes, paged (editors)
+  POST   .../functions/{name}:invoke        invoke once with a JSON payload (editors; strata:InvokeFunction)
+  GET    .../functions/{name}/logs          CloudWatch Logs, the last N minutes, paged (editors; strata:ReadFunctionLogs)
 
 Deploys and deletes are operations (strata.function.deploy / .delete): the reply is 202 with the
 operation, which normally has already finished. Owners only: the service_role key, a public URL.
@@ -156,7 +156,8 @@ def invoke_function(project_id: str, name: str, body: InvokeIn, request: Request
     from ..aws.routes import _enabled
 
     _enabled(request)
-    proj = S.project(db, ctx, project_id, EDITOR, "project.read")
+    # Runs code in the customer's AWS account: strata:InvokeFunction, never a read (TM-IAM-12).
+    proj = S.project(db, ctx, project_id, EDITOR, "functions.invoke")
     return S.invoke(request, db, ctx, proj, S.get(db, proj, name), body.payload)
 
 
@@ -168,6 +169,6 @@ def function_logs(project_id: str, name: str, request: Request, db: DB, ctx: CTX
     from ..aws.routes import _enabled
 
     _enabled(request)
-    proj = S.project(db, ctx, project_id, EDITOR, "project.read")
+    proj = S.project(db, ctx, project_id, EDITOR, "functions.logs")  # strata:ReadFunctionLogs
     return S.logs(request, db, ctx, proj, S.get(db, proj, name), minutes=minutes, limit_n=limit,
                   next_token=next_token, start_ms=start_ms)

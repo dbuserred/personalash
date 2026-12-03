@@ -8,7 +8,10 @@ from fastapi.responses import HTMLResponse, Response
 
 router = APIRouter(include_in_schema=False)
 STATIC = Path(__file__).parent / "static"
-HEADERS = {"Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+# Scripts only from files Strata serves: the pages have no inline script or event-handler attribute,
+# so markup that slipped into a page can't run (TM-CONSOLE-1). Inline
+# styles stay allowed (style attributes are not code).
+HEADERS = {"Content-Security-Policy": "default-src 'self'; script-src 'self'; "
                                       "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
                                       "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
            "X-Frame-Options": "DENY", "Cache-Control": "no-cache"}

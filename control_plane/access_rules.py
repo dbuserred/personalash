@@ -242,7 +242,7 @@ AGENTS = ("a_agent", "a_agent_scoped")
 
 # ---- pages, metadata, health ------------------------------------------------------------------------------
 _add(public("the website and the dashboard's pages"), "GET /", "GET /dashboard", "GET /dashboard/{rest:path}",
-     "GET /strata-static/{name}", "GET /console")
+     "GET /strata-static/{name}", "GET /console", "GET /console.js")
 _add(public("API documentation"), "GET /openapi.json", "GET /docs", "GET /docs/oauth2-redirect", "GET /redoc")
 _add(public("probes and server metadata"), "GET /healthz", "GET /v1/meta", "GET /v1/alerting", "GET /v1/iam/actions",
      "GET /strata/v1/iam/actions", "GET /strata/v1/assistant", "GET /strata/v1/github/config",
@@ -486,6 +486,13 @@ _add(project("owner", minus=("a_admin",)), f"POST {SP}/vercel/links", f"DELETE {
 # close code (4403) whether the project is another tenant's or out of reach, so not 404 there.
 _add(project("viewer", minus=PEOPLE_ONLY), f"POST {SP}/terminal/exec", f"POST {SP}/terminal/complete")
 _add(project("viewer", minus=PEOPLE_ONLY, scoped=False), f"WS {SP}/terminal")
+# ---- the customer's AWS account (bug hunt 3): the editor rules above stand; with IAM policies in force
+# these are their own actions, never strata:GetProject (TM-IAM-12): POST aws/call and aws:verify are
+# strata:CallAws (a call that changes something also takes the editor role), POST aws/storage with
+# "put" strata:WriteAwsStorage, POST functions/{name}:invoke strata:InvokeFunction, GET
+# functions/{name}/logs strata:ReadFunctionLogs, and POST ec/emcp/tools/{name}:call of a tool that
+# isn't read-only also strata:InvokeEnterpriseMcpWriteTool.
+# ---- end the customer's AWS account
 
 # ---- the data plane (/p/{ref}) ---------------------------------------------------------------------------------
 P = "/p/{ref}"
