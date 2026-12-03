@@ -1602,7 +1602,7 @@ metrics_token_secret() {
 # ---- end of sandbox: the workers' own metrics token --------------------------------------------------
 
 monitoring() {
-  local mode=$1 region env_name=$ENV_NAME rules_sum am_sum am
+  local mode=$1 region env_name=$ENV_NAME rules_sum am_sum prom_sum am
   region="${PRIMARY_REGION:-us-east-1}"
   [ "$mode" = recovery ] && region="$RECOVERY_REGION"
   [ "$mode" = rehearsal ] && env_name=rehearsal
@@ -1616,9 +1616,12 @@ monitoring() {
     --dry-run=client -o yaml | kubectl apply -f -
   rules_sum="$(cat "$ROOT"/deploy/monitoring/rules/*.yaml | python3 -c "import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:16])")"
   am_sum="$(printf '%s' "$am" | python3 -c "import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:16])")"
+  # Prometheus reads prometheus.yml through a subPath mount, which never sees a ConfigMap update: a
+  # change to it (a scrape job, its credentials file) restarts the pod through this checksum.
+  prom_sum="$(python3 -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest()[:16])" "$ROOT/deploy/monitoring/k8s/monitoring.yaml")"
   local engine_role=primary
   [ "$mode" != rehearsal ] && [ "$mode" != "$WRITER" ] && engine_role=replica
-  sed "s#__REGION__#$region#; s#__ENVIRONMENT__#$env_name#; s#__CP_NAMESPACE__#$NS#; s#__ENGINE_ROLE__#$engine_role#; s#__RULES_CHECKSUM__#\"$rules_sum\"#; s#__ALERTMANAGER_CHECKSUM__#\"$am_sum\"#" \
+  sed "s#__REGION__#$region#; s#__ENVIRONMENT__#$env_name#; s#__CP_NAMESPACE__#$NS#; s#__ENGINE_ROLE__#$engine_role#; s#__RULES_CHECKSUM__#\"$rules_sum\"#; s#__ALERTMANAGER_CHECKSUM__#\"$am_sum\"#; s#__PROMETHEUS_CHECKSUM__#\"$prom_sum\"#" \
     "$ROOT/deploy/monitoring/k8s/monitoring.yaml" | kubectl apply -f -
   for d in prometheus alertmanager kube-state-metrics; do
     kubectl rollout status -n cp-monitoring "deploy/$d" --timeout=5m
