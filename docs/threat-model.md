@@ -694,6 +694,23 @@ unclassified one. Tests: `tests/test_shared_isolation_regressions.py`.
 | TM-XFER-7 | Medium | **Moved rows, stranded data.** Integration rows kept the source's tenant while their secrets moved (loaders failed); analytics session files stayed under the source's tenant folder (the new owner's session found nothing). | Integrations are revoked (above); session files move to the new tenant's folder with their resource. |
 | TM-XFER-8 | Low | **One tenant learning another's pipelines.** The S3 prefix-conflict check compared against every tenant's pipelines. | Only the organization's own pipelines. |
 
+### Free organizations per account (decided)
+
+Found open by the API bug hunt ("no per-account cap on Free organizations"); the owner decided that
+one account may create at most 4 Free organizations. Tests: `tests/test_free_org_cap.py`, also run
+with the metadata store on Postgres (concurrent creations).
+
+| ID | Severity | Threat | Mitigation |
+|---|---|---|---|
+| TM-FREEORG-1 | Medium | **One account made Free organizations without end,** each with its own Free allowance (compute, storage, projects), through the console, `POST /v1/signup` or a first Git sign-in. | Every self-serve creation of a Free organization checks its creator first (`limits.check_free_orgs`): at `CP_MAX_FREE_ORGS_PER_ACCOUNT` (4) Free organizations still held, it is refused (403 `limit_reached`, "Delete an unused Free organization, or upgrade one to a paid plan."). The console counts per Strata account; `/v1/signup` and Git sign-up, which have no account, per address. Counted by **creator** (`tenants.created_by_account` / `created_by_email`, which never change), not by current owner, so handing organizations to throwaway accounts frees nothing. Paid organizations aren't counted; offboarded ones stop counting; an upgrade frees a slot, and moving one back to Free is refused over the cap (`check_free_org_downgrade`). Two creations at once take turns on a Postgres advisory lock per creator, held until the new tenant is committed. Platform onboarding (`POST /v1/tenants`) is exempt and unattributed. Existing tenants were attributed by migration 0037 (an organization's first membership; a sign-up's first user); accounts already over the cap keep what they have. `test_console_fifth_free_org_is_refused_and_paid_ones_are_not_counted`, `test_v1_signup_fifth_free_tenant_for_one_address_is_refused`, `test_git_first_sign_in_is_capped_per_address`, `test_handing_an_org_to_another_owner_frees_no_slot`, `test_concurrent_creations_never_exceed_the_cap`. |
+
+What remains, accepted: the cap is per account, and another account takes another confirmed address
+(and sign-ups are limited per client address, SR-13). On `/v1/signup` the address isn't confirmed
+when the tenant is made, so a stranger who signs up four times with someone's address uses up that
+address's allowance on `/v1/signup` and Git sign-up (not their console account's, which counts by
+account only); the stray tenants can be offboarded by an operator. On SQLite (development) the turn-
+taking is within one process only.
+
 ### Infrastructure, deployment and CI
 
 A threat-model pass over AWS staging's Terraform (`deploy/aws/terraform`), the Helm chart, the
@@ -798,8 +815,6 @@ that flow in tests.
   the plan's allowance, budget or cap (Free projects can't run up a bill), and anonymous requests are
   limited per address. Revisit with per-project wake limits if abuse is seen. The SQL editor's
   routes (`/pg/v1/*`), which name a branch, check the `service_role` key first (TM-ACCESS-8).
-- **No per-account cap on Free organizations.** One account can create many Free organizations,
-  each with its own Free allowance. Open: whether to cap them per account is the owner's decision.
 - **The Postgres endpoint's TLS authenticates no server** (TM-PGEP-3). Strings say
   `sslmode=require` and PgBouncer has no SCRAM channel binding, so someone on a client's network
   path can relay its sign-in. Handing out CloudNativePG's own CA was assessed and not done (the

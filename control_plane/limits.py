@@ -3,8 +3,9 @@ workspace, project and entity scope, each shown with current use and headroom (L
 from __future__ import annotations
 
 import re
+import threading
 
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session
 
 from . import clock, errors, shared
@@ -263,3 +264,106 @@ def project_limits(db: Session, proj: Project, registry) -> list[dict]:
 def _line(scope_type: str, scope_id: str, name: str, used: int, limit: int) -> dict:
     return {"scope": f"{scope_type}:{scope_id}", "name": name, "limit": limit, "used": used,
             "headroom": max(0, limit - used) if limit else None}
+
+
+# ---- Free organizations per account -------------------------------------------------------------------
+
+# One creator's Free-organization creations (and moves to a Free plan) take turns: on Postgres, a
+# transaction-scoped advisory lock per creator key, held until the new tenant is committed, so two
+# creations at once can't both count 3 and make 5. Keys are taken in sorted order (no deadlock).
+FREE_ORG_LOCK = 7465
+GONE_STATES = ("offboarding", "deleted")
+# SQLite (development, tests): one at a time in this process, until the transaction that took it ends.
+_local_free_org_lock = threading.Lock()
+
+
+def free_plan_names() -> tuple[str, ...]:
+    from .plans import PLANS
+
+    return tuple(sorted(name for name, plan in PLANS.items() if not plan.paid))
+
+
+def creator_email(email: str | None) -> str | None:
+    """The address a tenant is attributed to: trimmed, lower case (as Strata stores its accounts')."""
+    return (email or "").strip().lower() or None
+
+
+def free_orgs_used(db: Session, *, account_id: str | None = None, email: str | None = None) -> int:
+    """Free organizations a creator still holds: tenants on a plan that isn't paid, not offboarded,
+    that this Strata account created (`account_id`), or else that were created with this address
+    (`email`: POST /v1/signup and Git sign-up, which have no account). Who owns them now doesn't
+    matter, so handing one to another account frees no slot."""
+    if account_id:
+        who = Tenant.created_by_account == account_id
+    elif email:
+        who = Tenant.created_by_email == email
+    else:
+        return 0
+    return count_live(db, Tenant, who, Tenant.plan.in_(free_plan_names()), Tenant.state.notin_(GONE_STATES))
+
+
+def _lock_creator(db: Session, account_id: str | None, email: str | None) -> None:
+    keys = sorted(k for k in (account_id and f"account:{account_id}", email and f"email:{email}") if k)
+    if db.get_bind().dialect.name == "postgresql":
+        from sqlalchemy import text
+
+        for k in keys:
+            db.execute(text("SELECT pg_advisory_xact_lock(:ns, hashtext(:k))"), {"ns": FREE_ORG_LOCK, "k": k})
+        return
+    db.connection()  # begins the transaction whose end releases the lock
+    root = db.get_transaction()
+    if db.info.get("free_org_lock") is root:
+        return
+    if not _local_free_org_lock.acquire(timeout=30):
+        raise errors.Unavailable("another organization is being created", retry_after=1,
+                                 next_step="Try again in a moment.")
+    db.info["free_org_lock"] = root
+
+
+@event.listens_for(Session, "after_transaction_end")
+def _release_local_free_org_lock(session, transaction) -> None:
+    if session.info.get("free_org_lock") is transaction:
+        del session.info["free_org_lock"]
+        _local_free_org_lock.release()
+
+
+def check_free_orgs(db: Session, settings: Settings, *, account_id: str | None = None,
+                    email: str | None = None) -> None:
+    """Before a new Free organization: refused (403, `limit_reached`) when its creator already
+    holds CP_MAX_FREE_ORGS_PER_ACCOUNT (4) of them. A Strata account counts by the account, a
+    sign-up without one by its address. Holds the creator's lock until the transaction ends, so the
+    caller creates the tenant in this same transaction. Accounts already over the cap keep what
+    they have; they only can't add to it."""
+    cap = settings.max_free_orgs_per_account
+    if not cap or not (account_id or email):
+        return
+    _lock_creator(db, account_id, email)
+    used = free_orgs_used(db, account_id=account_id, email=None if account_id else email)
+    if used >= cap:
+        raise errors.LimitReached(
+            f"this account already has {used} Free organizations (the limit is {cap})",
+            scope=f"account:{account_id}" if account_id else "signup",
+            next_step="Delete an unused Free organization, or upgrade one to a paid plan.",
+            limit=cap, used=used, limit_name="free_organizations", upgrade_path="payg")
+
+
+def check_free_org_downgrade(db: Session, settings: Settings, t: Tenant, plan: str) -> None:
+    """A paid organization moved to a Free plan counts again, so the move is refused while the
+    account that created it already holds the cap. Tenants a platform administrator onboarded
+    (no creator) are never counted."""
+    from .plans import PLANS
+
+    if plan not in free_plan_names() or t.plan not in PLANS or not PLANS[t.plan].paid:
+        return
+    cap = settings.max_free_orgs_per_account
+    if not cap or not (t.created_by_account or t.created_by_email):
+        return
+    _lock_creator(db, t.created_by_account, t.created_by_email)
+    used = free_orgs_used(db, account_id=t.created_by_account, email=t.created_by_email)
+    if used >= cap:
+        raise errors.LimitReached(
+            f"the account that created this organization already has {used} Free organizations "
+            f"(the limit is {cap})", scope=f"tenant:{t.id}",
+            next_step="It stays on its paid plan. The account can first delete an unused Free "
+                      "organization, or upgrade one to a paid plan.",
+            limit=cap, used=used, limit_name="free_organizations")

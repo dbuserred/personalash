@@ -50,6 +50,12 @@ class Tenant(TimestampMixin, Base):
     onboarding_checks: Mapped[dict] = mapped_column(JSON, default=dict)
     # The cell that serves this tenant within its home region (HA-07).
     cell: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    # Who created it, for the per-account cap on Free organizations (limits.check_free_orgs): the
+    # Strata account (console), and the address it was created with (the account's at the time, or
+    # the one given to POST /v1/signup or Git sign-up, lower case). Neither changes when ownership
+    # does. Both None for tenants a platform administrator onboarded (POST /v1/tenants).
+    created_by_account: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    created_by_email: Mapped[str | None] = mapped_column(String(320), nullable=True, index=True)
 
 
 class Workspace(TimestampMixin, Base):

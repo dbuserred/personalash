@@ -97,6 +97,9 @@ class Settings:
     # Cells in this region (HA-07): tenants are assigned to one; a controller serves its cells.
     cells: tuple[str, ...] = ("cell-1",)
     max_tenants_per_cell: int = 1000
+    # Free organizations (tenants on a plan that isn't paid) one account may have created and still
+    # hold (limits.check_free_orgs; docs/strata.md, "Plans and limits"). 0 = no cap.
+    max_free_orgs_per_account: int = 4
     # ---- public free tier ----
     # Alert delivery (OBS-04). Email goes through this SMTP relay; unset, email channels report
     # that delivery is not configured. Webhooks must be https to public addresses unless
@@ -309,6 +312,7 @@ class Settings:
             directory_url=e("CP_DIRECTORY_URL", ""),
             cells=tuple(c.strip() for c in e("CP_CELLS", "cell-1").split(",") if c.strip()),
             max_tenants_per_cell=int(e("CP_MAX_TENANTS_PER_CELL", str(cls.max_tenants_per_cell))),
+            max_free_orgs_per_account=int(e("CP_MAX_FREE_ORGS_PER_ACCOUNT", str(cls.max_free_orgs_per_account))),
             smtp_host=e("CP_SMTP_HOST", ""),
             smtp_port=int(e("CP_SMTP_PORT", "25")),
             smtp_from=e("CP_SMTP_FROM", cls.smtp_from),

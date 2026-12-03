@@ -1892,10 +1892,19 @@ function errorBox(e, title) {
     const name = h('input', { type: 'text', id: 'org-name', maxlength: '100', required: true, value: local_ + "'s Org", autofocus: true });
     const plan = selectEl('org-plan', [['free', 'Free – $0/month'], ['pro', 'Pro – pay as you go']], null, 'free');
     const planHint = h('div', { class: 'hint' });
+    // An account may hold a limited number of Free organizations it created (CP_MAX_FREE_ORGS_PER_ACCOUNT);
+    // the server refuses one more (403, limit_reached) and the form shows its message.
+    const fo = me.free_organizations || {};
+    const freeFull = !!fo.limit && fo.used >= fo.limit;
+    const freeNote = h('div', { class: 'notice warn small mt', role: 'status', hidden: true },
+      h('strong', { text: "You've reached the limit of " + fo.limit + ' Free organizations' }),
+      h('p', { text: 'Delete an unused Free organization, or upgrade one to a paid plan. Or choose Pro for this one.' }));
     function updHint() {
       planHint.textContent = plan.value === 'pro'
         ? 'Usage-based compute and storage with no monthly minimum. Up to 100 projects, 100 GB of storage, and databases that don\'t have to pause when idle.'
-        : '2 projects and 1 GB of storage. Databases pause when idle and wake on the next request.';
+        : '2 projects and 1 GB of storage. Databases pause when idle and wake on the next request.'
+          + (fo.limit ? ' An account can create up to ' + fo.limit + ' Free organizations.' : '');
+      freeNote.hidden = !(freeFull && plan.value === 'free');
     }
     plan.addEventListener('change', updHint); updHint();
     const aud = selectEl('org-aud', AUDIENCE, 'Choose one');
@@ -1909,7 +1918,7 @@ function errorBox(e, title) {
       h('h1', { text: 'Create a new organization' }),
       h('p', { class: 'muted', text: 'Organizations hold your projects and your plan. You can create more later, for example one per client or team.' }),
       h('div', { class: 'field' }, h('label', { for: 'org-name', text: 'Name' }), name, h('div', { class: 'hint', text: "Your company, team or project name. You can change it later." })),
-      h('div', { class: 'field' }, h('label', { for: 'org-plan', text: 'Plan' }), plan, planHint),
+      h('div', { class: 'field' }, h('label', { for: 'org-plan', text: 'Plan' }), plan, planHint, freeNote),
       h('details', { class: 'survey' },
         h('summary', null, h('span', { text: 'Help us improve Strata' }), h('span', { class: 'muted small', text: ' (optional)' })),
         h('div', { class: 'survey-body' },

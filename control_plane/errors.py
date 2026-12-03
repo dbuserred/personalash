@@ -70,6 +70,12 @@ class ResumesBusy(QuotaExceeded):
     accepted waits for a slot in arrival order rather than failing (workflows.resume_one)."""
 
 
+class LimitReached(ControlPlaneError):
+    """A count limit that waiting doesn't lift, such as an account's Free organizations
+    (limits.check_free_orgs). 403, not 429: clients that retry 429 must not retry this."""
+    status_code, code = 403, "limit_reached"
+
+
 class Throttled(ControlPlaneError):
     status_code, code = 429, "throttled"
 
