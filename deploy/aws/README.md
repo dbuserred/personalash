@@ -645,7 +645,7 @@ probes).
 What it adds, per region, in its own namespace `cp-cache` (`k8s/cache.yaml`; Pod Security
 `restricted`):
 
-- **one Valkey 8.1** (`valkey/valkey:8.1.11-alpine`, pinned by digest; BSD-3-Clause), a StatefulSet
+- **one Valkey 8.1** (`valkey/valkey:8.1.12-alpine`, pinned by digest; BSD-3-Clause), a StatefulSet
   of one with its **append-only file** (`appendfsync everysec`) on a 10 GiB `cp-gp3` volume,
   `maxmemory 1gb` and `noeviction`, `databases 1`, the `default` user off. Every project shares it,
   each as its own ACL user limited to `p:<project>:*` (control_plane/strata/cache/acl.py);

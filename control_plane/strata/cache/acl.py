@@ -1,7 +1,7 @@
 """Who may run what on the customer cache: one Valkey ACL user per project, its key and channel
 patterns, the commands it may run, and its passwords.
 
-Verified on the pinned server (Valkey 8.1.11, the image deploy/aws/k8s/cache.yaml runs; the tests
+Verified on the pinned server (Valkey 8.1.12, the image deploy/aws/k8s/cache.yaml runs; the tests
 run against the same binary with CP_TEST_CACHE_URL). An ACL key pattern (`~p:<project>:*`) is
 checked against a command's *key arguments* only:
 

@@ -2224,7 +2224,7 @@ r.set(pre + "greeting", "hello", ex=60)   # the HTTP API's "greeting"
 
 Over TLS `SCAN`, `KEYS`, `RANDOMKEY`, `DBSIZE`, `INFO`, `CLIENT LIST` and `CLIENT TRACKING` are
 refused (`NOPERM`): Valkey checks a user's key pattern against a command's key arguments only, and
-these take none, so they would show every project's key names (verified on the pinned 8.1.11). To
+these take none, so they would show every project's key names (verified on the pinned 8.1.12). To
 list keys, use the HTTP API's `SCAN` or keep an index (a set) of your own. `SUBSCRIBE` and `PUBLISH`
 work on channels starting with `p:<project>:`.
 
@@ -2259,7 +2259,7 @@ anon key, and checks that A's own reads still work.
 
 ### Licences
 
-  * **Valkey** (`valkey/valkey:8.1.11-alpine`, pinned by digest): BSD-3-Clause, © the Valkey
+  * **Valkey** (`valkey/valkey:8.1.12-alpine`, pinned by digest): BSD-3-Clause, © the Valkey
     contributors (and Redis Ltd. for code from before the fork). Unmodified; we run the upstream
     image.
   * **redis_exporter** (`oliver006/redis_exporter:v1.97.0`, pinned by digest; the cache's metrics):

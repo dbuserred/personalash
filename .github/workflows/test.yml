@@ -70,7 +70,7 @@ jobs:
       # contract against a real Valkey as well as in-process. The same image the rehearsal and kind
       # deploy (deploy/aws/k8s/valkey.yaml, deploy/ci/valkey.yaml), pinned by tag and digest.
       valkey:
-        image: valkey/valkey:8.1.11-alpine@sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a
+        image: valkey/valkey:8.1.12-alpine@sha256:9971099af41c36e887aabdfe22b80c0fe45df949163dfc9cb434febc57cfc3fc
         ports: ["6379:6379"]
         options: >-
           --health-cmd "valkey-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10

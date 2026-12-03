@@ -11,7 +11,7 @@
 # made by cache.py (a Network Load Balancer on AWS, ClusterIP on kind).
 #
 # Third-party images are pinned by tag and digest, both at least 14 days old when pinned:
-#   valkey/valkey 8.1.11-alpine (released 2026-10-27; BSD-3-Clause)
+#   valkey/valkey 8.1.12-alpine (released 2026-11-18, a security release; BSD-3-Clause)
 #   oliver006/redis_exporter v1.97.0 (released 2026-11-04; MIT)
 apiVersion: v1
 kind: Namespace
@@ -46,7 +46,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: valkey
-          image: valkey/valkey:8.1.11-alpine@sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a
+          image: valkey/valkey:8.1.12-alpine@sha256:9971099af41c36e887aabdfe22b80c0fe45df949163dfc9cb434febc57cfc3fc
           command: ["valkey-server", "/etc/valkey/valkey.conf"]
           ports:
             - {containerPort: 6379, name: valkey}
