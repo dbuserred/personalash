@@ -476,7 +476,14 @@ def test_only_the_service_role_key_opens_the_http_api(cc, capp):
     url = f"/p/{pid}/cache/v1"
     for h, status in (({"apikey": p["api"]["anon_key"]}, 403), ({"Authorization": "Bearer " + p["api"]["anon_key"]}, 403),
                       ({"Authorization": "Bearer " + user_jwt}, 403), ({}, 401), ({"apikey": "garbage"}, 401),
-                      ({"Authorization": "Bearer " + forged}, 401), (svc(q), 401)):
+                      ({"Authorization": "Bearer " + forged}, 401), (svc(q), 401),
+                      # Another project's credential beside this project's public anon key (or even
+                      # its service key) is invalid here, never judged by role: every key presented
+                      # must be this project's (the access matrix's b_user).
+                      ({"apikey": p["api"]["anon_key"], "Authorization": "Bearer " + q["api"]["anon_key"]}, 401),
+                      ({"apikey": p["api"]["anon_key"], **svc(q)}, 401),
+                      ({"apikey": p["api"]["service_role_key"], **svc(q)}, 401),
+                      ({"apikey": q["api"]["service_role_key"], **svc(p)}, 401)):
         r = cc.post(url, json=["GET", "k"], headers=h)
         assert r.status_code == status, (h, r.text)
         assert "\"v\"" not in r.text

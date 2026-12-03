@@ -1859,7 +1859,7 @@ deploy() {
     engine_own_superuser
   fi
   pg_endpoint "$mode"
-  strata_cache "$mode" "$image" "$([ "$mode" = rehearsal ] && echo Never || echo IfNotPresent)"
+  strata_cache "$mode" "$image" "$([ "$mode" = rehearsal ] && rehearsal_pull "$image" || echo IfNotPresent)"
   control_plane_secret "$mode"
   if [ "$mode" != rehearsal ] && [ "$mode" = "$WRITER" ]; then
     ensure_directory_db "$image"

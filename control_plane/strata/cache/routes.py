@@ -73,20 +73,28 @@ def _caller(db, platform, proj, apikey: str | None, authorization: str | None) -
     from ..dataplane import project_secret
 
     bearer = authorization[7:].strip() if (authorization or "").lower().startswith("bearer ") else None
-    key = apikey or bearer
-    if not key:
+    presented = [k for k in (apikey, bearer) if k]
+    if not presented:
         raise errors.Unauthorized("no API key", next_step="Send the project's service_role key: "
                                                           "Authorization: Bearer <key>.")
     row, secret = project_secret(db, platform, proj, create=False)
-    claims = None
-    if row is not None:
+
+    def _claims(key: str) -> dict | None:
+        if row is None:
+            return None
         try:
-            claims = tokens.verify(key, secret)
+            c = tokens.verify(key, secret)
         except Exception:  # noqa: BLE001 - malformed: not one of this project's keys
-            claims = None
-    if not claims or claims.get("ref") != proj.id or claims.get("gen") != row.generation:
+            return None
+        return c if c and c.get("ref") == proj.id and c.get("gen") == row.generation else None
+
+    # Every credential presented must be this project's, as on the rest of the data plane: another
+    # project's token beside this project's (public) anon key is invalid (401), never judged by role.
+    checked = [_claims(k) for k in presented]
+    if any(c is None for c in checked):
         raise errors.Unauthorized("invalid API key", next_step="Use a current key from the project's API page.")
-    if claims.get("role") != "service_role":
+    claims = checked[-1]  # the bearer when there is one, as elsewhere: it says who is calling
+    if any(c.get("role") != "service_role" for c in checked):
         raise errors.Forbidden("Strata Cache's HTTP API takes the project's service_role key only", scope=proj.id,
                                policy="cache-service-role",
                                next_step="Call it from your server with the service_role key; anon keys and "
