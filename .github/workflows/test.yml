@@ -632,7 +632,7 @@ jobs:
             echo "CP_POLICY_UNSIGNED_IMAGE=$unsigned"
           } >> "$GITHUB_ENV"
           # The registry has it now; drop the host's copies (every tag, so the layers go) and the build cache.
-          docker image rm control-plane:ci kind-registry:5000/control-plane:ci kind-registry:5000/control-plane-unsigned:ci
+          docker image rm control-plane:ci localhost:5000/control-plane:ci localhost:5000/control-plane-unsigned:ci
           docker builder prune -af >/dev/null
           df -h /
       # ---- end of admission policies: sign the image -------------------------------------------

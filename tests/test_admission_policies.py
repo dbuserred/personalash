@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -458,3 +459,23 @@ def test_deploy_sh_parses_and_has_the_commands():
         assert subprocess.run(["bash", "-n", str(ROOT / f)]).returncode == 0, f
     assert 'policies) policies_cmd "${pos[@]}" ;;' in DEPLOY and 'sign) sign_images "$image" ;;' in DEPLOY
     assert "deploy/aws/deploy.sh policies [install|report|selftest|remove]" in DEPLOY
+
+
+def test_the_rehearsal_pushes_through_localhost_and_the_cluster_pulls_the_same_digest(tmp_path):
+    # CI's Docker refused plain HTTP to kind-registry:5000 (only localhost may skip TLS), so the
+    # runner pushes and signs through localhost:<port>; the nodes pull that digest as kind-registry.
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    log = tmp_path / "docker.log"
+    (fake / "docker").write_text(
+        "#!/usr/bin/env bash\n"
+        f"echo \"$*\" >> {log}\n"
+        "if [ \"$1\" = push ]; then echo \"ci: digest: sha256:" + "a" * 64 + " size: 1\"; fi\n")
+    (fake / "docker").chmod(0o755)
+    env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp_path)}
+    r = subprocess.run(["bash", str(ROOT / "deploy/ci/kind_publish.sh"), "control-plane:ci", "control-plane-unsigned",
+                        "--unsigned"], capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "kind-registry:5000/control-plane-unsigned@sha256:" + "a" * 64
+    assert "push localhost:5000/control-plane-unsigned:ci" in log.read_text()
+    assert "kind-registry" not in log.read_text()

@@ -17,14 +17,18 @@ src="${1:-}"; name="${2:-}"; unsigned="${3:-}"
 [ -n "$src" ] && [[ "$name" =~ ^[a-z0-9][a-z0-9._/-]*$ ]] || die "usage: kind_publish.sh <local image> <name> [--unsigned]"
 case "$unsigned" in ""|--unsigned) ;; *) die "unknown option $unsigned" ;; esac
 registry="${KIND_REGISTRY:-kind-registry:5000}"
+# The runner reaches the same registry on its published port. Docker only speaks plain HTTP to
+# localhost (it refused kind-registry:5000, though /etc/hosts points that at 127.0.0.1), so the
+# push and the signing go through localhost; the cluster pulls the same digest as kind-registry.
+push_registry="${KIND_PUSH_REGISTRY:-localhost:${registry##*:}}"
 keys="${RUNNER_TEMP:?RUNNER_TEMP (a GitHub Actions runner) holds the run key}"
 
-tag="$registry/$name:ci"
+tag="$push_registry/$name:ci"
 docker tag "$src" "$tag"
-# Docker trusts a registry on 127.0.0.0/8 over plain HTTP; kind-action maps kind-registry there.
-out="$(docker push "$tag")" || die "could not push $tag: $out"
+out="$(docker push "$tag" 2>&1)" || die "could not push $tag: $out"
 digest="$(printf '%s\n' "$out" | sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' | tail -1)"
 [ -n "$digest" ] || die "no digest in docker push's output for $tag"
+push_ref="$push_registry/$name@$digest"
 ref="$registry/$name@$digest"
 
 if [ -z "$unsigned" ]; then
@@ -32,6 +36,6 @@ if [ -z "$unsigned" ]; then
     # One key pair per run, never stored: the cluster it is trusted by lives as long as the run.
     (cd "$keys" && COSIGN_PASSWORD="" cosign generate-key-pair >/dev/null)
   fi
-  COSIGN_PASSWORD="" bash "$(dirname "$0")/sign_image.sh" "$ref" --key "$keys/cosign.key" >&2
+  COSIGN_PASSWORD="" bash "$(dirname "$0")/sign_image.sh" "$push_ref" --key "$keys/cosign.key" >&2
 fi
 echo "$ref"
