@@ -550,17 +550,27 @@ class Controller:
 
     # -- schedules ----------------------------------------------------------------------------------
     def _ensure_schedules(self) -> None:
-        with self.p.sessions() as db:
-            for adapter in self.p.registry.all():
-                for trig in adapter.manifest.triggers:
-                    if not trig.on.startswith("schedule:"):
+        """Each adapter's scheduled workflows have a row. Every process that builds a Controller (the
+        API's and each controller replica) does this at start, so two can find a row missing at the
+        same moment: the second insert loses on the key, and that schedule is there all the same.
+        Each row is its own transaction, so one lost race never undoes another's insert."""
+        from sqlalchemy.exc import IntegrityError
+
+        for adapter in self.p.registry.all():
+            for trig in adapter.manifest.triggers:
+                if not trig.on.startswith("schedule:"):
+                    continue
+                sid = f"{adapter.manifest.service}:{trig.workflow}"
+                with self.p.sessions() as db:
+                    if db.get(Schedule, sid) is not None:
                         continue
-                    sid = f"{adapter.manifest.service}:{trig.workflow}"
-                    if db.get(Schedule, sid) is None:
-                        interval = int(trig.on.split(":", 1)[1])
-                        db.add(Schedule(id=sid, workflow=trig.workflow, interval_s=interval,
-                                        next_run_at=clock.now() + timedelta(seconds=interval)))
-            db.commit()
+                    interval = int(trig.on.split(":", 1)[1])
+                    db.add(Schedule(id=sid, workflow=trig.workflow, interval_s=interval,
+                                    next_run_at=clock.now() + timedelta(seconds=interval)))
+                    try:
+                        db.commit()
+                    except IntegrityError:
+                        db.rollback()  # another process made it first
 
     def run_schedules(self) -> int:
         if not self.handles_global:
