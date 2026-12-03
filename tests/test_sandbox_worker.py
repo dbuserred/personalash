@@ -286,7 +286,8 @@ def fake_dbt_worker(tmp_path, tmp_path_factory, monkeypatch):
                   "exec(compile(a[1], '<string>', 'exec'), {'__name__': '__main__'})\n")
     py.chmod(0o755)
     monkeypatch.setenv("CP_TEST_DBT_PYTHON", str(py))
-    w = sandbox_worker.start(tmp_path, tmp_path_factory.getbasetemp(), "remote", dbt_slots=1)
+    # A dbt worker, as deployed (no analytics sessions: process mode is allowed there).
+    w = sandbox_worker.start(tmp_path, tmp_path_factory.getbasetemp(), "remote", dbt_slots=1, kind="dbt")
     monkeypatch.setenv("CP_SANDBOX_URL", w.url)
     monkeypatch.setenv("CP_SANDBOX_TOKEN", w.token)
     yield w

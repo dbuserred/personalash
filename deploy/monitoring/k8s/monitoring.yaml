@@ -49,16 +49,18 @@ data:
         authorization:
           credentials_file: /etc/prometheus/secrets/metrics-token
         static_configs: [{targets: ["cp-control-plane.cp.svc:8080"]}]
-      # Every sandbox worker (chart: sandbox.enabled; control_plane/sandbox.py): its jobs, their
-      # time and failures, busy slots and its runtime (cp_sandbox_*). None when the workers are off.
+      # Every sandbox worker, analytics and dbt (chart: sandbox.enabled; control_plane/sandbox.py):
+      # its jobs, their time and failures, busy slots, its kind and runtime (cp_sandbox_*). None when
+      # the workers are off. With the workers' own token (the chart's sandbox Secret, key
+      # metrics-token, which deploy.sh copies here), never the API's: a worker doesn't hold that one.
       - job_name: cp-sandbox
         metrics_path: /metrics
         authorization:
-          credentials_file: /etc/prometheus/secrets/metrics-token
+          credentials_file: /etc/prometheus/secrets/sandbox-metrics-token
         kubernetes_sd_configs: [{role: pod, namespaces: {names: [cp]}}]
         relabel_configs:
           - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_component]
-            regex: sandbox
+            regex: sandbox|sandbox-dbt
             action: keep
           - source_labels: [__meta_kubernetes_pod_container_port_name]
             regex: http

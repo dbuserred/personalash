@@ -16,8 +16,14 @@
 #      that systemd stops only containerd's own process on a restart (KillMode=process: the shims and
 #      every running container stay), restarts containerd, and checks that every container that ran
 #      before still runs with the same PID. A failure puts the old file back and stops the pod.
-# The DaemonSet updates one node at a time. A node that reboots runs it again (AL2023's nodeadm
-# writes config.toml anew on boot); until it has, a gVisor pod on that node waits.
+# One node at a time: the DaemonSet updates one node at a time (maxUnavailable 1), and a first
+# install too, because deploy.sh labels one node, waits for its installer, then labels the next
+# (deploy.sh gvisor; TM-SANDBOX-9). The restart refuses to go ahead when the running containers
+# can't be listed (an unreadable list would compare equal after it). A node that reboots runs it
+# again (AL2023's nodeadm writes config.toml anew on boot); until it has, a gVisor pod on that node
+# waits. hostPID is the pod's, so the long-running container has it too (Kubernetes has no
+# per-container hostPID): it runs as a uid nothing on the node uses, with no capability, so it can
+# read no other process's /proc/<pid>/environ or memory.
 #
 # Remove gVisor from a node: unlabel it, delete the lines between the markers in config.toml and
 # restart containerd (pods running under runsc must be gone first); /opt/gvisor can then go.
@@ -43,7 +49,7 @@ metadata:
   annotations:
     ignore-check.kube-linter.io/privileged-container: "Installs runsc on the node and restarts containerd there (nsenter into PID 1's namespaces): only a privileged container can. Its init container alone; the image is pinned by digest and the release by sha512; kube-system only, on labelled nodes."
     ignore-check.kube-linter.io/privilege-escalation-container: "Follows from privileged (the init container that installs runsc on the node); the long-running container is unprivileged and cannot escalate."
-    ignore-check.kube-linter.io/run-as-non-root: "The init container writes /opt/gvisor and /etc/containerd on the node and restarts containerd, as root; the long-running container runs as uid 100."
+    ignore-check.kube-linter.io/run-as-non-root: "The init container writes /opt/gvisor and /etc/containerd on the node and restarts containerd, as root; the long-running container runs as uid 64321, which nothing on the node uses."
     ignore-check.kube-linter.io/host-pid: "nsenter -t 1 reaches the node's mount, PID and other namespaces through PID 1, instead of mounting the node's filesystem into the pod."
 spec:
   selector:
@@ -171,8 +177,14 @@ spec:
               grep -q 'io.containerd.runsc.v1' "$W/dump.toml" || { host rm -f "$NEW"; die "the runsc handler is missing from containerd's view of the new config; nothing changed"; }
               killmode="$(host systemctl show -p KillMode containerd)"
               [ "$killmode" = KillMode=process ] || { host rm -f "$NEW"; die "containerd.service has $killmode: a restart would stop every container on the node; nothing changed"; }
-              tasks() { host ctr -n k8s.io tasks ls 2>/dev/null | awk '$3 == "RUNNING" {print $1, $2}' | sort; }
-              tasks > "$W/before"
+              # The running containers, or a failure: an unreadable list must not compare equal to another.
+              tasks() {
+                host ctr -n k8s.io tasks ls > "$W/tasks.raw" 2> "$W/tasks.err" || { cat "$W/tasks.err" >&2; return 1; }
+                awk '$3 == "RUNNING" {print $1, $2}' "$W/tasks.raw" | sort
+              }
+              tasks > "$W/before" || { host rm -f "$NEW"; die "can't list the running containers (ctr tasks ls); nothing changed"; }
+              # This pod's own containers run here: an empty list means the listing is wrong, not the node empty.
+              [ -s "$W/before" ] || { host rm -f "$NEW"; die "ctr listed no running containers; nothing changed"; }
               host cp -p "$CONF" "$BACKUP"
               host mv "$NEW" "$CONF"
               log "restarting containerd ($(wc -l < "$W/before") containers running)"
@@ -190,7 +202,7 @@ spec:
                 die "containerd didn't come back with the new config: the old one is back"
               fi
               sleep 5
-              tasks > "$W/after"
+              tasks > "$W/after" || die "can't list the running containers after the restart (ctr tasks ls)"
               lost="$(comm -23 "$W/before" "$W/after")"
               if [ -n "$lost" ]; then
                 echo "$lost" >&2
@@ -207,13 +219,14 @@ spec:
           volumeMounts:
             - {name: work, mountPath: /work}
       containers:
-        # Keeps the pod (and so the DaemonSet's rollout status) up once the install is done.
+        # Keeps the pod (and so the DaemonSet's rollout status) up once the install is done. A uid of
+        # its own (the pod's hostPID applies to it as well).
         - name: done
           image: curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
           command: ["sleep", "2147483647"]
           securityContext:
             runAsNonRoot: true
-            runAsUser: 100
+            runAsUser: 64321
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: {drop: ["ALL"]}

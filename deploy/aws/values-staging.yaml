@@ -56,16 +56,26 @@ persistence:
 networkPolicy:
   enabled: true
 
-# Sandbox workers (docs/strata.md, "Sandbox workers"): analytics runners and dbt run in their own
-# pods, which mount only the sessions and datasets folders of the EFS volume (datasets read-only),
-# hold no control-plane secret, and may reach only DNS and the engine. Two small workers (250m, 1Gi
-# requested; 3Gi limit: 2 analytics runners and 1 dbt run each) fit the three m7i.large nodes.
+# Sandbox workers (docs/strata.md, "Sandbox workers"): analytics runners and dbt run in pods of
+# their own, which hold no control-plane secret. The analytics workers mount only the sessions and
+# datasets folders of the EFS volume (datasets read-only) and reach nothing; the dbt workers mount no
+# data at all and may reach only DNS and the engine (TM-SANDBOX-11). Two small analytics workers
+# (250m, 1Gi requested; 3Gi limit: 3 analytics runners each) and two dbt workers (100m, 768Mi; one
+# run each) fit the three m7i.large nodes. Scratch space is bounded: /tmp has a sizeLimit and each
+# pod an ephemeral-storage limit (TM-SANDBOX-12).
 # Under runc for now: gVisor (runtimeClassName: gvisor) waits until the kind rehearsal has proved the
-# installer (k8s/gvisor.yaml) in CI. Rollback: enabled: false and deploy again.
+# installer (k8s/gvisor.yaml) in CI; until then dbt runs in process mode, on the dbt workers only.
+# Rollback: enabled: false and deploy again.
 sandbox:
   enabled: true
   runtimeClassName: ""
   replicas: 2
   resources:
-    requests: {cpu: 250m, memory: 1Gi}
-    limits: {memory: 3Gi}
+    requests: {cpu: 250m, memory: 1Gi, ephemeral-storage: 256Mi}
+    limits: {memory: 3Gi, ephemeral-storage: 2Gi}
+  dbt:
+    replicas: 2
+    slots: 1
+    resources:
+      requests: {cpu: 100m, memory: 768Mi, ephemeral-storage: 512Mi}
+      limits: {memory: 3Gi, ephemeral-storage: 6Gi}

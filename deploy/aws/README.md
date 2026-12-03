@@ -741,11 +741,12 @@ the cluster instead (`k8s/valkey.yaml`, with a generated token).
 
 ## Sandbox workers and gVisor
 
-Customer code (analytics runners and dbt) runs in its own pods, `cp-control-plane-sandbox`, not in
-the API's and the controller's (docs/strata.md, "Sandbox workers"; TM-SANDBOX-8). Staging has
-them **on, under runc**: `sandbox.enabled: true` in `values-staging.yaml`, two workers with 250m
-CPU and 1Gi requested each (3Gi limit: 2 analytics runners and 1 dbt run per worker), on the
-existing nodes. gVisor (`sandbox.runtimeClassName: gvisor`) is proved first in CI: the kind
+Customer code runs in its own pods, not in the API's and the controller's (docs/strata.md,
+"Sandbox workers"; TM-SANDBOX-8): analytics runners in `cp-control-plane-sandbox`, dbt in
+`cp-control-plane-sandbox-dbt`, which mounts no data at all (TM-SANDBOX-11). Staging has them
+**on, under runc**: `sandbox.enabled: true` in `values-staging.yaml`, two analytics workers with
+250m CPU and 1Gi requested each (3Gi limit: 3 analytics runners per worker) and two dbt workers
+(100m, 768Mi; one run each), on the existing nodes. gVisor (`sandbox.runtimeClassName: gvisor`) is proved first in CI: the kind
 rehearsal (`values-rehearsal.yaml`) runs its workers under gVisor and checks them end to end.
 
 **Turn the workers on or off:** `sandbox.enabled` in `values-staging.yaml`, then deploy both
@@ -756,8 +757,10 @@ in flight on a stopped worker fails as interrupted; start it again.
 **Turn gVisor on:** `sandbox.runtimeClassName: gvisor`, then deploy. Before the chart, `deploy.sh`:
 
 1. labels the nodes `cp.sandbox/gvisor=true` (every node; a node added later gets it on the next
-   deploy, and no gVisor worker is scheduled on it until then);
-2. applies `k8s/gvisor.yaml`: the `gvisor` RuntimeClass (handler `runsc`, those nodes only, 50m
+   deploy, and no gVisor worker is scheduled on it until then), **one node at a time**: it labels
+   a node, waits for that node's installer to be ready, then labels the next, so no two nodes
+   restart containerd together, and a failure stops before the next node (TM-SANDBOX-9);
+2. applies `k8s/gvisor.yaml` (with the first node): the `gvisor` RuntimeClass (handler `runsc`, those nodes only, 50m
    and 160Mi of overhead per pod) and the `cp-gvisor-installer` DaemonSet in `kube-system`, whose
    privileged init container installs gVisor 20261116.0 (checksums pinned) in
    `/opt/gvisor/<version>` on the node and adds the `runsc` handler to
@@ -765,15 +768,34 @@ in flight on a stopped worker fails as interrupted; start it again.
    kind's file alike), with runsc's settings in `/etc/containerd/runsc.toml` (systrap, directfs,
    root overlay in memory). containerd restarts only if that changed, only after it accepts the
    new file, and only with `KillMode=process`, so running pods keep running: the installer checks
-   every container that ran before still runs with the same PID. One node at a time;
+   every container that ran before still runs with the same PID, and refuses to restart when it
+   can't list them. One node at a time;
 3. waits for the DaemonSet, then starts `k8s/gvisor-check.yaml` under the runtime and requires
    gVisor's kernel in its output. If either fails, the deploy stops with the installer's log and
    how to go on without gVisor (`runtimeClassName: ""`).
 
 **Check it:**
 
+**Network confinement, and the metadata service.** The workers' network limits are
+NetworkPolicies (the analytics workers may reach nothing; the dbt workers DNS and the engine's
+5432), which EKS enforces only with the VPC CNI's network policy agent: Terraform
+`enable_network_policy = true` (staging's default is false). `deploy.sh` prints a loud warning when
+it deploys workers without it; it doesn't refuse, because the alternative, customer code back in
+the API's and controller's pods beside every platform secret, is worse (TM-SANDBOX-19).
+`deploy.sh sandbox-check` proves it from inside each kind of worker: the node's metadata service
+(169.254.169.254), the API's Service and the Kubernetes API must not answer (nor the engine, from
+an analytics worker), and the engine must answer a dbt worker (the positive control); it fails
+otherwise. It can't tell a policy's refusal from another one's; with the engine answering and the
+rest not, the dbt workers' egress is filtered as their policy says (`netpol` in its output).
+Independently of the policies, set the nodes' **IMDS hop limit to 1** and require IMDSv2, so that
+no pod (only the node itself) can reach the metadata service and the node role's credentials: in
+the node group's launch template, `metadata_options { http_tokens = "required",
+http_put_response_hop_limit = 1 }` (the API pods use IRSA, not the node's role, so nothing of
+ours needs it).
+
 ```sh
-deploy/aws/deploy.sh sandbox-check primary   # health, the token, a session's query, import and read on a worker
+deploy/aws/deploy.sh sandbox-check primary   # health, the token, a session's query, import and read on a worker,
+                                             # then, from inside each kind of worker, what it must not reach
 kubectl -n cp get pods -l app.kubernetes.io/component=sandbox -o wide
 kubectl -n cp exec deploy/cp-control-plane-sandbox -- uname -r    # 4.19.0-gvisor under gVisor; the node's kernel under runc
 kubectl -n cp exec deploy/cp-control-plane-sandbox -- dmesg       # "Starting gVisor..." under gVisor

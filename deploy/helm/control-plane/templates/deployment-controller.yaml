@@ -59,6 +59,7 @@ spec:
             - name: CP_HEARTBEAT_FILE
               value: /tmp/heartbeat
             {{- include "cp.sandboxClientEnv" . | nindent 12 }}
+            {{- include "cp.sandboxDbtClientEnv" . | nindent 12 }}
           envFrom:
             - secretRef:
                 name: {{ include "cp.secret" . }}

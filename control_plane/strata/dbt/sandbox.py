@@ -10,7 +10,9 @@ command is a separate process:
     secret because there is none to see (TM-DBT-2).
   * Resource limits (setrlimit, set in the process before dbt is imported): address space, CPU
     seconds, the size of any file it writes, open files, no core dumps; and a wall-clock limit
-    enforced from outside (the whole process group is killed) (TM-DBT-4).
+    enforced from outside (the whole process group, and every process below it, is killed)
+    (TM-DBT-4); the run's directory as a whole is capped too (MAX_RUN_BYTES, MAX_RUN_FILES:
+    TM-SANDBOX-12).
   * Isolation ("namespace", when the kernel allows unprivileged user namespaces, which `auto`
     detects once): new user, network, mount and PID namespaces (util-linux `unshare`). In the
     network namespace there is no interface but a downed loopback: no egress at all (TM-DBT-3).
@@ -18,7 +20,10 @@ command is a separate process:
     the data directory, home directories, the work directory (the other runs' directories) and
     /dev/shm are covered by empty tmpfs, the run's own directory bound back in; the PID
     namespace has its own /proc, so the control plane's processes (and their environments)
-    aren't visible. The project's database is reached through a Unix socket in the run's
+    aren't visible. Then a nested user + mount namespace locks all of those mounts (none can be
+    unmounted or made writable again from inside), and every capability is dropped with
+    no_new_privs set before dbt is imported (TM-SANDBOX-10).
+    The project's database is reached through a Unix socket in the run's
     directory, which Strata's side forwards to the database host and port only: the bridge is
     the one way out of the sandbox, and it only goes to Postgres.
     Without namespaces ("process": the kernel or container refuses them) the same limits and
@@ -35,6 +40,7 @@ and capped; run_results.json and manifest.json are read back with size caps.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -53,6 +59,11 @@ MEMORY_BYTES = 2 * 1024 ** 3
 FILE_BYTES = 512 * 1024 ** 2
 OPEN_FILES = 1024
 MAX_BRIDGE_CONNECTIONS = 32
+# A run's directory (project, target/, logs, seeds, TMPDIR): RLIMIT_FSIZE caps one file, this caps
+# them all; checked every SIZE_CHECK_S, and the run is stopped past it (TM-SANDBOX-12).
+MAX_RUN_BYTES = 2 * 1024 ** 3
+MAX_RUN_FILES = 200_000
+SIZE_CHECK_S = 5.0
 
 _probe: dict[str, bool] = {}
 _probe_lock = threading.Lock()
@@ -165,6 +176,31 @@ if spec["ns"]:
     os.close(wsfd)
     if kept:
         sys.stderr.write("strata sandbox: could not make read-only: " + ", ".join(kept[:5]) + "\n")
+    # Lock it (TM-SANDBOX-10): the mounts above were made in this namespace, so its root could undo
+    # them (umount2 the tmpfs, remount read-write). In a nested user + mount namespace every mount
+    # comes over as one locked unit: none can be unmounted (EINVAL) or made writable again.
+    uid, gid = os.getuid(), os.getgid()
+    if libc.unshare(0x10000000 | 0x00020000) == 0:  # CLONE_NEWUSER | CLONE_NEWNS
+        for name, line in (("setgroups", "deny"), ("uid_map", "%d %d 1" % (uid, uid)), ("gid_map", "%d %d 1" % (gid, gid))):
+            with open("/proc/self/" + name, "w") as fh:
+                fh.write(line)
+    else:  # the capabilities dropped below keep the mounts as they are all the same
+        sys.stderr.write("strata sandbox: no nested user namespace (errno %d)\n" % ctypes.get_errno())
+# No capability at all, none to regain (bounding set, securebits, no_new_privs): dbt needs none.
+libc = ctypes.CDLL(None, use_errno=True)
+for cap in range(64):
+    if libc.prctl(24, cap, 0, 0, 0) != 0 and ctypes.get_errno() == 22:  # PR_CAPBSET_DROP; EINVAL: past the last
+        break
+libc.prctl(47, 4, 0, 0, 0)  # PR_CAP_AMBIENT_CLEAR_ALL
+libc.prctl(28, 0xEF, 0, 0, 0)  # PR_SET_SECUREBITS: NOROOT, NO_SETUID_FIXUP, NO_CAP_AMBIENT_RAISE, all locked
+hdr, caps = (ctypes.c_uint32 * 2)(0x20080522, 0), (ctypes.c_uint32 * 6)()
+if libc.capset(hdr, caps) != 0 or libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
+    sys.stderr.write("strata sandbox: could not drop capabilities (errno %d)\n" % ctypes.get_errno())
+    sys.exit(126)
+status = dict(l.split(":", 1) for l in open("/proc/self/status").read().splitlines() if ":" in l)
+if int(status.get("CapEff", "1").strip(), 16) or int(status.get("CapPrm", "1").strip(), 16):
+    sys.stderr.write("strata sandbox: capabilities still held\n")
+    sys.exit(126)
 lim = spec["limits"]
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 resource.setrlimit(resource.RLIMIT_AS, (lim["memory"], lim["memory"]))
@@ -377,10 +413,12 @@ class LogSink:
 
 
 def run_command(*, settings, ws: Path, project: Path, argv: list[str], sink: LogSink, timeout_s: float,
-                isolation_mode: str, hide: list[str], cpu_s: int | None = None, on_start=None) -> Outcome:
+                isolation_mode: str, hide: list[str], cpu_s: int | None = None, on_start=None,
+                spawn_lock=None) -> Outcome:
     """One dbt command in the sandbox. Never raises for what dbt does; the outcome says.
     `on_start(proc)`, when given, is told the process (a sandbox worker kills its group when the
-    client that asked for the run goes away: control_plane/sandbox.py)."""
+    client that asked for the run goes away: control_plane/sandbox.py); `spawn_lock`, when given,
+    is held from starting the process until `on_start` has been told (the worker's sweep holds it)."""
     py = dbt_python(settings)
     spec = {"ws": str(ws), "cwd": str(project), "argv": argv, "ns": isolation_mode == "namespace",
             "hide": hide, "limits": {"memory": MEMORY_BYTES, "cpu": int(cpu_s or max(60, int(timeout_s))),
@@ -389,26 +427,42 @@ def run_command(*, settings, ws: Path, project: Path, argv: list[str], sink: Log
     if isolation_mode == "namespace":
         cmd = [shutil.which("unshare") or "unshare", *UNSHARE, "--", *cmd]
     started = time.monotonic()
-    try:
-        # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: the dbt sandbox's own boot code, in namespaces where available; running dbt is its purpose
-        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                env=environment(ws), cwd=str(project), start_new_session=True, text=True,
-                                errors="replace")
-    except OSError as exc:
-        sink.add(f"strata: dbt could not be started ({exc.strerror or exc})")
-        return Outcome(returncode=127)
-    if on_start is not None:
-        on_start(proc)
+    with spawn_lock or contextlib.nullcontext():
+        try:
+            # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: the dbt sandbox's own boot code, in namespaces where available; running dbt is its purpose
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    env=environment(ws), cwd=str(project), start_new_session=True, text=True,
+                                    errors="replace")
+        except OSError as exc:
+            sink.add(f"strata: dbt could not be started ({exc.strerror or exc})")
+            return Outcome(returncode=127)
+        if on_start is not None:
+            on_start(proc)
     timer = threading.Timer(timeout_s, _kill, args=(proc,))
     timer.daemon = True
     timer.start()
+    done = threading.Event()
+    too_big: list[str] = []
+
+    def watch_size():
+        while not done.wait(SIZE_CHECK_S):
+            over = run_too_big(ws)
+            if over:
+                too_big.append(over)
+                _kill(proc)
+                return
+
+    threading.Thread(target=watch_size, daemon=True, name="dbt-run-size").start()
     try:
         for line in proc.stdout:
             sink.add(line)
         rc = proc.wait()
     finally:
+        done.set()
         timer.cancel()
         _kill(proc)
+    if too_big:
+        sink.add(f"strata: the command was stopped: the run's files grew past {too_big[0]}")
     elapsed = time.monotonic() - started
     timed_out = elapsed >= timeout_s - 0.5 and rc != 0
     if timed_out:
@@ -424,11 +478,77 @@ def python_models(manifest: dict | None) -> bool:
                for n in ((manifest or {}).get("nodes") or {}).values())
 
 
+def run_too_big(ws: Path) -> str:
+    """"" while the run's directory is within MAX_RUN_BYTES and MAX_RUN_FILES, else which one it
+    passed (the walk stops as soon as it knows)."""
+    total, files, stack = 0, 0, [str(ws)]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as it:
+                for e in it:
+                    files += 1
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        else:
+                            total += e.stat(follow_symlinks=False).st_blocks * 512
+                    except OSError:
+                        continue
+                    if total > MAX_RUN_BYTES:
+                        return f"{MAX_RUN_BYTES // 1024 ** 2} MB"
+                    if files > MAX_RUN_FILES:
+                        return f"{MAX_RUN_FILES} files"
+        except OSError:
+            continue
+    return ""
+
+
+def process_table() -> dict[int, tuple[int, str]]:
+    """Every process this one can see: pid -> (parent pid, state)."""
+    out = {}
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                stat = Path(f"/proc/{d}/stat").read_text()
+                fields = stat.rsplit(")", 1)[1].split()
+                out[int(d)] = (int(fields[1]), fields[0])
+            except (OSError, IndexError, ValueError):
+                continue
+    return out
+
+
+def descendants(root: int, table: dict[int, tuple[int, str]] | None = None) -> set[int]:
+    """The processes below `root` (not `root` itself)."""
+    table = process_table() if table is None else table
+    kids: dict[int, list[int]] = {}
+    for pid, (ppid, _) in table.items():
+        kids.setdefault(ppid, []).append(pid)
+    out, todo = set(), [root]
+    while todo:
+        for k in kids.get(todo.pop(), []):
+            if k not in out:
+                out.add(k)
+                todo.append(k)
+    return out
+
+
 def _kill(proc: subprocess.Popen) -> None:
+    """The command's process group, and every process still below it (one that left the group with
+    setsid() is still its descendant until it is orphaned; an orphan is the sandbox worker's to
+    find: control_plane/sandbox.py, Worker.sweep)."""
+    try:
+        below = descendants(proc.pid) if proc.poll() is None else set()
+    except OSError:
+        below = set()
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError, OSError):
         pass
+    for pid in below:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
 
 
 # ---- the database side: the run's role ---------------------------------------------------------------

@@ -942,8 +942,7 @@ rotate() {  # rotate [both|primary|recovery]
     use_cluster "$slot"
     log "$slot: secrets from Secrets Manager into the pods"
     if eso_on "$slot"; then external_secrets_refresh; else control_plane_secret "$slot"; fi
-    kubectl create secret generic cp-metrics-token -n cp-monitoring \
-      --from-file=metrics-token=<(secret_field cp-secrets CP_METRICS_TOKEN) --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+    metrics_token_secret
     kubectl rollout restart -n cp-monitoring deploy/prometheus >/dev/null 2>&1 || true
     kubectl rollout restart -n "$NS" deploy/cp-control-plane-api deploy/cp-control-plane-controller >/dev/null
     kubectl rollout status -n "$NS" deploy/cp-control-plane-api --timeout=10m >/dev/null
@@ -1157,6 +1156,22 @@ control_plane() {
   fi
   # Sandbox workers under gVisor: runsc installed on the nodes, and proven, before the chart uses it.
   [ "$(sandbox_runtime "${values[@]}" "${sets[@]}")" != gvisor ] || gvisor "$mode"
+  # ---- sandbox: NetworkPolicy enforcement (TM-SANDBOX-19) -------------------------------------------
+  # The workers' network confinement (no metadata service, no API, no Kubernetes API; the analytics
+  # workers nothing at all) is NetworkPolicies, which EKS enforces only with the VPC CNI's policy
+  # agent (Terraform: enable_network_policy = true). Not refused without it: customer code would
+  # then run in the API's and controller's pods instead, beside every platform secret, which is
+  # worse. Said loudly here, and `deploy.sh sandbox-check` fails until a worker can't reach them.
+  # (kind, the rehearsal: kindnet enforces them; sandbox-check proves it there too.)
+  if [ "$mode" != rehearsal ] && sandbox_enabled "${values[@]}" "${sets[@]}" && ! netpol_enforced; then
+    printf '\n\033[1;31m%s\033[0m\n' \
+      "WARNING: NetworkPolicies are NOT enforced in this cluster, and the sandbox workers (customer code) rely on them:" \
+      "  they can reach the node's metadata service (169.254.169.254), the API, Valkey and the Kubernetes API." \
+      "  Turn on the VPC CNI's policy agent (terraform/staging: enable_network_policy = true), and set the" \
+      "  nodes' IMDS hop limit to 1 (deploy/aws/README.md, \"Sandbox workers and gVisor\")." \
+      "  deploy.sh sandbox-check fails until a worker can't reach them." >&2
+  fi
+  # ---- end of sandbox: NetworkPolicy enforcement --------------------------------------------------
   local role=writer; [ "$mode" != rehearsal ] && [ "$mode" != "$WRITER" ] && role=standby
   log "control plane ($mode, the $role) $image"
   helm upgrade --install cp "$CHART" -n "$NS" "${values[@]}" "${sets[@]}" --wait --timeout 15m
@@ -1402,16 +1417,26 @@ print(json.dumps({
 PY
 }
 
+# ---- sandbox: the workers' own metrics token (TM-SANDBOX-15) ----------------------------------------
+# Prometheus reads two tokens from cp-metrics-token: the API's (CP_METRICS_TOKEN, for its /metrics)
+# and the sandbox workers' own (the chart's sandbox Secret, key metrics-token): a worker never holds
+# the API's. Empty when the workers are off (the cp-sandbox job then finds no pods anyway).
+metrics_token_secret() {
+  kubectl create secret generic cp-metrics-token -n cp-monitoring \
+    --from-file=metrics-token=<(secret_field cp-secrets CP_METRICS_TOKEN) \
+    --from-file=sandbox-metrics-token=<(secret_field cp-control-plane-sandbox metrics-token 2>/dev/null || true) \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+}
+# ---- end of sandbox: the workers' own metrics token --------------------------------------------------
+
 monitoring() {
-  local mode=$1 region env_name=$ENV_NAME token rules_sum am_sum am
+  local mode=$1 region env_name=$ENV_NAME rules_sum am_sum am
   region="${PRIMARY_REGION:-us-east-1}"
   [ "$mode" = recovery ] && region="$RECOVERY_REGION"
   [ "$mode" = rehearsal ] && env_name=rehearsal
   log "monitoring: Prometheus, Alertmanager, kube-state-metrics ($region)"
   kubectl create namespace cp-monitoring --dry-run=client -o yaml | kubectl apply -f -
-  token="$(secret_field cp-secrets CP_METRICS_TOKEN)"
-  kubectl create secret generic cp-metrics-token -n cp-monitoring --from-file=metrics-token=<(printf '%s' "$token") \
-    --dry-run=client -o yaml | kubectl apply -f -
+  metrics_token_secret
   kubectl create configmap prometheus-rules -n cp-monitoring --from-file="$ROOT/deploy/monitoring/rules" \
     --dry-run=client -o yaml | kubectl apply -f -
   am="$(alertmanager_config)"
@@ -1753,6 +1778,10 @@ sandbox_runtime() {  # sandbox_runtime <helm values and --set args>: the workers
     | awk '$1 == "runtimeClassName:" {print $2; exit}' || true
 }
 
+sandbox_enabled() {  # sandbox_enabled <helm values and --set args>: succeeds if the chart deploys sandbox workers
+  helm template cp "$CHART" -n "$NS" "$@" --show-only templates/sandbox.yaml 2>/dev/null | grep '^kind: Deployment' >/dev/null
+}
+
 gvisor() {  # gvisor <primary|recovery|rehearsal>: runsc on the nodes, and one pod proven to run under it
   local mode=$1 nodes
   log "gVisor for the sandbox workers (k8s/gvisor.yaml)"
@@ -1764,13 +1793,40 @@ gvisor() {  # gvisor <primary|recovery|rehearsal>: runsc on the nodes, and one p
     mapfile -t nodes < <(kubectl get nodes -o name)
   fi
   [ "${#nodes[@]}" -gt 0 ] || die "no nodes to install gVisor on"
-  kubectl label --overwrite "${nodes[@]}" cp.sandbox/gvisor=true >/dev/null
-  kubectl apply -f "$HERE/k8s/gvisor.yaml"
+  # ---- sandbox: one node at a time (TM-SANDBOX-9) -------------------------------------------------
+  # The installer restarts containerd on its node. The DaemonSet's maxUnavailable paces updates only:
+  # labelling every node at once would start every node's installer, and restart every containerd,
+  # together. So: label one node, wait for its installer to be ready (installed, containerd back
+  # with every container), then the next.
+  local node applied=0
+  for node in "${nodes[@]}"; do
+    kubectl label --overwrite "$node" cp.sandbox/gvisor=true >/dev/null
+    if [ "$applied" = 0 ]; then kubectl apply -f "$HERE/k8s/gvisor.yaml"; applied=1; fi
+    gvisor_node_ready "${node#node/}" || {
+      kubectl logs -n kube-system -l app.kubernetes.io/name=cp-gvisor-installer -c install --tail=30 --prefix 2>/dev/null || true
+      die "gVisor's installer didn't finish on ${node#node/} (its log is above); the nodes after it weren't touched. To deploy without gVisor: sandbox.runtimeClassName \"\" in the values (the workers then run under runc)"
+    }
+  done
+  # ---- end of sandbox: one node at a time ---------------------------------------------------------
   if ! kubectl rollout status -n kube-system ds/cp-gvisor-installer --timeout=8m; then
     kubectl logs -n kube-system -l app.kubernetes.io/name=cp-gvisor-installer -c install --tail=30 --prefix 2>/dev/null || true
     die "gVisor's installer didn't finish on every labelled node (its log is above). To deploy without gVisor: sandbox.runtimeClassName \"\" in the values (the workers then run under runc)"
   fi
   gvisor_check
+}
+
+gvisor_node_ready() {  # gvisor_node_ready <node>: its installer pod exists and is ready (8 minutes at most)
+  local pod="" _
+  for _ in $(seq 60); do
+    pod="$(kubectl get pod -n kube-system -l app.kubernetes.io/name=cp-gvisor-installer \
+      --field-selector "spec.nodeName=$1" -o name 2>/dev/null || true)"
+    pod="${pod%%$'\n'*}"
+    [ -n "$pod" ] && break
+    sleep 2
+  done
+  [ -n "$pod" ] || return 1
+  log "gVisor's installer on $1 ($pod)"
+  kubectl wait -n kube-system --for=condition=Ready "$pod" --timeout=8m >/dev/null
 }
 
 gvisor_check() {  # a pod with runtimeClassName gvisor must start, and see gVisor's kernel
@@ -1813,6 +1869,27 @@ sandbox_check() {  # sandbox_check [primary|recovery|rehearsal]: the workers end
   out="$(kubectl exec -i -n "$NS" deploy/cp-control-plane-api -c api -- python - "$expect" <"$HERE/k8s/sandbox_check.py" 2>&1)" || rc=$?
   grep '^SANDBOX-CHECK' <<<"$out" || printf '%s\n' "$out" | tail -20
   [ "$rc" -eq 0 ] || die "the sandbox workers' check failed (above); kubectl logs -n $NS -l app.kubernetes.io/component=sandbox"
+  # ---- sandbox: network confinement, proved from inside the workers (TM-SANDBOX-19) ---------------
+  # Each kind of worker tries the node's metadata service, the API's Service and the Kubernetes API
+  # (by address: the analytics workers have no DNS) and must reach none of them; the analytics
+  # workers not the engine either, while the dbt workers must reach it (the positive control that
+  # tells "filtered" from "the probe is broken"). The addresses come from an API pod.
+  [ "$mode" = rehearsal ] || netpol_enforced \
+    || log "WARNING: the VPC CNI's network policy agent isn't on here: expect the probes below to fail"
+  local targets kind dep probe_rc
+  kubectl rollout status -n "$NS" deploy/cp-control-plane-sandbox-dbt --timeout=5m
+  targets="$(kubectl exec -i -n "$NS" deploy/cp-control-plane-api -c api -- python - targets <"$HERE/k8s/sandbox_check.py")" \
+    || die "couldn't work out the addresses to probe (in an API pod)"
+  for kind in analytics dbt; do
+    dep=cp-control-plane-sandbox; [ "$kind" = dbt ] && dep=cp-control-plane-sandbox-dbt
+    probe_rc=0
+    # shellcheck disable=SC2086  # the targets are words: name=address:port
+    out="$(kubectl exec -i -n "$NS" "deploy/$dep" -c sandbox -- python - probe "$kind" "$expect" $targets \
+      <"$HERE/k8s/sandbox_check.py" 2>&1)" || probe_rc=$?
+    grep '^SANDBOX-PROBE' <<<"$out" || printf '%s\n' "$out" | tail -20
+    [ "$probe_rc" -eq 0 ] || die "a $kind sandbox worker reaches what it must not, or not what it must (above): are NetworkPolicies enforced (Terraform: enable_network_policy = true)?"
+  done
+  # ---- end of sandbox: network confinement --------------------------------------------------------
   log "sandbox workers: passed"
 }
 

@@ -593,8 +593,10 @@ def test_engine_network_policy_admits_only_the_platforms_pods_on_5432():
     assert peers and all(p for p in peers) and all("ipBlock" not in p for p in peers)  # no "from anywhere"
     assert {"podSelector": {"matchLabels": {"app.kubernetes.io/name": "control-plane",
                                             "app.kubernetes.io/instance": "cp"}}} in peers  # API, controller
-    # The sandbox workers (dbt's bridge), by their own name label, which the chart gives them and only them.
-    sandbox = {"app.kubernetes.io/name": "control-plane-sandbox", "app.kubernetes.io/instance": "cp"}
+    # The dbt sandbox workers (dbt's bridge), by their own name label, which the chart gives them and
+    # only them, and their component: the analytics workers need no network (TM-SANDBOX-11).
+    sandbox = {"app.kubernetes.io/name": "control-plane-sandbox", "app.kubernetes.io/instance": "cp",
+               "app.kubernetes.io/component": "sandbox-dbt"}
     assert {"podSelector": {"matchLabels": sandbox}} in peers
     helpers = (ROOT / "deploy/helm/control-plane/templates/_helpers.tpl").read_text()
     sel = helpers[helpers.index('define "cp.sandboxSelector"'):]

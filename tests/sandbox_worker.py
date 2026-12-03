@@ -45,14 +45,18 @@ def _dbt_python() -> str:
     return os.environ.get("CP_TEST_DBT_PYTHON") or sys.executable
 
 
-def start(tmp_path: Path, basetemp: Path, mode: str = "remote", dbt_sandbox: str = "auto", **worker_kw) -> Running:
+def start(tmp_path: Path, basetemp: Path, mode: str = "remote", dbt_sandbox: str = "auto", kind: str = "all",
+          **worker_kw) -> Running:
     """`dbt_sandbox`: the worker's CP_DBT_SANDBOX (a deployment sets it alike on every pod; a test
-    that runs dbt in a given mode starts its worker with it, see `follow`)."""
+    that runs dbt in a given mode starts its worker with it, see `follow`). `kind`: the worker's
+    CP_SANDBOX_KIND; a "dbt" worker gets a data directory with no analytics sessions in it, as the
+    chart's dbt workers mount none."""
     from control_plane.config import Settings
 
     token = secrets.token_urlsafe(32)
-    data = tmp_path / "data"
-    (data / "analytics").mkdir(parents=True, exist_ok=True)
+    data = tmp_path / ("data" if kind != "dbt" else "dbt-worker-data")
+    if kind != "dbt":
+        (data / "analytics").mkdir(parents=True, exist_ok=True)
     work = tmp_path / "sandbox-work"
     work.mkdir(exist_ok=True)
     if mode == "remote":
@@ -61,7 +65,7 @@ def start(tmp_path: Path, basetemp: Path, mode: str = "remote", dbt_sandbox: str
         from control_plane import sandbox
 
         settings = Settings(data_dir=str(data), dbt_python=_dbt_python(), dbt_work_dir=str(work), dbt_sandbox=dbt_sandbox)
-        worker = sandbox.Worker(settings, token, datasets_roots=[basetemp], **worker_kw)
+        worker = sandbox.Worker(settings, token, datasets_roots=[basetemp], kind=kind, **worker_kw)
         srv = sandbox.make_server(worker, "127.0.0.1", 0)
         threading.Thread(target=srv.serve_forever, daemon=True, name="sandbox-worker").start()
 
@@ -71,11 +75,20 @@ def start(tmp_path: Path, basetemp: Path, mode: str = "remote", dbt_sandbox: str
 
         return Running(f"http://127.0.0.1:{srv.server_address[1]}", token, stop, worker)
     port = _free_port()
+    # The token in a file, as the chart mounts it: a worker refuses one in its environment.
+    token_file = tmp_path / f"sandbox-token-{port}"
+    token_file.write_text(token)
+    token_file.chmod(0o600)
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path), "CP_DATA_DIR": str(data),
            "CP_DBT_PYTHON": _dbt_python(), "CP_DBT_WORK_DIR": str(work), "CP_SANDBOX_PORT": str(port),
-           "CP_SANDBOX_DATASETS_DIRS": str(basetemp), "CP_SANDBOX_TOKEN": token, "CP_DBT_SANDBOX": dbt_sandbox, "PYTHONPATH": str(Path(__file__).parents[1])}
+           "CP_SANDBOX_DATASETS_DIRS": str(basetemp), "CP_SANDBOX_TOKEN_FILE": str(token_file),
+           "CP_DBT_SANDBOX": dbt_sandbox, "CP_SANDBOX_KIND": kind, "PYTHONPATH": str(Path(__file__).parents[1])}
+    if worker_kw.get("dbt_slots") is not None:
+        env["CP_SANDBOX_DBT_SLOTS"] = str(worker_kw["dbt_slots"])
+    if worker_kw.get("analytics_slots_n"):
+        env["CP_ANALYTICS_MAX_RUNNERS"] = str(worker_kw["analytics_slots_n"])
     cmd = [sys.executable, "-m", "control_plane", "sandbox-worker"]
-    log = open(tmp_path / "sandbox-worker.log", "wb")  # noqa: SIM115 - closed in stop()
+    log = open(tmp_path / f"sandbox-worker-{kind}-{port}.log", "wb")  # noqa: SIM115 - closed in stop()
     # nosemgrep: dangerous-subprocess-use-audit -- tests: this repository's own worker, argument list, no shell
     proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, cwd=str(tmp_path))
     url = f"http://127.0.0.1:{port}"
@@ -90,7 +103,7 @@ def start(tmp_path: Path, basetemp: Path, mode: str = "remote", dbt_sandbox: str
         if proc.poll() is not None or time.monotonic() > deadline:
             proc.kill()
             log.close()
-            raise RuntimeError("the sandbox worker didn't start: " + (tmp_path / "sandbox-worker.log").read_text()[-3000:])
+            raise RuntimeError("the sandbox worker didn't start: " + (tmp_path / f"sandbox-worker-{kind}-{port}.log").read_text()[-3000:])
         time.sleep(0.2)
 
     def stop():
@@ -106,11 +119,11 @@ def start(tmp_path: Path, basetemp: Path, mode: str = "remote", dbt_sandbox: str
 
 def follow(request, tmp_path: Path, monkeypatch, **settings) -> Running | None:
     """For a test whose app runs with other settings than the default (dbt's isolation mode): with
-    CP_TEST_SANDBOX set, a worker with the same settings, and the app pointed at it."""
+    CP_TEST_SANDBOX set, a dbt worker with the same settings, and the app's dbt runs pointed at it."""
     if not MODE or request.node.get_closest_marker("local_sandbox"):
         return None
-    w = start(tmp_path, request.getfixturevalue("tmp_path_factory").getbasetemp(), MODE, **settings)
-    monkeypatch.setenv("CP_SANDBOX_URL", w.url)
-    monkeypatch.setenv("CP_SANDBOX_TOKEN", w.token)
+    w = start(tmp_path, request.getfixturevalue("tmp_path_factory").getbasetemp(), MODE, kind="dbt", **settings)
+    monkeypatch.setenv("CP_SANDBOX_DBT_URL", w.url)
+    monkeypatch.setenv("CP_SANDBOX_DBT_TOKEN", w.token)
     request.addfinalizer(w.stop)
     return w

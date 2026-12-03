@@ -69,15 +69,21 @@ def _sandbox_worker(request, tmp_path, tmp_path_factory, monkeypatch):
 
     if not sandbox_worker.MODE or request.node.get_closest_marker("local_sandbox"):
         monkeypatch.delenv("CP_SANDBOX_URL", raising=False)
+        monkeypatch.delenv("CP_SANDBOX_DBT_URL", raising=False)
         yield None
         return
-    w = sandbox_worker.start(tmp_path, tmp_path_factory.getbasetemp(), sandbox_worker.MODE)
+    # As deployed: analytics on one worker, dbt on another that mounts no sessions.
+    w = sandbox_worker.start(tmp_path, tmp_path_factory.getbasetemp(), sandbox_worker.MODE, kind="analytics")
+    d = sandbox_worker.start(tmp_path, tmp_path_factory.getbasetemp(), sandbox_worker.MODE, kind="dbt")
     monkeypatch.setenv("CP_SANDBOX_URL", w.url)
     monkeypatch.setenv("CP_SANDBOX_TOKEN", w.token)
+    monkeypatch.setenv("CP_SANDBOX_DBT_URL", d.url)
+    monkeypatch.setenv("CP_SANDBOX_DBT_TOKEN", d.token)
     try:
         yield w
     finally:
         w.stop()
+        d.stop()
 
 
 @pytest.fixture

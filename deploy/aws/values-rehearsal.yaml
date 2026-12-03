@@ -36,7 +36,8 @@ persistence:
   size: 10Gi
 # Sandbox workers under gVisor, as staging would run them: deploy.sh installs runsc on kind's worker
 # nodes and starts a pod under it first (k8s/gvisor.yaml), and `deploy.sh sandbox-check rehearsal`
-# then runs a session's query, import and read on a worker.
+# then runs a session's query, import and read on an analytics worker, and proves from inside both
+# kinds of worker that the metadata service, the API and the Kubernetes API are out of reach.
 sandbox:
   enabled: true
   runtimeClassName: gvisor
@@ -44,3 +45,8 @@ sandbox:
   resources:
     requests: {cpu: 100m, memory: 256Mi}
     limits: {memory: 3Gi}
+  dbt:
+    replicas: 2
+    resources:
+      requests: {cpu: 50m, memory: 256Mi}
+      limits: {memory: 3Gi}

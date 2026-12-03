@@ -250,23 +250,37 @@ the deployment's choice:
 
 | | Without workers (`CP_SANDBOX_URL` unset) | Sandbox workers (`sandbox.enabled`) | Sandbox workers under gVisor (`sandbox.runtimeClassName: gvisor`) |
 |---|---|---|---|
-| Runs in | the API pod (analytics) or the controller pod (dbt) | `cp-control-plane-sandbox` pods | the same pods, in a gVisor sandbox |
-| A process that escapes its protections reaches | the control plane's secrets (master key, store URL, operator token), its service account and its network | the worker's token and the metrics token, the analytics sessions and the datasets (read-only), DNS and the engine's port | the same, through gVisor's own kernel (the Sentry), not the node's |
+| Runs in | the API pod (analytics) or the controller pod (dbt) | `cp-control-plane-sandbox` pods (analytics), `cp-control-plane-sandbox-dbt` pods (dbt) | the same pods, in a gVisor sandbox |
+| A process that escapes its protections reaches | the control plane's secrets (master key, store URL, operator token), its service account and its network | analytics: that worker's token and the workers' metrics token, the analytics sessions and the datasets (read-only), no network; dbt: the dbt workers' token and the metrics token, no tenant data, DNS and the engine's port | the same, through gVisor's own kernel (the Sentry), not the node's |
 | Startup / query time | baseline | baseline, plus one HTTP request | about 2x (below) |
 
-**How the work gets there.** `python -m control_plane sandbox-worker` serves HTTP on port 8090 to
-the API and the controller only (a NetworkPolicy), one job per connection, each with
-`Authorization: Bearer <token>`: a 48-character secret the chart makes once and keeps
-(`<release>-control-plane-sandbox`, or `sandbox.existingSecret`), compared in constant time;
-anything else is a 401. `POST /v1/analytics` runs one runner job (`query`, `read`, `import` or
+**Two kinds of worker** (`CP_SANDBOX_KIND`; TM-SANDBOX-11). dbt never runs where tenants' data
+is: the **analytics workers** mount the sessions and datasets, run no dbt and may reach nothing on
+the network (not even DNS); the **dbt workers** mount no data volume at all, run no analytics job,
+take jobs from the controller only and may reach only DNS and the engine's Postgres port. A worker
+that can see analytics sessions refuses dbt in process mode (no user namespaces: nothing would hide
+them). On a dbt worker in process mode one run at a time; the worker is its processes' child
+subreaper, so whatever a run leaves behind (a process that left its process group with `setsid()`
+included) is killed when the run ends and before the next starts. In namespace mode dbt is locked
+in a nested user + mount namespace with no capabilities (TM-SANDBOX-10).
+
+**How the work gets there.** `python -m control_plane sandbox-worker` serves plain HTTP on port
+8090 (the analytics workers to the API and the controller, the dbt workers to the controller only:
+NetworkPolicies), one job per connection, each with `Authorization: Bearer <token>`: a
+48-character secret the chart makes once and keeps (`<release>-control-plane-sandbox`, keys
+`token` and `dbt-token`, or `sandbox.existingSecret`), compared in constant time; anything else is
+a 401. The worker reads its token from a file only (`CP_SANDBOX_TOKEN_FILE`) and refuses to start
+with `CP_SANDBOX_TOKEN` in its environment (TM-SANDBOX-16). No TLS on that hop: accepted while
+NetworkPolicies are enforced, mTLS is the follow-up (TM-SANDBOX-17). `POST /v1/analytics` runs one runner job (`query`, `read`, `import` or
 `compact`) on a session file and answers with its exit code and output; `POST /v1/dbt` takes the
 checked project (a tar.gz the worker unpacks again with the same caps), the commands and the
 run's database role, and streams the log and each command's results back as NDJSON, with a
 heartbeat; closing the connection stops the run and kills its process groups. `GET /healthz`
-(the readiness probe) says the runtime (`runc` or `gvisor`), the slots and dbt's isolation mode;
-`GET /metrics` (the metrics token) exports `cp_sandbox_jobs_total{kind,result}`,
+(the readiness probe) says the kind, the runtime (`runc` or `gvisor`), the slots and dbt's
+isolation mode; `GET /metrics` (the workers' own metrics token, the sandbox Secret's
+`metrics-token`, never the API's: TM-SANDBOX-15) exports `cp_sandbox_jobs_total{kind,result}`,
 `cp_sandbox_job_seconds_total`, `cp_sandbox_busy_slots`, `cp_sandbox_slots` and
-`cp_sandbox_info{runtime,dbt_isolation}`; Prometheus scrapes it (job `cp-sandbox`).
+`cp_sandbox_info{runtime,dbt_isolation,kind}`; Prometheus scrapes it (job `cp-sandbox`).
 
 **What a worker checks.** A session reference is `<tenant>/<session>.duckdb` (both IDs checked)
 under its own analytics folder; an import's CSV is named after that session; every dataset file
@@ -274,23 +288,42 @@ must be under its datasets folder; the limits are bounded. Locking (one process 
 file), the plan's size cap and compaction after a stopped query stay in the API, so both paths
 answer alike: a runner killed for memory, CPU or time gets the same message as before.
 
-**Files.** The workers mount two sub-paths of the control plane's data volume: `analytics`
-(read-write, the session files) and `datasets` (read-only, the sample datasets' mirror). Nothing
-else on it (backups, sealed data, storage objects). The volume must be ReadWriteMany: EFS on
+**Files.** The analytics workers mount two sub-paths of the control plane's data volume:
+`analytics` (read-write, the session files) and `datasets` (read-only, the sample datasets'
+mirror). Nothing else on it (backups, sealed data, storage objects); the dbt workers mount none of
+it. Scratch space is bounded (TM-SANDBOX-12): `/tmp` has a `sizeLimit` (`sandbox.tmpSizeLimit`,
+`sandbox.dbt.tmpSizeLimit`), each worker an ephemeral-storage limit, and a dbt run's directory is
+stopped past 2 GB or 200,000 files. The volume must be ReadWriteMany: EFS on
 AWS staging; in the kind rehearsal a directory every node shares
 (`deploy/aws/k8s/rehearsal-shared-volume.yaml`). The chart refuses `sandbox.enabled` without
 `persistence.enabled`.
 
 **The switch.** With `CP_SANDBOX_URL` set (the chart sets it, and `CP_SANDBOX_TOKEN`, on the API
-and the controller when `sandbox.enabled`), runners and dbt runs go to the workers, never back to
-a local process: a worker that can't be reached is a retryable 503 (`retry_after: 5`), and one
-whose slots are all busy for 10 s is the same "at capacity" answer as before. Unset, everything
-runs locally, as it always did.
+and the controller when `sandbox.enabled`; and `CP_SANDBOX_DBT_URL` / `CP_SANDBOX_DBT_TOKEN` on the
+controller), runners and dbt runs go to the workers, never back to a local process: a worker that
+can't be reached is a retryable 503 (`retry_after: 5`), and one whose slots are all busy for 10 s
+is the same "at capacity" answer as before. Unset, everything runs locally, as it always did.
 
-**Capacity.** A worker runs `sandbox.dbtSlots` dbt runs at once (1) and fills the rest of its
-memory limit with analytics runners at 768 MB each beside its own 512 MB: the default 3Gi limit
-gives 2 runners and 1 dbt run per worker. Staging runs 2 workers (250m CPU and 1Gi requested
-each); the API's own limit stays 2Gi.
+**Capacity and fair shares.** An analytics worker fills its memory limit with runners at 768 MB
+each beside its own 512 MB (the default 3Gi limit: 3 runners); a dbt worker runs
+`sandbox.dbt.slots` runs at once (1; one in process mode whatever it says). One tenant holds at
+most half of a worker's analytics slots (`sandbox.tenantSlots`, `CP_SANDBOX_TENANT_SLOTS`) and at
+most `CP_SANDBOX_TENANT_RUNNERS` (2) remote runners across the API pods (shared limits, Valkey);
+past that its query is refused retryably, saying it is over its share (scope `analytics.tenant`).
+A dbt run that finds every dbt slot busy waits, up to its own timeout, instead of failing, and one
+tenant has at most `CP_SANDBOX_TENANT_DBT_RUNS` (1) runs on the workers at once (TM-SANDBOX-13,
+TM-SANDBOX-14). Staging runs 2 analytics workers (250m CPU and 1Gi requested each) and 2 dbt
+workers (100m and 768Mi); the API's own limit stays 2Gi.
+
+**Network.** Everything the workers may not reach (the node's metadata service, the API, Valkey,
+the Kubernetes API) is NetworkPolicy, which EKS enforces only with the VPC CNI's policy agent
+(TM-SANDBOX-19). `deploy.sh` warns loudly when it isn't on, and `deploy.sh sandbox-check` proves
+from inside each kind of worker that those addresses don't answer (and that the engine does from a
+dbt worker), failing otherwise. Also set the nodes' IMDS hop limit to 1
+(`http_put_response_hop_limit = 1` in the node group's launch template: deploy/aws/README.md,
+"Sandbox workers and gVisor"), so that a pod can't reach the metadata service even without the
+policies. The dbt workers' DNS (kube-dns recursion) remains an exfiltration channel: accepted
+(TM-SANDBOX-18).
 
 **gVisor.** `sandbox.runtimeClassName: gvisor` runs the workers under gVisor's `runsc` (the
 systrap platform, directfs, a memory-backed root overlay), installed on the nodes by a DaemonSet
