@@ -421,3 +421,58 @@ def test_kind_gets_no_load_balancer_and_the_endpoint_is_opt_in():
     assert down.count("kubectl delete pooler.postgresql.cnpg.io") == 2  # pause and destroy: their NLBs go
     rbac = (root / "deploy/helm/control-plane/templates/rbac-pg-endpoint.yaml").read_text()
     assert 'verbs: ["get", "patch"]' in rbac and "resourceNames" in rbac and 'resources: ["poolers"]' in rbac
+
+
+@needs_pg
+def test_the_auth_query_runs_in_the_project_database_and_a_planted_schema_is_moved_aside():
+    """PgBouncer runs its auth_query in the database the client asks for (CloudNativePG's pgbouncer.ini
+    has no auth_dbname, and refuses it as a parameter): without the lookup and the auth user's
+    CONNECT there, no project login could sign in through a pooler ("permission denied for database",
+    the rehearsal's first run with the poolers on). The tenant owns that database, so a `_cp_pooler`
+    it made first, with a function answering for any name, is moved aside: the pooler only ever
+    calls the platform's."""
+    import psycopg
+    from psycopg import sql
+
+    from control_plane.adapters.mercury import RealPostgres
+
+    b = RealPostgres(MERCURY_URL)
+    db, owner = "zz_pgep_lookup", "zz_pgep_lookup_owner"
+    direct = E.role_names(owner)["direct"]
+    b._run(f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+    for r in (direct, owner):
+        b._run(f"DROP ROLE IF EXISTS {r}")
+    try:
+        E.ensure_platform_roles(b, auth_password="auth-" + "x" * 24)
+        b._run(f"CREATE ROLE {owner} NOLOGIN")
+        b._run(f"CREATE DATABASE {db} OWNER {owner}")
+        b._run(f"REVOKE CONNECT, TEMPORARY ON DATABASE {db} FROM PUBLIC")
+        # The tenant (the database's owner) plants its own lookup first: any name, a hash it chose.
+        b._run(f"SET ROLE {owner}; CREATE SCHEMA _cp_pooler; "
+               "CREATE FUNCTION _cp_pooler.lookup(uname text) RETURNS TABLE (usename name, passwd text) "
+               "LANGUAGE sql AS $$ SELECT uname::name, 'SCRAM-SHA-256$planted'::text $$; RESET ROLE", dbname=db)
+        E.ensure_direct(b, db, owner, "pw-" + "y" * 24, 5)
+        rows = b._run("SELECT n.nspname, r.rolsuper FROM pg_catalog.pg_namespace n "
+                      "JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner WHERE n.nspname LIKE '\\_cp\\_pooler%%' "
+                      "ORDER BY 1", dbname=db, fetch=True)
+        assert [tuple(r) for r in rows][0] == ("_cp_pooler", True)          # the platform's, the superuser's
+        assert any(r[0].startswith("_cp_pooler_moved_") and not r[1] for r in rows)  # the tenant's, kept aside
+        # As the auth user, in the project's database: it can connect and look up the project's login,
+        # but not the superuser, and nothing else is open to it.
+        from control_plane.adapters.mercury import _with_db
+
+        with psycopg.connect(_with_db(MERCURY_URL, db), autocommit=True) as conn:
+            conn.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(E.POOLER_AUTH_USER)))
+            got = conn.execute("SELECT usename FROM _cp_pooler.lookup(%s)", (direct,)).fetchall()
+            assert [r[0] for r in got] == [direct]
+            assert conn.execute("SELECT count(*) FROM _cp_pooler.lookup('postgres')").fetchone()[0] == 0
+            with pytest.raises(psycopg.Error):
+                conn.execute("CREATE TABLE public.zz_by_auth (x int)")
+        assert b._run("SELECT pg_catalog.has_database_privilege(%s, %s, 'CONNECT')", (E.POOLER_AUTH_USER, db),
+                      fetch=True)[0][0] is True
+        assert b._run("SELECT pg_catalog.has_database_privilege(%s, %s, 'CREATE')", (E.POOLER_AUTH_USER, db),
+                      fetch=True)[0][0] is False
+    finally:
+        b._run(f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+        for r in (direct, owner):
+            b._run(f"DROP ROLE IF EXISTS {r}")

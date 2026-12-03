@@ -1058,7 +1058,7 @@ BEGIN
     END LOOP;
     FOR g IN SELECT n.nspname
                FROM pg_catalog.pg_namespace n LEFT JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
-              WHERE n.nspname IN ('_cp_pitr', '_cp_vector') AND NOT coalesce(r.rolsuper, false) LOOP
+              WHERE n.nspname IN ('_cp_pitr', '_cp_vector', '_cp_pooler') AND NOT coalesce(r.rolsuper, false) LOOP
         EXECUTE pg_catalog.format('ALTER SCHEMA %I RENAME TO %I', g.nspname,
             g.nspname || '_moved_' || pg_catalog.to_char(pg_catalog.clock_timestamp(), 'YYYYMMDDHH24MISSUS'));
     END LOOP;

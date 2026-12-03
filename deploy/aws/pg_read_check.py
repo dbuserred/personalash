@@ -26,6 +26,7 @@ standard input only (never a command line, never printed).
 """
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import hmac
@@ -34,9 +35,21 @@ import re
 import secrets
 import subprocess
 import sys
+from pathlib import Path
 import time
 
 POOLER, TX = "engine-pooler-read", "engine-pooler-tx"
+def lookup_sql() -> str:
+    """The pooler's auth_query function (control_plane/strata/pipelines/endpoint.py LOOKUP_SQL), read
+    from the source rather than copied: PgBouncer runs the auth_query in the database the client
+    asks for, so the throwaway database needs it as a project's does (endpoint.ensure_lookup)."""
+    src = (Path(__file__).resolve().parents[2] / "control_plane/strata/pipelines/endpoint.py").read_text()
+    for node in ast.parse(src).body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "LOOKUP_SQL" for t in node.targets):
+            return ast.literal_eval(node.value)
+    raise SystemExit("LOOKUP_SQL not found in endpoint.py")
+
+
 LOGIN = DB = "zz_read_check"
 OTHER_DB = "zz_read_check_other"
 HEAD = 2  # the two hostnossl rejects the controller always writes first
@@ -146,8 +159,13 @@ GRANT cp_pooler_login TO {LOGIN};
 CREATE DATABASE {DB} OWNER {LOGIN};
 REVOKE CONNECT, TEMPORARY ON DATABASE {DB} FROM PUBLIC;
 GRANT CONNECT ON DATABASE {DB} TO {LOGIN};
+GRANT CONNECT ON DATABASE {DB} TO cp_pooler_auth;
 CREATE DATABASE {OTHER_DB};
 REVOKE CONNECT, TEMPORARY ON DATABASE {OTHER_DB} FROM PUBLIC;
+\\connect {DB}
+{lookup_sql()}
+GRANT USAGE ON SCHEMA _cp_pooler TO cp_pooler_auth;
+GRANT EXECUTE ON FUNCTION _cp_pooler.lookup(text) TO cp_pooler_auth;
 """)
     base = f"host={POOLER} port=5432 user={LOGIN} sslmode=require connect_timeout=10"
 

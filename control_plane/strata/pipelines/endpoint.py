@@ -230,7 +230,10 @@ def ensure_platform_roles(backend, auth_password: str | None = None) -> None:
     backend._run(f'GRANT EXECUTE ON FUNCTION _cp_pooler.lookup(text) TO "{POOLER_AUTH_USER}"')
 
 
-# Run in the `postgres` database (the pooler's auth_dbname) as the superuser. SECURITY DEFINER, so
+# Run as the superuser in `postgres` and in every database a pooler login may open: PgBouncer runs
+# its auth_query in the database the client asked for (CloudNativePG's pgbouncer.ini sets no
+# auth_dbname, and refuses it as a parameter), so each such database needs the function and the
+# auth user's CONNECT there. SECURITY DEFINER, so
 # it can read pg_shadow; its search_path is pinned and every name is qualified. It answers only for
 # a role that is a direct member of cp_pooler_login, can log in, and is neither a superuser nor a
 # replication role: through the public endpoint no other role can even be tried. PUBLIC can't run
@@ -255,6 +258,19 @@ $f$
 $f$;
 REVOKE ALL ON FUNCTION _cp_pooler.lookup(text) FROM PUBLIC;
 """
+
+
+def ensure_lookup(backend, database: str) -> None:
+    """The auth_query in a project's database (see LOOKUP_SQL). The tenant owns that database and may
+    create schemas, so a `_cp_pooler` that isn't the superuser's is moved aside first
+    (RESERVED_SCHEMAS_SQL): the function the pooler calls is always the platform's. The auth user
+    gets CONNECT on this database, USAGE on the schema and EXECUTE on the function: nothing else."""
+    from ...adapters.mercury import RESERVED_SCHEMAS_SQL
+
+    backend._run(RESERVED_SCHEMAS_SQL + LOOKUP_SQL, dbname=database)
+    backend._run(f"GRANT CONNECT ON DATABASE {_ident(database)} TO {_ident(POOLER_AUTH_USER)}")
+    backend._run(f'GRANT USAGE ON SCHEMA _cp_pooler TO "{POOLER_AUTH_USER}"', dbname=database)
+    backend._run(f'GRANT EXECUTE ON FUNCTION _cp_pooler.lookup(text) TO "{POOLER_AUTH_USER}"', dbname=database)
 
 
 def _set_password(backend, role: str, password: str) -> None:
@@ -284,6 +300,7 @@ def ensure_direct(backend, database: str, owner: str, password: str | None, limi
     else:
         backend._run(f"ALTER ROLE {_ident(role)} LOGIN CONNECTION LIMIT {int(limit)}")
     backend._run(f"GRANT CONNECT ON DATABASE {_ident(database)} TO {_ident(role)}")
+    ensure_lookup(backend, database)
     backend._run(f"GRANT {_ident(owner)} TO {_ident(role)}")
     backend._run(f"ALTER ROLE {_ident(role)} IN DATABASE {_ident(database)} SET role = {_ident(owner)}")
     return role
@@ -306,6 +323,7 @@ def ensure_loader(backend, database: str, owner: str, password: str | None) -> s
     if password is not None:
         _create_login(backend, role, password, LOADER_CONN_LIMIT, "NOBYPASSRLS")
     backend._run(f"GRANT CONNECT, CREATE, TEMPORARY ON DATABASE {_ident(database)} TO {_ident(role)}")
+    ensure_lookup(backend, database)
     _keep_set_config(backend, database, role)
     return role
 
@@ -320,6 +338,7 @@ def ensure_reader(backend, database: str, owner: str, password: str | None, tabl
     if password is not None:
         _create_login(backend, role, password, READER_CONN_LIMIT, "BYPASSRLS")
     backend._run(f"GRANT CONNECT ON DATABASE {_ident(database)} TO {_ident(role)}")
+    ensure_lookup(backend, database)
     backend._run(f"ALTER ROLE {_ident(role)} SET default_transaction_read_only = on")
     _keep_set_config(backend, database, role)
     have = backend._run("SELECT table_schema, table_name FROM information_schema.role_table_grants "
