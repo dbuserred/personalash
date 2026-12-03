@@ -676,3 +676,29 @@ def test_logs_bad_since_is_a_422_not_a_500(lenient, signup, run):
     assert ok.status_code == 200 and ok.json()["items"]
     naive = lenient.get(f"/v1/projects/{pid}/logs", params={"since": "2020-01-01T00:00:00"}, headers=dev.h)
     assert naive.status_code == 200 and naive.json()["items"]
+
+
+# ---- TM-ACCESS-3: operators never read a tenant's credentials or secrets ------------------------------
+
+def test_operator_reads_no_credentials_or_secrets_but_an_editor_still_does(client, dev, admin, run):
+    """An operator's grant is time-limited; a revealed password or secret value is not. The
+    operator gets 403 (audited); the tenant's own editor still reveals them."""
+    pid, _ = dev.create_project(run=run)
+    oh = _operator(client, admin, dev.tenant_id, role="editor")
+    res = client.get(f"/v1/projects/{pid}/resources", headers=dev.h).json()["items"]
+    ep = next(r for r in res if r["kind"] == "endpoint")
+    assert client.put(f"/v1/projects/{pid}/environments/production/secrets/API_TOKEN", headers=dev.h,
+                      json={"value": "s3cr3t-value"}).status_code in (200, 201)
+    reveal = client.post(f"/v1/projects/{pid}/resources/{ep['id']}/credentials:reveal", headers=oh)
+    secret = client.get(f"/v1/projects/{pid}/environments/production/secrets/API_TOKEN", headers=oh)
+    assert reveal.status_code == 403 and secret.status_code == 403, (reveal.text, secret.text)
+    assert "s3cr3t-value" not in secret.text
+    denied = {e["action"] for e in client.get(f"/v1/tenants/{dev.tenant_id}/audit", headers=dev.h,
+                                              params={"limit": 500}).json()["items"]
+              if e["decision"] == "deny" and e["policy"] == "operator-cannot-read-secrets"}
+    assert {"credentials.reveal", "environment.secret.read"} <= denied
+    # The operator still reads and repairs the project; the tenant's editor still reveals.
+    assert client.get(f"/v1/projects/{pid}", headers=oh).status_code == 200
+    assert client.post(f"/v1/projects/{pid}/resources/{ep['id']}/credentials:reveal", headers=dev.h).status_code == 200
+    got = client.get(f"/v1/projects/{pid}/environments/production/secrets/API_TOKEN", headers=dev.h)
+    assert got.status_code == 200 and got.json()["value"] == "s3cr3t-value"

@@ -45,6 +45,7 @@ def _run_owner(pdb: ProjectDB, fn, *, role: str = "service_role"):
         with deadline(conn), conn:
             if role == "readonly":
                 conn.execute("SET TRANSACTION READ ONLY")
+                # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- LOCK_TIMEOUT is a module constant
                 conn.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
             return fn(conn)
     except psycopg.Error as exc:

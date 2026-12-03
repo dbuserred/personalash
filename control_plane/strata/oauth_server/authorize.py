@@ -179,6 +179,7 @@ def form_token(pdb, aid_hash: str, binding_hash: str | None) -> str:
 def _load(conn, aid: str) -> dict | None:
     if not aid or len(aid) > 100:
         return None
+    # nosemgrep: sqlalchemy-execute-raw-query -- ROW_COLS is a module constant; the id hash is bound
     cur = conn.execute(f"SELECT {ROW_COLS} FROM auth.oauth_authorizations WHERE id_hash = %s", (sha256(aid),))
     row = cur.fetchone()
     if row is None:
@@ -542,6 +543,7 @@ async def signin_mfa(ref: str, request: Request, db: DB):
                 conn.execute("UPDATE auth.mfa_factors SET last_step = %s, failures = 0, locked_until = NULL, "
                              "updated_at = now() WHERE id = %s", (step, f["id"]))
                 return _fetch_user(conn, "id = %s", uid)
+        # nosemgrep: sqlalchemy-execute-raw-query -- FACTOR_LOCK_AFTER and FACTOR_LOCK_FOR are module constants; the user id is bound
         conn.execute(f"""UPDATE auth.mfa_factors SET
             failures = CASE WHEN failures + 1 >= {FACTOR_LOCK_AFTER} THEN 0 ELSE failures + 1 END,
             locked_until = CASE WHEN failures + 1 >= {FACTOR_LOCK_AFTER} THEN now() + interval '{FACTOR_LOCK_FOR}'

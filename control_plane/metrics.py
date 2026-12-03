@@ -269,6 +269,38 @@ def collect(platform) -> str:
             out.metric("cp_restore_drill_last_run_success", "gauge",
                        "1 if the newest restore drill passed, else 0.", 1 if last_run.passed else 0)
 
+        # -- the tenant isolation canary (control_plane/isolation_canary.py;
+        # docs/runbooks/isolation-breach.md). Absent until a run has reported here;
+        # CPIsolationCanaryStale then goes by the CronJob's age.
+        from .isolation_canary import SCENARIO as ISOLATION
+
+        iso = db.scalars(select(RecoveryTest).where(RecoveryTest.region == s.region, RecoveryTest.scenario == ISOLATION)
+                         .order_by(RecoveryTest.started_at.desc())).first()
+        if iso is not None:
+            m, d = iso.measured or {}, iso.details or {}
+            out.metric("cp_isolation_canary_last_run_timestamp", "gauge",
+                       "When the newest isolation canary run finished (reported).", _ts(iso.started_at))
+            out.metric("cp_isolation_canary_last_run_breaches", "gauge",
+                       "Probes in the newest isolation canary run that reached the other tenant's data.",
+                       len(d.get("breaches") or []))
+            out.metric("cp_isolation_canary_breaches_total", "counter",
+                       "Isolation canary probes that reached the other tenant's data, over every run recorded here.",
+                       int(d.get("breaches_total") or 0))
+            probes = m.get("probes") or {}
+            out.metric("cp_isolation_canary_probes_inconclusive", "gauge",
+                       "Probes in the newest run that couldn't tell (an error, or their surface's control failing).",
+                       sum(1 for _, outcome in probes.values() if outcome == "inconclusive"))
+            for key, (surface, outcome) in sorted(probes.items()):
+                direction, probe = key.split(" ", 1)
+                out.metric("cp_isolation_canary_probe_ok", "gauge",
+                           "1 when the probe was refused in the newest run; 0 for a breach or an inconclusive probe.",
+                           1 if outcome == "refused" else 0, probe=probe, direction=direction, surface=surface)
+            for key, ok in sorted((m.get("positive_controls") or {}).items()):
+                tenant, surface = key.split(" ", 1)
+                out.metric("cp_isolation_canary_positive_control_ok", "gauge",
+                           "1 when the canary tenant reached its own data on this surface in the newest run.",
+                           1 if ok else 0, tenant=tenant, surface=surface)
+
         # -- size (context for every other number)
         out.metric("cp_tenants", "gauge", "Tenants not deleted.",
                    db.scalar(select(func.count()).select_from(Tenant).where(Tenant.state != "deleted")) or 0)

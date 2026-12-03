@@ -42,7 +42,23 @@ def project_view(db: Session, p: Project) -> dict:
                            "next_step": ("Connect to an endpoint or call :resume." if not (p.state_reason or "").startswith("cap")
                                          else "Compute cap reached: opt in to paid use or wait for the next period. "
                                               "Data export remains available.")}
+    from ..strata.inactivity import paused_error, view as auto_pause_view
+
+    settings = db.info.get("platform_settings")
+    if settings is None:
+        from ..config import Settings
+
+        settings = Settings()
+    v["auto_pause"] = auto_pause_view(db, p, settings)  # inactive Free projects are paused (Strata)
+    if v["auto_pause"]["state"] in ("pausing", "paused", "restoring", "expired") and "suspension" in v:
+        from ..models import StrataProjectActivity
+
+        row = db.get(StrataProjectActivity, p.id)
+        err = paused_error(row)
+        v["suspension"].update(resumes_on_next_connection=False, paused_for_inactivity=True,
+                               next_step=err.next_step)
     return v
+
 
 
 def resource_view(r: Resource) -> dict:

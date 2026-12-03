@@ -94,6 +94,7 @@
     svg.setAttribute('stroke-linejoin', 'round');
     svg.setAttribute('aria-hidden', 'true');
     svg.setAttribute('class', 'ic' + (cls ? ' ' + cls : ''));
+    // nosemgrep: insecure-document-method, insecure-innerhtml -- constant SVG markup from the ICONS table above, looked up by a name the code passes
     svg.innerHTML = ICONS[name] || ''; // constant markup from ICONS only
     return svg;
   }
@@ -672,14 +673,21 @@ function errorBox(e, title) {
   // A project's badge: a suspended project is its Postgres database asleep (scale to zero), which
   // wakes on the next request; "Paused" read as if nothing worked, analytics included. null: the
   // usual state badge.
-  function projectStateInfo(state, analyticsActive) {
+  // ap: the project's auto_pause (inactive Free projects are paused). A project paused for inactivity
+  // doesn't wake on a request (unlike a sleeping one): it says so, and how to get it back.
+  function projectStateInfo(state, analyticsActive, ap) {
+    const st = ap && ap.state;
+    if (st === 'expired') return { label: 'Paused · can\'t be restored', title: 'Paused for inactivity and past its restore window: download your data', kind: 'danger' };
+    if (st === 'restoring') return { label: 'Restoring', title: 'Coming back from a pause for inactivity', kind: 'info' };
+    if (st === 'paused' || st === 'pausing') return { label: 'Paused (inactive)', title: 'Paused for inactivity: restore it to use it again', kind: 'warn' };
     if (state !== 'suspended') return null;
     return { label: 'Database sleeping' + (analyticsActive ? ' · Analytics active' : ''), title: 'Wakes on the next request', kind: 'info' };
   }
-  function projectBadge(state, analyticsActive) {
-    const s = projectStateInfo(state, analyticsActive);
+  function projectBadge(state, analyticsActive, ap) {
+    const s = projectStateInfo(state, analyticsActive, ap);
     return s ? h('span', { class: 'badge ' + s.kind, title: s.title, text: s.label }) : stateBadge(state);
   }
+  function autoPaused(ap) { return !!ap && ['pausing', 'paused', 'restoring', 'expired'].indexOf(ap.state) >= 0; }
 
   function appPage(me, org, crumbs, body) {
     dropShell();
@@ -1987,7 +1995,7 @@ function errorBox(e, title) {
     items.sort(function (a, b) { return String(b.created_at).localeCompare(String(a.created_at)); });
     const grid = h('div', { class: 'project-grid' }, items.map(function (p) {
       return h('a', { class: 'project-card', href: '/dashboard/org/' + enc(org.id) + '/project/' + enc(p.id) },
-        h('div', { class: 'row between nowrap-row' }, h('h3', { class: 'ellipsis', text: p.name }), projectBadge(p.state)),
+        h('div', { class: 'row between nowrap-row' }, h('h3', { class: 'ellipsis', text: p.name }), projectBadge(p.state, false, p.auto_pause)),
         h('div', { class: 'project-meta' },
           h('span', null, icon('globe'), h('span', { text: p.region || org.region })),
           h('span', { text: 'Created ' + fmtDate(p.created_at) })),
@@ -2113,8 +2121,9 @@ function errorBox(e, title) {
       const a = h('a', { href: base + (t[0] === 'overview' ? '' : '/' + t[0]), class: 'side-link' }, icon(t[2]), h('span', { text: t[1] }));
       links[t[0]] = a; return a;
     }));
-    const badgeHost = h('span', null, projectBadge(p.state));
+    const badgeHost = h('span', null, projectBadge(p.state, false, p.auto_pause));
     const content = h('section', { class: 'content' });
+    const pauseHost = h('div', { class: 'pause-banner' });
     const projCrumb = h('span', { class: 'crumb-project' }, h('span', { class: 'crumb-name', text: p.name }), badgeHost);
     const menuBtn = h('button', { class: 'btn btn-sm side-toggle', type: 'button', 'aria-label': 'Project menu', onclick: function () { document.body.classList.toggle('side-open'); } }, icon('menu'), h('span', { class: 'side-toggle-label', text: 'Menu' }));
     const ai = assistantDrawer(ctx);
@@ -2124,16 +2133,18 @@ function errorBox(e, title) {
       topbar(ctx.me, ctx.org, [projCrumb], [panel.button, ai.button]),
       h('div', { class: 'project-layout' },
         h('aside', { class: 'sidebar' }, h('div', { class: 'side-head' }, h('div', { class: 'side-title ellipsis', text: p.name }), h('div', { class: 'mono small muted ellipsis', text: p.id })), nav),
-        h('div', { class: 'main-col' }, h('div', { class: 'mobile-tabbar' }, menuBtn, h('span', { class: 'mobile-tab-name' })), content, panel.el)),
+        h('div', { class: 'main-col' }, h('div', { class: 'mobile-tabbar' }, menuBtn, h('span', { class: 'mobile-tab-name' })), pauseHost, content, panel.el)),
       ai.scrim, ai.el);
     ai.root = root;
     mount(app, root);
-    shell = { key: ctx.orgId + '/' + ctx.pid, root: root, content: content, links: links, ctx: ctx, badgeHost: badgeHost, base: base, tabName: root.querySelector('.mobile-tab-name'), ai: ai, panel: panel, term: null };
+    shell = { key: ctx.orgId + '/' + ctx.pid, root: root, content: content, links: links, ctx: ctx, badgeHost: badgeHost, pauseHost: pauseHost, base: base, tabName: root.querySelector('.mobile-tab-name'), ai: ai, panel: panel, term: null };
     ctx.base = base;
     // The header badge also says when the database sleeps while an analytics session runs.
     let headerSeq = 0;
     ctx.refreshBadge = function () {
-      const my = ++headerSeq, state = ctx.project.state;
+      const my = ++headerSeq, state = ctx.project.state, ap = ctx.project.auto_pause;
+      mount(pauseHost, pauseBanner(ctx));
+      if (autoPaused(ap)) { mount(badgeHost, projectBadge(state, false, ap)); return; }
       mount(badgeHost, projectBadge(state, ctx.analyticsActive));
       listResources(ctx).then(function (items) {
         if (my !== headerSeq || !badgeHost.isConnected) return;
@@ -2143,7 +2154,7 @@ function errorBox(e, title) {
         mount(badgeHost, projectBadge(sleeping ? 'suspended' : state, ctx.analyticsActive));
       }, function () { /* the plain state badge stays */ });
     };
-    ctx.setState = function (state) { ctx.project.state = state; ctx.refreshBadge(); };
+    ctx.setState = function (state, ap) { ctx.project.state = state; if (ap) ctx.project.auto_pause = ap; ctx.refreshBadge(); };
     ctx.refreshBadge();
   }
 
@@ -2157,10 +2168,104 @@ function errorBox(e, title) {
     const el = h('div', { class: 'tab tab-' + tab });
     mount(shell.content, el);
     shell.content.scrollTop = 0;
-    Promise.resolve().then(function () { return TAB_FN[tab](shell.ctx, el, my); }).catch(function (e) {
+    // Paused for inactivity: pages that need the database show how to restore it instead.
+    const fn = autoPaused(shell.ctx.project.auto_pause) && PAUSE_SAFE_TABS.indexOf(tab) < 0 ? pausedPage : TAB_FN[tab];
+    Promise.resolve().then(function () { return fn(shell.ctx, el, my); }).catch(function (e) {
       if (e instanceof Halt || !el.isConnected) return;
       mount(el, errorBox(e, "This page couldn't load"), h('button', { class: 'btn mt', type: 'button', text: 'Try again', onclick: function () { showTab(tab, my); } }));
     });
+  }
+
+  // ---------------------------------------------------------------- inactive Free projects are paused
+  // Tabs that work without the database: everything else shows the paused page while paused.
+  const PAUSE_SAFE_TABS = ['settings', 'backups', 'logs', 'reports', 'alerts', 'operations'];
+  function canRestore(ctx) { return ['owner', 'admin', 'developer'].indexOf(ctx.org.role) >= 0; }
+  function apDays(n) { n = Number(n); return n + (n === 1 ? ' day' : ' days'); }
+  async function downloadPauseBackup(ctx, b, btn) {
+    return busy(btn, async function () {
+      const res = await cp(ctx.orgId, '/v1/projects/' + enc(ctx.pid) + '/backups/' + enc(b.id) + '/download', { raw: true });
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = h('a', { href: url, download: ctx.project.name + '-' + (b.branch || 'main') + '-' + b.id + '.dump', hidden: true });
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 10000);
+      toast('Backup downloaded (' + fmtBytes(blob.size) + ')');
+    });
+  }
+  function pauseDownloads(ctx, ap, primary) {
+    return (ap.backups || []).map(function (b) {
+      const btn = h('button', { class: 'btn' + (primary ? ' btn-primary' : ''), type: 'button', 'data-busy': 'Downloading…' }, icon('download'),
+        h('span', { text: 'Download ' + (b.branch && b.branch !== 'main' ? b.branch : 'your data') + ' (' + fmtBytes(b.size_bytes) + ')' }));
+      btn.addEventListener('click', function () { downloadPauseBackup(ctx, b, btn); });
+      return btn;
+    });
+  }
+  async function restoreProject(ctx, btn) {
+    return busy(btn, async function () {
+      const r = await cp(ctx.orgId, '/strata/v1/projects/' + enc(ctx.pid) + ':restore', { method: 'POST' });
+      toast('Restoring ' + ctx.project.name + '. This takes a few seconds.');
+      ctx.project.auto_pause = r.auto_pause || Object.assign({}, ctx.project.auto_pause, { state: 'restoring' });
+      ctx.refreshBadge();
+      for (let i = 0; i < 90; i++) {
+        await sleep(1500);
+        const q = await getProject(ctx, true);
+        ctx.project = q;
+        ctx.refreshBadge();
+        if (!autoPaused(q.auto_pause)) { toast(q.name + ' is restored'); dropShell(); render(); return; }
+        if (q.auto_pause.state === 'paused') throw new Error((q.auto_pause.last_error || 'The restore did not finish') + '. See Operations for details.');
+      }
+    });
+  }
+  // The banner above every page: a warning before the pause, or the paused state with Restore.
+  function pauseBanner(ctx) {
+    const ap = ctx.project.auto_pause;
+    if (!ap || (!ap.eligible && !autoPaused(ap))) return null;
+    if (ap.state === 'warned') {
+      return h('div', { class: 'notice warn', role: 'status' },
+        h('strong', { text: 'This project will be paused on ' + fmtDate(ap.pause_at, true) + ' if it stays inactive' }),
+        h('p', { class: 'small', text: 'It has had no activity since ' + fmtDate(ap.last_activity_at, true) + '. Free projects with no activity for ' + apDays(ap.pause_after_days) +
+          ' are paused: the database stops, and its API and connections are refused until someone restores it. To keep it active, use it: call its API, connect to its database, or run a query in the SQL editor. Pro projects are never paused.' }),
+        h('div', { class: 'row' }, h('a', { class: 'btn btn-sm', href: ctx.base + '/sql' }, icon('sql'), h('span', { text: 'Open the SQL editor' }))));
+    }
+    if (ap.state === 'expired') {
+      return h('div', { class: 'notice danger', role: 'status' },
+        h('strong', { text: 'This project can no longer be restored — download your data' }),
+        h('p', { class: 'small', text: 'It was paused for inactivity on ' + fmtDate(ap.paused_at) + ' and not restored by ' + fmtDate(ap.restore_until) + ', so its database was deleted. The backup taken before the pause is kept.' }),
+        h('div', { class: 'row' }, pauseDownloads(ctx, ap, false)));
+    }
+    if (ap.state === 'restoring') {
+      return h('div', { class: 'notice info', role: 'status' }, h('strong', null, h('span', { class: 'spinner' }), ' Restoring this project…'),
+        h('p', { class: 'small', text: 'Its database is starting again. This takes a few seconds; the page reloads when it is ready.' }));
+    }
+    if (ap.state === 'paused' || ap.state === 'pausing') {
+      const btn = h('button', { class: 'btn btn-sm btn-primary', type: 'button', disabled: !canRestore(ctx), 'data-busy': 'Restoring…', title: canRestore(ctx) ? '' : 'Owners, administrators and developers can restore it' }, icon('refresh'), h('span', { text: 'Restore project' }));
+      btn.addEventListener('click', function () { restoreProject(ctx, btn); });
+      return h('div', { class: 'notice warn', role: 'status' },
+        h('strong', { text: ap.state === 'pausing' ? 'This project is being paused for inactivity' : 'This project is paused for inactivity' }),
+        h('p', { class: 'small', text: (ap.paused_at ? 'Paused on ' + fmtDate(ap.paused_at) + '. ' : '') + 'Its API and database connections are refused, and it doesn\'t wake up on its own.' +
+          (ap.restore_until ? ' Restore it by ' + fmtDate(ap.restore_until) + '.' : ' Restore it to use it again.') }),
+        ap.state === 'paused' ? h('div', { class: 'row' }, btn) : null);
+    }
+    return null;
+  }
+  // In place of a page that needs the database, while the project is paused for inactivity.
+  async function pausedPage(ctx, el) {
+    const ap = ctx.project.auto_pause || {};
+    const expired = ap.state === 'expired';
+    const btn = h('button', { class: 'btn btn-primary', type: 'button', disabled: !canRestore(ctx) || ap.state !== 'paused', 'data-busy': 'Restoring…' }, icon('refresh'), h('span', { text: 'Restore project' }));
+    btn.addEventListener('click', function () { restoreProject(ctx, btn); });
+    const facts = [['Last activity', fmtDate(ap.last_activity_at, true)], ['Paused on', fmtDate(ap.paused_at, true)]];
+    if (ap.restore_until) facts.push([expired ? 'Restore window ended' : 'Restore by', fmtDate(ap.restore_until, true)]);
+    mount(el, h('div', { class: 'narrow-page' }, h('div', { class: 'card center-text paused-card' },
+      h('div', { class: 'big-icon' }, icon(expired ? 'backup' : 'pause')),
+      h('h1', { text: expired ? ctx.project.name + ' can no longer be restored' : ctx.project.name + ' is paused' }),
+      h('p', { class: 'muted', text: expired
+        ? 'It was paused for inactivity and wasn\'t restored within ' + apDays(ap.restore_days) + ', so its database was deleted. Download the backup taken just before the pause: a pg_dump file you can restore into any Postgres.'
+        : 'Free projects with no activity for ' + apDays(ap.pause_after_days) + ' are paused. Its database is stopped, and its API and connections are refused until it is restored. Your data, keys and settings are kept, and a backup was taken just before the pause.' }),
+      h('div', { class: 'kv-list paused-facts' }, facts.map(function (f) { return h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: f[0] }), h('div', { class: 'kv-v', text: f[1] })); })),
+      h('div', { class: 'row center-row mt' }, expired ? null : btn, pauseDownloads(ctx, ap, expired)),
+      !expired && !canRestore(ctx) ? h('p', { class: 'small muted mt-s', text: 'Owners, administrators and developers of ' + ctx.org.name + ' can restore it.' }) : null,
+      !expired ? h('p', { class: 'small muted mt-s', text: 'Restoring takes a few seconds. Pro projects are never paused.' }) : null)));
   }
 
   async function provisioning(ctx, my) {
@@ -7874,6 +7979,7 @@ function errorBox(e, title) {
       try { tok = await orgToken(ctx.orgId); } catch (e) { if (e instanceof Halt) return; setStatus('bad', errText(e)); reconnectBtn.hidden = false; return; }
       let opened = false;
       let ws;
+      // nosemgrep: detect-insecure-websocket -- ws:// only when the page itself came over http (local development); https pages use wss://
       try { ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/strata/v1/projects/' + enc(ctx.pid) + '/terminal'); }
       catch (e) { fallback(); return; }
       T.ws = ws;
@@ -8281,7 +8387,7 @@ function errorBox(e, title) {
     const p = await getProject(ctx, true);
     const api = await projectApi(ctx);
     if (!el.isConnected) return;
-    ctx.setState(p.state);
+    ctx.setState(p.state, p.auto_pause);
     const keysHost = h('div', null, keyRows(api));
     const rotateBtn = h('button', { class: 'btn', type: 'button', 'data-busy': 'Rotating…' }, icon('refresh'), h('span', { text: 'Rotate API keys' }));
     rotateBtn.addEventListener('click', async function () {
@@ -8335,7 +8441,7 @@ function errorBox(e, title) {
     mount(el,
       h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Settings' }), h('p', { class: 'muted', text: 'Project details, integrations, API keys, the assistant\'s memory and lifecycle.' }))),
       h('div', { class: 'card' }, h('h2', { text: 'General' }), h('div', { class: 'kv-list' }, info.map(function (r) {
-        return h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: r[0] }), h('div', { class: 'kv-v' }, r[1] === null ? projectBadge(p.state) : h('span', { class: r[0] === 'Project ID' ? 'mono' : '', text: r[1] }),
+        return h('div', { class: 'kv' }, h('div', { class: 'kv-k', text: r[0] }), h('div', { class: 'kv-v' }, r[1] === null ? projectBadge(p.state, false, p.auto_pause) : h('span', { class: r[0] === 'Project ID' ? 'mono' : '', text: r[1] }),
           r[0] === 'Project ID' ? copyBtn(p.id, 'Project ID', 'btn-xs') : null));
       })), p.state_reason ? h('p', { class: 'small muted mt-s', text: cap(p.state_reason) }) : null),
       ghHost, awsHost, vcHost,
@@ -8343,11 +8449,14 @@ function errorBox(e, title) {
         h('p', { class: 'small muted' }, 'Key generation ', h('strong', { text: String(api.generation || 1) }), '. Rotate the keys if the service_role key may have leaked.'),
         keysHost, h('div', { class: 'row' }, rotateBtn)),
       memoryCard(ctx),
-      h('div', { class: 'card' }, h('h2', { text: 'Pause project' }),
-        h('p', { class: 'small', text: p.state === 'suspended'
-          ? 'This project is paused. It wakes automatically on the next request to its API, or open the Table editor to wake it now.'
-          : 'Pausing shuts the database down until the next request. Free projects also pause on their own when idle.' }),
-        pauseBtn),
+      autoPaused(p.auto_pause)
+        ? h('div', { class: 'card' }, h('h2', { text: 'Paused for inactivity' }), pauseBanner(ctx))
+        : h('div', { class: 'card' }, h('h2', { text: 'Pause project' }),
+          h('p', { class: 'small', text: p.state === 'suspended'
+            ? 'This project is paused. It wakes automatically on the next request to its API, or open the Table editor to wake it now.'
+            : 'Pausing shuts the database down until the next request. Free projects also pause on their own when idle.' }),
+          p.auto_pause && p.auto_pause.eligible ? h('p', { class: 'small muted', text: 'Separately, Free projects with no activity for ' + apDays(p.auto_pause.pause_after_days) + ' are paused for inactivity: those don\'t wake on a request, and are restored from this page within ' + apDays(p.auto_pause.restore_days) + '. Last activity: ' + fmtDate(p.auto_pause.last_activity_at, true) + '.' }) : null,
+          pauseBtn),
       h('div', { class: 'card danger-zone' }, h('h2', { text: 'Delete project' }),
         h('p', { class: 'small', text: 'Permanently delete this project, its database, users, files and keys. You will be asked to type the project name.' }),
         delBtn));

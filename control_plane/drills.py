@@ -313,6 +313,48 @@ def record_restore(platform, passed: bool, rto_s: float, measured: dict, details
     return rec
 
 
+ISOLATION_KEEP_DAYS = 3  # isolation canary runs kept (every 5 minutes); the newest is always kept
+
+
+def record_isolation_canary(platform, body: dict) -> RecoveryTest:
+    """A tenant isolation canary run (control_plane/isolation_canary.py), recorded beside the drills
+    under its own scenario. Never part of HA-09's record. Each row carries the running count of
+    breaches (`breaches_total`), so cp_isolation_canary_breaches_total never goes down when old
+    runs are pruned."""
+    from datetime import timedelta
+
+    from sqlalchemy import delete
+
+    from .isolation_canary import SCENARIO
+
+    region = platform.settings.region
+    dur = max(0.0, float(body.get("duration_s") or 0.0))
+    probes = {f"{p['direction']} {p['probe']}": [p["surface"], p["outcome"]] for p in body.get("probes") or []}
+    controls = {f"{c['tenant']} {c['surface']}": bool(c["ok"]) for c in body.get("positive_controls") or []}
+    breaches = list(body.get("breaches") or [])
+    with platform.sessions() as db:
+        prev = db.scalars(select(RecoveryTest).where(RecoveryTest.region == region, RecoveryTest.scenario == SCENARIO)
+                          .order_by(RecoveryTest.started_at.desc())).first()
+        total = int(((prev.details or {}).get("breaches_total") or 0) if prev else 0) + len(breaches)
+        now = clock.now()
+        # started_at is when the run reported (it finished then): the newest run is the newest row.
+        rec = RecoveryTest(region=region, scenario=SCENARIO, started_at=now,
+                           duration_s=round(dur, 3), passed=bool(body.get("passed")) and not breaches, targets={},
+                           measured={"probes": probes, "positive_controls": controls,
+                                     "engine": bool(body.get("engine", True))},
+                           details={"breaches": breaches[:50], "breaches_total": total})
+        db.add(rec)
+        db.flush()
+        db.execute(delete(RecoveryTest).where(RecoveryTest.region == region, RecoveryTest.scenario == SCENARIO,
+                                              RecoveryTest.started_at < now - timedelta(days=ISOLATION_KEEP_DAYS),
+                                              RecoveryTest.id != rec.id)
+                   .execution_options(synchronize_session=False))
+        db.commit()
+        db.refresh(rec)
+        db.expunge(rec)
+    return rec
+
+
 def restore_record(db, region: str) -> dict:
     """The newest restore drill, and the newest that passed (`restore_drill` in the record)."""
     now = clock.now()

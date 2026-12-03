@@ -77,6 +77,7 @@ def get_ctx(request: Request, db: Annotated[Session, Depends(get_db)],
         cache[_key(token)] = (ctx, clock.now())
         ctx = replace(ctx, network=request.state.network, **_where(request))
     tenant_gate(request, db, ctx, "read" if request.method in ("GET", "HEAD", "OPTIONS") else "change")
+    request.state.actor_kind = ctx.kind  # whether a call is a person's (or their app's): strata/inactivity.py
     return ctx
 
 

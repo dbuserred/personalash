@@ -129,6 +129,11 @@
   .main-col { min-width: 0; display: flex; flex-direction: column; }
   .content { padding: 28px 32px 64px; min-width: 0; max-width: 1240px; width: 100%; }
   .mobile-tabbar { display: none; }
+  /* Inactive Free projects are paused: the warning or paused banner above every page. */
+  .pause-banner:not(:empty) { padding: 24px 32px 0; max-width: 1240px; width: 100%; }
+  .pause-banner .notice .row { margin-top: 10px; }
+  .pause-banner .notice strong .spinner { vertical-align: -2px; }
+  .paused-card .paused-facts { text-align: left; max-width: 440px; margin: 18px auto 0; }
   .tab > .card + .card, .tab > .card + h2, .tab > .notice + .card, .tab > .stats + .card { margin-top: 16px; }
   .tab > .notice { margin-bottom: 16px; }
   .card h2 { font-size: 18px; }
@@ -903,6 +908,7 @@
     .mobile-tabbar { display: flex; align-items: center; gap: 10px; padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--surface); position: sticky; top: 56px; z-index: 15; }
     .mobile-tab-name { font-weight: 600; }
     .content { padding: 20px 16px 56px; }
+    .pause-banner:not(:empty) { padding: 16px 16px 0; }
     .split-pane { grid-template-columns: minmax(0, 1fr); }
     .pane-left { position: static; max-height: none; }
     .table-list { max-height: 180px; }

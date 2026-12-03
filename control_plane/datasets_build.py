@@ -94,12 +94,15 @@ def _rel(warehouse: str, file_path: str) -> str:
 
 def _has_extension(con, name: str) -> bool:
     try:
+        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- DuckDB extension names are constants of this module (tpch, tpcds)
         con.execute(f"LOAD {name}")
         return True
     except Exception:  # noqa: BLE001
         pass
     try:
+        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- DuckDB extension names are constants of this module (tpch, tpcds)
         con.execute(f"INSTALL {name}")
+        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- DuckDB extension names are constants of this module (tpch, tpcds)
         con.execute(f"LOAD {name}")
         return True
     except Exception:  # noqa: BLE001
@@ -113,6 +116,7 @@ def _tables(con) -> list[str]:
 
 def gen_tpch(con, spec: dict, work: Path) -> tuple[str, list[str]]:
     if not spec["synthetic"] and _has_extension(con, "tpch"):
+        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- the scale factor goes through float(); the operator's own CLI argument
         con.execute(f"CALL dbgen(sf = {float(spec['scale'])})")
         return "dbgen", _tables(con)
     if not spec["synthetic"]:
@@ -124,6 +128,7 @@ def gen_tpch(con, spec: dict, work: Path) -> tuple[str, list[str]]:
 
 def gen_tpcds(con, spec: dict, work: Path) -> tuple[str, list[str]]:
     if not spec["synthetic"] and _has_extension(con, "tpcds"):
+        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- the scale factor goes through float(); the operator's own CLI argument
         con.execute(f"CALL dsdgen(sf = {float(spec['scale'])})")
         return "dsdgen", _tables(con)
     if not spec["synthetic"]:
@@ -185,6 +190,7 @@ def gen_nyc_taxi(con, spec: dict, work: Path) -> tuple[str, list[str]]:
         # Each month's file holds a few trips with clock errors (dates years away): keep its own month.
         q = (f"SELECT {cols} FROM read_parquet(?) WHERE tpep_pickup_datetime >= DATE '{start}' "
              f"AND tpep_pickup_datetime < DATE '{start}' + INTERVAL 1 MONTH")
+        # nosemgrep: sqlalchemy-execute-raw-query -- constant column list and the operator's --months, in the operator's local DuckDB; the file is a bound parameter
         con.execute(("CREATE TABLE yellow_trips AS " if first else "INSERT INTO yellow_trips ") + q, [str(f)])
         f.unlink()
         first = False
@@ -337,6 +343,7 @@ def write_synthetic_nyc_source(directory: Path, months=("2024-01",), rows_per_mo
     con = duckdb.connect()
     try:
         for month in months:
+            # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- synthetic test data: months are this function's arguments (tests and development), in a throwaway DuckDB
             con.execute(f"""COPY (SELECT CAST(1 + i % 2 AS INTEGER) "VendorID",
                 CAST(TIMESTAMP '{month}-01 00:00:00' + INTERVAL (i * 13 % (27 * 24 * 60)) MINUTE AS TIMESTAMP) tpep_pickup_datetime,
                 CAST(TIMESTAMP '{month}-01 00:00:00' + INTERVAL (i * 13 % (27 * 24 * 60) + 5 + i % 40) MINUTE AS TIMESTAMP) tpep_dropoff_datetime,

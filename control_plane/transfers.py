@@ -90,6 +90,7 @@ TRANSFER_RULES: dict[str, tuple[str, str]] = {
     "StrataDbtProject": (MOVE, "the dbt set-up"),
     "StrataDbtJob": (MOVE, "dbt jobs"),
     "StrataDbtRun": (MOVE, "dbt run history; runs in flight end"),
+    "StrataProjectActivity": (MOVE, "the activity clock (auto-pause); a project paused for inactivity isn't transferred"),
     # -- revoke: the source's configuration and credentials
     "Principal": (REVOKE, "project-bound service identities: disabled, credentials revoked"),
     "TelemetryExport": (REVOKE, "the source's OTLP collector: deleted, header secret retired"),
@@ -172,6 +173,9 @@ def check_destination(db, platform, x: ProjectTransfer, proj: Project, dest: Ten
     if proj.state not in ("ready", "suspended"):
         raise errors.Conflict(f"the project is {proj.state}", scope=proj.id,
                               next_step="Wait until the project is ready or suspended.")
+    from .api.projects import _refuse_transfer_if_paused
+
+    _refuse_transfer_if_paused(db, proj)  # paused for inactivity: restored first
     # Backups under a customer-managed key are re-encrypted for the new owner: both keys must work.
     # (Named without the other tenant's ID.)
     for tid, whose in ((proj.tenant_id, "the project's current owner"), (dest.id, "the destination")):

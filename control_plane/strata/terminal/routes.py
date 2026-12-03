@@ -151,6 +151,10 @@ async def _exec(session: Session, ctx, line: str, out: Output, file: dict | None
         await run_in_threadpool(_remember, session.app, ctx, session.pid, line)
     except Exception:  # noqa: BLE001 - history is a convenience
         pass
+    if line.strip():
+        from ..inactivity import touch
+
+        await run_in_threadpool(touch, session.app.state.platform, session.pid, "terminal")  # never raises
     return ok
 
 

@@ -56,6 +56,11 @@ STORES: dict[str, StoreTier] = {
     "strata_mfa_factors": _t0("strata"), "strata_recovery_codes": _t0("strata"),
     "strata_mfa_challenges": _t0("strata"), "strata_org_settings": _t0("strata"),
     "strata_auth_settings": _t0("strata"),
+    # Inactive Free projects are paused (strata/inactivity.py): whether a project is paused decides
+    # whether its data is served, and the row holds its restore deadline and the backups kept for
+    # download. Rolled back, a paused project could wake, or be paused twice. Access, so Tier 0
+    # (its writes are throttled to one per project and API process every few minutes).
+    "strata_project_activity": _t0("strata"),
     # A GitHub user linked to an account is a way to sign in to it.
     "strata_github_identities": _t0("strata"),
     # The assistant's tool calls carry approvals and whether an approved change already ran: a

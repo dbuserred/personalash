@@ -43,9 +43,45 @@ THREADS = 2
 ROW_LIMIT = 1000
 IMPORT_ROWS = 1_000_000
 DEFAULT_SESSION_BYTES = 1024 ** 3  # when the plan declares no max_session_bytes
-# Runner processes across every tenant at once (each may take RLIMIT_AS of memory): beyond this a
-# request waits RUNNER_WAIT_S for a slot, then is refused as retryable.
-MAX_RUNNERS = max(4, 2 * (os.cpu_count() or 2))
+# Memory one runner may use in all: DuckDB's memory_limit plus the interpreter, the Parquet readers'
+# buffers and the result (measured: about 100 MB for an aggregate over the 41-million-row taxi table).
+RUNNER_BUDGET_BYTES = 768 * 1024 ** 2
+# What the API process itself keeps (both API workers of a pod, about 130 MB each at rest, more busy).
+API_RESERVE_BYTES = 512 * 1024 ** 2
+
+
+def _cgroup_memory_limit() -> int | None:
+    """The container's memory limit (cgroup v2, then v1), or None when there is none."""
+    for f in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            raw = Path(f).read_text().strip()
+        except OSError:
+            continue
+        if raw.isdigit() and int(raw) < 1 << 60:  # v1 reports "no limit" as a huge number
+            return int(raw)
+    return None
+
+
+def max_runners(limit: int | None = None, workers: int | None = None, cpus: int | None = None) -> int:
+    """Runner processes this API process lets run at once. Without a container memory limit, by CPU
+    (as before). With one, as many as fit beside the API in the pod's memory, shared by its workers
+    (CP_WORKERS): every worker runs its own runners, so a pod's runners never add up past its limit
+    and the kernel's out-of-memory killer stays out of it (it killed a query on a 1 GiB pod).
+    CP_ANALYTICS_MAX_RUNNERS overrides it."""
+    env = os.environ.get("CP_ANALYTICS_MAX_RUNNERS", "")
+    if env.isdigit() and int(env) > 0:
+        return int(env)
+    by_cpu = max(4, 2 * ((cpus if cpus is not None else os.cpu_count()) or 2))
+    limit = _cgroup_memory_limit() if limit is None else limit
+    if not limit:
+        return by_cpu
+    w = workers if workers is not None else max(1, int(os.environ.get("CP_WORKERS", "1") or 1))
+    return max(1, min(by_cpu, (limit - API_RESERVE_BYTES) // (RUNNER_BUDGET_BYTES * w)))
+
+
+# Runner processes across every tenant at once: beyond this a request waits RUNNER_WAIT_S for a
+# slot, then is refused as retryable.
+MAX_RUNNERS = max_runners()
 RUNNER_WAIT_S = 10.0
 _RUNNERS = threading.BoundedSemaphore(MAX_RUNNERS)
 # Statements that only give space back still run on a session that is over its cap.
@@ -69,6 +105,12 @@ RUNNER = r"""
 import json, resource, signal, sys
 db, mode, threads, memory, row_limit, cap = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5]), int(sys.argv[6])
 resource.setrlimit(resource.RLIMIT_AS, (2 * 1024 ** 3, 2 * 1024 ** 3))
+# Under memory pressure in the pod, the kernel stops this query, never an API process.
+try:
+    with open("/proc/self/oom_score_adj", "w") as f:
+        f.write("1000")
+except OSError:
+    pass
 resource.setrlimit(resource.RLIMIT_CPU, (60, 60))
 signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
 resource.setrlimit(resource.RLIMIT_FSIZE, (cap, cap))
@@ -280,10 +322,35 @@ def public_error(msg: str, cap: int) -> str:
 
 
 def _spawn(path: Path, mode: str, stdin: str, fsize: int, timeout: float):
+    # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: this Python running the module's own RUNNER; the statement goes in on stdin
     return subprocess.run([sys.executable, "-I", "-c", RUNNER, path.name, mode, str(THREADS), MEMORY,
                            str(ROW_LIMIT), str(fsize)], input=stdin, capture_output=True, text=True,
                           timeout=timeout, env={"PATH": os.environ.get("PATH", ""), "HOME": "/nonexistent"},
                           cwd=str(path.parent))
+
+
+def _stopped(p) -> errors.ControlPlaneError:
+    """Why a runner ended without a result, said plainly and logged (without the query) so the
+    operator can tell a server short of memory from the query's own limits."""
+    import logging
+    import signal
+
+    rc = getattr(p, "returncode", None)
+    err = (getattr(p, "stderr", "") or "")[-400:]
+    logging.getLogger("control_plane.strata.analytics").warning(
+        "analytics runner ended without a result: exit %s, stderr tail %r", rc, err)
+    if rc == -signal.SIGXCPU or "CPU time limit" in err:
+        return errors.InvalidRequest("the query used its 60 s of CPU time and was stopped",
+                                     next_step="Narrow it, or aggregate.")
+    if rc == -signal.SIGKILL:
+        return errors.CapacityExhausted("the query was stopped because the server ran short of memory",
+                                        retry_after=10, next_step="Try again in a moment; if it keeps "
+                                        "happening, narrow the query or aggregate.")
+    if "Out of Memory" in err or "MemoryError" in err or "bad_alloc" in err:
+        return errors.InvalidRequest("the query ran out of memory (an analytics query may use 512 MB)",
+                                     next_step="Narrow it, or aggregate.")
+    return errors.InvalidRequest(f"the query stopped without a result (exit {rc})",
+                                 next_step="Try again; if it keeps happening, narrow it or aggregate.")
 
 
 def _compact(path: Path, fsize: int) -> None:
@@ -341,8 +408,7 @@ def _run(path: Path, mode: str, stdin: str, cap: int = DEFAULT_SESSION_BYTES, li
         finally:
             runners.release()
     if out is None:
-        raise errors.InvalidRequest("the query stopped without a result (it may have run out of memory)",
-                                    next_step="Narrow it, or aggregate.")
+        raise _stopped(p)
     if "error" in out:
         raise errors.InvalidRequest(public_error(out["error"], cap))
     return out

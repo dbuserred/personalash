@@ -21,6 +21,8 @@ Alerts are defined in [`deploy/monitoring/rules`](../../deploy/monitoring/rules)
 | CPNotificationsStuck, CPNotificationsFailing, CPUsageHeldBack | warning | [delivery-backlog](delivery-backlog.md) |
 | CPCanaryFailing | page | [canary-failing](canary-failing.md) |
 | CPCanaryNotRunning | warning | [canary-failing](canary-failing.md) |
+| CPIsolationBreach | page | [isolation-breach](isolation-breach.md) |
+| CPIsolationCanaryStale, CPIsolationCanaryBroken | warning | [isolation-breach](isolation-breach.md) |
 | EngineSyncStandbyMissing | page | [engine-degraded](engine-degraded.md) |
 | EngineInstancesNotReady, EngineReplicationLag, EngineRecoveryReplicaBehind | warning | [engine-degraded](engine-degraded.md) |
 | EngineArchivingFailing, EngineBackupStale | warning | [engine-backups](engine-backups.md) |

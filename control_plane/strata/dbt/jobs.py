@@ -516,6 +516,11 @@ def scheduled_pass(platform, mine) -> int:
                 if cfg is None or cfg.source == "none" or proj is None or proj.deleted_at is not None:
                     db.commit()
                     continue
+                from ..inactivity import paused_row
+
+                if paused_row(db, proj.id) is not None:
+                    db.commit()  # paused for inactivity: no run; the schedule moves on
+                    continue
                 new_run(db, platform, proj, cfg, commands=list(job.commands), trigger="schedule", job=job,
                         key=f"dbt-schedule:{job.id}:{was.isoformat()}")
                 db.commit()

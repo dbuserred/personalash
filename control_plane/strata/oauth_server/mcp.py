@@ -90,6 +90,7 @@ def _as_user(pdb, claims: dict, fn):
     try:
         with deadline(conn), conn:
             conn.execute("SET TRANSACTION READ ONLY")
+            # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- LOCK_TIMEOUT is a module constant
             conn.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
             return fn(conn)
     except psycopg.Error as exc:

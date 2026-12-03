@@ -66,9 +66,11 @@ def main() -> int:
     heartbeat.unlink(missing_ok=True)
     env = {**os.environ, "CP_HEARTBEAT_FILE": str(heartbeat), "CP_DATABASE_URL": a.db, "CP_MASTER_KEY": key, "CP_ADMIN_TOKEN": "loadtest",
            "CP_HOST": "127.0.0.1", "CP_PORT": str(port), "CP_DATA_DIR": str(work), "CP_AUTO_MIGRATE": "0"}
+    # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: this Python starting the control plane for the load test
     api = subprocess.Popen([sys.executable, "-m", "control_plane", "serve"],
                            env={**env, "CP_CONTROLLER_INTERVAL": "0", "CP_WORKERS": str(a.workers)},
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # nosemgrep: dangerous-subprocess-use-audit -- argument list, no shell: this Python starting the control plane for the load test
     controller = subprocess.Popen([sys.executable, "-m", "control_plane", "controller"], env=env,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:

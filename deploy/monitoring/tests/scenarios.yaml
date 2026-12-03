@@ -155,6 +155,61 @@
     'kube_job_status_start_time{namespace="cp",job_name="canary-2"}': '300x10'
   quiet: {CPCanaryFailing: 10m}
 
+- name: an isolation canary run that breaches pages at once
+  series:
+    'cp_isolation_canary_last_run_breaches': '0 0 1 1 1 1'
+    'cp_isolation_canary_breaches_total': '0 0 1 2 3 4'
+  fires: {CPIsolationBreach: 2m}
+  quiet: {CPIsolationBreach: 1m}
+- name: one breaching run, then clean ones, keeps paging for half an hour
+  series:
+    'cp_isolation_canary_last_run_breaches': '0 1 0x40'
+    'cp_isolation_canary_breaches_total': '0 1x40'
+  fires: {CPIsolationBreach: 10m}
+  quiet: {CPIsolationBreach: 40m}
+- name: clean isolation canary runs do not page, whatever breaches were counted long ago
+  series:
+    'cp_isolation_canary_last_run_breaches': '0x40'
+    'cp_isolation_canary_breaches_total': '3x40'
+  quiet: {CPIsolationBreach: 35m}
+- name: an isolation canary that stopped reporting warns after 20 minutes
+  series:
+    'cp_isolation_canary_last_run_timestamp': '0x30'
+  fires: {CPIsolationCanaryStale: 22m}
+  quiet: {CPIsolationCanaryStale: 14m}
+- name: an isolation canary reporting every few minutes does not
+  series:
+    'cp_isolation_canary_last_run_timestamp': '0+60x60'
+  quiet: {CPIsolationCanaryStale: 50m}
+- name: an isolation canary CronJob half an hour old that never reported warns
+  series:
+    'kube_cronjob_created{namespace="cp",cronjob="isolation-canary"}': '-1800x10'
+    'kube_cronjob_spec_suspend{namespace="cp",cronjob="isolation-canary"}': '0x10'
+  fires: {CPIsolationCanaryStale: 6m}
+- name: a new isolation canary CronJob, or none at all (the standby), does not
+  series:
+    'kube_cronjob_created{namespace="cp",cronjob="isolation-canary"}': '-60x10'
+    'kube_cronjob_spec_suspend{namespace="cp",cronjob="isolation-canary"}': '0x10'
+    'up{job="cp-api"}': '1x30'
+  quiet: {CPIsolationCanaryStale: 8m}
+- name: an isolation canary whose positive control fails for 15 minutes warns
+  series:
+    'cp_isolation_canary_positive_control_ok{tenant="a",surface="rest"}': '0x30'
+    'cp_isolation_canary_positive_control_ok{tenant="b",surface="rest"}': '1x30'
+    'cp_isolation_canary_probes_inconclusive': '0x30'
+  fires: {CPIsolationCanaryBroken: 16m}
+  quiet: {CPIsolationCanaryBroken: 10m}
+- name: inconclusive isolation probes warn too
+  series:
+    'cp_isolation_canary_positive_control_ok{tenant="a",surface="rest"}': '1x30'
+    'cp_isolation_canary_probes_inconclusive': '2x30'
+  fires: {CPIsolationCanaryBroken: 16m}
+- name: a healthy isolation canary does not
+  series:
+    'cp_isolation_canary_positive_control_ok{tenant="a",surface="rest"}': '1x30'
+    'cp_isolation_canary_probes_inconclusive': '0x30'
+  quiet: {CPIsolationCanaryBroken: 25m, CPIsolationBreach: 25m}
+
 - name: an engine with no streaming standby pages
   series:
     'cnpg_pg_replication_streaming_replicas{pod="engine-1"}': '0x10'

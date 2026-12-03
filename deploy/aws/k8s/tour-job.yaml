@@ -5,6 +5,9 @@ apiVersion: batch/v1
 kind: Job
 metadata:
   name: tour
+  annotations:
+    ignore-check.kube-linter.io/env-var-secret: "CP_TOUR_HIDE_SECRETS is a switch (1 or 0: whether the tour prints keys), not a secret"
+    ignore-check.kube-linter.io/no-read-only-root-fs: "a short-lived verification run, non-root with every capability dropped; it keeps its state file in /tmp of the container"
 spec:
   backoffLimit: 0
   activeDeadlineSeconds: 1800

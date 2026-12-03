@@ -225,6 +225,11 @@ def sample_activity(platform, backend, mine=None) -> int:
             proj = db.get(Project, pid)
             if ep is None or proj is None or proj.deleted_at is not None:
                 continue
+            from ..inactivity import paused_row, touch_in
+
+            if paused_row(db, pid) is not None:
+                continue  # paused for inactivity: never woken by a connection (the engine refuses its logins)
+            touch_in(db, platform, pid, "postgres")  # a direct connection is the project's activity
             if ep.state == "suspended":
                 woke += _wake(platform, db, ep)
             else:

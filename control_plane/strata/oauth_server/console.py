@@ -333,6 +333,7 @@ def list_grants(project_id: str, request: Request, db: DB, ctx: CTX, client_id: 
         if client_id:
             q += " WHERE c.client_id = %s"
             args.append(client_id)
+        # nosemgrep: sqlalchemy-execute-raw-query -- a constant query with a constant WHERE clause; the client id is bound
         return conn.execute(q + " ORDER BY c.updated_at DESC LIMIT 500", args).fetchall()
 
     rows = _project_grants(request, db, proj, go)

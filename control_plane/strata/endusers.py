@@ -454,6 +454,7 @@ def _rows(cur) -> list[dict]:
 
 
 def factors_of(conn, user_id) -> list[dict]:
+    # nosemgrep: sqlalchemy-execute-raw-query -- FACTOR_COLS is a module constant; the user id is bound
     return _rows(conn.execute(f"SELECT {FACTOR_COLS} FROM auth.mfa_factors WHERE user_id = %s ORDER BY created_at",
                               (user_id,)))
 
@@ -593,6 +594,7 @@ async def verify_factor(ref: str, factor_id: str, request: Request, db: DB):
         secret = vault.decrypt(f["secret_enc"].encode()).decode()
         step = mfa.match(secret, code, now, f["last_step"])
         if step is None:
+            # nosemgrep: sqlalchemy-execute-raw-query -- FACTOR_LOCK_AFTER and FACTOR_LOCK_FOR are module constants; the id is bound
             conn.execute(f"""UPDATE auth.mfa_factors SET
                 failures = CASE WHEN failures + 1 >= {FACTOR_LOCK_AFTER} THEN 0 ELSE failures + 1 END,
                 locked_until = CASE WHEN failures + 1 >= {FACTOR_LOCK_AFTER} THEN now() + interval '{FACTOR_LOCK_FOR}'

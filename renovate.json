@@ -57,13 +57,30 @@
     },
     {
       "customType": "regex",
-      "description": "Images CI runs with docker run (Trivy, promtool, amtool)",
+      "description": "Images CI runs with docker run (Trivy, promtool, amtool, and the security scanners: Semgrep, gitleaks, kube-linter, OSV-Scanner), by tag and digest",
       "managerFilePatterns": ["/^\\.github/workflows/.+\\.ya?ml$/"],
       "matchStrings": [
-        "TRIVY: (?<depName>aquasec/trivy):(?<currentValue>[0-9][A-Za-z0-9._-]*)",
-        "(?<depName>prom/(?:prometheus|alertmanager)):(?<currentValue>v[0-9][A-Za-z0-9._-]*)"
+        "TRIVY: (?<depName>aquasec/trivy):(?<currentValue>[0-9][A-Za-z0-9._-]*)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?",
+        "(?<depName>prom/(?:prometheus|alertmanager)):(?<currentValue>v[0-9][A-Za-z0-9._-]*)",
+        "[A-Z_]+: (?<depName>(?:semgrep/semgrep|zricethezav/gitleaks|stackrox/kube-linter|ghcr\\.io/google/osv-scanner)):(?<currentValue>v?[0-9][A-Za-z0-9._-]*)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?"
       ],
       "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "The semgrep-rules commit CI's SAST job checks out (the head of its develop branch; if Renovate holds the update for want of a release date, move it by hand to a commit at least two weeks old)",
+      "managerFilePatterns": ["/^\\.github/workflows/.+\\.ya?ml$/"],
+      "matchStrings": ["SEMGREP_RULES_REF: (?<currentDigest>[0-9a-f]{40})"],
+      "depNameTemplate": "https://github.com/semgrep/semgrep-rules",
+      "currentValueTemplate": "develop",
+      "datasourceTemplate": "git-refs"
+    },
+    {
+      "customType": "regex",
+      "description": "Python tools CI installs by exact version (pip-audit)",
+      "managerFilePatterns": ["/^\\.github/workflows/.+\\.ya?ml$/"],
+      "matchStrings": ["(?<depName>pip-audit)==(?<currentValue>[0-9][A-Za-z0-9.]*)"],
+      "datasourceTemplate": "pypi"
     }
   ],
   "packageRules": [

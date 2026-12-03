@@ -15,7 +15,9 @@ api:
   workers: 2                  # API processes per pod
   resources:
     requests: {cpu: 500m, memory: 512Mi}
-    limits: {memory: 1Gi}
+    # The API workers plus the analytics runners they start (strata/analytics.py max_runners sizes
+    # them to this limit: 2Gi leaves room for one 768 MB runner per worker beside the API).
+    limits: {memory: 2Gi}
   pdb:
     minAvailable: 2           # voluntary disruptions (drains, upgrades) never take more than one at a time
   # Strata's AWS integration: with an IAM role ARN here, the API pods get a service account of

@@ -1012,6 +1012,35 @@ class StrataAuthSettings(TimestampMixin, Base):
     allow_implicit_flow: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
+class StrataProjectActivity(TimestampMixin, Base):
+    """A Strata project's activity clock and auto-pause state (strata/inactivity.py): when a person or
+    their app last did something with it, and where it is in warning, pause, restore and expiry.
+    One row per project, written at most every few minutes per project and process."""
+    __tablename__ = "strata_project_activity"
+    project_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(32), index=True)
+    last_activity_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    last_source: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # active | warned | pausing | paused | restoring | expired
+    state: Mapped[str] = mapped_column(String(16), default="active", index=True)
+    warned_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    pause_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    paused_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    restore_until: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    paused_notice_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    reminded_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    expired_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    restored_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    # Backups taken just before the pause (kept for download), the operation in flight, and how many
+    # times the project has been paused (each pause is its own operation key).
+    backup_ids: Mapped[list] = mapped_column(JSON, default=list)
+    operation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    cycle: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # The latest notices sent (kind, when, how many recipients, subject, text): never a secret.
+    notices: Mapped[list] = mapped_column(JSON, default=list)
+
+
 class StrataMembership(TimestampMixin, Base):
     """An account's place in an organization (a tenant), as that tenant's principal."""
     __tablename__ = "strata_memberships"

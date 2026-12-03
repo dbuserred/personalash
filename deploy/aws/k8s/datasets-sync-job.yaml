@@ -6,6 +6,8 @@ apiVersion: batch/v1
 kind: Job
 metadata:
   name: datasets-sync
+  annotations:
+    ignore-check.kube-linter.io/non-existent-service-account: "deploy.sh datasets creates datasets-sync (its read-only IAM role annotation) right before this Job"
 spec:
   backoffLimit: 2
   activeDeadlineSeconds: 3600

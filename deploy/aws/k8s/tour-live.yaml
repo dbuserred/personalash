@@ -7,6 +7,9 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: tour-live
+  annotations:
+    ignore-check.kube-linter.io/env-var-secret: "CP_TOUR_HIDE_SECRETS is a switch (1 or 0: whether the tour prints keys), not a secret"
+    ignore-check.kube-linter.io/no-read-only-root-fs: "a short-lived verification run, non-root with every capability dropped; it keeps its state file in /tmp of the container"
   labels: {cp-tour: live}
 spec:
   restartPolicy: Never

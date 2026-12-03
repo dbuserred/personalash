@@ -204,6 +204,11 @@ def list_projects(db: DB, ctx: CTX, workspace_id: str | None = None,
     while True:
         page = stmt.where(_after_cursor(_project_cursor(last))) if last is not None else stmt
         rows = list(db.scalars(page.limit(batch)))
+        if rows:  # their auto_pause clocks in one query, not one per project (project_view)
+            from ..models import StrataProjectActivity
+
+            list(db.scalars(select(StrataProjectActivity).where(
+                StrataProjectActivity.project_id.in_([pr.id for pr in rows]))))
         for pr in rows:
             last = pr  # where this scan has reached: hidden projects included
             if not (whole_tenant or effective_level(db, ctx, pr.tenant_id, pr.workspace_id, pr.id)[0] >= VIEWER):
@@ -318,6 +323,9 @@ def resume_project(project_id: str, request: Request, db: DB, ctx: CTX, key: Ide
     r = replay(db, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="project.resume", request={})
     if r:
         return r
+    from ..strata.inactivity import refuse_if_paused
+
+    refuse_if_paused(db, proj)  # paused for inactivity: POST /strata/v1/projects/{id}:restore instead
     compute = [c for c in _project_compute(db, proj, p) if c.state == "suspended"]
     cu = sum(start_cu(c.spec) for c in compute) or 0.0
     plan = project_plan(db, proj)
@@ -344,6 +352,19 @@ def resume_project(project_id: str, request: Request, db: DB, ctx: CTX, key: Ide
                   requires_approval=needs_approval(ctx, proj, "project.resume"), extra=lambda op: {"admission": preview})
 
 
+def _refuse_transfer_if_paused(db, proj: Project) -> None:
+    """A project paused for inactivity isn't moved, to another workspace or tenant: restore it first
+    (its pause, backups and deadline belong to where it is)."""
+    from ..strata.inactivity import paused_row
+
+    row = paused_row(db, proj.id)
+    if row is not None:
+        raise errors.ProjectPaused("a project paused for inactivity can't be transferred: restore it first",
+                                   scope=proj.id, auto_paused=True,
+                                   next_step="Restore it from the Strata dashboard (or POST "
+                                             f"/strata/v1/projects/{proj.id}:restore), then transfer it.")
+
+
 class TransferIn(BaseModel):
     workspace_id: str
 
@@ -352,6 +373,7 @@ class TransferIn(BaseModel):
 def transfer_project(project_id: str, body: TransferIn, db: DB, ctx: CTX):
     """Move a project between workspaces (PRJ-07): only workspace-granted reach changes."""
     proj = _project_for(db, ctx, project_id, OWNER, "project.transfer")
+    _refuse_transfer_if_paused(db, proj)
     dest = get_workspace(db, body.workspace_id)
     authorize(db, ctx, "project.transfer", EDITOR, tenant_id=dest.tenant_id, workspace_id=dest.id)
     old = proj.workspace_id
@@ -398,6 +420,9 @@ def enable_service(project_id: str, body: ServiceIn, request: Request, db: DB, c
             return r
     t = get_tenant(db, proj.tenant_id)
     require_tenant_ready(t)
+    from ..strata.inactivity import refuse_if_paused
+
+    refuse_if_paused(db, proj)
     adapter = p.registry.get(body.service)
     if body.service == "workspace":
         raise errors.InvalidRequest("workspace resources are not a project service")
@@ -570,6 +595,9 @@ def create_resource(project_id: str, body: ResourceIn, request: Request, db: DB,
     require_tenant_ready(t)
     if proj.state not in ("ready", "suspended"):
         raise errors.Conflict(f"project is {proj.state}", scope=proj.id, next_step="Wait until the project is ready.")
+    from ..strata.inactivity import refuse_if_paused
+
+    refuse_if_paused(db, proj)
     check_name(body.name)
     adapter = p.registry.get(body.service)
     kind = adapter.manifest.kinds.get(body.kind)
@@ -783,6 +811,9 @@ def _compute_action(project_id, resource_id, request, db, ctx, key, action: str,
 
     est, preview, params = None, None, None
     if action == "resume":
+        from ..strata.inactivity import refuse_if_paused
+
+        refuse_if_paused(db, proj)
         if res.state == "ready":
             raise errors.Conflict("already running", scope=res.id)
         cu = start_cu(res.spec)
@@ -826,8 +857,10 @@ def reveal_credentials(project_id: str, resource_id: str, request: Request, db: 
     """Server-side secrets are held as references; revealing one is an audited editor action."""
     p = _p(request)
     proj = _project_for(db, ctx, project_id, EDITOR, "credentials.reveal")
+    from ..authz import refuse_operator_secrets
     from ..keys import require_key
 
+    refuse_operator_secrets(db, ctx, proj.tenant_id, "credentials.reveal")
     require_key(db, proj.tenant_id)
     res = get_resource(db, proj, resource_id, ctx=ctx)
     refs = res.outputs.get("secret_refs", {})
@@ -954,6 +987,9 @@ def restore_backup(project_id: str, backup_id: str, body: RestoreIn, request: Re
     r = replay(db, tenant_scope=proj.tenant_id, scope_id=proj.id, key=key, type="backup.restore", request=request_)
     if r:
         return r
+    from ..strata.inactivity import refuse_if_paused
+
+    refuse_if_paused(db, proj)  # restore the project first; its backups can be downloaded meanwhile
     b = db.get(Backup, backup_id)
     if b is None or b.project_id != proj.id or b.deleted_at is not None or b.state != "ready" or \
             not in_environment(ctx, db.get(Resource, b.resource_id)):
@@ -1434,7 +1470,19 @@ def connect(body: ConnectIn, request: Request, db: DB):
         db.commit()
         raise
     proj = db.get(Project, res.project_id)
+    from ..strata import inactivity
+
+    row = inactivity.paused_row(db, res.project_id)
+    if row is not None:
+        # Paused for inactivity: refused, never woken (unlike a database asleep from scale to zero).
+        _data_path_event(db, res, started, ok=False, level="warn", message=f"connection refused: {row.state} project "
+                                                                           "(paused for inactivity)")
+        db.commit()
+        raise inactivity.paused_error(row, proj)
     res.last_activity_at = clock.now()
+    if res.project_id and not getattr(getattr(request, "state", None), "strata_wake", False):
+        # A direct connection is activity; a data-plane request's wake is counted by the request itself.
+        inactivity.touch_in(db, p, res.project_id, "postgres")
     if res.state in ACTIVE_COMPUTE:
         _data_path_event(db, res, started, ok=True)
         db.commit()

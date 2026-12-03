@@ -293,7 +293,8 @@ curl -X POST localhost:8080/v1/oauth/token -H 'content-type: application/json' \
     Multi-AZ stores, EFS, and a per-region KMS key.
   - The standby region follows the primary through the recovery store and the engine's WAL archive.
   - A GitHub Actions workflow deploys and verifies with the guided tour; a canary and a daily
-    report run the availability burn-in.
+    report run the availability burn-in, and a tenant isolation canary pages if one tenant ever
+    reaches another's data.
   - CI validates the Terraform and rehearses the whole Kubernetes layer on kind.
   - It runs on AWS (us-east-1 and us-east-2). On 2026-11-25 a planned round trip moved the writer
     each way in 4 minutes with no data lost. Afterwards the guided tour passed every check, and
@@ -306,6 +307,9 @@ curl -X POST localhost:8080/v1/oauth/token -H 'content-type: application/json' \
 - [`docs/security-review.md`](docs/security-review.md): an adversarial review of the whole
   codebase. It has 40 findings: 35 fixed, each with a regression test that failed before its fix,
   and 5 accepted or documented.
+- [`docs/security-scanning.md`](docs/security-scanning.md): the security scanners CI runs on every
+  pull request (Semgrep, gitleaks, Trivy, OSV-Scanner, pip-audit, kube-linter, plus an SBOM), how
+  to read their results, and how to suppress a finding with a reason.
 - [`loadtest/`](loadtest/README.md): `python -m loadtest` seeds 100,000 projects, times the
   controller, drives API traffic and checks budgets.
   - At that scale a steady controller pass is 2.5 s.
@@ -338,6 +342,9 @@ python -m control_plane controller   # the controller alone
 | `CP_SMTP_TLS` | `auto` | STARTTLS: `required`, `auto` (when offered) or `off` |
 | `CP_MAIL_MODE` | (none) | What the relay does with mail, for the console's banner: `capture` (caught for testing, never delivered; with `CP_STRATA_SHOW_LINKS` links are also shown), `relay` or `direct` (delivered). AWS staging: `deploy/aws/deploy.sh mail` |
 | `CP_STRATA_PROJECT_EMAILS_PER_DAY` | `1000` | End-user auth emails (confirmation links, magic links and codes) a Strata project may send a day; `0`: no cap |
+| `CP_STRATA_INACTIVE_WARN_DAYS` / `CP_STRATA_INACTIVE_PAUSE_DAYS` | `7` / `10` | Strata: a Free organization's project with no activity for this long gets a warning email, then is paused (`project.pause`, after a backup kept for download). Pro is never paused. docs/strata.md, "Inactive Free projects" |
+| `CP_STRATA_PAUSED_RESTORE_DAYS` / `CP_STRATA_PAUSED_REMINDER_DAYS` | `365` / `30` | How long a paused project can be restored (then its databases are dropped and only the backup stays), and when the reminder email goes before that |
+| `CP_STRATA_ACTIVITY_WRITE_EVERY_S` / `CP_STRATA_INACTIVITY_SCAN_EVERY_S` | `300` / `600` | A project's activity clock is written at most this often per API process; the controller's warn/pause/remind/expire scan runs at most this often (idempotent across replicas) |
 | `CP_DATAPLANE_TOKEN` | (none) | The only token data-plane endpoints accept; unset, the operator token is (development) |
 | `CP_ANON_BURST` / `CP_ANON_REFILL` | `30` / `1.0` | Per-address limit on anonymous endpoints (sign-up, token exchange, sign-in) |
 | `CP_VALKEY_URL` / `CP_VALKEY_TOKEN` | (none) | Valkey (or Redis) for rate limits, concurrency caps and caches shared by every API replica of the region (`control_plane/shared.py`; `pip install '.[valkey]'`). `rediss://` for TLS; the AUTH token separately, from a secret. Unset, or unreachable: each process keeps its own |
@@ -386,6 +393,14 @@ tables are dropped, so **data in a pre-PRD deployment is not carried over.** `00
 `0004` the public free tier, `0005` sign-in, shared limits, verification and metric series, and
 `0006` customer-managed keys; all four keep existing data.
 `tests/test_migrations.py` fails on any drift between models and migrations.
+`0035` adds Strata's activity clocks (`strata_project_activity`, inactive Free projects are
+paused). After it, the controller's first scans give every Free Strata project a clock from its
+creation or its database's last connection: a project already idle for a week or more is warned at
+once and paused no sooner than 3 days later (the warning's promise), never on the spot. To roll it
+out more gently, raise `CP_STRATA_INACTIVE_WARN_DAYS` and `CP_STRATA_INACTIVE_PAUSE_DAYS` first.
+Pauses, restores and expiries are operations (`project.pause`, `project.restore`,
+`project.drop_paused_data`): a failed pause shows in Operations, returns the project to "warned",
+and is tried again a day later.
 
 ## Not built
 

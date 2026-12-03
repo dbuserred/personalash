@@ -1,0 +1,75 @@
+# Gitleaks (CI: .github/workflows/test.yml job `secrets` on every pull request, and
+# .github/workflows/security.yml over the whole history of main). docs/security-scanning.md.
+#
+# Gitleaks' default rules, plus allowlists for the fake credentials tests use as fixtures. Each
+# allowlist is narrow: it belongs to one rule, and needs both the exact fake value (anchored, never a
+# pattern a real credential could match) AND one of the files it appears in (condition = "AND"),
+# with a `description` saying why the value is fake. A global [[allowlists]] entry is not used: its
+# `paths` skip whole files, so a real key added to an allowlisted test file would go unseen.
+# tests/test_ci_security_scanners.py checks all of this.
+# Never allowlist a real credential: revoke it, then remove it from the history.
+
+title = "control plane"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "aws-access-token"
+[[rules.allowlists]]
+description = "Fake AWS access key id in redaction tests: the letters A to P after AKIA, a documentation-style placeholder AWS never issued."
+condition = "AND"
+paths = ['''^tests/test_strata_terminal\.py$''', '''^tests/test_security_review\.py$''']
+regexTarget = "secret"
+# nosemgrep: detected-aws-access-key-id-value -- the fake key this allowlist names (see its description)
+regexes = ['''^AKIAABCDEFGHIJKLMNOP$''']
+
+[[rules]]
+id = "jwt"
+[[rules.allowlists]]
+description = "Fake JWTs in redaction tests: their signatures are the base64 of the words 'signaturesignature', 'anonsignatureanon' and 'signature-here' (no key signed them); their claims are a bare role or sub."
+condition = "AND"
+paths = ['''^tests/test_strata_terminal\.py$''', '''^tests/test_strata_assistant_memory\.py$''']
+regexTarget = "secret"
+regexes = [
+  '''^eyJhbGciOiJIUzI1NiJ9\.eyJyb2xlIjoic2VydmljZV9yb2xlIn0\.c2lnbmF0dXJlc2lnbmF0dXJl$''',
+  '''^eyJhbGciOiJIUzI1NiJ9\.eyJyb2xlIjoiYW5vbiJ9\.YW5vbnNpZ25hdHVyZWFub24$''',
+  '''^eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.c2lnbmF0dXJlLWhlcmU$''',
+]
+
+[[rules]]
+id = "stripe-access-token"
+[[rules.allowlists]]
+description = "Fake Stripe-shaped key in an error-text test: 'sk_live_SECRETVALUE123' is a made-up string the test checks never reaches an error message."
+condition = "AND"
+paths = ['''^tests/test_threat_model_accounts\.py$''']
+regexTarget = "secret"
+regexes = ['''^sk_live_SECRETVALUE123$''']
+
+[[rules]]
+id = "generic-api-key"
+[[rules.allowlists]]
+description = "Made-up test values (digits in order, 'abcDEF0123456789' three times, 'sk-live-abcdef0123456789'): passwords, tokens and keys the tests send to fakes and local test apps, or check are redacted. Never credentials anywhere."
+condition = "AND"
+paths = [
+  '''^tests/fake_fivetran\.py$''',
+  '''^tests/test_strata_functions\.py$''',
+  '''^tests/test_client_ip\.py$''',
+  '''^tests/test_strata_phone\.py$''',
+  '''^tests/test_deploy_edge\.py$''',
+  '''^tests/test_strata_assistant_memory\.py$''',
+]
+regexTarget = "secret"
+regexes = [
+  '''^ft_key_1234567$''',
+  '''^tok-12345678$''',
+  '''^pw-123456789x?$''',
+  '''^abcDEF0123456789abcDEF0123456789abcDEF0123456789$''',
+  '''^sk-live-abcdef0123456789$''',
+]
+[[rules.allowlists]]
+description = "Not a secret: 'x-signature-256' is the name of a request header in the CORS header list of Strata functions (it follows the header name 'apikey', which the rule keys on)."
+condition = "AND"
+paths = ['''^control_plane/strata/functions/workflow\.py$''']
+regexTarget = "secret"
+regexes = ['''^x-signature-256$''']

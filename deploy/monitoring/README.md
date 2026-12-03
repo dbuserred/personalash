@@ -24,6 +24,7 @@ What tells an operator, before a customer does, that something is wrong, and whe
 | Delivery (OBS-04, HA-06) | oldest pending notification, notifications given up in the last 15 minutes by channel kind, usage outbox | Notifications stuck, alert emails failing, usage held back |
 | Shared limits | `cp_shared_limits_fallback` (1 while the answering API process can't reach Valkey and uses its own limits) and `cp_shared_limits_fallbacks_total`: the one per-process reading here (control_plane/shared.py) | None yet: `/healthz` says `"shared_limits": "fallback"` too |
 | Canary | kube-state-metrics on the canary CronJob | Failing twice in 30 minutes (page), not running |
+| Tenant isolation | `cp_isolation_canary_*`: each probe refused, positive controls, breaches (control_plane/isolation_canary.py, from each run's report) | Any breach (page, at once), no run in 20 minutes, a positive control failing |
 | Engine | CloudNativePG: streaming standbys, lag, WAL archiver, last backup; kube-state-metrics: instance readiness | No synchronous standby (page), instances not ready, lag, archiving, stale backup |
 
 ## How it's checked
@@ -58,4 +59,5 @@ alerts are visible only in Alertmanager:
 `kubectl -n cp-monitoring port-forward svc/alertmanager 9093`.
 
 `info` alerts are routed to a receiver that sends nothing. A firing `CPApiDown` suppresses the
-controller-stalled and canary alerts, because they would fire for the same cause.
+controller-stalled and canary alerts (the isolation canary's stale and broken ones too, never its
+breach), because they would fire for the same cause.

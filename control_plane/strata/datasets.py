@@ -372,7 +372,9 @@ def export_csv(settings, dataset: str, table: str, rows: int, dest: Path) -> lis
     con = duckdb.connect(config={"autoinstall_known_extensions": False, "autoload_known_extensions": False,
                                  "threads": 2, "memory_limit": "512MB"})
     try:
+        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- files from the platform's dataset manifest (safe_rel), table checked against it; no tenant SQL
         cols = [(r[0], r[1]) for r in con.execute(f"DESCRIBE SELECT * FROM {src}").fetchall()]
+        # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- files from the platform's dataset manifest, rows an int, dest a mkstemp path in the data directory
         con.execute(f"COPY (SELECT * FROM {src} LIMIT {int(rows)}) TO '{dest}' (FORMAT csv, HEADER true)")
     finally:
         con.close()
@@ -410,14 +412,18 @@ def copy_to_postgres(project_id: str, body: CopyIn, request: Request, db: DB, ct
             if conn.execute("SELECT to_regclass(%s)", (f'public."{name}"',)).fetchone()[0] is not None:
                 raise errors.Conflict(f"a table named {name} already exists",
                                       next_step="Choose another name, or drop that table first.")
+            # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- names checked by _q (letters, digits, underscores) and quoted; types mapped by pg_type
             conn.execute(f"CREATE TABLE public.{_q(name)} ({ddl})")
+            # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- table name checked by _q (letters, digits, underscores) and quoted
             conn.execute(f"ALTER TABLE public.{_q(name)} ENABLE ROW LEVEL SECURITY")
             # dataset and table are [a-z0-9_] (CopyIn's pattern): safe in a literal.
+            # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- table name checked by _q; dataset and table match CopyIn's [a-z0-9_] pattern
             conn.execute(f"COMMENT ON TABLE public.{_q(name)} IS 'Copied from the Strata sample dataset {dataset}.{table}'")
             with open(csv_path, "rb") as f, conn.cursor().copy(
                     f"COPY public.{_q(name)} FROM STDIN WITH (FORMAT csv, HEADER true)") as cp:
                 while chunk := f.read(1 << 16):
                     cp.write(chunk)
+            # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- table name checked by _q (letters, digits, underscores) and quoted
             return conn.execute(f"SELECT count(*) FROM public.{_q(name)}").fetchone()[0]
 
         n = _run_owner(pdb, go)

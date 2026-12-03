@@ -313,6 +313,9 @@ def read_env_secret(project_id: str, env: str, name: str, request: Request, db: 
     from ..crypto import read_secret
 
     proj = _project_for(db, ctx, project_id, EDITOR, "environment.secret.read")
+    from ..authz import refuse_operator_secrets
+
+    refuse_operator_secrets(db, ctx, proj.tenant_id, "environment.secret.read")
     e = _env_for(db, ctx, proj, env)
     sec = db.scalars(select(Secret).where(Secret.project_id == proj.id, Secret.name == f"env:{e.id}/{name}",
                                           Secret.environment_id == e.id, Secret.deleted_at.is_(None))).first()
@@ -347,6 +350,9 @@ def offer_transfer(project_id: str, body: OfferIn, db: DB, ctx: CTX):
 
     proj = get_project(db, project_id)
     require_tenant_admin(db, ctx, proj.tenant_id, "project.transfer.offer")
+    from .projects import _refuse_transfer_if_paused
+
+    _refuse_transfer_if_paused(db, proj)
     dest = db.get(Tenant, body.to_tenant) or db.scalars(select(Tenant).where(Tenant.slug == body.to_tenant)).first()
     if dest is None or dest.state == "deleted":
         raise errors.NotFound("destination tenant not found")
@@ -624,6 +630,9 @@ def restore_to_point(project_id: str, resource_id: str, body: PointIn, request: 
                request=request_)
     if r:
         return r
+    from ..strata.inactivity import refuse_if_paused
+
+    refuse_if_paused(db, proj)
     src = get_resource(db, proj, resource_id, ctx=ctx)
     if src.kind != "branch" or not p.registry.get(src.service).supports_pitr:
         raise errors.Unsupported("point-in-time restore applies to database branches")
@@ -1049,7 +1058,8 @@ def download_report(tenant_id: str, report_id: str, request: Request, db: DB, ct
     require_tenant_admin(db, ctx, tenant_id, "compliance.report.download")
     if report_id == CONTROLS_REPORT:
         drills = [{"scenario": d.scenario, "passed": d.passed, "at": d.started_at.isoformat()}
-                  for d in db.scalars(select(RecoveryTest).order_by(RecoveryTest.started_at.desc()).limit(20))]
+                  for d in db.scalars(select(RecoveryTest).where(RecoveryTest.scenario != "isolation_canary")  # every 5 min
+                                      .order_by(RecoveryTest.started_at.desc()).limit(20))]
         doc = {"generated_at": clock.now().isoformat(), "for_tenant": tenant_id,
                "frameworks": ["SOC 2 (2017 TSC)", "ISO/IEC 27001:2022 Annex A"], "controls": mapping(),
                "recent_recovery_tests": drills}

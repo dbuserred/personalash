@@ -696,6 +696,56 @@ offline (`tests/test_restore_drill.py`).
 volume and a small pod for about half an hour a week, plus S3 requests: a few cents a month.
 `--store` runs a `db.t4g.medium` for 15–30 minutes: about $0.05 a run.
 
+## Isolation canary
+
+A detective control for tenant isolation ([threat model](../../docs/threat-model.md), "Detective
+controls"). Every five minutes, in the region that writes, a CronJob
+([`k8s/isolation-canary-cronjob.yaml`](k8s/isolation-canary-cronjob.yaml), running
+`python -m control_plane isolation-canary run` from the control plane's image) has two permanent
+canary tenants try to reach each other's data through every customer-facing surface: the
+management API and its MCP server, Strata's dashboard API, each project's data plane (REST, RPC,
+storage, SQL, auth, MCP), and the shared engine from the SQL editor. Every probe must be refused and
+the other tenant's marker must never come back; a positive control per tenant and surface makes
+sure a broken canary can't pass for "all refused". The probes and what to do when one gets through
+are in the [runbook](../../docs/runbooks/isolation-breach.md).
+
+- **The tenants:** Strata organizations `zz-isolation-canary-a` and `zz-isolation-canary-b`, on the
+  paid `pro` plan so their databases are never paused for being free and idle (their main
+  endpoints are also set to stay up). Each has a project, `isolation-canary`, with a marker row,
+  a private storage object, an environment secret, an end user, a read-only agent token, a
+  dashboard, a notebook and a backup. They show up in the operator's tenant list under those
+  names; there is no separate test-tenant flag, as with the tour's tenants.
+- **Setup, once:** every deploy of the writer runs it (`fixtures`), and it is idempotent: what
+  works is kept, what is missing is made again. By hand (after `wipe-projects`, or to rotate the
+  canary's credentials after deleting the `cp-isolation-canary` secret):
+
+  ```bash
+  deploy/aws/deploy.sh isolation-canary setup
+  ```
+
+  It runs inside an API pod (`kubectl exec`), where the operator token and the store are: the canary
+  accounts are written to the store as confirmed (their `.invalid` addresses can't receive email;
+  only these two addresses are accepted), everything else goes through the API as a customer would.
+  The previous credentials go in on stdin and the new ones come out on stdout straight into the
+  `cp-isolation-canary` Kubernetes secret, which the CronJob mounts as a file. They are never
+  printed, logged or put on a command line.
+- **Results:** each run reports to `POST /v1/platform/isolation-canary` (with the operator token
+  from `cp-secrets`) and `/metrics` exports `cp_isolation_canary_*`. **CPIsolationBreach** pages on
+  any breach at once; **CPIsolationCanaryStale** warns when no run has reported for 20 minutes;
+  **CPIsolationCanaryBroken** when a positive control fails for 15. The job itself fails on a
+  breach (exit 1) or when it can't tell (exit 2).
+- **By hand:** `deploy/aws/deploy.sh isolation-canary` runs it once in the writer and fails on any
+  breach (it prints only probe names, outcomes and HTTP statuses).
+- **CI:** the kind rehearsal (`staging-rehearsal` in `.github/workflows/test.yml`) deploys, sets
+  the canary up and runs it once (`deploy.sh isolation-canary rehearsal`); any breach fails the job.
+  `tests/test_isolation_canary.py` runs every probe in process against two tenants, checks each one
+  reaches a live route, and opens deliberate holes to prove each is reported.
+- **Network:** the canary talks only to the API (`cp-control-plane:8080`); the engine's
+  NetworkPolicy doesn't admit it.
+
+**Cost:** two small `pro` projects that stay up, and a 20m-CPU pod for a few seconds every five
+minutes.
+
 ## Dependency updates
 
 [`renovate.json`](../../renovate.json) configures [Renovate](https://docs.renovatebot.com) for
@@ -978,11 +1028,11 @@ images are deleted along with everything else.
 | `terraform/bootstrap` | State bucket, GitHub OIDC provider, deploy role |
 | `terraform/modules/region` | One region: VPC, EKS, EFS, KMS, engine backup bucket and role, RDS store, the Valkey for shared limits (`valkey.tf`), the External Secrets Operator's role (`external_secrets.tf`) and the restore drill's (`restore_drill.tf`) |
 | `terraform/staging` | The pair: both regions, peering, credentials, ECR, the deploy config in SSM, the sample datasets bucket and its roles (`datasets.tf`), the API pods' role for Strata's AWS integration (`aws_integration.tf`), CloudFront, WAF and your own domain's certificate and DNS (`cloudfront.tf`), Amazon SES and email DNS (`mail.tf`), whether the Postgres endpoint is on (`pg_endpoint.tf`), whether each region has a Valkey (`valkey.tf`), the External Secrets Operator (`external_secrets.tf`), restore drills (`restore_drill.tf`), and the uptime check with its alarm and email (`uptime.tf`) |
-| `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project, rotate secrets, run a restore drill |
+| `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project, rotate secrets, run a restore drill, set up and run the isolation canary |
 | `external_secrets.py` | The External Secrets Operator's `SecretStore` and `ExternalSecret` for each region and role (`deploy.sh` renders them) |
 | `mail.py` | Outbound email: the mail server for each mode (Mailpit, or Postfix to SES or direct), its Service and NetworkPolicy, the control plane's SMTP settings, and `mail check`'s DNS checks (`deploy.sh mail` renders them) |
 | `pg_endpoint.py` | The Postgres endpoint's poolers, load balancer annotations and NetworkPolicy (`deploy.sh` renders them; off unless `enable_pg_endpoint`) |
 | `edge.py` | The public edge: the load balancer's annotations (CloudFront only, with the secret header), the public address, and pointing CloudFront's origin at the writer's load balancer |
 | `engine_purge.py` | `wipe-projects --purge-engine-backups`: one region's engine archive emptied of everything older than a fresh base backup |
 | `values-staging*.yaml`, `values-rehearsal.yaml` | Chart values for staging, its standby, and the CI rehearsal |
-| `k8s/` | Tour Job, canary, the restore drill (`restore_drill.py` and its CronJob), the test tenant's Vault, the sample datasets' build and sync Jobs, and the rehearsal's Valkey |
+| `k8s/` | Tour Job, canary, the isolation canary's CronJob, the restore drill (`restore_drill.py` and its CronJob), the test tenant's Vault, the sample datasets' build and sync Jobs, and the rehearsal's Valkey |

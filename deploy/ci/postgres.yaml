@@ -2,6 +2,9 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: postgres
+  annotations:
+    ignore-check.kube-linter.io/run-as-non-root: "a fixture of CI's throwaway kind cluster (deploy/ci/ha02.sh), never deployed anywhere else; the upstream image starts as root to set up its data directory"
+    ignore-check.kube-linter.io/no-read-only-root-fs: "a fixture of CI's throwaway kind cluster (deploy/ci/ha02.sh), never deployed anywhere else"
 spec:
   replicas: 1
   selector:

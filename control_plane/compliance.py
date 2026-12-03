@@ -92,7 +92,8 @@ CONTROLS = (
     Control("CP-BC-2", "Recovery is tested before launch and at least quarterly; results recorded against targets",
             ("A1.3", "CC7.5"), ("A.5.30",), ("control_plane/drills.py",),
             lambda db: {"tests": [{"scenario": r.scenario, "passed": r.passed, "at": r.started_at.isoformat()}
-                                  for r in db.scalars(select(RecoveryTest).order_by(RecoveryTest.started_at.desc()).limit(20))]}),
+                                  for r in db.scalars(select(RecoveryTest).where(RecoveryTest.scenario != "isolation_canary")
+                                                     .order_by(RecoveryTest.started_at.desc()).limit(20))]}),
     Control("CP-DL-1", "Deleted tenants and projects are tracked; backups deleted after retention unless on legal hold",
             ("C1.2", "P4.3"), ("A.8.10",), ("control_plane/offboarding.py", "control_plane/controller.py: _prune_backups"),
             lambda db: {"offboardings": _audit(db, "tenant.offboard", "tenant.offboard.completed"),

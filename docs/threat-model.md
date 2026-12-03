@@ -21,10 +21,12 @@ plane itself.
   (TM-PASSKEY-*, TM-SMS-*, TM-SAML-*) in `tests/test_strata_passkeys.py`, `_phone.py` and `_saml.py`;
   the OAuth server's and CORS (TM-OAUTHSRV-*) in `tests/test_strata_oauth_server.py`;
   an organization's team and invitations (TM-TEAM-*) in `tests/test_strata_team.py`;
+  inactive Free projects being paused (TM-PAUSE-*) in `tests/test_strata_inactivity_pause.py`;
   the Vercel integration's (TM-VERCEL-*) in `tests/test_strata_vercel.py`;
   the Database pages' (TM-DBADMIN-*) in `tests/test_strata_dbadmin.py`;
   infrastructure, deployment and CI (TM-INFRA-*) in `tests/test_threat_model_infra.py`;
   the control plane's management API (TM-MGMT-*) in `tests/test_api_isolation_regressions.py`;
+  the access-rule matrix's (TM-ACCESS-*) in `tests/test_access_matrix.py`;
   the third bug hunt's isolation regressions (TM-TOKENS-*, and the rows that say "bug hunt 3") in
   `tests/test_strata_isolation_regressions.py` and `tests/test_token_minting_regressions.py`.
 - **Severity:** as in the security review.
@@ -499,6 +501,19 @@ Privacy: Postfix logs each delivery with the recipient's address to its pod's ou
 pod); `deploy.sh mail status` shows only the domain. Strata never logs links, codes or passwords,
 and `MailError` never carries the relay's reply.
 
+### Inactive Free projects are paused (designed in)
+
+A threat-model pass over auto-pause (strata/inactivity.py, docs/strata.md "Inactive Free
+projects"), done with the feature. Tests are in `tests/test_strata_inactivity_pause.py`.
+
+| ID | Severity | Threat | Mitigation |
+|---|---|---|---|
+| TM-PAUSE-1 | Medium | **Keeping a project alive, or reviving a paused one, without a right to it.** Anonymous requests (any address can name a project) resetting the clock; any path that wakes compute (a request, a direct connection, the gateway offline, the pooler, a GitHub push, a resume, a backup restored into a new branch) bringing a paused project back, so the pause is meaningless or bypasses its restore permission. | Only requests whose key or token the project accepted, and management calls that succeeded by a person, service identity or agent, count (`_activity_of`); refused requests don't. A paused project is refused in the data plane before anything else, in admission (every compute start goes through `Admission.check`), in `/v1/dataplane/connect`, in the gateway (the endpoint is pushed with `paused`), in the pooler's wake, and in the resume, resource-create, service-enable, backup-restore and point-in-time APIs, with `409 project_paused`. `test_what_counts_as_activity_and_how_it_is_recorded`, `test_a_paused_project_refuses_the_data_plane_and_never_wakes`. |
+| TM-PAUSE-2 | Medium | **Who may restore or download.** A read-only member (or another organization) restoring a project, or downloading the pre-pause backup, which holds the whole database. | Restore is `project.restore`, an editor's action like resuming (`strata:ResumeProject`): owners, administrators and developers; read-only members get `403`, other organizations `404`. The download is the existing backup download: editors only, audited (`backup.download`), refused while the tenant's customer key is cut off. `test_who_may_restore`, `test_reminder_then_the_window_ends_restore_refused_download_kept`. |
+| TM-PAUSE-3 | Medium | **Notices as a leak or a spam vector.** Emails carrying API keys, tokens or links built from a request's Host header; sent to every member, to unconfirmed addresses, or twice by two controllers. | The text names only the project, its ID, the organization and dates; the link is built from `CP_PUBLIC_URL` only. One message per recipient (no shared `To`), to owners and administrators with a confirmed address and an active membership. Each notice is claimed by a conditional `UPDATE` before it is sent, so two controllers send it once; project names go through `header_text` in the subject. `test_email_contents_and_no_secrets`, `test_owners_and_admins_get_the_emails_developers_dont`, `test_scans_on_two_pods_warn_pause_and_mail_once`. |
+| TM-PAUSE-4 | Medium | **Losing data.** A pause that fails half-way, a race with new activity, a paused project moved to another organization (its deadline and backups then belong to someone else), or the data dropped while it could still be restored. | The pause is a durable operation: the backup of every branch comes first, kept with no expiry, then compute is suspended; activity recorded after the decision cancels it at the first step; a failure returns the project to "warned" and it is tried again a day later. A paused project can't be transferred (workspace or tenant, offer or accept). Data is dropped only by `project.drop_paused_data`, after the window, on Free, claimed once; the backup stays until the project is deleted. `test_pause_at_the_pause_date_through_an_audited_operation_with_a_backup`, `test_a_failed_pause_goes_back_to_warned_and_is_retried_later`, `test_a_paused_project_cant_be_transferred`, `test_an_offer_made_before_the_pause_cant_be_accepted_after_it`. |
+| TM-PAUSE-5 | Low | **Cost of the clock.** A write per request (a hot row under load), or pods moving the clock back. | Per process, a project's clock is written at most every 5 minutes, after the response; the `UPDATE` only moves it forward (`last_activity_at < now`). `test_what_counts_as_activity_and_how_it_is_recorded`, `test_scans_on_two_pods_warn_pause_and_mail_once`. |
+
 ### Shared limits: Valkey (designed in)
 
 A threat-model pass over the limits and caches shared through Valkey (`control_plane/shared.py`;
@@ -596,6 +611,51 @@ checks. Rows marked *apply* need `terraform apply` (and the chart a deploy) to t
 | TM-INFRA-10 | Medium | **Backups never shown to restore.** A broken archive (permissions, a lifecycle rule, a WAL gap) would surface only in a disaster, when the recovery point and time promised couldn't be met. | A weekly restore drill (`deploy/aws/k8s/restore_drill.py`): a fresh canary row archived, the newest backup restored into a throwaway cluster whose IAM role is read-only on the archives (it never archives, so it can't write to what it tests), rows and checksum compared, the cluster deleted, the RTO recorded; `CPRestoreDrillStale` after 8 days. Its Role reads only the two superuser secrets it needs, and gets or deletes only `engine-restore-drill`. `test_a_good_backup_passes_and_the_throwaway_cluster_is_deleted`, `test_terraform_gives_the_drill_cluster_read_only_access_to_the_archives`, `test_the_cronjob_and_its_rbac_are_minimal`. |
 | TM-INFRA-11 | Medium | **The capacity test held the store's master login.** `deploy.sh capacity start` gave the test's pods (namespace `cp-capacity`, an API with open sign-up) the store's own URL with only the database name changed: the master user (`rds_superuser`), one connection string from every tenant's records in the `cp` database, for the hours or days a test runs. The namespace had no NetworkPolicy, so its pods could also reach the instance metadata service (the node's role) and be reached from any pod. | `capacity start` makes a `cp_capacity` login that owns only the `cp_capacity` database (its SQL sent on stdin, never in argv) and `capacity stop` drops it; the namespace gets a NetworkPolicy: ingress only from its own pods, egress anywhere but `169.254.169.254/32`. `test_the_test_logs_in_as_its_own_role_never_the_stores_master`, `test_the_test_namespace_is_closed_and_cant_reach_instance_metadata`. |
 | TM-INFRA-12 | Low | **Charts installed on their version number alone, from a shared cache.** `deploy.sh` installs CloudNativePG, the load balancer controller and the secrets operator with cluster-admin; a release asset replaced under the same version would have been installed, and the default cache (`/tmp/cp-charts`) could be filled first by another user of the operator's machine, whose file was used as long as it wasn't empty. | The cache is the operator's own (`~/.cache/cp-charts`, private; a shared or foreign one is refused), and every chart, cached or downloaded, is checked against its SHA-256 pinned next to its version (`*_CHART_SHA256`): a mismatch is deleted, downloaded again and refused if it still differs; an unpinned chart prints its digest so it can be pinned. `test_a_pinned_chart_is_installed_only_when_its_sha256_matches`, `test_a_tampered_cached_chart_is_downloaded_again`, `test_a_shared_or_foreign_chart_cache_is_refused`, `test_the_default_chart_cache_is_per_user_and_every_chart_passes_its_pin`. |
+
+### Access-rule matrix
+
+Every route's declared access rule (`control_plane/access_rules.py`), checked for every kind of
+caller against the live app by `tests/test_access_matrix.py` (docs/security-review.md, "Access
+rules"). Besides each rule, every answer is checked for another tenant's data, an identity scoped to
+the project or one environment is checked to see neither the tenant's other project nor its name and
+people, and an environment's identity to see no production resource. Each row's tests are in that
+file; the matrix rows named failed against the unfixed code.
+
+| ID | Severity | Finding | Fix |
+|---|---|---|---|
+| TM-ACCESS-1 | Low | **A publishable key read the tenant's plan and commitment.** `GET /v1/tenants/{id}/availability` answered any credential carrying the tenant's ID, the publishable key too (it ships inside client apps), unlike alerts and the tenant's other reads. | Refused to a publishable key (403), as `alert_reader` does. `test_tm_access_1_a_publishable_key_cannot_read_the_tenants_availability`; matrix row `GET /v1/tenants/{tenant_id}/availability \| a_publishable`. |
+| TM-ACCESS-2 | Medium | **An environment's identity saw production's database.** `GET /strata/v1/projects/{id}/database` listed every branch with its size and open connections, production's `main` included, to an identity bound to another environment: the same disclosure TM-MGMT-8 closed for `/metrics` and `/health`. | Filtered to the caller's environment (its branches and their endpoints). `test_tm_access_2_an_environment_identity_sees_only_its_own_branches`; matrix row `GET /strata/v1/projects/{project_id}/database \| a_env`. |
+| TM-ACCESS-3 | Medium | **Operators read credentials that outlive their grant.** An operator with an editor grant read a project's API keys (`GET /strata/v1/projects/{id}/api`, and new ones from `:rotate`; the `service_role` key doesn't expire), an endpoint's password (`credentials:reveal`) and an environment's secret values. A copy kept working after the grant ended, the same reasoning as TM-MGMT-5. | Decided: operators never read a tenant's credentials or secrets. `authz.refuse_operator_secrets` answers 403 (audited, policy `operator-cannot-read-secrets`) on those four routes; operators still read and repair through the grant, and the tenant's own editors reveal and rotate as before. Tests: the access matrix's `operator_granted` rows and `test_operator_reads_no_credentials_or_secrets_but_an_editor_still_does`. |
+
+## Detective controls
+
+The fixes above are preventive, and their regression tests run in CI. One control watches the
+running system for the class of bug most of them were: one tenant reaching another's data.
+
+**The tenant isolation canary** (`control_plane/isolation_canary.py`,
+[runbook](runbooks/isolation-breach.md)). Every five minutes on staging, and once in every kind
+rehearsal in CI, two permanent canary tenants (`zz-isolation-canary-a` and `-b`) try to reach each
+other's data through every customer-facing surface. These are the live versions of the most
+important regressions above:
+- the management API: TM-MGMT-*, and the API's "bug hunt 3" rows, such as an empty PATCH,
+  templates and PATCH naming another tenant's branch, idempotency replays and backup downloads;
+- the management MCP server;
+- Strata's dashboard API: org tokens, team, dashboards, notebooks, connections;
+- each project's data plane: keys, end-user tokens, storage paths, SQL, auth admin, MCP;
+- the shared engine from the SQL editor: CONNECT, `pg_stat_database`, server files and `SET ROLE`
+  (TM-DATAPLANE-8, -9);
+- a read-only agent trying to become its project's owner (TM-DATAPLANE-13).
+
+How it works:
+- Each probe must be refused, and the other tenant's marker must never appear in a response.
+- A positive control per tenant and surface keeps a broken canary from passing as "all refused".
+- Any breach pages at once (`CPIsolationBreach`). A stale canary or a failing control warns.
+- It goes through the API only, as a customer would. The engine's NetworkPolicy isn't widened for it.
+
+Two limits. It detects only what its probes try. A new surface needs a probe, and
+`tests/test_isolation_canary.py` proves each probe reaches a live route. It also doesn't cover
+the end-user OAuth flow to MCP, which needs a browser and Secure cookies; TM-OAUTHSRV-* covers
+that flow in tests.
 
 ## Open, accepted or documented
 

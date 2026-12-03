@@ -173,13 +173,19 @@ def scheduled_runner(platform, db, proj: Project, dash: StrataDashboard, cache: 
     """For the controller: never wakes anything (raises Paused instead)."""
     from .dataplane import _main_endpoint, live_project, reach
 
-    if dash.source_kind == "analytics":
+    try:
+        if dash.source_kind == "analytics":
+            live_project(db, proj.id)
+            return _analytics_runner(platform, db, proj, dash.source_id, wake_ok=False)
+        from .inactivity import refuse_if_paused
+
+        refuse_if_paused(db, proj)  # paused for inactivity: skipped like a sleeping database, on any engine
+        mercury = platform.registry.get("mercury")
+        if not getattr(mercury, "real", False):
+            raise errors.Unavailable("this server's Postgres engine is simulated")
         live_project(db, proj.id)
-        return _analytics_runner(platform, db, proj, dash.source_id, wake_ok=False)
-    mercury = platform.registry.get("mercury")
-    if not getattr(mercury, "real", False):
-        raise errors.Unavailable("this server's Postgres engine is simulated")
-    live_project(db, proj.id)
+    except errors.ProjectPaused:
+        raise Paused()
     if _sleeping(db, proj):
         raise Paused()
     ep = _main_endpoint(db, proj)
@@ -342,8 +348,10 @@ def _scheduled_one(platform, did: str, owner: str, cache: dict, ready: set) -> i
                 raise errors.NotFound("project not found")
             run = scheduled_runner(platform, db, proj, dash, cache, ready)
         except Paused:
+            from .inactivity import paused_note
+
             was_paused = dash.last_status == "paused"
-            dash.last_status, dash.last_note = "paused", PAUSED_NOTE
+            dash.last_status, dash.last_note = "paused", (paused_note(db, proj) if proj is not None else None) or PAUSED_NOTE
             dash.next_refresh_at = clock.now() + timedelta(seconds=min(dash.refresh_every_s, PAUSED_RECHECK_S))
             dash.lease_owner = dash.lease_until = None
             if not was_paused:
@@ -408,6 +416,7 @@ def profile_table(pdb, table: str) -> dict:
             WHERE n.nspname = 'public' AND c.relname = %s""", (table,)).fetchone()
         est = float(est[0]) if est and est[0] is not None else -1
         if est < EXACT_COUNT_BELOW:
+            # nosemgrep: sqlalchemy-execute-raw-query, formatted-sql-query -- table name checked by _q (letters, digits, underscores) and quoted
             rows, estimated = int(conn.execute(f"SELECT count(*) FROM public.{_q(table)}").fetchone()[0]), False
         else:
             rows, estimated = int(est), True

@@ -772,7 +772,12 @@ workflow("tenant.offboard",
 # ---- backups ---------------------------------------------------------------------------------------
 
 def _backup(w: W):
-    b = w.db.get(Backup, w.op.request["backup_id"])
+    return take_backup(w, w.db.get(Backup, w.op.request["backup_id"]))
+
+
+def take_backup(w: W, b: Backup):
+    """Take backup `b` of its branch (idempotent: a ready one is left as it is). The backup.create
+    workflow's step, and the backup a project paused for inactivity keeps (strata/inactivity.py)."""
     if b.state == "ready":
         return None
     res = w.db.get(Resource, b.resource_id)

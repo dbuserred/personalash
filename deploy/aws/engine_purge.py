@@ -44,6 +44,7 @@ class Stop(Exception):
 
 
 def run(cmd: list[str], *, stdin: str | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    # nosemgrep: dangerous-subprocess-use-audit -- argument lists, no shell: the operator's kubectl and aws commands built in this script
     r = subprocess.run(cmd, input=stdin, capture_output=True, text=True)
     if check and r.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd[:4])} ... failed: {(r.stderr or r.stdout).strip()[:500]}")
