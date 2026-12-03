@@ -72,8 +72,9 @@ def same_as_tx(read: dict, tx: dict) -> list[str]:
     for key in ("authQuery", "authQuerySecret", "parameters"):
         if (rs.get("pgbouncer") or {}).get(key) != (ts.get("pgbouncer") or {}).get(key):
             problems.append(f"pgbouncer.{key} differs from {TX}'s")
-    if ((rs.get("pgbouncer") or {}).get("parameters") or {}).get("client_tls_sslmode") != "require":
-        problems.append("TLS isn't required of clients")
+    hba = (rs.get("pgbouncer") or {}).get("pg_hba") or []
+    if not {"hostnossl all all 0.0.0.0/0 reject", "hostnossl all all ::/0 reject"} <= set(hba[:2]):
+        problems.append("TLS isn't required of clients (pg_hba doesn't start by rejecting hostnossl)")
     return problems
 
 

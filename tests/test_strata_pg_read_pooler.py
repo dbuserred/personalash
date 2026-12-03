@@ -96,7 +96,8 @@ def test_the_read_pooler_is_type_ro_and_otherwise_the_same_as_the_transaction_po
     assert {k: v for k, v in rd.items() if k != "type"} == {k: v for k, v in tx.items() if k != "type"}
     assert rd["pgbouncer"]["authQuery"] == "SELECT usename, passwd FROM _cp_pooler.lookup($1)"
     assert rd["pgbouncer"]["authQuerySecret"] == {"name": "engine-pooler-auth"}
-    assert rd["pgbouncer"]["parameters"]["client_tls_sslmode"] == "require"
+    assert "client_tls_sslmode" not in rd["pgbouncer"]["parameters"]  # CloudNativePG's own; pg_hba refuses plaintext
+    assert set(rd["pgbouncer"]["parameters"]) <= m.CNPG_ALLOWED_PARAMETERS
     assert rd["pgbouncer"]["pg_hba"] == PO.HEAD + PO.TAIL
     assert rd["instances"] == 2 and rd["template"] == tx["template"]  # sized and pinned as the other two
     assert rd["template"]["spec"]["containers"][0]["image"] == m.PGBOUNCER_IMAGE
@@ -265,7 +266,7 @@ def test_the_cluster_check_compares_the_read_pooler_with_the_transaction_pooler(
     bad = json.loads(json.dumps(items["engine-pooler-read"]))
     bad["spec"]["type"] = "r"
     bad["spec"]["pgbouncer"]["authQuery"] = "SELECT usename, passwd FROM pg_shadow WHERE usename=$1"
-    bad["spec"]["pgbouncer"]["parameters"]["client_tls_sslmode"] = "prefer"
+    bad["spec"]["pgbouncer"]["pg_hba"] = [r for r in bad["spec"]["pgbouncer"]["pg_hba"] if not r.startswith("hostnossl")]
     problems = c.same_as_tx(bad, items["engine-pooler-tx"])
     assert any("type" in p for p in problems) and any("authQuery" in p for p in problems)
     assert any("TLS" in p for p in problems)

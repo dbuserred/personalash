@@ -390,7 +390,10 @@ def test_the_poolers_start_closed_use_strata_auth_and_require_tls():
         pb = p["spec"]["pgbouncer"]
         assert pb["authQuery"] == "SELECT usename, passwd FROM _cp_pooler.lookup($1)"
         assert pb["authQuerySecret"] == {"name": "engine-pooler-auth"}
-        assert pb["parameters"]["client_tls_sslmode"] == "require"
+        # CloudNativePG refuses any parameter outside its list (client_tls_sslmode included: it sets
+        # that itself) at admission; TLS is required by pg_hba's leading hostnossl rejects instead.
+        assert set(pb["parameters"]) <= m.CNPG_ALLOWED_PARAMETERS, set(pb["parameters"]) - m.CNPG_ALLOWED_PARAMETERS
+        assert pb["pg_hba"][:2] == ["hostnossl all all 0.0.0.0/0 reject", "hostnossl all all ::/0 reject"]
         assert pb["pg_hba"] == PO.HEAD + PO.TAIL  # closed: the rules the controller renders with no project
         svc = p["spec"]["serviceTemplate"]
         assert svc["spec"]["type"] == "LoadBalancer"

@@ -11,7 +11,7 @@ Two CloudNativePG Poolers on the `engine` cluster: `engine-pooler-tx` (transacti
 the role and the function; its password is in the `engine-pooler-auth` basic-auth secret), and the
 pg_hba rules the controller writes (strata/pipelines/pooler.py). A new Pooler starts closed (TLS
 only, then reject everything); an existing one keeps the rules it has, so a deploy never reopens or
-wipes a project's allow-list. TLS is required of clients (client_tls_sslmode=require) and served
+wipes a project's allow-list. TLS is required of clients (pg_hba rejects every hostnossl connection) and served
 with the cluster's certificate.
 
 On AWS each Pooler's Service is a Network Load Balancer (the AWS Load Balancer Controller): TCP
@@ -44,7 +44,6 @@ CLOSED = ["hostnossl all all 0.0.0.0/0 reject", "hostnossl all all ::/0 reject",
           "host all all 0.0.0.0/0 reject", "host all all ::/0 reject"]
 AUTH_QUERY = "SELECT usename, passwd FROM _cp_pooler.lookup($1)"
 PARAMETERS = {
-    "client_tls_sslmode": "require",      # no plaintext from clients (and hostnossl rules reject it too)
     "max_client_conn": "2000",
     "default_pool_size": "10",
     "max_db_connections": "40",           # per project database, across its logins
@@ -53,6 +52,25 @@ PARAMETERS = {
     "log_connections": "1", "log_disconnections": "1", "log_pooler_errors": "1",
     "max_prepared_statements": "100",     # prepared statements in transaction mode
 }
+# TLS: CloudNativePG writes PgBouncer's client TLS itself (client_tls_sslmode=prefer, the cluster's
+# certificate) and refuses that parameter from us; plaintext is refused by pg_hba instead, whose first
+# rules reject every hostnossl connection (CLOSED) and whose project rules are hostssl only.
+# The parameters CloudNativePG 1.25 accepts (api/v1/pooler_webhook.go,
+# AllowedPgbouncerGenericConfigurationParameters); anything else is refused at admission.
+CNPG_ALLOWED_PARAMETERS = frozenset((
+    "application_name_add_host", "autodb_idle_timeout", "cancel_wait_timeout", "client_idle_timeout",
+    "client_login_timeout", "default_pool_size", "disable_pqexec", "dns_max_ttl", "dns_nxdomain_ttl",
+    "idle_transaction_timeout", "ignore_startup_parameters", "listen_backlog", "log_connections",
+    "log_disconnections", "log_pooler_errors", "log_stats", "max_client_conn", "max_db_connections",
+    "max_packet_size", "max_prepared_statements", "max_user_connections", "min_pool_size", "pkt_buf",
+    "query_timeout", "query_wait_timeout", "reserve_pool_size", "reserve_pool_timeout", "sbuf_loopcnt",
+    "server_check_delay", "server_check_query", "server_connect_timeout", "server_fast_close",
+    "server_idle_timeout", "server_lifetime", "server_login_retry", "server_reset_query",
+    "server_reset_query_always", "server_round_robin", "server_tls_ciphers", "server_tls_protocols",
+    "stats_period", "suspend_timeout", "tcp_defer_accept", "tcp_keepalive", "tcp_keepcnt",
+    "tcp_keepidle", "tcp_keepintvl", "tcp_socket_buffer", "tcp_user_timeout", "track_extra_parameters",
+    "verbose",
+))
 # ---- the pooler pods (deploy/aws/policies: digests, requests, restricted security) ----
 # Every Pooler's pod, from Pooler.spec.template, which CloudNativePG (1.25, pkg/specs/pgbouncer/
 # deployments.go) merges with its own: it keeps our pgbouncer image (it only fills in an empty one)

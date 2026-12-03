@@ -207,13 +207,16 @@ spec:
           - list: "request.object.spec.[containers, initContainers][]"
             deny:
               conditions:
+                # length(to_string(...)): Kyverno turns a request such as cpu "1" into a number,
+                # and comparing a number with "" is an error (the engine's pods were reported as
+                # errors, not checked). A length compares the same whatever the type.
                 any:
-                  - key: "{{ element.resources.requests.cpu || '' }}"
+                  - key: "{{ length(to_string(element.resources.requests.cpu || '')) }}"
                     operator: Equals
-                    value: ""
-                  - key: "{{ element.resources.requests.memory || '' }}"
+                    value: 0
+                  - key: "{{ length(to_string(element.resources.requests.memory || '')) }}"
                     operator: Equals
-                    value: ""
+                    value: 0
 ---
 apiVersion: kyverno.io/v1
 kind: ClusterPolicy

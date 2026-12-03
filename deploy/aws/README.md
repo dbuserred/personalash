@@ -564,7 +564,7 @@ server connections go to the engine's `-ro` Service, this region's hot standbys 
 instances: one primary, two replicas). Everything else is the transaction pooler's: transaction
 mode, the same PgBouncer image pinned by digest, the same pod hardening and resource requests
 (`pg_endpoint.py`, "the pooler pods"), two instances, the
-same auth_query and `engine-pooler-auth` secret, `client_tls_sslmode=require`, the same pg_hba
+same auth_query and `engine-pooler-auth` secret, the same pg_hba (whose leading `hostnossl` rejects are what require TLS)
 (starts closed; the controller writes the same rules into every Pooler it is given), the same
 `strata.dev/pg-endpoint` label (the `engine-pooler` NetworkPolicy) and its own internet-facing NLB
 with the same annotations and `pg_endpoint_source_cidrs`. The engine's policy admits it by its

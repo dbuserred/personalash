@@ -3,7 +3,7 @@
 The deployment (deploy/aws/deploy.sh, "pg_endpoint") runs two CloudNativePG Poolers on the engine:
 `engine-pooler-tx` (pool_mode transaction) and `engine-pooler-session` (session), each behind its own
 AWS Network Load Balancer, TCP passthrough with client IP preservation, so PgBouncer itself sees
-the client's address and terminates TLS (client_tls_sslmode=require). Their authentication is
+the client's address and terminates TLS (pg_hba refuses every hostnossl connection). Their authentication is
 Strata's, not CloudNativePG's built-in one:
 
   * auth_query: `SELECT usename, passwd FROM _cp_pooler.lookup($1)` as `cp_pooler_auth`
