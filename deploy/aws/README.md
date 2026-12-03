@@ -982,13 +982,25 @@ they read, since the Renovate CLI isn't run in CI.
 
 ## Admission policies
 
-Kyverno (namespace `kyverno`) checks every pod in `cp`, `cp-*` and `cnpg-system` before it runs:
+Kyverno (namespace `kyverno`) checks every pod in `cp`, `cp-*`, `cnpg-system` and
+`external-secrets` before it runs (and our labelled installers in `kube-system`, in the background
+scan):
 
-- our image must be signed by the staging workflow on main, with SLSA provenance;
-- every other image must be pinned by digest, and none may be `:latest`;
+- our image must be signed by the staging workflow on main, with SLSA provenance, under whichever
+  ECR hostname names it;
+- every other image must come from a repository `deploy/` pins (the list is in
+  `policies/cluster-policies.yaml`, `allowed-registries`), be pinned by digest, and never be
+  `:latest`;
 - every container must request CPU and memory;
 - pods must run non-root, with no privilege escalation, with every capability dropped and a
-  read-only root filesystem, and without privileged mode, host namespaces or `hostPath`.
+  read-only root filesystem, and without privileged mode, host namespaces or `hostPath`;
+- with no exception possible: no capability beyond `NET_BIND_SERVICE` and Postfix's few, a seccomp
+  profile, `/proc` masked, no AppArmor `Unconfined`, safe sysctls only, the usual volume types only,
+  no Windows host process; `kubectl debug`'s ephemeral containers are checked like the others.
+
+The PgBouncer Poolers are checked too (`strata-poolers`): their pod template must be the one
+`pg_endpoint.py` writes, with its pinned image, and the controller's service account may change only
+their `pg_hba`.
 
 A pod may skip a pod-security check only through an annotation that gives a reason. The rules, the
 exceptions and how the image is signed are in
@@ -999,7 +1011,7 @@ three admission replicas spread over the zones, and a PodDisruptionBudget that k
 | | Mode | What it does |
 |---|---|---|
 | Staging | **Audit** (default) | Failures are reported, never refused. The webhooks fail open (`failurePolicy: Ignore`). |
-| Staging with `CP_POLICY_MODE=Enforce` | **Enforce** | Failures are refused. The webhooks fail closed for `cp`, `cp-*` and `cnpg-system` only. A verified pod is pinned to its digest. |
+| Staging with `CP_POLICY_MODE=Enforce` | **Enforce** | Failures are refused. The webhooks fail closed for `cp`, `cp-*`, `cnpg-system` and `external-secrets` only. A verified pod is pinned to its digest. |
 | CI rehearsal | **Enforce** | Signed with a key made for the run. `policies selftest` and `policies report --strict` must pass. |
 | Anywhere, `CP_POLICY_MODE=off` | (unchanged) | The deploy leaves Kyverno and the policies as they are. |
 
@@ -1019,8 +1031,9 @@ the workload, or give its pod template an exception and its reason.
 
 1. Deploy in Audit and wait an hour. `deploy.sh policies report primary` and `... recovery` must
    both show `Violations: 0`.
-   - With `enable_pg_endpoint`, the CloudNativePG poolers still use a pgbouncer image by tag and
-     request no resources. Fix them before you switch.
+   - With `enable_pg_endpoint`, the Poolers must have been re-applied by this version's deploy
+     (their template names the pinned PgBouncer image); `strata-poolers` reports any that weren't.
+   - A new third-party image must be added to `allowed-registries` before it can run.
    - Check the image you will deploy is signed. See the cosign commands in
      docs/security-scanning.md.
 2. Under **Settings → Secrets and variables → Actions → Variables**, set `CP_POLICY_MODE` to
@@ -1028,7 +1041,8 @@ the workload, or give its pod template an exception and its reason.
    `CP_POLICY_MODE=Enforce deploy/aws/deploy.sh policies install primary`, then the same for
    `recovery`.
 3. Run `deploy/aws/deploy.sh policies selftest primary`. Its dry runs must admit our image, and must
-   refuse a third-party image by tag, root, and an exception without a reason.
+   refuse a third-party image by tag, an image from a registry `deploy/` doesn't pin, root, an
+   exception without a reason, `SYS_ADMIN` even with an exception, and seccomp `Unconfined`.
 
 **What Enforce risks, and what limits it:**
 
@@ -1037,7 +1051,8 @@ the workload, or give its pod template an exception and its reason.
   `cnpg-system`. That covers rollouts, a rescheduled API pod, and the engine's failover pods.
   Limits:
   - three replicas, one per zone where possible, at most one down in a drain (the PDB);
-  - the webhooks' `matchConditions` limit fail-closed to those namespaces;
+  - the webhooks' `matchConditions` limit fail-closed to those namespaces (they name `kube-system`
+    too, for the background scan, but the webhooks are never sent it);
   - `kube-system` and `kyverno` are never sent to the webhooks, so DNS, the CNI, the load balancer
     controller and Kyverno itself always start;
   - running pods are never evicted.
@@ -1045,13 +1060,22 @@ the workload, or give its pod template an exception and its reason.
   trust root from `tuf-repo-cdn.sigstore.dev`. Both go through the NAT gateway, and results are
   cached. If either can't be reached, our pods are refused.
 - **Images signed before this existed.** An image tag built before signing was added has no
-  signature, so Enforce refuses it. Re-run the staging workflow's `image` job for that commit
-  (signing is idempotent), or deploy it in Audit.
+  signature, so Enforce refuses it. A re-run of the staging workflow's `image` job no longer signs
+  an existing tag it can't show this workflow signed: delete the tag (after checking it) and run
+  the workflow again to rebuild it, or deploy it in Audit.
+- **A tag someone else pushed.** The `image` job signs only the digest its own push printed, and
+  `deploy.sh sign` stops if a region's tag names another digest. Find out who pushed it (CloudTrail
+  `PutImage`), delete the tag, and run again.
 - **A failover needs no GitHub.** The image is signed in both regions' ECR at build time, so the
   standby can be promoted and rolled while GitHub is down.
 - **The engine.** CloudNativePG's operator and the engine image are pinned by digest
   (`CNPG_OPERATOR_IMAGE`, `ENGINE_IMAGE`). A bump that dropped the digest would be refused, and
-  `tests/test_admission_policies.py` fails it first.
+  `tests/test_admission_policies.py` fails it first. A PgBouncer bump (`pg_endpoint.py`) changes the
+  rendered `strata-poolers`: the same deploy re-applies the Poolers, and until it has, the
+  controller's `pg_hba` patches are refused (it retries).
+- **Debugging a pod.** `kubectl debug` adds an ephemeral container, which the policies check: use an
+  allowed image by digest and a custom profile that is non-root, read-only, drops every capability
+  and keeps seccomp, or debug in Audit.
 
 **Roll back** (from least to most drastic):
 
@@ -1329,5 +1353,5 @@ images are deleted along with everything else.
 | `edge.py` | The public edge: the load balancer's annotations (CloudFront only, with the secret header), the public address, and pointing CloudFront's origin at the writer's load balancer |
 | `engine_purge.py` | `wipe-projects --purge-engine-backups`: one region's engine archive emptied of everything older than a fresh base backup |
 | `values-staging*.yaml`, `values-rehearsal.yaml` | Chart values for staging, its standby, and the CI rehearsal |
-| `policies/`, `policies.py` | The admission policies (Kyverno's values and the ClusterPolicies) and their renderer and report ([Admission policies](#admission-policies)) |
+| `policies/`, `policies.py` | The admission policies (Kyverno's values and the ClusterPolicies, and the External Secrets Operator's resource requests they require) and their renderer and report ([Admission policies](#admission-policies)) |
 | `k8s/` | Tour Job, canary, the isolation canary's CronJob, the restore drill (`restore_drill.py` and its CronJob), the test tenant's Vault, the sample datasets' build and sync Jobs, the rehearsal's Valkey and shared volume, gVisor's RuntimeClass and installer (`gvisor.yaml`, `gvisor-check.yaml`), the sandbox workers' check (`sandbox_check.py`), and Strata Cache (`cache.yaml`: the customers' Valkey, its exporter and TLS proxy) |

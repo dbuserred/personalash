@@ -60,19 +60,31 @@ def test_the_policies_parse_and_cover_what_they_must():
     ps = _policies()
     assert all(p["apiVersion"] == "kyverno.io/v1" and p["kind"] == "ClusterPolicy" for p in ps)
     by = _by_name(ps)
-    assert set(by) == {"strata-verify-images", "strata-image-references", "strata-resource-requests", "strata-pod-security"}
-    assert set(_rules(by["strata-image-references"])) == {"require-digest", "disallow-latest"}
+    assert set(by) == {"strata-verify-images", "strata-image-references", "strata-resource-requests", "strata-pod-security",
+                       "strata-poolers"}
+    assert set(_rules(by["strata-image-references"])) == {"allowed-registries", "require-digest", "disallow-latest"}
     assert set(_rules(by["strata-resource-requests"])) == {"require-requests"}
-    assert set(_rules(by["strata-pod-security"])) == {*pol.EXCEPTABLE, "exception-has-reason"}
+    assert set(_rules(by["strata-pod-security"])) == {*pol.EXCEPTABLE, *pol.NON_EXCEPTABLE, "exception-has-reason"}
+    assert set(_rules(by["strata-poolers"])) == {"pooler-pod-template", "controller-changes-pg-hba-only"}
     for p in ps:
         wc = p["spec"]["webhookConfiguration"]
         # The source is Audit, failing open; the webhooks see our namespaces only.
         assert wc["failurePolicy"] == "Ignore"
         cel = wc["matchConditions"][0]["expression"]
-        assert "request.namespace == 'cp'" in cel and "startsWith('cp-')" in cel and "'cnpg-system'" in cel
+        assert "request.namespace == 'cp'" in cel
+        if p["metadata"]["name"] == "strata-poolers":  # the Poolers live in cp
+            assert cel == "request.namespace == 'cp'" and p["spec"]["background"] is False
+            for r in p["spec"]["rules"]:
+                assert r["match"]["any"][0]["resources"]["namespaces"] == ["cp"]
+                assert r["validate"]["failureAction"] == "Audit"
+            continue
+        assert "startsWith('cp-')" in cel and "'cnpg-system'" in cel and "'external-secrets'" in cel
         for r in p["spec"]["rules"]:
             ns = r["match"]["any"][0]["resources"]["namespaces"]
-            assert {"cp", "cp-*", "cnpg-system"} <= set(ns) and set(ns) <= {"cp", "cp-*", "cnpg-system", "kube-system"}
+            assert {"cp", "cp-*", "cnpg-system", "external-secrets"} <= set(ns)
+            assert set(ns) <= {"cp", "cp-*", "cnpg-system", "external-secrets", "kube-system"}
+            if "kube-system" in ns:  # the background scan must be able to reach it (matchConditions apply there)
+                assert "'kube-system'" in cel
             assert "selector" not in r["match"]["any"][0]["resources"]  # it would turn off autogen
             if "validate" in r:
                 assert r["validate"]["failureAction"] == "Audit"
@@ -86,7 +98,7 @@ def test_the_signature_policy_trusts_the_staging_workflow_on_main_with_provenanc
     rule = _rules(_by_name(_policies())["strata-verify-images"])["verify-control-plane-image"]
     iv = rule["verifyImages"][0]
     assert iv["type"] == "SigstoreBundle" and iv["required"] is True
-    assert iv["imageReferences"] == [pol.STAGING_IMAGES, pol.REHEARSAL_IMAGES]
+    assert iv["imageReferences"] == [*pol.STAGING_IMAGES, pol.REHEARSAL_IMAGES] == pol.OURS
     keyless = iv["attestors"][0]["entries"][0]["keyless"]
     assert keyless["issuer"] == "https://token.actions.githubusercontent.com"
     assert keyless["subjectRegExp"] == pol.signer_subject(pol.FILE_REPOSITORY)
@@ -108,8 +120,8 @@ def test_render_every_mode_and_environment():
     for mode in pol.MODES:
         for env in pol.ENVIRONMENTS:
             out = _by_name(pol.render(src, mode, env, KEY if env == "rehearsal" else None))
-            assert len(out) == 4
-            ours = [pol.STAGING_IMAGES] if env == "staging" else [pol.REHEARSAL_IMAGES]
+            assert len(out) == 5
+            ours = list(pol.STAGING_IMAGES) if env == "staging" else [pol.REHEARSAL_IMAGES]
             for p in out.values():
                 assert p["metadata"]["labels"]["app.kubernetes.io/managed-by"] == "deploy.sh"
                 assert p["metadata"]["annotations"]["policies.strata/mode"] == mode
@@ -122,6 +134,9 @@ def test_render_every_mode_and_environment():
             assert iv["mutateDigest"] is iv["verifyDigest"] is (mode == "Enforce")
             digest_rule = _rules(out["strata-image-references"])["require-digest"]
             assert digest_rule["validate"]["foreach"][0]["preconditions"]["all"][0]["value"] == ours
+            allowed = _rules(out["strata-image-references"])["allowed-registries"]["validate"]["foreach"][0]
+            allowed = allowed["deny"]["conditions"]["any"][0]["value"]
+            assert allowed[:len(ours)] == ours and not set(pol.OURS) - set(ours) & set(allowed)
             entry = iv["attestors"][0]["entries"][0]
             if env == "rehearsal":
                 assert entry["keys"]["publicKeys"] == KEY and entry["keys"]["rekor"]["ignoreTlog"] is True
@@ -147,8 +162,10 @@ def test_render_refuses_what_would_trust_too_much():
     # Without a signature to check (an image loaded into kind on a laptop) the signature policy goes,
     # and no registry is exempt from the digest rule.
     out = _by_name(pol.render(src, "Audit", "rehearsal", signatures=False))
-    assert "strata-verify-images" not in out and len(out) == 3
+    assert "strata-verify-images" not in out and len(out) == 4
     assert _rules(out["strata-image-references"])["require-digest"]["validate"]["foreach"][0]["preconditions"]["all"][0]["value"] == []
+    allowed = _rules(out["strata-image-references"])["allowed-registries"]["validate"]["foreach"][0]
+    assert not set(pol.OURS) & set(allowed["deny"]["conditions"]["any"][0]["value"])  # nor allowed at all
 
 
 def test_render_for_another_repository_names_it_everywhere():
@@ -170,7 +187,7 @@ def test_the_cli_reads_kubectl_json_and_prints_one_list(tmp_path):
                        env={"PATH": "/usr/bin:/bin", "CP_SIGNER_REPOSITORY": "acme/app"})
     assert r.returncode == 0, r.stderr
     out = json.loads(r.stdout)
-    assert out["kind"] == "List" and len(out["items"]) == 4
+    assert out["kind"] == "List" and len(out["items"]) == 5
     assert "acme/app" in json.dumps(out)
     r = subprocess.run(["python3", str(ROOT / "deploy/aws/policies.py"), "render", "Enforce", "rehearsal"],
                        input=stream, capture_output=True, text=True)
@@ -184,6 +201,9 @@ def test_exceptions_only_for_pod_security_and_only_with_a_reason():
     for name, rule in _rules(ps["strata-pod-security"]).items():
         if name == "exception-has-reason":
             continue
+        if name in pol.NON_EXCEPTABLE:  # no exception skips these
+            assert "policies.strata/exception" not in json.dumps(rule["preconditions"]), name
+            continue
         anyc = rule["preconditions"]["any"]
         assert anyc[0]["key"] == name and anyc[0]["operator"] == "AnyNotIn"  # this check, when not excepted ...
         assert anyc[1]["operator"] == "LessThan" and anyc[1]["value"] == 20    # ... or excepted without a reason
@@ -191,6 +211,7 @@ def test_exceptions_only_for_pod_security_and_only_with_a_reason():
             assert {"key": "{{ request.namespace }}", "operator": "NotEquals", "value": "kube-system"} in anyc
     for p in ("strata-verify-images", "strata-image-references", "strata-resource-requests"):
         assert "policies.strata/exception" not in json.dumps(ps[p])  # no exception from the supply chain
+    assert not set(pol.EXCEPTABLE) & set(pol.NON_EXCEPTABLE)
 
 
 def _exceptions_in_deploy() -> list[tuple[str, dict]]:

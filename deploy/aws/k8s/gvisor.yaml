@@ -63,6 +63,10 @@ spec:
       nodeSelector: {cp.sandbox/gvisor: "true", kubernetes.io/arch: amd64}
       tolerations: [{operator: Exists}]
       priorityClassName: system-node-critical
+      # The long-running container's syscall filter (the admission policies' seccomp rule, which no
+      # exception skips); the runtime applies none to the privileged init container either way.
+      securityContext:
+        seccompProfile: {type: RuntimeDefault}
       hostPID: true
       automountServiceAccountToken: false
       enableServiceLinks: false

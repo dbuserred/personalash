@@ -13,9 +13,10 @@ on:
   schedule:
     - cron: "17 6 * * *"   # daily availability report
 
+# Read-only by default. Each job that assumes the deploy role asks for its own GitHub OIDC token
+# (id-token: write; no AWS keys are stored); the image job's also gets the certificate it signs with.
 permissions:
   contents: read
-  id-token: write   # GitHub OIDC -> the deploy role; no AWS keys are stored
 
 concurrency:
   group: staging
@@ -36,8 +37,12 @@ jobs:
     if: vars.AWS_DEPLOY_ROLE_ARN != '' && github.event_name != 'schedule'
     runs-on: ubuntu-latest
     environment: staging
+    permissions:
+      contents: read
+      id-token: write   # GitHub OIDC -> the deploy role, and Fulcio's certificate for signing (below)
     outputs:
       tag: ${{ steps.push.outputs.tag }}
+      digest: ${{ steps.push.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6
@@ -51,32 +56,65 @@ jobs:
         run: |
           repo="${{ steps.ecr.outputs.registry }}/cp-${{ vars.CP_ENV || 'staging' }}/control-plane"
           tag="${GITHUB_SHA::12}"
-          if aws ecr describe-images --repository-name "${repo#*/}" --image-ids imageTag="$tag" >/dev/null 2>&1; then
-            echo "already pushed: $repo:$tag"
-          else
-            docker build -t "$repo:$tag" .
-            docker push "$repo:$tag"
-          fi
+          ecr_digest() {
+            aws ecr describe-images --repository-name "${repo#*/}" --image-ids imageTag="$tag" \
+              --query 'imageDetails[0].imageDigest' --output text 2>/dev/null || true
+          }
+          digest="$(ecr_digest)"
+          case "$digest" in
+            sha256:*)
+              # Not built by this run: whoever can push to the repository could have pushed it. It is
+              # used only if this workflow signed it, with provenance naming this commit (below).
+              echo "the tag exists already: $repo:$tag ($digest)"
+              echo "existing=true" >> "$GITHUB_OUTPUT" ;;
+            *)
+              docker build -t "$repo:$tag" .
+              docker push "$repo:$tag" | tee "$RUNNER_TEMP/push.log"
+              # The digest this run pushed (docker push prints it); the tag in ECR must name it.
+              digest="$(sed -n 's/^.*digest: \(sha256:[0-9a-f]\{64\}\) size: .*$/\1/p' "$RUNNER_TEMP/push.log" | tail -n 1)"
+              [ -n "$digest" ] || { echo "::error::docker push printed no digest"; exit 1; }
+              [ "$(ecr_digest)" = "$digest" ] || { echo "::error::$repo:$tag in ECR is not the image this run pushed ($digest)"; exit 1; }
+              echo "existing=false" >> "$GITHUB_OUTPUT" ;;
+          esac
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "image=$repo:$tag" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "image=$repo@$digest" >> "$GITHUB_OUTPUT"
       # ---- admission policies: sign the image (deploy/ci/sign_image.sh; docs/security-scanning.md) ----
       # Keyless: this job's GitHub OIDC token (id-token: write, above) gets a short-lived Fulcio
       # certificate naming .github/workflows/staging.yml@refs/heads/main, the identity the clusters'
-      # admission policy trusts; signatures are logged in Rekor. Re-runs sign nothing twice.
+      # admission policy trusts; signatures are logged in Rekor. Only the digest this run pushed is
+      # signed, or one this workflow signed for this commit before (a re-run): nothing twice.
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
         with:
           cosign-release: v3.1.4
+      - name: An image this run didn't push is used only if this workflow signed it for this commit
+        if: steps.push.outputs.existing == 'true'
+        run: |
+          ref="${{ steps.push.outputs.image }}"
+          id="${GITHUB_SERVER_URL}/${GITHUB_WORKFLOW_REF}"
+          oidc=(--certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity "$id")
+          refuse() {
+            echo "::error::$ref is under this commit's tag but $1: it was pushed outside this workflow. Check it, delete the tag, then run again."
+            exit 1
+          }
+          cosign verify "${oidc[@]}" "$ref" >/dev/null || refuse "has no signature from this workflow"
+          att="$(cosign verify-attestation "${oidc[@]}" --type slsaprovenance1 "$ref" 2>/dev/null)" \
+            || refuse "has no provenance from this workflow"
+          commit="$(printf '%s\n' "$att" | head -n 1 | jq -r '.payload' | base64 -d \
+            | jq -r '.predicate.buildDefinition.resolvedDependencies[0].digest.gitCommit')"
+          [ "$commit" = "$GITHUB_SHA" ] || refuse "its provenance names commit '$commit', not $GITHUB_SHA"
+          echo "signed by this workflow, built from $GITHUB_SHA: $ref"
       - name: SBOM of the image (CycloneDX), attested with the signature
         env:
           TRIVY: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
         run: |
-          image="${{ steps.push.outputs.image }}"
+          image="${{ steps.push.outputs.image }}"   # by digest
           docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image"
           mkdir -p "$RUNNER_TEMP/sbom"
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$RUNNER_TEMP/sbom:/out" \
             "$TRIVY" image --quiet --format cyclonedx --output /out/control-plane.cdx.json "$image"
-      - name: Sign it, with its SLSA provenance and SBOM, in both regions' ECR
-        run: bash deploy/aws/deploy.sh sign --image "${{ steps.push.outputs.tag }}" --sbom "$RUNNER_TEMP/sbom/control-plane.cdx.json"
+      - name: Sign it (the digest above, nothing the tag might name instead), with its SLSA provenance and SBOM, in both regions' ECR
+        run: bash deploy/aws/deploy.sh sign --image "${{ steps.push.outputs.tag }}@${{ steps.push.outputs.digest }}" --sbom "$RUNNER_TEMP/sbom/control-plane.cdx.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sbom-control-plane-${{ steps.push.outputs.tag }}
@@ -87,6 +125,9 @@ jobs:
     needs: image
     runs-on: ubuntu-latest
     environment: staging
+    permissions:
+      contents: read
+      id-token: write   # GitHub OIDC -> the deploy role
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -112,6 +153,9 @@ jobs:
     needs: [image, primary]
     runs-on: ubuntu-latest
     environment: staging
+    permissions:
+      contents: read
+      id-token: write   # GitHub OIDC -> the deploy role
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -135,6 +179,9 @@ jobs:
     if: vars.AWS_DEPLOY_ROLE_ARN != '' && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     environment: staging
+    permissions:
+      contents: read
+      id-token: write   # GitHub OIDC -> the deploy role
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6

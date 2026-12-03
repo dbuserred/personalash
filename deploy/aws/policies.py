@@ -11,8 +11,12 @@ render prints the ClusterPolicies to apply (a JSON List):
     image references are not rewritten (a tag the signature check resolved stays a tag).
   * Enforce: failures are refused; the webhooks fail closed (Fail) for our namespaces only (the
     matchConditions); a verified image is pinned to the digest that was verified (mutateDigest).
-  * staging: our images are the ECR repositories cp-*/..., signed keyless by the staging workflow
-    on main of --repository (default: the repository in the file, or CP_SIGNER_REPOSITORY).
+  * staging: our images are the ECR repositories cp-*/... (under each of ECR's hostnames), signed
+    keyless by the staging workflow on main of --repository (default: the repository in the file,
+    or CP_SIGNER_REPOSITORY).
+  * both: images come only from this environment's registry or the third-party repositories the
+    file lists (allowed-registries), and the Poolers' pod template names the PgBouncer image
+    pg_endpoint.py pins (strata-poolers).
   * rehearsal: our images are the kind registry's (kind-registry:5000), signed with the rehearsal's
     one-run key (--key: its public key), without Rekor; the registry is plain HTTP. A rehearsal of
     an image loaded into kind (no registry, no key: a laptop) leaves the signature policy out
@@ -24,6 +28,7 @@ Only the standard library: deploy.sh runs it wherever kubectl runs.
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
 import os
 import re
@@ -32,12 +37,30 @@ import sys
 MODES = ("Audit", "Enforce")
 ENVIRONMENTS = ("staging", "rehearsal")
 FILE_REPOSITORY = "dbuserred/personalash"  # what cluster-policies.yaml names; --repository replaces it
-STAGING_IMAGES = "*.dkr.ecr.*.amazonaws.com/cp-*/*"
+# Our ECR repositories under every hostname ECR serves them at (the nodes' credential provider
+# authenticates them all): the standard endpoint, FIPS, and the dual-stack ones.
+STAGING_IMAGES = ("*.dkr.ecr.*.amazonaws.com/cp-*/*", "*.dkr.ecr-fips.*.amazonaws.com/cp-*/*",
+                  "*.dkr-ecr.*.on.aws/cp-*/*", "*.dkr-ecr-fips.*.on.aws/cp-*/*")
 REHEARSAL_IMAGES = "kind-registry:5000/*"
+OURS = [*STAGING_IMAGES, REHEARSAL_IMAGES]  # as the file lists them; render keeps one environment's
 REKOR = "https://rekor.sigstore.dev"
 # The checks a pod may skip with policies.strata/exception (and a reason): strata-pod-security's.
 EXCEPTABLE = ("run-as-non-root", "no-privilege-escalation", "drop-all-capabilities", "added-capabilities",
               "read-only-root-fs", "privileged", "host-namespaces", "host-path")
+# strata-pod-security's rules no exception skips.
+NON_EXCEPTABLE = ("allowed-capabilities", "seccomp", "proc-mount", "apparmor", "sysctls", "volume-types",
+                  "host-process")
+PGBOUNCER_PLACEHOLDER = "__PGBOUNCER_IMAGE__"
+PIN = re.compile(r"[a-z0-9][a-z0-9./_-]*:[A-Za-z0-9][A-Za-z0-9._-]*@sha256:[0-9a-f]{64}")
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def pgbouncer_image() -> str:
+    """The PgBouncer image pg_endpoint.py pins (its file sits next to this one; standard library only)."""
+    spec = importlib.util.spec_from_file_location("cp_pg_endpoint_pin", os.path.join(HERE, "pg_endpoint.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.PGBOUNCER_IMAGE
 
 
 def load_stream(text: str) -> list[dict]:
@@ -86,18 +109,29 @@ def _for_repository(policy: dict, repository: str) -> dict:
     return policy
 
 
+def _ours_first(value, ours: list[str]):
+    """A condition's list that starts with every registry of ours: this environment's only."""
+    if isinstance(value, list) and value[:len(OURS)] == OURS:
+        return list(ours) + value[len(OURS):]
+    return value
+
+
 def render(policies: list[dict], mode: str, env: str, public_key: str | None = None,
-           repository: str | None = None, signatures: bool = True) -> list[dict]:
+           repository: str | None = None, signatures: bool = True, pgbouncer: str | None = None) -> list[dict]:
     if mode not in MODES:
         raise SystemExit(f"mode must be one of {MODES}, not {mode!r}")
     if env not in ENVIRONMENTS:
         raise SystemExit(f"environment must be one of {ENVIRONMENTS}, not {env!r}")
     if env == "rehearsal" and signatures and not (public_key or "").strip().startswith("-----BEGIN PUBLIC KEY-----"):
         raise SystemExit("the rehearsal needs --key (the PEM public key its image was signed with) or --no-signatures")
+    pgbouncer = pgbouncer or pgbouncer_image()
+    if not PIN.fullmatch(pgbouncer):
+        raise SystemExit(f"the PgBouncer image must be pinned name:tag@sha256:..., not {pgbouncer!r}")
     out = []
     for policy in policies:
         if not signatures and any("verifyImages" in r for r in policy["spec"]["rules"]):
             continue  # a rehearsal of an image loaded into kind, unsigned (no CI): no signature to check
+        policy = json.loads(json.dumps(policy).replace(PGBOUNCER_PLACEHOLDER, pgbouncer))
         p = _for_repository(copy.deepcopy(policy), repository or FILE_REPOSITORY)
         p.setdefault("metadata", {}).setdefault("labels", {})["app.kubernetes.io/managed-by"] = "deploy.sh"
         p["metadata"]["annotations"] = {**(p["metadata"].get("annotations") or {}),
@@ -107,16 +141,18 @@ def render(policies: list[dict], mode: str, env: str, public_key: str | None = N
         p.pop("status", None)
         spec = p["spec"]
         spec.setdefault("webhookConfiguration", {})["failurePolicy"] = "Fail" if mode == "Enforce" else "Ignore"
-        ours = [STAGING_IMAGES] if env == "staging" else [REHEARSAL_IMAGES]
+        ours = list(STAGING_IMAGES) if env == "staging" else [REHEARSAL_IMAGES]
         for rule in spec["rules"]:
             if "validate" in rule:
                 rule["validate"]["failureAction"] = mode
-                # Our images are exempt from the digest rule only where their signature is checked:
-                # this environment's registry, not the other's (and nowhere without the signature policy).
+                # Our images are exempt from the digest rule, and allowed at all, only where their
+                # signature is checked: this environment's registry, not the other's (and nowhere
+                # without the signature policy).
                 for fe in rule["validate"].get("foreach", []):
-                    for cond in (fe.get("preconditions") or {}).get("all", []):
-                        if cond.get("value") == [STAGING_IMAGES, REHEARSAL_IMAGES]:
-                            cond["value"] = list(ours) if signatures else []
+                    for block in (fe.get("preconditions") or {}, (fe.get("deny") or {}).get("conditions") or {}):
+                        for cond in block.get("all", []) + block.get("any", []):
+                            if "value" in cond:
+                                cond["value"] = _ours_first(cond["value"], ours if signatures else [])
             for iv in rule.get("verifyImages", []):
                 iv["failureAction"] = mode
                 # Audit leaves references as they are (Kyverno refuses mutateDigest in Audit);

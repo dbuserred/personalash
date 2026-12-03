@@ -66,7 +66,7 @@
 #                                   installs them (CP_POLICY_MODE: Audit by default in staging, Enforce in CI's
 #                                   rehearsal); report lists what they found (--strict: exit 1 on any);
 #                                   selftest checks Enforce refuses what it should; remove is the emergency stop
-#   deploy/aws/deploy.sh sign --image <tag> [--sbom <cyclonedx.json>]
+#   deploy/aws/deploy.sh sign --image <tag>@<digest> [--sbom <cyclonedx.json>]
 #                                   staging workflow: sign the image keyless in both regions' ECR, with provenance
 #   deploy/aws/deploy.sh pg-read-check [primary|recovery|rehearsal]
 #                                   the Postgres endpoint's read pooler (CP_PG_READ_POOLER) end to end in the
@@ -866,6 +866,7 @@ external_secrets_operator() {  # external_secrets_operator <primary|recovery>
   # It reconciles only the control plane's namespace, with RBAC scoped to it.
   helm upgrade --install external-secrets "$chart" \
     --namespace external-secrets --create-namespace \
+    -f "$HERE/policies/external-secrets-values.yaml" \
     --set installCRDs=true --set-string scopedNamespace="$NS" --set scopedRBAC=true \
     --set-string image.repository="${ESO_IMAGE%%:*}" --set-string image.tag="${ESO_IMAGE#*:}" \
     --set-string webhook.image.repository="${ESO_IMAGE%%:*}" --set-string webhook.image.tag="${ESO_IMAGE#*:}" \
@@ -2631,11 +2632,13 @@ capacity_cmd() {  # capacity <start|status|report|stop> [loadtest.capacity optio
 }
 
 # ---- admission policies (Kyverno; deploy/aws/policies/, docs/security-scanning.md) ---------------
-# Kyverno admits a pod in cp, cp-* or cnpg-system only if the images we build are signed by our
-# workflow (with SLSA provenance), every other image is pinned by digest, and it runs unprivileged
-# with CPU and memory requests (policies/cluster-policies.yaml says exactly what, and how a pod takes
-# an exception). Staging runs them in Audit (reported, never refused) unless CP_POLICY_MODE=Enforce;
-# the CI rehearsal in Enforce. README, "Admission policies": switching, reports, rolling back.
+# Kyverno admits a pod in cp, cp-*, cnpg-system or external-secrets only if the images we build are
+# signed by our workflow (with SLSA provenance), every other image comes from a repository deploy/
+# pins and is pinned by digest, and it runs unprivileged with CPU and memory requests; and a PgBouncer
+# Pooler only with the pod template pg_endpoint.py writes (policies/cluster-policies.yaml says exactly
+# what, and how a pod takes an exception). Staging runs them in Audit (reported, never refused)
+# unless CP_POLICY_MODE=Enforce; the CI rehearsal in Enforce. README, "Admission policies":
+# switching, reports, rolling back.
 
 rehearsal_pull() {  # rehearsal_pull <image>: Never for an image `kind load` put on the nodes, else IfNotPresent
   case "$1" in */*) echo IfNotPresent ;; *) echo Never ;; esac
@@ -2734,6 +2737,14 @@ policies_selftest() {  # in the current cluster, in Enforce: the policies admit 
   policy_try strata-pod-security "as root, an exception without a reason" "$ours" \
     "$(restricted_pod policy-selftest 0 '{"policies.strata/exception":"run-as-non-root"}')" || bad=1
   policy_try admit "as root, an exception with its reason" "$ours" "$(restricted_pod policy-selftest 0 "$why")" || bad=1
+  # What no exception allows: an image from anywhere else (even by digest), SYS_ADMIN, no seccomp.
+  policy_try strata-image-references "an image from a registry deploy/ doesn't pin, by digest" \
+    "registry.invalid/selftest/not-allowed:1@sha256:$(printf '0%.0s' $(seq 64))" "$(restricted_pod policy-selftest)" || bad=1
+  policy_try strata-pod-security "SYS_ADMIN, with an exception and its reason" "$ours" \
+    "$(restricted_pod policy-selftest 10001 '{"policies.strata/exception":"added-capabilities","policies.strata/exception-reason":"the self-test: no exception adds SYS_ADMIN"}' \
+       | sed 's/"drop":\["ALL"\]/"drop":["ALL"],"add":["SYS_ADMIN"]/')" || bad=1
+  policy_try strata-pod-security "seccomp Unconfined" "$ours" \
+    "$(restricted_pod policy-selftest | sed 's/"RuntimeDefault"/"Unconfined"/')" || bad=1
   if [ -n "${CP_POLICY_UNSIGNED_IMAGE:-}" ]; then
     policy_try strata-verify-images "an unsigned image from our registry" "$CP_POLICY_UNSIGNED_IMAGE" \
       "$(restricted_pod policy-selftest)" || bad=1
@@ -2767,9 +2778,13 @@ policies_cmd() {  # policies [install|report|selftest|remove] [primary|recovery|
 
 # The staging workflow signs the image it pushed in each region's ECR: ECR replicates the image to
 # the recovery region, and it is signed there too, so Kyverno finds a signature next to it in either.
-sign_images() {  # sign_images <tag>: keyless (GitHub OIDC), with provenance, and the SBOM SIGN_SBOM names
-  local tag=$1 slot region repo digest registry
-  [ -n "$tag" ] || die "sign --image <tag>"
+# It names the digest it pushed: a tag alone says nothing about who pushed what it names, so a
+# region whose tag names another image (pushed there first, by someone else) is refused, not signed.
+sign_images() {  # sign_images <tag>@<digest>: keyless (GitHub OIDC), with provenance, and the SBOM SIGN_SBOM names
+  local ref=$1 tag want slot region repo digest registry
+  [[ "$ref" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*@sha256:[0-9a-f]{64}$ ]] \
+    || die "sign --image <tag>@sha256:<digest>: the digest the workflow pushed, not a tag alone ('$ref')"
+  tag="${ref%@*}"; want="${ref#*@}"
   load_config
   repo="$(cfg "c['image_repo']")"
   for slot in primary recovery; do
@@ -2783,6 +2798,9 @@ sign_images() {  # sign_images <tag>: keyless (GitHub OIDC), with provenance, an
       sleep 20
     done
     case "$digest" in sha256:*) ;; *) die "$repo:$tag is not in $region's ECR (yet?)" ;; esac
+    if [ "$digest" != "$want" ]; then
+      die "$repo:$tag in $region's ECR is $digest, not the image the workflow pushed ($want): not signed. Check who pushed it, delete the tag, run again"
+    fi
     aws ecr get-login-password --region "$region" | docker login --username AWS --password-stdin "$registry" >/dev/null
     log "signing $registry/$repo:$tag ($digest)"
     bash "$ROOT/deploy/ci/sign_image.sh" "$registry/$repo@$digest" ${SIGN_SBOM:+--sbom "$SIGN_SBOM"}
