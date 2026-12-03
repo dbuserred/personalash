@@ -2150,14 +2150,35 @@ can't be enabled.
 | Memory (keys and values) | 30 MB | 256 MB | 1 GB |
 | Commands a second (HTTP and TLS together) | 1,000 | 5,000 | 10,000 |
 | Redis connections at once | 30 | 250 | 1,000 |
-| One HTTP request | 1 MB | 8 MB | 8 MB |
+| One HTTP request, one value, one command over TLS | 1 MB | 8 MB | 8 MB |
+| One HTTP response | 30 MB | 32 MB | 32 MB |
+| Keys in one command | 64 (1,000 for `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS`, `TOUCH`) | same | same |
 
-A full cache refuses writes (HTTP `507` with code `cache_full`; over TLS, `NOPERM` on writes) until
-keys are deleted or expire: reads and deletes keep working. Nothing is evicted, so one key is never
-dropped to make room for another. Usage is measured every 30 seconds; between measurements the HTTP
-API counts what each request adds, so a burst can't run far past the quota. Over the commands a
-second, the HTTP API answers `429` and the TLS proxy stops reading your connections until the next
-second.
+A full cache refuses writes (HTTP `507` with code `cache_full`; over TLS, an error in the command's
+place, `ERR unknown command 'strata-cache: the project's cache is full...'`, and once the meter has
+seen it, `NOPERM` on writes) until keys are deleted or expire: reads and deletes keep working.
+Nothing is evicted, so one key is never dropped to make room for another. Usage is measured every 30
+seconds, every key exactly. Between measurements the HTTP API and the TLS proxy count, before each
+command runs, the most it can add: its arguments plus a little for each (what a stored element
+costs beyond its bytes); for `SETRANGE`, `SETBIT` and `BITFIELD`, the size they make (refused past
+the plan's value size above); for `COPY`, `SUNIONSTORE`, `ZUNIONSTORE`, `SORT ... STORE` and the other
+commands that store a copy of existing keys, their sources' size (up to twice, more for small
+compact ones); for `XREADGROUP`, the pending entries it can add. So a burst can't run far past the
+quota, over HTTP or TLS. `LMOVE`, `RPOPLPUSH` and `SMOVE` move, so they count as their arguments.
+
+Over the commands a second, the HTTP API answers `429` and the TLS proxy stops reading your
+connections until the next second; a batch bigger than a second's worth goes at the plan's rate.
+Refused commands (`429`, `507`, or refused in a pipeline) aren't counted for usage.
+
+One command may name a key once where a repeat redoes work (`SUNION s s ...`, `ZUNIONSTORE d 2 a a`,
+`MGET a a`): it's refused with "the same key twice", over HTTP and TLS. A destination may also be a
+source (`SUNIONSTORE a a b`), and `RENAME`, `COPY` and `LMOVE` (a rotation, `LMOVE q q LEFT RIGHT`)
+may name one key twice.
+
+A response whose replies are larger than the limit above is refused with `413` (the commands did
+run): read large values in parts (`GETRANGE`, `LRANGE` with a range, `HSCAN`/`SSCAN`/`ZSCAN`). A
+Redis client that leaves more than 64 MB of replies unread (32 MB for a minute) is disconnected by
+the server.
 
 Usage is recorded for billing as `cache.byte_hours` and `cache.commands` (not priced during the
 preview).
@@ -2165,7 +2186,11 @@ preview).
 **One shared cache for every plan.** All projects share one Valkey, each in its own key space with
 its own Valkey user (below). A dedicated instance per Pro project is planned ("Pro, later"): on the
 current staging cluster (three m7i.large nodes) a 1 GB instance per Pro project isn't affordable,
-and the per-project user already isolates keys, commands and channels on the server itself.
+and the per-project user already isolates keys, commands and channels on the server itself. What a
+shared server can't isolate: the plans' quotas together are more than the server, so a project at
+its quota (Free included) is a neighbour of everyone; a project can be a little over its quota
+until the next measurement; and a command over a project's own large keys takes server time in
+proportion to them.
 
 ### The HTTP API
 
@@ -2208,6 +2233,8 @@ const n = await redis.incr('visits')
 Not over HTTP, with the reason in the error: blocking reads (`BLPOP` and the like: poll, or use
 TLS), `SUBSCRIBE` (use TLS), `MULTI`/`EXEC` (use `/multi-exec`), scripts and functions, server and
 connection commands. `KEYS` is refused: use `SCAN 0 MATCH user:*`, which only ever sees your keys.
+`SCAN`'s cursor is opaque (pass back what you got; `"0"` means done), and an empty result with a
+cursor other than `"0"` means keep going.
 
 Keys are your own names (`greeting`); on the server they're `p:<project>:greeting` (the HTTP API
 adds and removes the prefix).
@@ -2226,7 +2253,10 @@ On the **Cache** page, under **Redis over TLS**:
    allows (so never `0.0.0.0/0`) and private ranges are refused. Taking an address off closes its connections.
 
 The username is the project's ID. TLS is required (1.2 or later); the page shows the host, the port
-(6380) and the CA certificate to trust. Over TLS, keys are the server's names: start every key with
+(6380) and the CA certificate to trust. Clients speak the Redis protocol's arrays (RESP), as every
+client library does: inline commands (typing `PING` into a raw `openssl s_client`) are refused and
+close the connection, as does a second `AUTH` or `HELLO` on one connection, a `HELLO` with more
+than one `AUTH`, and a value or command over the plan's size. Over TLS, keys are the server's names: start every key with
 `p:<project>:` (ioredis's `keyPrefix` does it for you); anything else is refused with `NOPERM`.
 
 ```js
@@ -2279,7 +2309,9 @@ paused project's user is off (nothing works until it is restored); a full one ma
 delete. The isolation canary (`POST /v1/platform/isolation-canary`, and the controller every five minutes)
 tries, as project A, to read project B's cache: B's keys by name, `MGET`, `COPY`, `KEYS`, `SCAN` (all, and with B's
 prefix), `RANDOMKEY`, `EVAL`, `INFO` and `CLIENT LIST`, plus B's HTTP API with A's keys and the
-anon key, and checks that A's own reads still work.
+anon key, and checks that A's own reads still work. Where the TLS proxy is offered, it also tries,
+over TLS, signing in as B after A (a second `AUTH`, a `HELLO` with both, a quoted inline `AUTH`) and
+as the platform's own user.
 
 ### What happens when
 

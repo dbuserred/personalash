@@ -216,6 +216,9 @@ class Settings:
     strata_cache_port: int = 6380
     strata_cache_ca: str = ""
     strata_cache_meter_every_s: float = 30.0
+    # The most any request body may be, app-wide (control_plane/bodylimit.py; routes that need more,
+    # Storage's uploads, say so there). CP_MAX_BODY_BYTES.
+    max_body_bytes: int = 16 * 1024 ** 2
     # ---- end Strata Cache ---------------------------------------------------------------------------
     # Pipelines may write to a directory on this server (destination kind `local`): development,
     # kind and tests only. Unset: off.
@@ -366,6 +369,7 @@ class Settings:
             strata_cache_ca=(_read_optional(e("CP_STRATA_CACHE_CA_FILE", "").strip())
                              or _ca_b64(e("CP_STRATA_CACHE_CA_B64", ""))),
             strata_cache_meter_every_s=float(e("CP_STRATA_CACHE_METER_EVERY_S", "30")),
+            max_body_bytes=int(e("CP_MAX_BODY_BYTES", str(16 * 1024 ** 2))),
             pipelines_local_dir=e("CP_PIPELINES_LOCAL_DIR", "").strip(),
             tls_cert_file=e("CP_TLS_CERT", ""),
             tls_key_file=e("CP_TLS_KEY", ""),

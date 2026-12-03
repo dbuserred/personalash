@@ -52,8 +52,10 @@ redeploy, or move the largest Pro projects to a dedicated instance once that exi
 writes.
 
 **Meter stale.** The controller is stalled ([controller-stalled](controller-stalled.md)) or the
-cache is down (above). A pass that runs but is slow: many keys; it measures every key of a project
-up to 2,000 and samples beyond, so a pass is one SCAN of the whole keyspace.
+cache is down (above). A pass that runs but is slow: many keys, or very large ones; it measures
+every key exactly (`MEMORY USAGE ... SAMPLES 0`, every element of an aggregate) in a script on the
+server, 200 keys a call, so a pass is one SCAN of the whole keyspace and a very large key holds the
+server while it is measured (`SLOWLOG GET` as `cp-admin` shows the `EVAL`s that took longest).
 
 **Users failing.** Usually the cache was down (above): once it answers, the next pass converges.
 Otherwise the `last_error` names the refusal; an unexpected one (an ACL rule the server rejects

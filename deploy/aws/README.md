@@ -647,15 +647,25 @@ What it adds, per region, in its own namespace `cp-cache` (`k8s/cache.yaml`; Pod
 
 - **one Valkey 8.1** (`valkey/valkey:8.1.12-alpine`, pinned by digest; BSD-3-Clause), a StatefulSet
   of one with its **append-only file** (`appendfsync everysec`) on a 10 GiB `cp-gp3` volume,
-  `maxmemory 1gb` and `noeviction`, `databases 1`, the `default` user off. Every project shares it,
-  each as its own ACL user limited to `p:<project>:*` (control_plane/strata/cache/acl.py);
+  `maxmemory 1gb` and `noeviction` in a 1.5 GiB container (the rest for fragmentation and the
+  append-only file's rewrite), `databases 1`, the `default` user off. Every project shares it,
+  each as its own ACL user limited to `p:<project>:*` (control_plane/strata/cache/acl.py). No
+  value over 8 MB (`proto-max-bulk-len`, the largest plan's request); a client leaving more than
+  64 MB of replies unread (32 MB for a minute) is disconnected (`client-output-buffer-limit
+  normal`), and every client's buffers together are held to an eighth of `maxmemory`
+  (`maxmemory-clients`), so no tenant's unread replies fill the server. `maxclients 4000`, of which
+  the proxy may use 3,000 for every project together (`CP_STRATA_CACHE_PROXY_MAX_UPSTREAM`): the
+  rest is the platform's (the control plane's two pools of 64 per process, the proxy's own, the
+  exporter);
 - its **metrics exporter** (`oliver006/redis_exporter:v1.97.0`, pinned by digest; MIT) as a sidecar,
   signed in as `cp-exporter` (INFO and the like, no keys), scraped as job `strata-cache`;
 - the **TLS proxy** (`deploy/cache-proxy`, two replicas of the control plane's own image) behind an
   **internet-facing Network Load Balancer** on port 6380, TCP passthrough with **client IP
   preservation**, so the proxy applies each project's allow-list. TLS ends at the proxy with a
   certificate from the cluster's own CA (`strata-cache-ca`, made once and kept; customers are
-  shown the CA). The proxy signs in as `cp-proxy`, which may only read who may connect;
+  shown the CA). The proxy signs in as `cp-proxy`, which may only read who may connect, count
+  commands and bytes per project (`_cp:ops:*`, `_cp:opsm:*`, `_cp:wr:*`), and size the sources of
+  amplifying commands (`MEMORY USAGE`, `OBJECT ENCODING`, `XLEN`, in an ACL selector, read-only);
 - NetworkPolicies: Valkey (6379) only from the control plane's pods and the proxy, the exporter
   (9121) only from `cp-monitoring`, no egress at all; the proxy only to Valkey.
 
@@ -695,6 +705,15 @@ volume.
 Each region's cache is its own: a regional failover starts the recovery region's projects with an
 empty cache (it's a cache; the docs say so). Dedicated instances for Pro projects are planned once
 the cluster has room (docs/strata.md, "Cache").
+
+The control plane refuses to start with `CP_STRATA_CACHE=on` and no `CP_MASTER_KEY` (the HTTP API's
+per-project cache passwords derive from it). Every API pod also refuses request bodies over
+`CP_MAX_BODY_BYTES` (16 MB by default; Storage uploads may be an object's size).
+
+The isolation canary probes the cache's TLS proxy only where it knows its own outbound public
+addresses (the proxy allows only public ones): set `CP_ISOLATION_CANARY_CACHE_CIDRS` (default
+`CP_ISOLATION_CANARY_PG_CIDRS`, the NAT gateways' addresses) on `isolation-canary setup` and the
+CronJob. Until then its HTTP probes run, and the setup log says the TLS ones aren't set up.
 
 Watch: alerts `CPStrataCacheDown`, `CPStrataCacheMemoryHigh`, `CPStrataCacheMeterStale` and
 `CPStrataCacheUsersFailing` ([runbook](../../docs/runbooks/strata-cache.md)). The proxy logs every

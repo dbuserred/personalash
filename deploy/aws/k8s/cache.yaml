@@ -172,6 +172,10 @@ spec:
             - {name: CP_STRATA_CACHE_URL, value: "redis://strata-cache.cp-cache.svc:6379/0"}
             - {name: CP_STRATA_CACHE_PROXY_LISTEN, value: "0.0.0.0:6380"}
             - {name: CP_STRATA_CACHE_PROXY_REPLICAS, value: "__CACHE_PROXY_REPLICAS__"}
+            # Upstream connections for every project together, across the replicas: Valkey's
+            # maxclients (4000) less a reserve for the control plane, the proxy's own and the exporter
+            # (deploy/aws/cache.py PROXY_MAX_UPSTREAM).
+            - {name: CP_STRATA_CACHE_PROXY_MAX_UPSTREAM, value: "3000"}
             - {name: CP_STRATA_CACHE_TLS_CERT_FILE, value: /etc/strata-cache-tls/tls.crt}
             - {name: CP_STRATA_CACHE_TLS_KEY_FILE, value: /etc/strata-cache-tls/tls.key}
             - name: CP_STRATA_CACHE_PROXY_PASSWORD

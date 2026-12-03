@@ -40,6 +40,73 @@ class AuthFailed(Exception):
     """The project's ACL user wouldn't sign in (off, missing, or another password)."""
 
 
+class ReplyTooLarge(Exception):
+    """The replies to one request ran past what one response may hold (TM-CACHE-6): reading stopped
+    there, and the connection was closed. The commands themselves ran."""
+
+
+def _budgeted_parser():
+    """valkey-py's RESP2 parser (valkey==6.2.0, pinned), counting what it reads against a budget
+    set per request: a reply past it is never read into memory (a 1,000-command pipeline of GETs of an
+    8 MB value would otherwise be 8 GB in the API process)."""
+    from valkey._parsers.resp2 import _RESP2Parser
+    from valkey.exceptions import ConnectionError as VConnectionError, InvalidResponse
+    from valkey._parsers.socket import SERVER_CLOSED_CONNECTION_ERROR
+
+    class Budgeted(_RESP2Parser):
+        budget = None
+
+        def _spend(self, n: int) -> None:
+            if self.budget is not None:
+                self.budget -= n
+                if self.budget < 0:
+                    raise ReplyTooLarge("the replies are larger than one response may hold")
+
+        def _read_response(self, disable_decoding=False):
+            raw = self._buffer.readline()
+            if not raw:
+                raise VConnectionError(SERVER_CLOSED_CONNECTION_ERROR)
+            byte, response = raw[:1], raw[1:]
+            self._spend(len(raw) + 16)
+            if byte == b"-":
+                error = self.parse_error(response.decode("utf-8", errors="replace"))
+                if isinstance(error, VConnectionError):
+                    raise error
+                return error
+            if byte == b"+":
+                pass
+            elif byte == b":":
+                return int(response)
+            elif byte == b"$" and response == b"-1":
+                return None
+            elif byte == b"$":
+                self._spend(int(response))
+                response = self._buffer.read(int(response))
+            elif byte == b"*" and response == b"-1":
+                return None
+            elif byte == b"*":
+                self._spend(8 * int(response))
+                response = [self._read_response(disable_decoding=disable_decoding) for _ in range(int(response))]
+            else:
+                raise InvalidResponse(f"Protocol Error: {raw[:20]!r}")
+            if disable_decoding is False:
+                response = self.encoder.decode(response)
+            return response
+
+    return Budgeted
+
+
+def reply_size(v) -> int:
+    """About what a reply takes on the wire (the stand-in's, which has no wire)."""
+    if isinstance(v, (bytes, bytearray, str)):
+        return len(v) + 16
+    if isinstance(v, (list, tuple)):
+        return 16 + sum(8 + reply_size(x) for x in v)
+    if isinstance(v, dict):
+        return 16 + sum(reply_size(k) + reply_size(x) for k, x in v.items())
+    return 16
+
+
 # valkey-py takes the error code off the server's reply (NOPERM, ERR...) and turns it into the
 # exception's class; the HTTP API answers with the server's own text (Upstash's format), so it goes back.
 _CODES = {"NoPermissionError": "NOPERM", "OutOfMemoryError": "OOM", "ExecAbortError": "EXECABORT",
@@ -75,7 +142,8 @@ class Valkey:
                                                          health_check_interval=30, **common)
         # No credentials of its own and no health check: until a request's AUTH, a connection here is
         # the server's `default` user, which is off.
-        self.user_pool = valkey.ConnectionPool.from_url(url, health_check_interval=0, **common)
+        self.user_pool = valkey.ConnectionPool.from_url(url, health_check_interval=0, parser_class=_budgeted_parser(),
+                                                        **common)
         self.client = valkey.Valkey(connection_pool=self.admin_pool)
         # The server's replies as they are (SCAN's cursor as bytes, HGETALL as a flat list), like
         # the user pool's and the stand-in's: valkey-py's per-command reshaping would leak into the
@@ -103,7 +171,10 @@ class Valkey:
             raise self._err(exc) from None
         return [CommandError(error_text(r)) if isinstance(r, Exception) else r for r in res]
 
-    def as_user(self, user: str, password: str, cmds: list[list], *, transaction: bool = False) -> list:
+    def as_user(self, user: str, password: str, cmds: list[list], *, transaction: bool = False,
+                max_reply_bytes: int | None = None) -> list:
+        """The commands, signed in as the project's user; their replies in order. ReplyTooLarge
+        when they add up to more than max_reply_bytes (the rest is never read)."""
         mod = self._mod
         try:
             conn = self.user_pool.get_connection("_")
@@ -119,11 +190,25 @@ class Valkey:
             send = [("MULTI",)] + [tuple(c) for c in cmds] + [("EXEC",)] if transaction else [tuple(c) for c in cmds]
             conn.send_packed_command(conn.pack_commands(send))
             out = []
-            for _ in send:
-                try:
-                    out.append(conn.read_response())
-                except mod.exceptions.ResponseError as exc:
-                    out.append(CommandError(error_text(exc)))
+            parser = getattr(conn, "_parser", None)
+            if parser is not None and hasattr(parser, "budget"):
+                parser.budget = max_reply_bytes
+            try:
+                for _ in send:
+                    try:
+                        out.append(conn.read_response())
+                    except mod.exceptions.ResponseError as exc:
+                        out.append(CommandError(error_text(exc)))
+            except mod.exceptions.ConnectionError:
+                # Closed by the server half-way through the replies while it still answers: its limit
+                # on a client's unread replies (64 MB, deploy/aws/cache.py), so more than any response
+                # may hold anyway.
+                if max_reply_bytes is not None and self._alive():
+                    raise ReplyTooLarge("the replies are larger than one connection may hold") from None
+                raise
+            finally:
+                if parser is not None and hasattr(parser, "budget"):
+                    parser.budget = None
             if transaction:
                 queued, last = out[1:-1], out[-1]
                 if isinstance(last, CommandError):  # EXECABORT: a command was refused while queued
@@ -133,7 +218,7 @@ class Valkey:
                     out = [CommandError(error_text(r)) if isinstance(r, Exception) else r for r in (last or [])]
             clean = True
             return out
-        except (AuthFailed, CommandError):
+        except (AuthFailed, CommandError, ReplyTooLarge):
             raise
         except Exception as exc:  # noqa: BLE001
             raise Unreachable(type(exc).__name__) from None
@@ -141,6 +226,13 @@ class Valkey:
             if not clean:
                 conn.disconnect()  # never handed on in an unknown state (signed in as someone, mid-MULTI)
             self.user_pool.release(conn)
+
+    def _alive(self) -> bool:
+        try:
+            self.client.execute_command("PING")
+            return True
+        except Exception:  # noqa: BLE001
+            return False
 
     def close(self) -> None:
         for p in (self.admin_pool, self.user_pool):
@@ -181,7 +273,8 @@ class Fake:
     def admin_many(self, cmds: list[list]) -> list:
         return self._run(acl.ADMIN_USER, cmds)
 
-    def as_user(self, user: str, password: str, cmds: list[list], *, transaction: bool = False) -> list:
+    def as_user(self, user: str, password: str, cmds: list[list], *, transaction: bool = False,
+                max_reply_bytes: int | None = None) -> list:
         with self.lock:
             u = self.users.get(user)
             if not u or not u["on"] or hashlib.sha256(_b(password)).hexdigest() not in u["hashes"]:
@@ -192,7 +285,10 @@ class Fake:
                     first = next(e for e in errs if e)
                     return [CommandError("EXECABORT Transaction discarded because of previous errors: " + str(first))
                             ] * len(cmds)
-            return self._run(user, cmds)
+            out = self._run(user, cmds)
+            if max_reply_bytes is not None and sum(reply_size(r) for r in out) > max_reply_bytes:
+                raise ReplyTooLarge("the replies are larger than one response may hold")
+            return out
 
     def close(self) -> None:
         pass
@@ -202,6 +298,9 @@ class Fake:
             return None
         sargv = [a.decode("utf-8", "replace") for a in argv]
         name = name_of(sargv)
+        for sel in u.get("selectors", []):  # a selector allows its commands on its keys only
+            if name in sel["cmds"] and not self._denied(dict(sel, selectors=[]), argv):
+                return None
         if name not in u["cmds"] and name.split("|")[0] not in u["cmds"]:
             return CommandError(f"NOPERM User {u.get('name', '?')} has no permissions to run the '{name}' command")
         try:
@@ -399,6 +498,13 @@ class Fake:
         if n == "publish":
             self.published.append((args[0], args[1]))
             return 0
+        if n == "object" and args and args[0].lower() == b"encoding":
+            v = self._live(args[1])
+            if v is None:
+                return None
+            if v[0] == "string":
+                return b"embstr" if len(v[1]) <= 44 else b"raw"
+            return b"listpack" if len(v[1]) <= 128 else b"hashtable"
         if n == "memory" and args and args[0].lower() == b"usage":
             v = self._live(args[1])
             if v is None:
@@ -439,9 +545,17 @@ class Fake:
         sub = args[0].decode().lower()
         if sub == "setuser":
             name = args[1].decode()
-            u = {"on": False, "hashes": set(), "keys": [], "channels": [], "cmds": set()}
+            u = {"on": False, "hashes": set(), "keys": [], "channels": [], "cmds": set(), "selectors": []}
             for r in (x.decode() for x in args[2:]):
-                if r == "on":
+                if r.startswith("(") and r.endswith(")"):
+                    sel = {"keys": [], "cmds": set()}
+                    for x in r[1:-1].split():
+                        if x.startswith("%R~") or x.startswith("~"):
+                            sel["keys"].append(x.split("~", 1)[1])
+                        elif x.startswith("+"):
+                            sel["cmds"].add(x[1:])
+                    u["selectors"].append(sel)
+                elif r == "on":
                     u["on"] = True
                 elif r == "off":
                     u["on"] = False
