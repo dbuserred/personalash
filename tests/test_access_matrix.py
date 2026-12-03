@@ -667,7 +667,8 @@ def test_every_tm_access_row_names_tests_that_exist():
     root = Path(__file__).resolve().parents[1]
     rows = [ln for ln in (root / "docs" / "threat-model.md").read_text().splitlines() if ln.startswith("| TM-ACCESS-")]
     assert [r.split("|")[1].strip() for r in rows] == [f"TM-ACCESS-{i}" for i in range(1, len(rows) + 1)] and rows
-    here = Path(__file__).read_text()
+    # A row's tests may live in any test file (TM-ACCESS-3's direct test is with the API regressions).
+    here = "\n".join(f.read_text() for f in sorted((root / "tests").glob("test_*.py")))
     for r in rows:
         names = re.findall(r"`(test_[a-z0-9_]+)`", r)
         assert names and all(f"def {n}(" in here for n in names), r
