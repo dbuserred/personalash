@@ -39,7 +39,7 @@ from ..models import (Credential, Principal, StrataAccount, StrataEmailToken, St
 from ..api.deps import DB
 from ..api.tenancy import EmailStr
 from . import mfa
-from .tokens import check_password, hash_password
+from .tokens import check_password, hash_password, needs_rehash
 
 router = APIRouter(prefix="/strata/v1", tags=["strata"])
 log = logging.getLogger("control_plane.strata")
@@ -71,10 +71,21 @@ def _link_base(request: Request, *, mailed: bool) -> str | None:
 
 # ---- console social sign-in: bound to the browser that started it -------------------------------
 
+def _https(request: Request) -> bool:
+    """Whether the browser reaches us over https. Decided from the public URL (CP_PUBLIC_URL), as the
+    OAuth server's and SAML's cookies are: behind the ALB / CloudFront the pod itself is reached over
+    plain http, so request.url.scheme would say "http" for an https site. Without a public URL
+    (local development, tests) the request's own scheme decides."""
+    public = _p(request).settings.public_url.strip()
+    if public:
+        return public.lower().startswith("https://")
+    return request.url.scheme == "https"
+
+
 def _binding_cookie(request: Request, kind: str) -> str:
     # __Host-: only this host sets it, over https, for the whole site (no cookie tossing from a
     # sibling subdomain). Plain http (local development, tests) can't carry the prefix.
-    return ("__Host-" if request.url.scheme == "https" else "") + f"strata-signin-{kind}"
+    return ("__Host-" if _https(request) else "") + f"strata-signin-{kind}"
 
 
 def _binding_value(request: Request, kind: str, state: str) -> str:
@@ -90,7 +101,7 @@ def bind_signin(request: Request, response, kind: str, state: str, max_age: int)
     their own account, opened in another browser (login CSRF), find no cookie for that state and
     sign no one in."""
     response.set_cookie(_binding_cookie(request, kind), _binding_value(request, kind, state), max_age=max_age,
-                        httponly=True, secure=request.url.scheme == "https", samesite="lax", path="/")
+                        httponly=True, secure=_https(request), samesite="lax", path="/")
 
 
 def check_signin_binding(request: Request, response, kind: str, state: str) -> None:
@@ -98,7 +109,7 @@ def check_signin_binding(request: Request, response, kind: str, state: str) -> N
     if not got or not secrets.compare_digest(got, _binding_value(request, kind, state)):
         raise errors.Unauthorized("this sign-in was started in another browser",
                                   next_step="Start signing in again from this browser.")
-    response.delete_cookie(_binding_cookie(request, kind), path="/", secure=request.url.scheme == "https",
+    response.delete_cookie(_binding_cookie(request, kind), path="/", secure=_https(request),
                            httponly=True, samesite="lax")
 
 
@@ -709,6 +720,10 @@ def signin(body: SignInIn, request: Request, db: DB):
     if not ok:
         _record_failure(db, acc.id)
         raise _wrong()
+    if needs_rehash(acc.password_hash):
+        # Made with an older scrypt cost: the password just matched, so store it at today's
+        # (tokens.py). Saved with this sign-in's commit.
+        acc.password_hash = hash_password(body.password)
     if acc.verified_at is None:
         delivery = _send_link(db, request, acc)
         db.commit()

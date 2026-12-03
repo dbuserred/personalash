@@ -1536,6 +1536,10 @@ def password_user(conn, email: str, password: str, *, confirm_email: bool = True
                      "AND (locked_until IS NULL OR locked_until < now())")
         return errors.Unauthorized("invalid email or password")
     conn.execute("DELETE FROM auth.sign_in_attempts WHERE email = %s", (email,))
+    if tokens.needs_rehash(user["encrypted_password"]):
+        # Made with an older scrypt cost: the password just matched, so store it at today's.
+        conn.execute("UPDATE auth.users SET encrypted_password = %s WHERE id = %s AND encrypted_password = %s",
+                     (tokens.hash_password(password), user["id"], user["encrypted_password"]))
     if user.get("email_confirmed_at") is None:
         if confirm_email:
             # Said only after the right password, so it tells nothing to someone who lacks it.
@@ -2271,6 +2275,72 @@ def purge(db, platform, proj: Project) -> None:
     remove_dbt_cloud(db, proj.id)  # its dbt Cloud account (and the token's secret)
     purge_dbt(db, proj.id)  # its dbt set-up (and stored .zip), jobs and runs
     shutil.rmtree(Path(platform.settings.data_dir) / "strata" / proj.id, ignore_errors=True)
+
+
+def offboarded_leftovers(db, platform, limit: int | None = None) -> list[str]:
+    """Projects of offboarded (deleted) organizations that still hold Strata data: offboarding
+    before it called purge() left each project's stored files, API-key secret, connections and
+    alert rules behind. Found set-wise (a few queries, however many projects), from rows purge()
+    deletes outright, the project's directory, and live alert rules; so a purged project is never
+    found again."""
+    from ..models import (AlertRule, StrataAuthSettings, StrataAwsConnection, StrataDashboard, StrataNotebook,
+                          StrataOauthServer, StrataTeradataConnection, Tenant)
+    from ..states import TERMINAL
+
+    gone = (select(Project.id).join(Tenant, Tenant.id == Project.tenant_id)
+            .where(Tenant.state == TERMINAL, Project.deleted_at.is_not(None)))
+    found: set[str] = set()
+    for model in (StrataProjectKey, StrataAuthSettings, StrataDashboard, StrataNotebook, StrataTeradataConnection,
+                  StrataAwsConnection, StrataOauthServer):
+        found.update(db.scalars(select(model.project_id).where(model.project_id.in_(gone)).distinct()))
+    found.update(db.scalars(select(AlertRule.project_id).where(AlertRule.project_id.in_(gone),
+                                                               AlertRule.deleted_at.is_(None)).distinct()))
+    root = Path(platform.settings.data_dir) / "strata"
+    if root.is_dir():
+        names = {p.name for p in root.iterdir() if p.is_dir()}
+        if names:
+            found.update(n for n in db.scalars(gone) if n in names)
+    out = sorted(found)
+    return out if limit is None else out[:limit]
+
+
+def sweep_offboarded(platform, mine=None, limit: int = 200) -> dict:
+    """One-time clean-up (the controller runs it until it finds nothing): purge() and the alert rules
+    of every project an organization's offboarding left Strata data behind for. Each project in its
+    own transaction; idempotent, so replicas racing on one project, or a pass cut short, are
+    harmless. Returns (and logs) the counts."""
+    import logging
+
+    from ..notify import retire_project_rules
+
+    log = logging.getLogger("control_plane.strata")
+    with platform.sessions() as db:
+        pids = offboarded_leftovers(db, platform)
+        if mine is not None and pids:
+            owner = dict(db.execute(select(Project.id, Project.tenant_id).where(Project.id.in_(pids))).all())
+            ours: dict = {}
+            for tid in set(owner.values()):
+                ours[tid] = mine(db, tid)
+            pids = [p for p in pids if ours.get(owner.get(p))]
+        pids = pids[:limit]
+    purged = failed = 0
+    for pid in pids:
+        try:
+            with platform.sessions() as db:
+                proj = db.get(Project, pid)
+                if proj is None:
+                    continue
+                purge(db, platform, proj)
+                retire_project_rules(db, proj.id)
+                db.commit()
+                purged += 1
+        except Exception:  # noqa: BLE001 - one project never stops the rest; the next pass retries it
+            failed += 1
+            log.exception("purging offboarded project %s failed", pid)
+    if pids:
+        log.info("offboarded organizations' leftovers: %d project(s) found, %d purged, %d failed",
+                 len(pids), purged, failed)
+    return {"found": len(pids), "purged": purged, "failed": failed}
 
 
 # ---- management: the project's API (control-plane token) ---------------------------------------------

@@ -96,6 +96,9 @@ class Controller:
         self._hardened: set[str] = set()
         self._cluster_hardened = False
         self._harden_pending = True
+        # Projects of organizations offboarded before offboarding purged their Strata data
+        # (strata/dataplane.py:sweep_offboarded): swept once per process, until a pass finds none.
+        self._offboard_sweep_pending = True
         # Scheduled dashboard refreshes (strata/dashboards.py): this replica's lease name, and the
         # project databases it has reached (never woken: a sleeping one is skipped).
         import uuid
@@ -194,6 +197,8 @@ class Controller:
             n += t("dbt", self.dbt_pass)
             n += t("inactivity", self.inactivity_pass)
             n += t("cache", self.cache_pass)  # Strata Cache (strata/cache)
+            if self._offboard_sweep_pending:
+                n += t("offboarded", self.offboarded_pass)
             t("deliver", self._deliver)
             t("ship", self._ship)
             from .gateway import sync as sync_gateway
@@ -395,6 +400,24 @@ class Controller:
         from .strata.cache.service import controller_pass
 
         return controller_pass(self.p, None if self.cells is None else self._mine)
+
+    def offboarded_pass(self) -> int:
+        """One-time clean-up: organizations offboarded before offboarding purged each project's
+        Strata data (stored files, API-key secret, connections, alert rules) still have it. Purges
+        a batch per pass, at most every sweep_every_s, until a pass finds nothing left (or can purge
+        none of what it found: logged, retried by the next process). Never fails the pass."""
+        if not self._due("offboarded"):
+            return 0
+        try:
+            from .strata.dataplane import sweep_offboarded
+
+            got = sweep_offboarded(self.p, None if self.cells is None else self._mine)
+        except Exception:  # noqa: BLE001
+            log.exception("offboarded organizations' clean-up failed")
+            return 0
+        if got["found"] == 0 or got["purged"] == 0:
+            self._offboard_sweep_pending = False
+        return got["purged"]
 
     def assistant_pass(self) -> int:
         """Strata's assistant (strata/assistant.py): summaries of conversations that went idle, and

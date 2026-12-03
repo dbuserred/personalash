@@ -732,6 +732,14 @@ def _offboard_projects(w: W):
         from .strata.cache.service import purge as purge_cache
 
         purge_cache(w.db, w.p, proj.id)  # Strata Cache: its row (keys and ACL user went with the resource)
+        # As deleting the project alone does (_project_finalize): its Strata data (API-key secret,
+        # stored files, connections and their secrets, ...) and its alert rules. Both idempotent, so
+        # a retried step does them again harmlessly.
+        from .notify import retire_project_rules
+        from .strata.dataplane import purge
+
+        purge(w.db, w.p, proj)
+        retire_project_rules(w.db, proj.id)
         proj.state, proj.deleted_at, proj.uniq_key = TERMINAL, clock.now(), None
         deleted.append(proj.id)
     from .strata.assistant import purge_tenant as purge_assistant

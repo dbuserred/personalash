@@ -117,6 +117,12 @@ variable "db_instance_class" {
   default = "db.t4g.medium"
 }
 
+variable "db_log_retention_days" {
+  description = "How long the store's postgresql log (connections, disconnections, errors) is kept in CloudWatch Logs."
+  type        = number
+  default     = 90
+}
+
 variable "namespace" {
   description = "Kubernetes namespace the control plane and its engine run in."
   type        = string

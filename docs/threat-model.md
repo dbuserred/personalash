@@ -25,6 +25,7 @@ plane itself.
   the Vercel integration's (TM-VERCEL-*) in `tests/test_strata_vercel.py`;
   the Database pages' (TM-DBADMIN-*) in `tests/test_strata_dbadmin.py`;
   infrastructure, deployment and CI (TM-INFRA-*) in `tests/test_threat_model_infra.py`;
+  the third bug hunt's infrastructure pass (BH3-INFRA-*) in `tests/test_bh3_infra_regressions.py`;
   the control plane's management API (TM-MGMT-*) in `tests/test_api_isolation_regressions.py`;
   the access-rule matrix's (TM-ACCESS-*) in `tests/test_access_matrix.py`;
   the third bug hunt's isolation regressions (TM-TOKENS-*, and the rows that say "bug hunt 3") in
@@ -689,6 +690,22 @@ checks. Rows marked *apply* need `terraform apply` (and the chart a deploy) to t
 | TM-INFRA-14 | Low | **Pods with more privilege than they need** (*deploy*). Nothing stopped a manifest or chart change from running a pod in our namespaces as root, privileged, with host namespaces or `hostPath`, or with no resource requests. The tour, the test Vault and the one-off `kubectl run` pods ran with writable root filesystems. Later review: a pod's own exception annotations could add any capability (`SYS_ADMIN`, `SYS_MODULE`, `BPF`...) as root; seccomp `Unconfined`, `procMount: Unmasked`, AppArmor `Unconfined`, unsafe sysctls, `nfs`/`iscsi`/... volumes and Windows host processes all passed; ephemeral containers (`kubectl debug --profile=sysadmin`) were never checked; and the `kube-system` rules never ran, as the matchConditions (which Kyverno applies to the background scan too) left that namespace out. | Kyverno's `strata-pod-security` and `strata-resource-requests` require non-root, no privilege escalation, every capability dropped, a read-only root filesystem, no privileged mode, host namespaces or `hostPath`, and CPU and memory requests. An exception is an annotation on the pod that names the checks and gives a reason, and it can never exempt privileged mode, host namespaces or `hostPath` outside `kube-system`. With no exception at all: added capabilities only from `NET_BIND_SERVICE` and what Postfix needs (all in the runtime's default set), a seccomp profile (RuntimeDefault or Localhost) on every container, `/proc` masked, AppArmor never Unconfined, safe sysctls only, the restricted profile's volume types (plus `hostPath`, left to `host-path`), no Windows host process; ephemeral containers are checked like the others. The matchConditions name `kube-system` (the webhooks still never see it) and the gVisor installer passes there. Kyverno's `PolicyException` objects are off. The tour, the test Vault and deploy.sh's own pods were fixed. Postfix is the one exception outside `kube-system`. `test_exceptions_only_for_pod_security_and_only_with_a_reason`, `test_every_exception_in_deploy_names_real_checks_and_says_why`, `test_the_pods_deploy_sh_runs_itself_are_ones_the_policies_admit`, `test_the_policies_parse_and_cover_what_they_must`, `test_enforce_refuses_sys_admin_even_with_an_exception`, `test_enforce_refuses_what_restricted_refuses`, `test_pod_security_checks_ephemeral_containers`, `test_enforce_refuses_a_privileged_ephemeral_container`, `test_policies_that_name_kube_system_can_evaluate_it`, `test_the_gvisor_installer_passes_in_kube_system`, `test_every_manifest_and_generated_workload_passes_in_enforce`, `test_every_chart_workload_passes_in_enforce`. |
 | TM-INFRA-15 | High | **An unsupported database operator, and a pooler with pre-authentication flaws on the internet** (*deploy*). The engine ran CloudNativePG 1.25.0 (out of support since 2025-08-22, supported on Kubernetes up to 1.32; staging runs 1.34) with known flaws: its metrics exporter connected as the superuser (CVE-2026-44477), its connections didn't pin `search_path` (CVE-2026-55769), role passwords went in clear text in `ALTER ROLE` (CVE-2026-55765), and its instance manager's status port acted on unauthenticated calls (GHSA-7qwx-x8ff-3px9). The public endpoint ran PgBouncer 1.23.0, which an unauthenticated client could crash or hang (CVE-2026-6664, -6668, -19888, -107348, -107349). Upgrading carried its own risks: the chart's default metrics queries since 1.26 include one that runs in every database the exporter may connect to (`target_databases: '*'`), tenants' included; and an operator upgrade restarts every instance, so a careless one loses writes or the region. | CloudNativePG 1.30.2 (chart 0.29.2) and PgBouncer 1.26.1, pinned by digest and moved together (`deploy.sh`, `pg_endpoint.py`, one Renovate group; minors wait for approval). The exporter runs our own queries (`deploy/monitoring/cnpg-queries.yaml`: 1.30.2's defaults without `pg_extensions` and without the client-set `application_name` label; none names `target_databases`, so all run in `postgres`; everything schema-qualified), installed as the operator's default set so every cluster (engine, drills) gets them. The upgrade path: the CRDs come with the chart and are checked before any spec is applied, the engine rolls replicas first and moves its primary by switchover (synchronous commit: no acknowledged write lost), the Poolers are re-pinned right after the operator, the writer region goes first, and `.github/workflows/cnpg-upgrade.yml` rehearses it in place from the previous pins, checking every acknowledged write, the isolation canary and the admission policies (docs/runbooks/cnpg-upgrade.md). In-tree Barman Cloud goes in 1.32: moving to the plugin is the next step. `test_no_query_runs_outside_postgres`, `test_every_relation_and_function_is_pg_catalogs`, `test_the_rendered_chart_carries_exactly_these_queries`, `test_the_cnpg_chart_operator_and_pgbouncer_pins_agree`, `test_the_operator_and_its_crds_go_first_and_the_engine_rolls_by_switchover`, `test_the_crd_check_refuses_stale_crds`, `test_the_cnpg_operator_pods_pass_in_enforce`, `test_the_cnpg_operator_chart_passes_in_enforce`. |
 
+### Bug hunt 3: infrastructure and best practice
+
+Findings of the third bug hunt's infrastructure pass. Each row's tests are in
+`tests/test_bh3_infra_regressions.py` (Terraform read as text) and failed against the code before
+the fix. Rows marked *apply* need `terraform apply`. The findings that need an owner's decision
+(BH3-INFRA-3, -4 and -9) are under "Open, needs decision" below.
+
+| ID | Severity | Finding | Fix |
+|---|---|---|---|
+| BH3-INFRA-1 | Medium | **The console's social sign-in cookie lost `Secure` and `__Host-` behind the load balancer.** The binding cookie of a Google or GitHub sign-in (TM-IDENTITY-2) was named and flagged from `request.url.scheme`; in EKS the pod is reached over plain http (the ALB, or CloudFront then the ALB, ends TLS), so on the https site it was set without `Secure` and without the prefix that stops a sibling subdomain from tossing one in. | Decided from the public URL (`CP_PUBLIC_URL`), as the OAuth server's and SAML's cookies are; the request's own scheme only without one (local development). Setting, checking and clearing agree on the name. `test_bh3_infra_1_signin_binding_cookie_is_secure_and_host_prefixed_behind_the_load_balancer`, `test_bh3_infra_1_local_http_without_a_public_url_keeps_a_plain_cookie`, `test_bh3_infra_1_set_and_check_agree_on_the_cookie_name`, `test_bh3_infra_1_no_cookie_is_decided_from_the_pods_own_scheme`. |
+| BH3-INFRA-2 | High | **Deleting an organization left every project's Strata data behind.** `tenant.offboard` tore down each project's resources but never called `strata/dataplane.py:purge` nor retired its alert rules, unlike deleting one project: stored files (Storage uploads, on EFS in staging), the API-key secret, notebooks, dashboards, terminal history, sign-in provider secrets, OAuth signing keys, and the connections and secrets of Teradata, GitHub, Vercel, AWS, Fivetran, dbt Cloud and functions stayed, with nothing to remove them later. | The `delete_projects` step purges each project and retires its rules (both idempotent, so a retried step is harmless). Organizations offboarded before the fix: the controller sweeps once per process (`offboarded_pass`, `dataplane.sweep_offboarded`): deleted projects of deleted tenants that still hold any of the rows purge removes, a stored-files directory or a live alert rule are purged, each in its own transaction, a batch per pass, and the counts logged ("offboarded organizations' leftovers: N project(s) found, ..."); it stops once a pass finds nothing. `test_bh3_infra_2_offboarding_the_organization_purges_every_projects_strata_data`, `test_bh3_infra_2_the_offboarding_step_is_safe_to_run_again`, `test_bh3_infra_2_organizations_offboarded_before_the_fix_are_swept_once`, `test_bh3_infra_2_one_failing_project_does_not_stop_the_sweep`. |
+| BH3-INFRA-5 | Low | **The AWS-integration role could assume `StrataAccess-*` roles in Strata's own account** (*apply*). `arn:aws:iam::*:role/StrataAccess-*` includes it; the rule against such roles was documentation only. | A Deny on `sts:AssumeRole`/`sts:TagSession` where `aws:ResourceAccount` is this account (`staging/aws_integration.tf`). `test_bh3_infra_5_the_api_role_can_not_assume_roles_in_the_platform_account`. |
+| BH3-INFRA-6 | Low | **The store recorded no connections** (*apply*). The RDS parameter group set only `rds.force_ssl` and nothing was exported, so a login with stolen credentials left no record outside the instance's rotating local log. | `log_connections` and `log_disconnections` on; the `postgresql` log exported to a CloudWatch log group made first with a retention (`db_log_retention_days`, 90 days). `test_bh3_infra_6_connections_are_logged_and_the_postgres_log_is_exported`. |
+| BH3-INFRA-7 | Low | **Password hashes below current guidance, with no upgrade.** scrypt N=2^14 (16 MiB), against OWASP's minimum of N=2^17, r=8, p=1; nothing rehashed older hashes. | N=2^17, r=8, p=1 (128 MiB, about 0.37 s of a 2.3 GHz core). hashlib.scrypt releases the GIL, so a process's 40 threadpool threads could have hashed at once (5 GiB on a 2 GiB pod): one hash at a time per process (128 MiB at worst, below the old cost's 640 MiB uncapped), a waiter giving up with 429 after 10 s. A stored hash asking for more than 256 MiB is refused (an end user's hash is in the project's own database). `needs_rehash()`; the console's and the projects' password sign-ins store a new hash after a match. `test_bh3_infra_7_*`. |
+| BH3-INFRA-8 | Low | **`repr(Settings)` printed the platform's strongest secrets**: the admin token, the master key, and the store, engine, replica and directory URLs with their passwords, the metrics and data-plane tokens. | Every credential and credential-bearing URL field is `repr=False`; a test fails on a new field named like one. `test_bh3_infra_8_settings_repr_shows_no_secret`, `test_bh3_infra_8_every_credential_or_url_field_is_hidden`. |
+
 ### Access-rule matrix
 
 Every route's declared access rule (`control_plane/access_rules.py`), checked for every kind of
@@ -895,7 +912,8 @@ that flow in tests.
   ExternalId and project-tag conditions (instead of using the template) can be reached from any
   Strata project that knows the ARN.
   - Mitigation: the template and the documented trust policy always have both; the dashboard shows
-    them; never create `StrataAccess-*` roles in Strata's own account.
+    them. Roles in Strata's own account can't be assumed at all: the role's policy denies
+    `sts:AssumeRole` where `aws:ResourceAccount` is this account (BH3-INFRA-5).
 - **AWS federation call.** AWS's documented `getSigninToken` takes the session credentials in the
   query string (over TLS, to AWS's sign-in host, through `outbound`, which never logs URLs).
 - **Linked resources are checked when linked**, not on every use; a resource deleted or moved later
@@ -927,7 +945,8 @@ that flow in tests.
   - NetworkPolicies (the mail relay's, the monitoring stack's, TM-INFRA-5's egress) are enforced only
     with `enable_network_policy = true` (off by default; TM-MAIL-1). Turn it on.
   - The nodes keep the EKS module's IMDS hop limit of 2. A limit of 1 would cut every pod off from
-    the node's role without NetworkPolicies, once the CSI drivers are confirmed to work without IMDS.
+    the node's role without NetworkPolicies, once the CSI drivers are confirmed to work without IMDS
+    (recommended: 1; see "Open, needs decision" below).
   - The EKS API endpoints are public (`api_allowed_cidrs = ["0.0.0.0/0"]`, IAM-authenticated), since
     GitHub's runners have no fixed addresses; narrow it where deploys come from known addresses.
   - External Secrets Operator (TM-INFRA-7): a `SecretStore` without credentials uses the operator's
@@ -942,6 +961,93 @@ that flow in tests.
   - Renovate (TM-INFRA-8) is a GitHub App with write access to the repositories it is installed on;
     install it on this repository only ("Only select repositories"), and keep branch protection so
     its PRs need CI and a review.
+
+### Open, needs decision
+
+Found by the third bug hunt's infrastructure pass and not changed: each needs the owner's choice
+(cost, or a change to how operators and jobs work). Costs are approximate AWS list prices for
+us-east-1 and us-west-2; check the pricing pages before deciding.
+
+- **BH3-INFRA-3 (Medium, *apply*): no account-level security logging or threat detection.**
+  - What: nothing in `deploy/aws/terraform` creates a CloudTrail trail, a GuardDuty detector or
+    VPC flow logs (the region module's `vpc` leaves `enable_flow_log` false). The deploy role's
+    sessions, a leaked IRSA credential (the API's role assumes customers' roles), reads of the
+    credentials secret and KMS decrypts leave no durable, tamper-evident record, and nothing alerts.
+  - Cost: the first copy of management events in one trail is free; S3 storage and KMS requests
+    for the log files are cents to a few dollars a month at staging's volume. Data events (S3
+    object reads, Lambda) are extra, per 100,000 events, and should stay off at first. GuardDuty
+    bills per CloudTrail, VPC flow and DNS events analysed, plus per vCPU for EKS runtime
+    monitoring and per volume of S3 and RDS activity; it has a 30-day free trial that shows the
+    real figure. VPC flow logs cost per GB ingested (to S3, cheaper than to CloudWatch Logs).
+  - Risk of doing it: low. Nothing in the data path changes; a misconfigured trail bucket policy
+    fails the apply, not the service. If the AWS Organization already runs an organization trail
+    and a delegated GuardDuty administrator, record that here instead and add nothing.
+  - Steps: (1) a log bucket in the bootstrap stack (TLS-only, owner-enforced, versioned, object
+    lock or at least no delete for the deploy role); (2) `aws_cloudtrail` multi-region, log file
+    validation on, encrypted with a KMS key whose policy lets CloudTrail use it; (3)
+    `aws_guardduty_detector` in both regions with EKS audit logs, runtime monitoring, S3 and RDS
+    protection, findings to SNS email like the uptime alarm; (4) `enable_flow_log = true` on the
+    region module's `vpc`, to S3, with a lifecycle rule; (5) `terraform apply` in bootstrap, then
+    staging.
+
+- **BH3-INFRA-4 (Medium, *apply*): the shared EFS accepts any NFS client in the VPC, without IAM
+  or TLS.**
+  - What: the mount targets' security group admits 2049 from the whole VPC CIDR and there is no
+    `aws_efs_file_system_policy`, so any pod that can open a TCP connection to 2049 (a userspace
+    NFS client needs no mount privileges) reads and writes every tenant's analytics sessions,
+    backup artifacts and sealed data. Today only NetworkPolicies, not enforced while
+    `enable_network_policy` is false, stand in the way. Narrowing the security group to the node
+    group alone wouldn't help: pods use their node's group.
+  - Cost: none in AWS charges; TLS adds some CPU on the nodes (efs-utils' stunnel).
+  - Risk of doing it: high if done in one step. Every existing PersistentVolume mounts without
+    `tls` and `iam`; with a policy that denies those mounts the API, controller and sandbox pods
+    can't mount their volumes and stop. It must be done in order, with a deploy in between.
+  - Steps: (1) the chart's StorageClass and PVs mount with `mountOptions: [tls, iam]` (the EFS CSI
+    driver's role, `efs_csi_irsa`, already has `attach_efs_csi_policy`; confirm it covers
+    `elasticfilesystem:ClientMount`/`ClientWrite`/`ClientRootAccess`), deploy, and check every pod
+    remounted; (2) add `aws_efs_file_system_policy` in the region module: Deny any request with
+    `aws:SecureTransport = false`, Allow `ClientMount`/`ClientWrite` (and `ClientRootAccess` if
+    the volumes need it) only to the CSI driver's role, `bypass_policy_lockout_safety_check =
+    false`; (3) `terraform apply`; (4) turn on `enable_network_policy` as well (TM-MAIL-1).
+
+- **BH3-INFRA-9 (Medium): the static platform-admin token works from anywhere on the internet.**
+  - What: `control_plane/authz.py:authenticate` accepts `CP_ADMIN_TOKEN` (48 random characters
+    generated once by Terraform, `staging/main.tf`, never rotated) as `platform:admin` on every
+    `/v1` route, from any client address, with no MFA, expiry or alert. In staging the API is
+    public through CloudFront, and the token sits in `cp-secrets` and in the environment of the
+    isolation-canary, restore-drill and capacity pods, which only need to post their reports to the
+    in-cluster Service. A copy leaked from any of them is full platform admin from the internet.
+  - Cost: none in AWS charges; some work and a deploy.
+  - Risk of doing it: medium. Operators who use the token from their laptops through the public
+    URL lose that path (they would go through `kubectl port-forward` or a bastion); a wrong
+    `CP_PRIVATE_NETWORKS` locks the jobs out, and their reports stop (their staleness alerts fire).
+  - Options: (a) refuse the admin token unless the trusted client address is in
+    `CP_PRIVATE_NETWORKS` (the cluster's pod and VPC CIDRs), so it works only in-cluster; (b) a
+    narrow report-only token for the jobs, so the admin token leaves their pods entirely; (c) an
+    alert on every `platform:admin` request from outside the cluster; (d) rotation: `terraform
+    apply -replace=random_password.admin_token`, then deploy. Recommended: (a) and (b), with (c)
+    as the detective control and (d) after any suspected exposure.
+  - Steps for (a): a `Settings.private_networks` check in `authenticate` using the client address
+    the trusted-proxy logic (`clientip.py`) already computes, so `X-Forwarded-For` from the
+    internet can't fake it; set `CP_PRIVATE_NETWORKS` in the chart from the VPC CIDRs; a test that
+    the token is refused from a public address and accepted from a private one; deploy.
+
+- **IMDS hop limit (Low, *apply*).** The EKS nodes keep the module's hop limit of 2, so a pod can
+  reach the instance metadata service and the node role's credentials unless a NetworkPolicy
+  stops it (TM-INFRA-5, enforced only with `enable_network_policy`). Recommendation: set
+  `http_put_response_hop_limit = 1` in the node groups' `metadata_options` once the EBS and EFS
+  CSI drivers and the load balancer controller are confirmed to use IRSA only (they do in this
+  Terraform; the load balancer controller then needs `region` and `vpcId` set in its chart values,
+  as it can no longer look them up); cost none; risk: a component that still reads IMDS from a pod
+  fails at start, so roll one node group first.
+
+- **The credentials secret has `recovery_window_in_days = 0` (Low, *apply*).**
+  `staging/main.tf`, `aws_secretsmanager_secret.control_plane`: a `terraform destroy`, or anyone
+  with `secretsmanager:DeleteSecret`, removes every generated credential (store passwords, the
+  admin token, the master key that encrypts every stored tenant secret) at once, with no way back.
+  Recommendation: 7 days, as the mail secrets already have. Cost none; the trade-off is that a
+  destroy-and-recreate of staging must wait the window (or restore the secret, or use
+  `aws secretsmanager delete-secret --force-delete-without-recovery` deliberately).
 
 ## Dependencies and images
 

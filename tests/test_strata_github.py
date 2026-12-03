@@ -71,7 +71,9 @@ def drop_databases(app):
 
 @pytest.fixture
 def c(gapp):
-    with TestClient(gapp) as client:
+    # A browser on the https site (PUBLIC): the console's sign-in binding cookie is Secure and
+    # __Host- there (BH3-INFRA-1), and a browser sends it back only over https.
+    with TestClient(gapp, base_url="https://testserver") as client:
         yield client
         drop_databases(gapp)
 

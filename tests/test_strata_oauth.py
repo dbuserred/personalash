@@ -94,7 +94,9 @@ def oapp(settings):
 
 @pytest.fixture
 def oc(oapp):
-    with TestClient(oapp) as c:
+    # A browser on the https site (PUBLIC): the console's sign-in binding cookie is Secure and
+    # __Host- there (BH3-INFRA-1), and a browser sends it back only over https.
+    with TestClient(oapp, base_url="https://testserver") as c:
         yield c
         _drop_databases(oapp)
 

@@ -369,7 +369,25 @@ resource "aws_db_parameter_group" "this" {
     value        = "1"
     apply_method = "pending-reboot"
   }
+  # Every connection and disconnection to the store (who, from where, how long) lands in the
+  # postgresql log, which is exported to CloudWatch Logs (aws_cloudwatch_log_group.db): a login
+  # with stolen credentials is recorded outside the instance's rotating local log.
+  parameter {
+    name  = "log_connections"
+    value = "1"
+  }
+  parameter {
+    name  = "log_disconnections"
+    value = "1"
+  }
   tags = local.tags
+}
+
+# Created before the instance exports to it (RDS would otherwise create it with no retention).
+resource "aws_cloudwatch_log_group" "db" {
+  name              = "/aws/rds/instance/${var.name}-store/postgresql"
+  retention_in_days = var.db_log_retention_days
+  tags              = local.tags
 }
 
 resource "aws_db_instance" "store" {
@@ -393,6 +411,8 @@ resource "aws_db_instance" "store" {
   parameter_group_name   = aws_db_parameter_group.this.name
   publicly_accessible    = false
 
+  enabled_cloudwatch_logs_exports = ["postgresql"]
+
   backup_retention_period    = 7
   copy_tags_to_snapshot      = true
   deletion_protection        = var.deletion_protection
@@ -401,4 +421,6 @@ resource "aws_db_instance" "store" {
   auto_minor_version_upgrade = true
   apply_immediately          = true
   tags                       = local.tags
+
+  depends_on = [aws_cloudwatch_log_group.db]
 }

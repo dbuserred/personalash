@@ -63,4 +63,5 @@ include = ["control_plane*"]
 testpaths = ["tests"]
 markers = [
     "local_sandbox: runs with local analytics/dbt processes even when CP_TEST_SANDBOX sends work to a sandbox worker",
+    "production_password_cost: hashes passwords at production's scrypt cost (tests/conftest.py lowers it otherwise)",
 ]
