@@ -50,3 +50,21 @@ def test_the_api_pods_memory_limit_leaves_room_for_runners():
     vals = yaml.safe_load((Path(__file__).resolve().parents[1] / "deploy/helm/control-plane/values.yaml").read_text())
     limit = vals["api"]["resources"]["limits"]["memory"]
     assert limit.endswith("Gi") and int(limit[:-2]) * GiB >= A.API_RESERVE_BYTES + vals["api"]["workers"] * A.RUNNER_BUDGET_BYTES
+
+
+def test_the_runner_never_prints_a_progress_bar_into_its_result(tmp_path):
+    """stdout is the runner's result channel. DuckDB prints a progress bar there for a statement past
+    2 s, which turned a slow query's answer into "stopped without a result (exit 0)" on staging
+    (a TPC-H join). The bar is off before any statement, and the locked configuration keeps it off."""
+    import json
+    import sys
+
+    def run(sql):
+        p = subprocess.run([sys.executable, "-I", "-c", A.RUNNER, "s.duckdb", "query", "1", "512MB", "1000",
+                            str(GiB)], input=json.dumps({"sql": sql, "datasets": {}}), capture_output=True,
+                           text=True, cwd=tmp_path, timeout=60)
+        return json.loads(p.stdout)
+
+    out = run("select current_setting('enable_progress_bar'), current_setting('enable_progress_bar_print')")
+    assert out["rows"] == [[False, False]], out
+    assert "error" in run("SET enable_progress_bar_print = true")  # the tenant can't turn it back on
