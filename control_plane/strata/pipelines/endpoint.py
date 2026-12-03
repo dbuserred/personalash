@@ -267,6 +267,9 @@ def ensure_lookup(backend, database: str) -> None:
     gets CONNECT on this database, USAGE on the schema and EXECUTE on the function: nothing else."""
     from ...adapters.mercury import RESERVED_SCHEMAS_SQL
 
+    # Only behind a pooler: direct mode (a development server) has no auth user and no auth_query.
+    if not backend._run("SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = %s", (POOLER_AUTH_USER,), fetch=True):
+        return
     backend._run(RESERVED_SCHEMAS_SQL + LOOKUP_SQL, dbname=database)
     backend._run(f"GRANT CONNECT ON DATABASE {_ident(database)} TO {_ident(POOLER_AUTH_USER)}")
     backend._run(f'GRANT USAGE ON SCHEMA _cp_pooler TO "{POOLER_AUTH_USER}"', dbname=database)
