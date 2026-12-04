@@ -302,7 +302,10 @@ if tool == "kubectl":
     elif "get configmap" in j and "cp-mail-env" in j:
         print(state.get("mode", ""), end="")
     elif "get daemonset" in j:
-        print(os.environ.get("FAKE_AWS_NODE", ""), end="")
+        node = os.environ.get("FAKE_AWS_NODE", "")
+        if "containers[*].image}" not in j:   # like kubectl: images only when the jsonpath asks for them
+            node = " ".join(w for w in node.split(" ") if "/" not in w)
+        print(node, end="")
     elif "get deploy" in j and ("cp-mailpit" in j or "cp-postfix" in j):
         print("1", end="")
     elif "get pod" in j and "component=postfix" in j:
@@ -356,6 +359,13 @@ def dns_table():
     return t
 
 
+# kubectl get daemonset aws-node: container names, then images, then args (as EKS's VPC CNI renders them).
+_ECR = "602401143452.dkr.ecr.us-east-1.amazonaws.com"
+AWS_NODE_ON = (f"aws-node aws-eks-nodeagent {_ECR}/amazon-k8s-cni:v1.20.4 {_ECR}/amazon/aws-network-policy-agent:v1.2.7"
+               " [\"--enable-ipv6=false\",\"--enable-network-policy=true\",\"--enable-cloudwatch-logs=false\"]")
+AWS_NODE_OFF = AWS_NODE_ON.replace("enable-network-policy=true", "enable-network-policy=false")
+
+
 @pytest.fixture
 def sh(tmp_path):
     bin_ = tmp_path / "bin"
@@ -371,7 +381,7 @@ def sh(tmp_path):
     env = {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "FAKE_LOG": str(tmp_path / "log"),
            "FAKE_STATE": str(tmp_path / "state.json"), "FAKE_CONFIG": json.dumps(config()), "FAKE_SM": json.dumps(sm),
            "FAKE_DNS": json.dumps(dns_table()),
-           "FAKE_AWS_NODE": "aws-node aws-network-policy-agent [--enable-network-policy=true]"}
+           "FAKE_AWS_NODE": AWS_NODE_ON}
     env.pop("GITHUB_ACTIONS", None)
 
     def run(*args, **extra):
@@ -539,3 +549,11 @@ def test_terraform_keeps_ses_credentials_out_of_outputs_and_the_deploy_config():
     assert "password" not in cfg and "private_key" not in cfg and "aws_iam_access_key" not in cfg
     assert 'count    = var.enable_ses && local.mail_zone != "" ? 3 : 0' in tf  # DKIM CNAMEs with a zone
     assert "_dmarc." in tf and "include:amazonses.com" in tf and "aws_eip_domain_name" in tf
+
+
+def test_network_policy_enforcement_is_read_from_the_agents_flag(sh):
+    # The agent runs on every node either way; only its flag says whether policies are enforced.
+    for node, enforced in ((AWS_NODE_ON, True), (AWS_NODE_OFF, False), ("aws-node", False)):
+        r, _ = sh("check", "direct", FAKE_AWS_NODE=node)
+        missing = "\n".join(x for x in r.stdout.splitlines() if x.strip().startswith("MISSING"))
+        assert ("NetworkPolicy enforcement" in missing) is not enforced, (node, missing)
