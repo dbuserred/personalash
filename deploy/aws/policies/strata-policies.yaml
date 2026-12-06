@@ -1,0 +1,1075 @@
+# Admission policies as Kyverno's policies.kyverno.io/v1 types (ValidatingPolicy, ImageValidatingPolicy):
+# the same checks as cluster-policies.yaml's kyverno.io/v1 ClusterPolicies, which Kyverno 1.20 no longer
+# runs (deploy/aws/README.md, "Admission policies"). One ValidatingPolicy per ClusterPolicy rule
+# (strata-pod-security-run-as-non-root for strata-pod-security's run-as-non-root, ...), so a report names
+# the check, and tests/admission/ compares every check's verdict with its ClusterPolicy rule's.
+#
+# Migration, stage 1: these run beside the ClusterPolicies, in Audit in every mode (policies.py render
+# --cel-mode, default Audit): they report, refuse nothing and rewrite nothing, while the ClusterPolicies
+# keep enforcing. Stage 2 makes them follow CP_POLICY_MODE and removes the ClusterPolicies.
+#
+# policies.py fills in, per environment: __OURS_RE__ (a regular expression for our registries, the same
+# globs as the signature policy's matchImageReferences), the signer (the staging workflow on main of
+# --repository, keyless; or the rehearsal's one-run key), and __PGBOUNCER_IMAGE__.
+#
+# The exception annotations are cluster-policies.yaml's (policies.strata/exception and
+# policies.strata/exception-reason, at least 20 characters): a policy for one of
+# strata-pod-security's exceptable checks passes a pod that names it with a reason (privileged,
+# host-namespaces and host-path in kube-system only), as the ClusterPolicy rule skips it.
+---
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+metadata:
+  name: strata-verify-images
+  annotations:
+    policies.kyverno.io/title: Our images are signed by our workflow, with provenance
+    policies.strata/check: verify-control-plane-image
+spec:
+  # Pods only (autogen off): in Enforce, mutateDigest pins the pod, not the Deployment's template.
+  autogen:
+    podControllers:
+      controllers: []
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 15
+  evaluation:
+    background:
+      enabled: false
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets'
+  # Our repositories under each of ECR's endpoints, and the kind rehearsal's registry (policies.py keeps
+  # this environment's).
+  matchImageReferences:
+    - glob: "*.dkr.ecr.*.amazonaws.com/cp-*/*"
+    - glob: "*.dkr.ecr-fips.*.amazonaws.com/cp-*/*"
+    - glob: "*.dkr-ecr.*.on.aws/cp-*/*"
+    - glob: "*.dkr-ecr-fips.*.on.aws/cp-*/*"
+    - glob: "kind-registry:5000/*"
+  validationConfigurations:
+    mutateDigest: false
+    verifyDigest: false
+    required: true
+  attestors:
+    - name: workflow
+      cosign:
+        keyless:
+          identities:
+            - issuer: https://token.actions.githubusercontent.com
+              subjectRegExp: '^https://github\.com/dbuserred/personalash/\.github/workflows/staging\.yml@refs/heads/main$'
+        ctlog:
+          url: https://rekor.sigstore.dev
+  attestations:
+    - name: provenance
+      intoto:
+        type: https://slsa.dev/provenance/v1
+  variables:
+    # Our images only: verifyImageSignatures counts 0 for an image no matchImageReferences glob names.
+    - name: ours
+      expression: >-
+        (images.?containers.orValue([]) + images.?initContainers.orValue([]) +
+        images.?ephemeralContainers.orValue([])).filter(i, i.matches(r'__OURS_RE__'))
+  validations:
+    - expression: >-
+        variables.ours.all(i, verifyImageSignatures(i, [attestors.workflow]) > 0)
+      message: our image must carry a Sigstore signature from the staging workflow on main
+    - expression: >-
+        variables.ours.all(i, verifyAttestationSignatures(i, attestations.provenance, [attestors.workflow]) > 0)
+      message: our image must carry a SLSA provenance attestation signed by the staging workflow on main
+    - expression: >-
+        variables.ours.all(i,
+          extractPayload(i, attestations.provenance).predicate.buildDefinition.buildType ==
+            'https://actions.github.io/buildtypes/workflow/v1' &&
+          extractPayload(i, attestations.provenance).predicate.buildDefinition.externalParameters.workflow.repository ==
+            'https://github.com/dbuserred/personalash')
+      message: the provenance must name a GitHub Actions workflow build of this repository
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-image-references-allowed-registries
+  annotations:
+    policies.kyverno.io/title: Images come from our registries or the repositories deploy/ pins
+    policies.strata/check: allowed-registries
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' || request.namespace == 'kube-system'
+    - name: kube-system-ours-only
+      expression: >-
+        request.namespace != 'kube-system' || object.metadata.?labels[?'policies.strata/managed'].orValue('') == 'true'
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers + object.spec.?initContainers.orValue([]) + object.spec.?ephemeralContainers.orValue([])
+    - name: images
+      expression: >-
+        variables.containers.map(c, c.image)
+    - name: thirdParty
+      expression: |-
+        [
+          // CloudNativePG: the engine (ENGINE_IMAGE), its operator (CNPG_OPERATOR_IMAGE, also the pods' bootstrap-controller) and PgBouncer (pg_endpoint.py)
+          'ghcr.io/cloudnative-pg/postgresql:',
+          'ghcr.io/cloudnative-pg/cloudnative-pg:',
+          'ghcr.io/cloudnative-pg/pgbouncer:',
+          // the External Secrets Operator (ESO_IMAGE)
+          'ghcr.io/external-secrets/external-secrets:',
+          // outbound email (mail.py: MAILPIT_IMAGE, POSTFIX_IMAGE)
+          'axllent/mailpit:',
+          'boky/postfix:',
+          // Valkey (k8s/valkey.yaml, k8s/cache.yaml) and its exporter (k8s/cache.yaml)
+          'valkey/valkey:',
+          'oliver006/redis_exporter:',
+          // the gVisor installer and its check (k8s/gvisor.yaml, k8s/gvisor-check.yaml)
+          'curlimages/curl:',
+          // the test tenant's Vault (k8s/test-vault.yaml, cp-testing)
+          'hashicorp/vault:',
+          // monitoring (deploy/monitoring/k8s/monitoring.yaml, cp-monitoring)
+          'prom/prometheus:',
+          'prom/alertmanager:',
+          'registry.k8s.io/kube-state-metrics/kube-state-metrics:'
+        ]
+  validations:
+    - expression: >-
+        variables.images.all(i, i.matches(r'__OURS_RE__') ||
+          variables.thirdParty.exists(p, i.startsWith(p)))
+      message: >-
+        every image comes from our registries (signed by our workflow) or from a third-party repository deploy/ pins (deploy/aws/policies/strata-policies.yaml, allowed-registries); a new repository is added there, in review. No exception skips this.
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-image-references-require-digest
+  annotations:
+    policies.kyverno.io/title: An image we did not build runs only by digest
+    policies.strata/check: require-digest
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' || request.namespace == 'kube-system'
+    - name: kube-system-ours-only
+      expression: >-
+        request.namespace != 'kube-system' || object.metadata.?labels[?'policies.strata/managed'].orValue('') == 'true'
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers + object.spec.?initContainers.orValue([]) + object.spec.?ephemeralContainers.orValue([])
+    - name: images
+      expression: >-
+        variables.containers.map(c, c.image)
+  validations:
+    - expression: >-
+        variables.images.all(i, i.matches(r'__OURS_RE__') || i.contains('@sha256:'))
+      message: >-
+        every third-party image must be pinned by digest (name:tag@sha256:...); resolve the tag's digest and pin both. Images we build are signed instead.
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-image-references-disallow-latest
+  annotations:
+    policies.kyverno.io/title: No image runs as :latest or without a tag or digest
+    policies.strata/check: disallow-latest
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' || request.namespace == 'kube-system'
+    - name: kube-system-ours-only
+      expression: >-
+        request.namespace != 'kube-system' || object.metadata.?labels[?'policies.strata/managed'].orValue('') == 'true'
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers + object.spec.?initContainers.orValue([]) + object.spec.?ephemeralContainers.orValue([])
+    - name: images
+      expression: >-
+        variables.containers.map(c, c.image)
+  validations:
+    - expression: >-
+        variables.images.all(i, !i.matches('^.*:latest(@.*)?$') &&
+          (i.split('/')[size(i.split('/')) - 1].contains(':') || i.contains('@')))
+      message: >-
+        every container names its image's version (a tag and, for a third-party image, its digest), never :latest
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-resource-requests
+  annotations:
+    policies.kyverno.io/title: Every container requests CPU and memory
+    policies.strata/check: require-requests
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' || request.namespace == 'kube-system'
+    - name: kube-system-ours-only
+      expression: >-
+        request.namespace != 'kube-system' || object.metadata.?labels[?'policies.strata/managed'].orValue('') == 'true'
+  variables:
+  validations:
+    - expression: >-
+        (object.spec.containers + object.spec.?initContainers.orValue([])).all(c,
+          string(c.?resources.?requests[?'cpu'].orValue('')) != '' &&
+          string(c.?resources.?requests[?'memory'].orValue('')) != '')
+      message: >-
+        every container (init containers too) sets resources.requests.cpu and resources.requests.memory
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-pod-security-run-as-non-root
+  annotations:
+    policies.kyverno.io/title: Containers run as a non-root user
+    policies.strata/check: run-as-non-root
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' || request.namespace == 'kube-system'
+    - name: kube-system-ours-only
+      expression: >-
+        request.namespace != 'kube-system' || object.metadata.?labels[?'policies.strata/managed'].orValue('') == 'true'
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers + object.spec.?initContainers.orValue([]) + object.spec.?ephemeralContainers.orValue([])
+    - name: exceptions
+      expression: >-
+        object.metadata.?annotations[?'policies.strata/exception'].orValue('').replace(' ', '').split(',')
+    - name: reasonGiven
+      expression: >-
+        size(object.metadata.?annotations[?'policies.strata/exception-reason'].orValue('')) >= 20
+    - name: excepted
+      expression: >-
+        'run-as-non-root' in variables.exceptions && variables.reasonGiven
+  validations:
+    - expression: >-
+        variables.excepted ||
+          (variables.containers.all(c, c.?securityContext.?runAsNonRoot.orValue(object.spec.?securityContext.?runAsNonRoot.orValue(false)) == true &&
+          c.?securityContext.?runAsUser.orValue(object.spec.?securityContext.?runAsUser.orValue(-1)) != 0))
+      message: >-
+        every container runs as a non-root user (securityContext.runAsNonRoot: true, and a runAsUser other than 0, on the pod or the container)
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-pod-security-no-privilege-escalation
+  annotations:
+    policies.kyverno.io/title: No privilege escalation
+    policies.strata/check: no-privilege-escalation
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' || request.namespace == 'kube-system'
+    - name: kube-system-ours-only
+      expression: >-
+        request.namespace != 'kube-system' || object.metadata.?labels[?'policies.strata/managed'].orValue('') == 'true'
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers + object.spec.?initContainers.orValue([]) + object.spec.?ephemeralContainers.orValue([])
+    - name: exceptions
+      expression: >-
+        object.metadata.?annotations[?'policies.strata/exception'].orValue('').replace(' ', '').split(',')
+    - name: reasonGiven
+      expression: >-
+        size(object.metadata.?annotations[?'policies.strata/exception-reason'].orValue('')) >= 20
+    - name: excepted
+      expression: >-
+        'no-privilege-escalation' in variables.exceptions && variables.reasonGiven
+  validations:
+    - expression: >-
+        variables.excepted ||
+          (variables.containers.all(c, c.?securityContext.?allowPrivilegeEscalation.orValue(true) == false))
+      message: >-
+        every container sets securityContext.allowPrivilegeEscalation: false
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-pod-security-drop-all-capabilities
+  annotations:
+    policies.kyverno.io/title: Every capability dropped
+    policies.strata/check: drop-all-capabilities
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' || request.namespace == 'kube-system'
+    - name: kube-system-ours-only
+      expression: >-
+        request.namespace != 'kube-system' || object.metadata.?labels[?'policies.strata/managed'].orValue('') == 'true'
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers + object.spec.?initContainers.orValue([]) + object.spec.?ephemeralContainers.orValue([])
+    - name: exceptions
+      expression: >-
+        object.metadata.?annotations[?'policies.strata/exception'].orValue('').replace(' ', '').split(',')
+    - name: reasonGiven
+      expression: >-
+        size(object.metadata.?annotations[?'policies.strata/exception-reason'].orValue('')) >= 20
+    - name: excepted
+      expression: >-
+        'drop-all-capabilities' in variables.exceptions && variables.reasonGiven
+  validations:
+    - expression: >-
+        variables.excepted ||
+          (variables.containers.all(c, 'ALL' in c.?securityContext.?capabilities.?drop.orValue([])))
+      message: >-
+        every container drops every capability (securityContext.capabilities.drop: [ALL])
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-pod-security-added-capabilities
+  annotations:
+    policies.kyverno.io/title: No capability added back but NET_BIND_SERVICE
+    policies.strata/check: added-capabilities
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' || request.namespace == 'kube-system'
+    - name: kube-system-ours-only
+      expression: >-
+        request.namespace != 'kube-system' || object.metadata.?labels[?'policies.strata/managed'].orValue('') == 'true'
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers + object.spec.?initContainers.orValue([]) + object.spec.?ephemeralContainers.orValue([])
+    - name: exceptions
+      expression: >-
+        object.metadata.?annotations[?'policies.strata/exception'].orValue('').replace(' ', '').split(',')
+    - name: reasonGiven
+      expression: >-
+        size(object.metadata.?annotations[?'policies.strata/exception-reason'].orValue('')) >= 20
+    - name: excepted
+      expression: >-
+        'added-capabilities' in variables.exceptions && variables.reasonGiven
+  validations:
+    - expression: >-
+        variables.excepted ||
+          (variables.containers.all(c, c.?securityContext.?capabilities.?add.orValue([]).all(a, a == 'NET_BIND_SERVICE')))
+      message: >-
+        no container adds back a capability but NET_BIND_SERVICE
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-pod-security-read-only-root-fs
+  annotations:
+    policies.kyverno.io/title: A read-only root filesystem
+    policies.strata/check: read-only-root-fs
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' || request.namespace == 'kube-system'
+    - name: kube-system-ours-only
+      expression: >-
+        request.namespace != 'kube-system' || object.metadata.?labels[?'policies.strata/managed'].orValue('') == 'true'
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers + object.spec.?initContainers.orValue([]) + object.spec.?ephemeralContainers.orValue([])
+    - name: exceptions
+      expression: >-
+        object.metadata.?annotations[?'policies.strata/exception'].orValue('').replace(' ', '').split(',')
+    - name: reasonGiven
+      expression: >-
+        size(object.metadata.?annotations[?'policies.strata/exception-reason'].orValue('')) >= 20
+    - name: excepted
+      expression: >-
+        'read-only-root-fs' in variables.exceptions && variables.reasonGiven
+  validations:
+    - expression: >-
+        variables.excepted ||
+          (variables.containers.all(c, c.?securityContext.?readOnlyRootFilesystem.orValue(false) == true))
+      message: >-
+        every container sets securityContext.readOnlyRootFilesystem: true (mount an emptyDir where it writes, /tmp for example)
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-pod-security-privileged
+  annotations:
+    policies.kyverno.io/title: No privileged container
+    policies.strata/check: privileged
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' || request.namespace == 'kube-system'
+    - name: kube-system-ours-only
+      expression: >-
+        request.namespace != 'kube-system' || object.metadata.?labels[?'policies.strata/managed'].orValue('') == 'true'
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers + object.spec.?initContainers.orValue([]) + object.spec.?ephemeralContainers.orValue([])
+    - name: exceptions
+      expression: >-
+        object.metadata.?annotations[?'policies.strata/exception'].orValue('').replace(' ', '').split(',')
+    - name: reasonGiven
+      expression: >-
+        size(object.metadata.?annotations[?'policies.strata/exception-reason'].orValue('')) >= 20
+    - name: excepted
+      expression: >-
+        'privileged' in variables.exceptions && variables.reasonGiven && request.namespace == 'kube-system'
+  validations:
+    - expression: >-
+        variables.excepted ||
+          (variables.containers.all(c, c.?securityContext.?privileged.orValue(false) != true))
+      message: >-
+        no container may run privileged
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-pod-security-host-namespaces
+  annotations:
+    policies.kyverno.io/title: No host namespaces or host ports
+    policies.strata/check: host-namespaces
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' || request.namespace == 'kube-system'
+    - name: kube-system-ours-only
+      expression: >-
+        request.namespace != 'kube-system' || object.metadata.?labels[?'policies.strata/managed'].orValue('') == 'true'
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers + object.spec.?initContainers.orValue([]) + object.spec.?ephemeralContainers.orValue([])
+    - name: exceptions
+      expression: >-
+        object.metadata.?annotations[?'policies.strata/exception'].orValue('').replace(' ', '').split(',')
+    - name: reasonGiven
+      expression: >-
+        size(object.metadata.?annotations[?'policies.strata/exception-reason'].orValue('')) >= 20
+    - name: excepted
+      expression: >-
+        'host-namespaces' in variables.exceptions && variables.reasonGiven && request.namespace == 'kube-system'
+  validations:
+    - expression: >-
+        variables.excepted ||
+          (!object.spec.?hostNetwork.orValue(false) && !object.spec.?hostPID.orValue(false) &&
+          !object.spec.?hostIPC.orValue(false) &&
+          !(object.spec.containers + object.spec.?initContainers.orValue([])).exists(c,
+            c.?ports.orValue([]).exists(p, p.?hostPort.orValue(0) != 0)))
+      message: >-
+        the host's network, PID and IPC namespaces, and host ports, are not allowed
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-pod-security-host-path
+  annotations:
+    policies.kyverno.io/title: No hostPath volume
+    policies.strata/check: host-path
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' || request.namespace == 'kube-system'
+    - name: kube-system-ours-only
+      expression: >-
+        request.namespace != 'kube-system' || object.metadata.?labels[?'policies.strata/managed'].orValue('') == 'true'
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers + object.spec.?initContainers.orValue([]) + object.spec.?ephemeralContainers.orValue([])
+    - name: exceptions
+      expression: >-
+        object.metadata.?annotations[?'policies.strata/exception'].orValue('').replace(' ', '').split(',')
+    - name: reasonGiven
+      expression: >-
+        size(object.metadata.?annotations[?'policies.strata/exception-reason'].orValue('')) >= 20
+    - name: excepted
+      expression: >-
+        'host-path' in variables.exceptions && variables.reasonGiven && request.namespace == 'kube-system'
+  validations:
+    - expression: >-
+        variables.excepted ||
+          (!object.spec.?volumes.orValue([]).exists(v, has(v.hostPath)))
+      message: >-
+        hostPath volumes are not allowed (use an emptyDir, a ConfigMap or a PersistentVolumeClaim)
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-pod-security-allowed-capabilities
+  annotations:
+    policies.kyverno.io/title: Added capabilities only from a short list, even with an exception
+    policies.strata/check: allowed-capabilities
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' || request.namespace == 'kube-system'
+    - name: kube-system-ours-only
+      expression: >-
+        request.namespace != 'kube-system' || object.metadata.?labels[?'policies.strata/managed'].orValue('') == 'true'
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers + object.spec.?initContainers.orValue([]) + object.spec.?ephemeralContainers.orValue([])
+  validations:
+    - expression: >-
+        variables.containers.all(c, c.?securityContext.?capabilities.?add.orValue([]).all(a,
+          a in ['NET_BIND_SERVICE', 'CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'FSETID', 'KILL', 'SETGID', 'SETUID', 'SYS_CHROOT']))
+      message: >-
+        a container may add back only NET_BIND_SERVICE, CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL, SETGID, SETUID or SYS_CHROOT, even with an exception: SYS_ADMIN, SYS_MODULE, SYS_PTRACE, NET_ADMIN, NET_RAW, BPF, ALL and every other capability are refused
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-pod-security-seccomp
+  annotations:
+    policies.kyverno.io/title: A seccomp profile
+    policies.strata/check: seccomp
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' || request.namespace == 'kube-system'
+    - name: kube-system-ours-only
+      expression: >-
+        request.namespace != 'kube-system' || object.metadata.?labels[?'policies.strata/managed'].orValue('') == 'true'
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers + object.spec.?initContainers.orValue([]) + object.spec.?ephemeralContainers.orValue([])
+  validations:
+    - expression: >-
+        variables.containers.all(c, c.?securityContext.?seccompProfile.?type.orValue(object.spec.?securityContext.?seccompProfile.?type.orValue('')) in ['RuntimeDefault', 'Localhost'])
+      message: >-
+        every container runs under a seccomp profile, RuntimeDefault or Localhost (securityContext.seccompProfile on the pod, or on every container), never Unconfined
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-pod-security-proc-mount
+  annotations:
+    policies.kyverno.io/title: /proc masked
+    policies.strata/check: proc-mount
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' || request.namespace == 'kube-system'
+    - name: kube-system-ours-only
+      expression: >-
+        request.namespace != 'kube-system' || object.metadata.?labels[?'policies.strata/managed'].orValue('') == 'true'
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers + object.spec.?initContainers.orValue([]) + object.spec.?ephemeralContainers.orValue([])
+  validations:
+    - expression: >-
+        variables.containers.all(c, c.?securityContext.?procMount.orValue('Default') == 'Default')
+      message: >-
+        every container keeps /proc masked (securityContext.procMount unset or Default, never Unmasked)
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-pod-security-apparmor
+  annotations:
+    policies.kyverno.io/title: AppArmor stays on
+    policies.strata/check: apparmor
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' || request.namespace == 'kube-system'
+    - name: kube-system-ours-only
+      expression: >-
+        request.namespace != 'kube-system' || object.metadata.?labels[?'policies.strata/managed'].orValue('') == 'true'
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers + object.spec.?initContainers.orValue([]) + object.spec.?ephemeralContainers.orValue([])
+  validations:
+    - expression: >-
+        variables.containers.all(c,
+          c.?securityContext.?appArmorProfile.?type.orValue(object.spec.?securityContext.?appArmorProfile.?type.orValue('RuntimeDefault')) in ['RuntimeDefault', 'Localhost'] &&
+          (object.metadata.?annotations[?('container.apparmor.security.beta.kubernetes.io/' + c.name)].orValue('runtime/default') == 'runtime/default' ||
+           object.metadata.?annotations[?('container.apparmor.security.beta.kubernetes.io/' + c.name)].orValue('runtime/default').startsWith('localhost/')))
+      message: >-
+        AppArmor stays on: appArmorProfile (pod or container) is RuntimeDefault or Localhost, and the container.apparmor.security.beta.kubernetes.io annotations runtime/default or localhost/*, never Unconfined
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-pod-security-sysctls
+  annotations:
+    policies.kyverno.io/title: Only the safe sysctls
+    policies.strata/check: sysctls
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' || request.namespace == 'kube-system'
+    - name: kube-system-ours-only
+      expression: >-
+        request.namespace != 'kube-system' || object.metadata.?labels[?'policies.strata/managed'].orValue('') == 'true'
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers + object.spec.?initContainers.orValue([]) + object.spec.?ephemeralContainers.orValue([])
+  validations:
+    - expression: >-
+        object.spec.?securityContext.?sysctls.orValue([]).all(s, s.name in [
+          'kernel.shm_rmid_forced', 'net.ipv4.ip_local_port_range', 'net.ipv4.ip_local_reserved_ports',
+          'net.ipv4.ip_unprivileged_port_start', 'net.ipv4.tcp_syncookies', 'net.ipv4.ping_group_range',
+          'net.ipv4.tcp_keepalive_time', 'net.ipv4.tcp_fin_timeout', 'net.ipv4.tcp_keepalive_intvl',
+          'net.ipv4.tcp_keepalive_probes'])
+      message: >-
+        only the safe sysctls may be set (kernel.shm_rmid_forced, net.ipv4.ip_local_port_range, net.ipv4.ip_local_reserved_ports, net.ipv4.ip_unprivileged_port_start, net.ipv4.tcp_syncookies, net.ipv4.ping_group_range, net.ipv4.tcp_keepalive_time, net.ipv4.tcp_fin_timeout, net.ipv4.tcp_keepalive_intvl, net.ipv4.tcp_keepalive_probes)
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-pod-security-volume-types
+  annotations:
+    policies.kyverno.io/title: Only the listed volume types
+    policies.strata/check: volume-types
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' || request.namespace == 'kube-system'
+    - name: kube-system-ours-only
+      expression: >-
+        request.namespace != 'kube-system' || object.metadata.?labels[?'policies.strata/managed'].orValue('') == 'true'
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers + object.spec.?initContainers.orValue([]) + object.spec.?ephemeralContainers.orValue([])
+  validations:
+    - expression: >-
+        object.spec.?volumes.orValue([]).all(v, v.all(k, k in [
+          'name', 'configMap', 'secret', 'emptyDir', 'persistentVolumeClaim', 'projected', 'downwardAPI',
+          'ephemeral', 'hostPath']))
+      message: >-
+        volumes are configMap, secret, emptyDir, persistentVolumeClaim, projected, downwardAPI or ephemeral (no nfs, iscsi, rbd, cephfs, glusterfs, flexVolume, gitRepo, csi, ...)
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-pod-security-host-process
+  annotations:
+    policies.kyverno.io/title: No Windows host process
+    policies.strata/check: host-process
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' || request.namespace == 'kube-system'
+    - name: kube-system-ours-only
+      expression: >-
+        request.namespace != 'kube-system' || object.metadata.?labels[?'policies.strata/managed'].orValue('') == 'true'
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers + object.spec.?initContainers.orValue([]) + object.spec.?ephemeralContainers.orValue([])
+  validations:
+    - expression: >-
+        object.spec.?securityContext.?windowsOptions.?hostProcess.orValue(false) != true &&
+          variables.containers.all(c, c.?securityContext.?windowsOptions.?hostProcess.orValue(false) != true)
+      message: >-
+        no Windows host process (securityContext.windowsOptions.hostProcess, pod or container)
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-pod-security-exception-has-reason
+  annotations:
+    policies.kyverno.io/title: An exception names real checks and says why
+    policies.strata/check: exception-has-reason
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  evaluation:
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  matchConditions:
+    - name: strata-namespaces
+      expression: >-
+        request.namespace == 'cp' || request.namespace.startsWith('cp-') || request.namespace == 'cnpg-system' || request.namespace == 'external-secrets' || request.namespace == 'kube-system'
+    - name: kube-system-ours-only
+      expression: >-
+        request.namespace != 'kube-system' || object.metadata.?labels[?'policies.strata/managed'].orValue('') == 'true'
+  variables:
+  validations:
+    - expression: >-
+        object.metadata.?annotations[?'policies.strata/exception'].orValue('') == '' ||
+          (size(object.metadata.?annotations[?'policies.strata/exception-reason'].orValue('')) >= 20 &&
+           object.metadata.annotations['policies.strata/exception'].replace(' ', '').split(',').all(e, e in [
+             'run-as-non-root', 'no-privilege-escalation', 'drop-all-capabilities', 'added-capabilities', 'read-only-root-fs', 'privileged', 'host-namespaces', 'host-path']))
+      message: >-
+        policies.strata/exception names only the checks of strata-pod-security (run-as-non-root, no-privilege-escalation, drop-all-capabilities, added-capabilities, read-only-root-fs, privileged, host-namespaces, host-path), and policies.strata/exception-reason says why in at least 20 characters
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-poolers-pod-template
+  annotations:
+    policies.kyverno.io/title: The PgBouncer Poolers run what deploy.sh wrote
+    policies.strata/check: pooler-pod-template
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  # Admission only: the background scan would need read access to the Poolers it doesn't have.
+  evaluation:
+    background:
+      enabled: false
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [postgresql.cnpg.io]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [poolers]
+  matchConditions:
+    - name: cp-only
+      expression: request.namespace == 'cp'
+  variables:
+    - name: pod
+      expression: object.spec.?template.?spec.orValue({})
+    - name: meta
+      expression: object.spec.?template.?metadata.orValue({})
+  validations:
+    # An update is checked as a whole even when the Pooler already broke the rule (a pin deploy.sh
+    # has since changed): it is deploy.sh that puts it right, not the controller's next patch.
+    - expression: >-
+        variables.pod.?containers.orValue([]).all(c, c.?image.orValue('') == '__PGBOUNCER_IMAGE__' && c.name == 'pgbouncer' &&
+          c.all(k, k in ['name', 'image', 'resources', 'securityContext'])) &&
+        variables.pod.?initContainers.orValue([]).all(c, c.name == 'bootstrap-controller' &&
+          c.all(k, k in ['name', 'resources', 'securityContext'])) &&
+        variables.pod.all(k, k in ['securityContext', 'containers', 'initContainers']) &&
+        variables.meta.?labels.orValue({}).all(k, k == 'strata.dev/pg-endpoint') &&
+        !variables.meta.?annotations.orValue({}).exists(k, k.startsWith('policies.strata/'))
+      message: >-
+        a Pooler's spec.template is what deploy/aws/pg_endpoint.py writes: the one container
+        pgbouncer, on the PgBouncer image it pins, with resources and a securityContext only; the
+        init container bootstrap-controller (the operator's image) likewise; no other pod field,
+        no label but strata.dev/pg-endpoint, and no policies.strata/* annotation
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: strata-poolers-controller-changes-pg-hba-only
+  annotations:
+    policies.kyverno.io/title: The controller changes a Pooler's pg_hba only
+    policies.strata/check: controller-changes-pg-hba-only
+spec:
+  validationActions: [Audit]
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 10
+  # Admission only: the background scan would need read access to the Poolers it doesn't have.
+  evaluation:
+    background:
+      enabled: false
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [postgresql.cnpg.io]
+        apiVersions: [v1]
+        operations: [UPDATE]
+        resources: [poolers]
+  matchConditions:
+    - name: cp-only
+      expression: request.namespace == 'cp'
+    # A service account in cp: the controller (rbac-pg-endpoint.yaml), or whatever takes its token.
+    # deploy.sh applies the Poolers as the deploy role, not as a service account.
+    - name: a-cp-service-account
+      expression: request.userInfo.username.startsWith('system:serviceaccount:cp:')
+  variables:
+    - name: newPgb
+      expression: object.spec.?pgbouncer.orValue({})
+    - name: oldPgb
+      expression: oldObject.spec.?pgbouncer.orValue({})
+  validations:
+    - expression: >-
+        object.spec.all(k, k == 'pgbouncer' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])) &&
+        oldObject.spec.all(k, k == 'pgbouncer' || k in object.spec) &&
+        variables.newPgb.all(k, k == 'pg_hba' || (k in variables.oldPgb && variables.newPgb[k] == variables.oldPgb[k])) &&
+        variables.oldPgb.all(k, k == 'pg_hba' || k in variables.newPgb) &&
+        object.metadata.?labels.orValue({}) == oldObject.metadata.?labels.orValue({}) &&
+        object.metadata.?annotations.orValue({}) == oldObject.metadata.?annotations.orValue({})
+      message: >-
+        a service account in cp changes a Pooler's spec.pgbouncer.pg_hba only (the projects'
+        allow-lists): its other spec, labels and annotations are deploy.sh's

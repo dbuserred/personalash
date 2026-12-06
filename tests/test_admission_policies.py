@@ -530,3 +530,201 @@ def test_the_gvisor_installer_excepts_exactly_what_its_install_step_needs():
             need.add("read-only-root-fs")
     assert need <= names, f"missing exceptions: {sorted(need - names)}"
     assert names <= need, f"exceptions it doesn't need: {sorted(names - need)}"
+
+
+# ---- the policies.kyverno.io policies (strata-policies.yaml; the migration off ClusterPolicies) ------------
+
+CEL_FILE = ROOT / "deploy/aws/policies/strata-policies.yaml"
+
+
+def _cel() -> list[dict]:
+    return [d for d in yaml.safe_load_all(CEL_FILE.read_text()) if d]
+
+
+def _check(p: dict) -> str:
+    return p["metadata"]["annotations"]["policies.strata/check"]
+
+
+def _expressions(o):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if k == "expression" and isinstance(v, str):
+                yield v
+            else:
+                yield from _expressions(v)
+    elif isinstance(o, list):
+        for v in o:
+            yield from _expressions(v)
+
+
+def test_one_new_policy_for_every_clusterpolicy_rule_and_in_the_same_namespaces():
+    legacy = {r["name"]: p for p in _policies() for r in p["spec"]["rules"]}
+    cel = {_check(p): p for p in _cel()}
+    assert set(cel) == set(legacy) and len(cel) == len(_cel()) == 23
+    for check, p in cel.items():
+        assert p["apiVersion"] == "policies.kyverno.io/v1", check
+        assert p["kind"] == ("ImageValidatingPolicy" if check == "verify-control-plane-image" else "ValidatingPolicy")
+        assert p["metadata"]["name"].startswith("strata-"), check
+        # As the file stands (stage 1), every one only reports and fails open; policies.py sets both.
+        assert p["spec"]["validationActions"] == ["Audit"] and p["spec"]["failurePolicy"] == "Ignore", check
+        old = legacy[check]
+        # The ClusterPolicy's webhook matchConditions, word for word: the same namespaces judged.
+        old_ns = old["spec"]["webhookConfiguration"]["matchConditions"][0]["expression"]
+        new_ns = p["spec"]["matchConditions"][0]["expression"]
+        assert " ".join(new_ns.split()) == " ".join(old_ns.split()), check
+        # Background scans where the ClusterPolicy has them.
+        assert p["spec"]["evaluation"]["background"]["enabled"] is old["spec"]["background"], check
+        # Pods (and their ephemeral containers) or Poolers, as the rule matches.
+        rr = p["spec"]["matchConstraints"]["resourceRules"]
+        kinds = [k for r in old["spec"]["rules"] if r["name"] == check for k in r["match"]["any"][0]["resources"]["kinds"]]
+        if kinds == ["Pod"]:
+            assert rr[0]["resources"] == ["pods", "pods/ephemeralcontainers"], check
+            assert rr[0]["operations"] == ["CREATE", "UPDATE"], check
+        else:
+            assert kinds == ["postgresql.cnpg.io/v1/Pooler"] and rr[0]["resources"] == ["poolers"], check
+            ops = [r["match"]["any"][0]["resources"]["operations"] for r in old["spec"]["rules"] if r["name"] == check][0]
+            assert rr[0]["operations"] == ops, check
+
+
+def test_the_parity_run_may_drop_the_clusterpolicies_match_conditions():
+    # tests/admission/parity.py removes the ClusterPolicies' webhook matchConditions (the CLI can't
+    # evaluate them); their rules' match namespaces must say the same.
+    want = {"cp", "cp-*", "cnpg-system", "external-secrets"}
+    for p in _policies():
+        cond = p["spec"]["webhookConfiguration"]["matchConditions"][0]["expression"]
+        for r in p["spec"]["rules"]:
+            ns = set(r["match"]["any"][0]["resources"]["namespaces"])
+            if p["metadata"]["name"] == "strata-poolers":
+                assert ns == {"cp"} and cond == "request.namespace == 'cp'"
+            else:
+                assert ns == want | ({"kube-system"} if "kube-system" in cond else set()), (p["metadata"]["name"], r["name"])
+
+
+def test_no_comment_inside_a_cel_expression():
+    # A folded YAML scalar is one line to CEL: a '#' there is a syntax error (Kyverno rejects the
+    # policy), a '//' comments out the rest. Comments go on their own lines in a literal block (|-).
+    for p in _cel():
+        for e in _expressions(p):
+            for line in e.splitlines():
+                if line.strip().startswith("//"):
+                    continue  # a comment line (a literal block's)
+                code = re.sub(r"'[^']*'", "''", line)  # outside the string literals
+                assert "#" not in code and "//" not in code, (p["metadata"]["name"], line[:100])
+
+
+def test_exceptable_checks_honour_the_exception_and_the_rest_do_not():
+    for p in _cel():
+        check, text = _check(p), json.dumps(p["spec"])
+        if check in pol.EXCEPTABLE:
+            assert f"'{check}' in variables.exceptions && variables.reasonGiven" in text, check
+            assert all(v["expression"].lstrip().startswith("variables.excepted ||") for v in p["spec"]["validations"]), check
+            if check in ("privileged", "host-namespaces", "host-path"):
+                assert "request.namespace == 'kube-system'" in text, check  # kube-system only
+        else:
+            assert "variables.excepted" not in text and "exception'" not in text.replace("exception-reason", "") \
+                or check == "exception-has-reason", check
+
+
+def test_the_poolers_controller_may_change_pg_hba_only():
+    # Not in the parity run (an UPDATE by a service account): the expression, checked by hand.
+    p = _by_name(_cel())["strata-poolers-controller-changes-pg-hba-only"]
+    spec = p["spec"]
+    assert spec["matchConstraints"]["resourceRules"][0]["operations"] == ["UPDATE"]
+    conds = {c["name"]: c["expression"] for c in spec["matchConditions"]}
+    assert conds["cp-only"] == "request.namespace == 'cp'"
+    assert conds["a-cp-service-account"] == "request.userInfo.username.startsWith('system:serviceaccount:cp:')"
+    e = " ".join(spec["validations"][0]["expression"].split())
+    for part in ("object.spec.all(k, k == 'pgbouncer' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k]))",
+                 "oldObject.spec.all(k, k == 'pgbouncer' || k in object.spec)",
+                 "variables.newPgb.all(k, k == 'pg_hba' ||", "variables.oldPgb.all(k, k == 'pg_hba' || k in variables.newPgb)",
+                 "object.metadata.?labels.orValue({}) == oldObject.metadata.?labels.orValue({})",
+                 "object.metadata.?annotations.orValue({}) == oldObject.metadata.?annotations.orValue({})"):
+        assert part in e, part
+
+
+def test_render_the_new_policies_for_each_cel_mode_and_environment():
+    src = _policies() + _cel()
+    pin = "ghcr.io/cloudnative-pg/pgbouncer:1.26.1@sha256:" + "ab" * 32
+    for cel_mode in pol.MODES:
+        for env in pol.ENVIRONMENTS:
+            items = pol.render(src, "Enforce", env, KEY if env == "rehearsal" else None, pgbouncer=pin, cel_mode=cel_mode)
+            legacy = [p for p in items if p["kind"] == "ClusterPolicy"]
+            new = _by_name([p for p in items if p["kind"] in pol.CEL_KINDS])
+            assert len(legacy) == 5 and len(new) == 23
+            # The ClusterPolicies keep CP_POLICY_MODE; the new ones follow --cel-mode.
+            assert all(p["metadata"]["annotations"]["policies.strata/mode"] == "Enforce" for p in legacy)
+            text = json.dumps(list(new.values()))
+            assert pol.OURS_PLACEHOLDER not in text and pol.PGBOUNCER_PLACEHOLDER not in text and pin in text
+            for p in new.values():
+                assert p["metadata"]["labels"]["app.kubernetes.io/managed-by"] == "deploy.sh"
+                assert p["metadata"]["annotations"]["policies.strata/mode"] == cel_mode
+                assert p["metadata"]["annotations"]["policies.strata/environment"] == env
+                assert p["spec"]["validationActions"] == (["Deny"] if cel_mode == "Enforce" else ["Audit"])
+                assert p["spec"]["failurePolicy"] == ("Fail" if cel_mode == "Enforce" else "Ignore")
+            ours = list(pol.STAGING_IMAGES) if env == "staging" else [pol.REHEARSAL_IMAGES]
+            iv = new["strata-verify-images"]["spec"]
+            assert iv["matchImageReferences"] == [{"glob": g} for g in ours]
+            assert iv["validationConfigurations"]["mutateDigest"] is iv["validationConfigurations"]["verifyDigest"] \
+                is (cel_mode == "Enforce")
+            assert iv["validationConfigurations"]["required"] is True
+            cosign = iv["attestors"][0]["cosign"]
+            if env == "rehearsal":
+                assert cosign == {"key": {"data": KEY}, "ctlog": {"insecureIgnoreTlog": True, "insecureIgnoreSCT": True}}
+                assert iv["credentials"] == {"allowInsecureRegistry": True}
+            else:
+                assert cosign["keyless"]["identities"] == [{
+                    "issuer": "https://token.actions.githubusercontent.com",
+                    "subjectRegExp": pol.signer_subject(pol.FILE_REPOSITORY)}]
+                assert cosign["ctlog"]["url"] == pol.REKOR and "credentials" not in iv
+            # Our registries as one expression, in the image policy and the reference checks alike.
+            regex = pol.glob_regex(ours)
+            for name in ("strata-verify-images", "strata-image-references-allowed-registries",
+                         "strata-image-references-require-digest"):
+                assert f"matches(r'{regex}')" in json.dumps(new[name]["spec"]).replace("\\\\", "\\"), name
+
+
+def test_render_the_new_policies_without_signatures_and_for_another_repository():
+    src = _policies() + _cel()
+    new = _by_name([p for p in pol.render(src, "Audit", "rehearsal", signatures=False) if p["kind"] in pol.CEL_KINDS])
+    assert "strata-verify-images" not in new and len(new) == 22
+    # Nothing counts as ours when nothing checks the signature: no exemption from the digest rule.
+    assert "matches(r'^$')" in json.dumps(new["strata-image-references-require-digest"]["spec"])
+    out = _by_name(pol.render(src, "Audit", "staging", repository="acme/plat.form"))
+    text = json.dumps(out["strata-verify-images"])
+    assert pol.FILE_REPOSITORY not in text and "'https://github.com/acme/plat.form'" in text
+    assert out["strata-verify-images"]["spec"]["attestors"][0]["cosign"]["keyless"]["identities"][0]["subjectRegExp"] \
+        == pol.signer_subject("acme/plat.form")
+    try:
+        pol.render(src, "Audit", "staging", cel_mode="Warn")
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("rendered")
+
+
+def test_glob_regex_is_kyvernos_glob():
+    r = re.compile(pol.glob_regex(list(pol.STAGING_IMAGES)))
+    assert r.match("111122223333.dkr.ecr.us-east-1.amazonaws.com/cp-staging/control-plane:v1")
+    assert r.match("111122223333.dkr.ecr-fips.us-east-1.amazonaws.com/cp-x/y@sha256:" + "0" * 64)
+    assert not r.match("111122223333.dkr.ecr.us-east-1.amazonaws.com/other/control-plane:v1")
+    assert not r.match("111122223333XdkrXecr.us-east-1.amazonaws.com/cp-x/y")  # the dots are dots
+    assert re.compile(pol.glob_regex(["a?c"])).match("abc") and not re.compile(pol.glob_regex(["a?c"])).match("abbc")
+    assert pol.glob_regex([]) == "^$"
+
+
+def test_deploy_sh_applies_both_files_and_cleans_up_every_kind():
+    fn = _function("policies")
+    assert '-f "$HERE/policies/cluster-policies.yaml"' in fn and '-f "$HERE/policies/strata-policies.yaml"' in fn
+    for res in ("clusterpolicies.kyverno.io", "validatingpolicies.policies.kyverno.io",
+                "imagevalidatingpolicies.policies.kyverno.io"):
+        assert res in fn, res
+        assert res in _function("policies_cmd"), res  # policies remove
+    # The new ones only report in stage 1: not ready is a warning, never a stop.
+    assert "conditionStatus.ready" in fn and "WARNING: not every" in fn
+
+
+def test_the_parity_job_runs_the_pinned_cli_offline():
+    step = TEST_WF[TEST_WF.index("Admission policies: the policies.kyverno.io ones judge"):]
+    step = step[:step.index("\n      - name:")]
+    assert "tests/admission/parity.py" in step and "--network none" in step
+    assert "kyverno-values.yaml" in step and "v*@sha256:*" in step

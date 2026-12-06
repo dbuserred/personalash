@@ -1679,12 +1679,35 @@ the workload, or give its pod template an exception and its reason.
    `CP_POLICY_MODE=Audit deploy/aws/deploy.sh policies install primary` (then `recovery`).
    Nothing is refused and the webhooks fail open again.
 2. **Remove the policies.** `deploy/aws/deploy.sh policies remove primary` deletes the
-   ClusterPolicies, and Kyverno drops their webhook rules. The next deploy puts them back unless
+   ClusterPolicies and their policies.kyverno.io equivalents, and Kyverno drops their webhook rules. The next deploy puts them back unless
    `CP_POLICY_MODE=off` (set the variable to `off`).
 3. **Kyverno itself is stuck and refusing pods.** Run
    `kubectl delete validatingwebhookconfiguration,mutatingwebhookconfiguration -l webhook.kyverno.io/managed-by=kyverno`
    (Kyverno recreates them once it is healthy). Then do step 1 or 2. To uninstall it, run
    `helm uninstall kyverno -n kyverno`.
+
+**Moving off the ClusterPolicies.** Kyverno 1.20 no longer runs `kyverno.io` ClusterPolicies; its
+policies are the `policies.kyverno.io` types, whose checks are CEL expressions. The migration has
+three steps, each its own deploy:
+
+1. **Side by side (now).** `policies/strata-policies.yaml` holds the same checks as
+   `cluster-policies.yaml`: an ImageValidatingPolicy for the signature, and one ValidatingPolicy per
+   ClusterPolicy rule (`strata-pod-security-run-as-non-root` for `strata-pod-security`'s
+   `run-as-non-root`, and so on), with the same namespaces and the same exception annotations.
+   deploy.sh installs both. The new ones are always in **Audit** (`policies.py render --cel-mode`):
+   they report and refuse nothing, while the ClusterPolicies keep `CP_POLICY_MODE`. Their results
+   appear in `policies report` under their own names. A new policy that isn't ready is a warning,
+   not a failed deploy.
+2. **Switch over.** The new policies take `CP_POLICY_MODE`, and the ClusterPolicies are removed.
+3. **Upgrade** Kyverno to 1.20.
+
+Before step 2, the two must agree. CI checks this on every change: `tests/admission/parity.py`
+runs both files through the pinned Kyverno CLI over the sample pods and Poolers in
+`tests/admission/cases.yaml`, and fails unless both refuse exactly what the table says. The
+signature check, and the Poolers' `pg_hba`-only rule (an update by a service account), can't run
+there: the rehearsal checks the first for real, and `tests/test_admission_policies.py` checks the
+second's expression. In staging, `policies report` should show the same failures under both names.
+To change a check, change it in both files and add a case to the table.
 
 ## Stop paying for it
 

@@ -589,6 +589,23 @@ jobs:
             deploy/aws/netpol_check.py deploy/aws/k8s/netpol_probe.py deploy/aws/efs_imds.py deploy/aws/node_swap.py deploy/aws/phase2_plan.py
           bash -n deploy/aws/shutdown.sh deploy/ci/sign_image.sh deploy/ci/kind_publish.sh
           python3 -c "import json; json.load(open('renovate.json'))"
+      - name: "Admission policies: the policies.kyverno.io ones judge as the ClusterPolicies do"
+        run: |
+          # tests/admission/parity.py: both policy files through `kyverno apply` over the sample objects
+          # of tests/admission/cases.yaml. The CLI is the kyverno-cli image the chart values pin, by
+          # digest, run without a network (nothing it judges needs one).
+          tag="$(sed -n '/repository: kyverno\/kyverno-cli/{n;s/^ *tag: *//p}' deploy/aws/policies/kyverno-values.yaml)"
+          case "$tag" in v*@sha256:*) ;; *) echo "no pinned kyverno-cli in kyverno-values.yaml"; exit 1 ;; esac
+          work="$RUNNER_TEMP/admission-parity"
+          mkdir -p "$work"
+          cat > "$RUNNER_TEMP/kyverno" <<EOF
+          #!/bin/sh
+          exec docker run --rm --network none -u "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$work:$work" -v "$PWD:$PWD:ro" -w "$PWD" "ghcr.io/kyverno/kyverno-cli:$tag" "\$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/kyverno"
+          "$RUNNER_TEMP/kyverno" version
+          python3 tests/admission/parity.py --kyverno "$RUNNER_TEMP/kyverno" --keep "$work"
       - name: Staging's flows against every NetworkPolicy (the VPC CNI's enforcement)
         run: |
           # Here helm is certain (setup-helm above): the chart's policies are rendered, never skipped.
