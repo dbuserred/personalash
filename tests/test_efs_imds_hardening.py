@@ -399,7 +399,8 @@ def test_phase1_third_party_aws_callers_have_a_role_and_a_region():
     # The CSI drivers' controllers (EKS add-ons): IRSA roles; they read their region from it, or from
     # the Kubernetes API when the metadata service doesn't answer (both drivers do since long before
     # the versions here). Their node pods: the EFS one runs on the host network.
-    assert "aws-ebs-csi-driver     = { service_account_role_arn = module.ebs_csi_irsa.iam_role_arn }" in tf
+    assert re.search(r"aws-ebs-csi-driver\s*=\s*\{[^}]*service_account_role_arn\s*=\s*module\.ebs_csi_irsa\.iam_role_arn",
+                     tf), "the EBS CSI driver add-on uses its own IRSA role"
     assert "service_account_role_arn = module.efs_csi_irsa.iam_role_arn" in tf
     # The load balancer controller and Kyverno: above.
 
@@ -562,3 +563,16 @@ def test_phase1_docs():
     assert re.search(r"^\| BH3-INFRA-4 \|", THREAT, re.M)
     row = re.search(r"^\| BH3-INFRA-4 \|.*$", THREAT, re.M).group(0)
     assert "test_phase1_" in row
+
+
+def test_both_csi_driver_add_ons_are_pinned():
+    # Unpinned, an add-on follows AWS's default for the cluster: a plan for an unrelated change moved
+    # the EBS driver (v1.68.1 -> v1.69.0) and once the EFS driver to a new major.
+    tf = (AWS / "terraform/modules/region/main.tf").read_text()
+    staging = (AWS / "terraform/staging/variables.tf").read_text()
+    calls = (AWS / "terraform/staging/main.tf").read_text()
+    for driver, var in (("aws-ebs-csi-driver", "ebs_csi_addon_version"), ("aws-efs-csi-driver", "efs_csi_addon_version")):
+        assert re.search(driver + r"\s*=\s*\{[^}]*addon_version\s*=\s*var\." + var, tf), driver
+        m = re.search(r'variable "' + var + r'" \{[^}]*default\s*=\s*"([^"]+)"', staging)
+        assert m and re.fullmatch(r"v\d+\.\d+\.\d+-eksbuild\.\d+", m.group(1)), (var, m and m.group(1))
+        assert calls.count(f"{var} = var.{var}") == 2, var   # both regions

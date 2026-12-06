@@ -204,6 +204,12 @@ variable "external_secrets_kms_key_arns" {
   default     = []
 }
 
+variable "ebs_csi_addon_version" {
+  description = "The EBS CSI driver add-on version, e.g. v1.68.1-eksbuild.1. Null follows AWS's default for the cluster, which moves on its own."
+  type        = string
+  default     = null
+}
+
 variable "efs_csi_addon_version" {
   description = "The EFS CSI driver add-on version, e.g. v3.6.0-eksbuild.1. Null follows AWS's default for the cluster, which moves on its own."
   type        = string

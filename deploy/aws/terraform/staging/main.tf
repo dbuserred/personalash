@@ -38,6 +38,7 @@ module "primary" {
   api_allowed_cidrs     = var.api_allowed_cidrs
   deployer_role_arn     = var.deployer_role_arn
   node_instance_types   = var.node_instance_types
+  ebs_csi_addon_version = var.ebs_csi_addon_version
   efs_csi_addon_version = var.efs_csi_addon_version
   single_nat_gateway    = var.single_nat_gateway
   db_name               = "cp"
@@ -81,6 +82,7 @@ module "recovery" {
   api_allowed_cidrs     = var.api_allowed_cidrs
   deployer_role_arn     = var.deployer_role_arn
   node_instance_types   = var.node_instance_types
+  ebs_csi_addon_version = var.ebs_csi_addon_version
   efs_csi_addon_version = var.efs_csi_addon_version
   node_min_size         = 3
   node_desired_size     = 3

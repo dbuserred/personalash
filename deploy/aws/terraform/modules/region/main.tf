@@ -113,7 +113,12 @@ module "eks" {
       configuration_values = jsonencode({ enableNetworkPolicy = var.enable_network_policy ? "true" : "false" })
     }
     eks-pod-identity-agent = {}
-    aws-ebs-csi-driver     = { service_account_role_arn = module.ebs_csi_irsa.iam_role_arn }
+    # Pinned like the EFS driver below (ebs_csi_addon_version): unset, a plan for an unrelated change
+    # moved it to AWS's newer default (v1.68.1 -> v1.69.0).
+    aws-ebs-csi-driver = {
+      service_account_role_arn = module.ebs_csi_irsa.iam_role_arn
+      addon_version            = var.ebs_csi_addon_version
+    }
     # Pinned (efs_csi_addon_version): left unset, the add-on follows AWS's default version for the
     # cluster, and a plan for an unrelated change picked up a new major (v3.6.0 -> v4.0.0).
     aws-efs-csi-driver = {

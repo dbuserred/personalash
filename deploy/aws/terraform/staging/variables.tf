@@ -252,6 +252,12 @@ variable "enable_guardduty" {
   default     = false
 }
 
+variable "ebs_csi_addon_version" {
+  description = "The EBS CSI driver add-on version in both regions (the engine's disks). Pinned so a plan never moves it by surprise; change it on purpose, after reading the release notes."
+  type        = string
+  default     = "v1.68.1-eksbuild.1"
+}
+
 variable "efs_csi_addon_version" {
   description = "The EFS CSI driver add-on version in both regions. Pinned so a plan never moves it by surprise; v4 is a major upgrade to review on its own (release notes, a staging check of the shared file mounts)."
   type        = string
