@@ -293,12 +293,10 @@ def test_phase1_the_load_balancer_controller_is_given_its_region_and_vpc():
     assert "eks\\.amazonaws\\.com/role-arn=$role" in body
 
 
-def test_phase1_terraform_changes_nothing_that_runs():
-    """Phase 1's Terraform adds IAM only: no file system policy and no change to the nodes (phase 2),
-    and no module or provider version moves."""
+def test_the_hardening_moves_no_module_or_provider_version():
+    """Neither phase moves a module or provider version (phase 2's file system policy and hop limit
+    are tested below)."""
     tf = _region_tf()
-    assert 'resource "aws_efs_file_system_policy"' not in tf
-    assert "http_put_response_hop_limit" not in tf and "metadata_options" not in tf
     assert re.findall(r'version\s*=\s*"([^"]+)"', tf).count("~> 5.55") >= 5
     assert '"~> 20.37"' in tf and '"~> 5.21"' in tf
     for f in ("modules/region/versions.tf", "staging/versions.tf"):
@@ -576,3 +574,99 @@ def test_both_csi_driver_add_ons_are_pinned():
         m = re.search(r'variable "' + var + r'" \{[^}]*default\s*=\s*"([^"]+)"', staging)
         assert m and re.fullmatch(r"v\d+\.\d+\.\d+-eksbuild\.\d+", m.group(1)), (var, m and m.group(1))
         assert calls.count(f"{var} = var.{var}") == 2, var   # both regions
+
+
+# ---- phase 2: the file system policy, and hop limit 1 on a second node group ---------------------------
+
+def _node_groups_block(tf: str) -> str:
+    return re.search(r"eks_managed_node_groups = merge\((.*?)\n  \)\n", tf, re.S).group(1)
+
+
+def test_phase2_a_hardened_node_group_at_hop_limit_1_beside_the_old_one():
+    tf = _region_tf()
+    groups = _node_groups_block(tf)
+    # The old group keeps exactly its settings (any change to them would replace its nodes with EKS's
+    # surge, beyond the vCPU quota), and only while legacy_node_group is true.
+    assert "{ for k, g in { default = local.node_group } : k => g if var.legacy_node_group }" in groups
+    assert re.search(r"hardened = merge\(local\.node_group, \{\s*metadata_options = \{[^}]*"
+                     r"http_tokens\s*=\s*\"required\"[^}]*http_put_response_hop_limit = 1", groups, re.S)
+    assert groups.count("metadata_options") == 1                    # the hardened group's only
+    base = re.search(r"node_group = \{(.*?)\n  \}", tf, re.S).group(1)
+    for key in ("ami_type", "instance_types", "min_size", "max_size", "desired_size", "subnet_ids", "labels"):
+        assert re.search(rf"^\s*{key}\s*=", base, re.M), key           # what the old group had, unchanged
+    assert "metadata_options" not in base
+    staging = (TF / "staging/main.tf").read_text()
+    assert staging.count("legacy_node_group     = var.legacy_node_group") == 2
+    assert re.search(r'variable "legacy_node_group" \{[^}]*default\s*=\s*true', (TF / "staging/variables.tf").read_text())
+
+
+def test_phase2_the_file_system_policy_requires_tls_and_names_who_may_mount():
+    tf = _region_tf()
+    pol = re.search(r'data "aws_iam_policy_document" "efs" \{(.*?)\n\}\n', tf, re.S).group(1)
+    assert 'sid       = "DenyWithoutTls"' in pol and '"aws:SecureTransport"' in pol and 'values   = ["false"]' in pol
+    assert '"elasticfilesystem:ClientMount", "elasticfilesystem:ClientWrite"' in pol
+    assert "ClientRootAccess" not in pol
+    # The CSI driver's role, and every node group's (both while two exist, the hardened one's after).
+    assert "concat([module.efs_csi_irsa.iam_role_arn], [for g in values(module.eks.eks_managed_node_groups) : g.iam_role_arn])" in pol
+    res = re.search(r'resource "aws_efs_file_system_policy" "this" \{(.*?)\n\}', tf, re.S).group(1)
+    assert "bypass_policy_lockout_safety_check = false" in res and "data.aws_iam_policy_document.efs.json" in res
+
+
+def _swap_input(primary_on="ip-old-a", ready_new=3, zones_new=("a", "b", "c"), extra=()):
+    def node(name, group, zone, ready=True):
+        return {"metadata": {"name": name, "labels": {"eks.amazonaws.com/nodegroup": f"{group}-2026120612",
+                                                      "topology.kubernetes.io/zone": f"us-east-1{zone}"}},
+                "status": {"conditions": [{"type": "Ready", "status": "True" if ready else "False"}]}}
+    nodes = [node(f"ip-old-{z}", "default", z) for z in "abc"]
+    nodes += [node(f"ip-new-{z}", "hardened", z, ready=i < ready_new) for i, z in enumerate(zones_new)]
+    nodes += [node(n, g, z) for n, g, z in extra]
+
+    def pod(name, node, ready=True):
+        return {"metadata": {"name": name, "labels": {"cnpg.io/cluster": "engine"}}, "spec": {"nodeName": node},
+                "status": {"conditions": [{"type": "Ready", "status": "True" if ready else "False"}]}}
+    pods = [pod("engine-1", primary_on), pod("engine-2", "ip-old-b"), pod("engine-3", "ip-new-c")]
+    return {"nodes": {"items": nodes}, "pods": {"items": pods}, "primary": "engine-1"}
+
+
+def _node_swap():
+    spec = importlib.util.spec_from_file_location("node_swap", AWS / "node_swap.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_phase2_node_swap_drains_the_primarys_node_last_and_checks_the_new_nodes_first():
+    ns = _node_swap()
+    out = ns.plan(_swap_input())
+    assert out["problems"] == []
+    assert out["old"] == ["ip-old-a", "ip-old-b", "ip-old-c"] and out["new"] == ["ip-new-a", "ip-new-b", "ip-new-c"]
+    assert out["order"] == ["ip-old-b", "ip-old-c", "ip-old-a"]      # the primary's node last
+    # Not 3 ready new nodes: nothing happens.
+    assert any("needs 3 ready nodes" in p for p in ns.plan(_swap_input(ready_new=2))["problems"])
+    # A zone without a new node: its EBS volumes could not follow.
+    assert any("no new node in us-east-1c" in p for p in ns.plan(_swap_input(zones_new=("a", "b", "b")))["problems"])
+    # A node in neither group: node-swap doesn't guess.
+    assert any("neither group" in p for p in ns.plan(_swap_input(extra=[("ip-other", "gpu", "a")]))["problems"])
+
+
+def test_phase2_node_swap_switches_the_primary_to_a_ready_instance_on_a_new_node():
+    ns = _node_swap()
+    data = dict(_swap_input(), draining="ip-old-a")
+    assert ns.target(data) == "engine-3"                             # engine-2 is on an old node
+    data["pods"]["items"][2]["status"]["conditions"][0]["status"] = "False"
+    assert ns.target(data) is None                                   # not ready: no target, no drain
+
+
+def test_phase2_node_swap_in_deploy_sh_is_ordered_and_forces_nothing():
+    body = _function("node_swap")
+    assert 'case "$mode" in primary|recovery) ;; *) die' in body
+    assert 'node-swap) node_swap "${arg:-}" ;;' in DEPLOY
+    i_plan, i_gvisor = body.index('node_swap.py" plan'), body.index('gvisor "$mode"')
+    i_cordon, i_switch, i_drain = body.index("kubectl cordon"), body.index("targetPrimary"), body.index("kubectl drain")
+    assert i_plan < i_gvisor < i_cordon < i_switch < i_drain         # check, gVisor, cordon, switchover, drain
+    assert "--ignore-daemonsets --delete-emptydir-data --timeout=20m" in body
+    assert "--force" not in body and "--disable-eviction" not in body
+    assert "--subresource=status" in body and 'node_swap.py" target' in body
+    assert body.count("node_swap_settle") >= 2                       # after the switchover and after each drain
+    header = DEPLOY.splitlines()[1:int(re.search(r"sed -n '2,(\d+)p' \"\$0\"", DEPLOY).group(1))]
+    assert any("deploy.sh node-swap <primary|recovery>" in ln for ln in header)

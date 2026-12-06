@@ -586,7 +586,7 @@ jobs:
           python3 -m py_compile deploy/aws/k8s/canary.py deploy/aws/mail.py deploy/aws/k8s/restore_drill.py \
             deploy/aws/external_secrets.py deploy/aws/policies.py deploy/ci/provenance.py \
             deploy/aws/pg_endpoint.py deploy/aws/pg_read_check.py deploy/aws/cache.py deploy/ci/cnpg_upgrade_probe.py \
-            deploy/aws/netpol_check.py deploy/aws/k8s/netpol_probe.py deploy/aws/efs_imds.py
+            deploy/aws/netpol_check.py deploy/aws/k8s/netpol_probe.py deploy/aws/efs_imds.py deploy/aws/node_swap.py
           bash -n deploy/aws/shutdown.sh deploy/ci/sign_image.sh deploy/ci/kind_publish.sh
           python3 -c "import json; json.load(open('renovate.json'))"
       - name: Staging's flows against every NetworkPolicy (the VPC CNI's enforcement)

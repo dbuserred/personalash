@@ -8,6 +8,16 @@ data "aws_partition" "current" {}
 
 locals {
   tags = merge(var.tags, { "cp:region-role" = var.role })
+  # Every node group's settings but its metadata options (eks_managed_node_groups below).
+  node_group = {
+    ami_type       = var.node_ami_type
+    instance_types = var.node_instance_types
+    min_size       = var.node_min_size
+    max_size       = var.node_max_size
+    desired_size   = var.node_desired_size
+    subnet_ids     = module.vpc.private_subnets
+    labels         = { "cp/pool" = "default" }
+  }
   # 10.x.0.0/16 → private /20s, public /24s, database /24s, one per AZ.
   private_subnets  = [for i, _ in var.azs : cidrsubnet(var.cidr, 4, i)]
   public_subnets   = [for i, _ in var.azs : cidrsubnet(var.cidr, 8, 48 + i)]
@@ -128,17 +138,27 @@ module "eks" {
   }
 
   # One managed node group across every AZ: losing an AZ leaves nodes in the others (HA-02).
-  eks_managed_node_groups = {
-    default = {
-      ami_type       = var.node_ami_type
-      instance_types = var.node_instance_types
-      min_size       = var.node_min_size
-      max_size       = var.node_max_size
-      desired_size   = var.node_desired_size
-      subnet_ids     = module.vpc.private_subnets
-      labels         = { "cp/pool" = "default" }
-    }
-  }
+  # `hardened` is the group; `default`, its predecessor, stays only while legacy_node_group is true
+  # (deploy/aws/README.md, "EFS and the metadata service", phase 2): a second group, then
+  # `deploy.sh node-swap` moves the pods, then legacy_node_group = false removes the old nodes. Changing
+  # the old group's metadata options in place would replace its nodes with EKS's surge (up to two per
+  # AZ at once), more vCPUs than the account's quota allows; two groups of three need twelve.
+  eks_managed_node_groups = merge(
+    { for k, g in { default = local.node_group } : k => g if var.legacy_node_group },
+    {
+      # The metadata service answers the node only, never a pod (BH3-INFRA-4 phase 2): IMDSv2
+      # required, hop limit 1. Pods that call AWS have roles of their own (phase 1,
+      # `deploy.sh efs-imds-check`); host-network pods (the VPC CNI, kube-proxy, the EFS node driver)
+      # are one hop away.
+      hardened = merge(local.node_group, {
+        metadata_options = {
+          http_endpoint               = "enabled"
+          http_tokens                 = "required"
+          http_put_response_hop_limit = 1
+        }
+      })
+    },
+  )
 
   tags = local.tags
 }
@@ -219,6 +239,46 @@ resource "aws_iam_policy" "efs_client" {
   description = "${var.name}: the EFS CSI driver mounts and writes the shared file system with IAM"
   policy      = data.aws_iam_policy_document.efs_client.json
   tags        = local.tags
+}
+
+# BH3-INFRA-4, phase 2: the file system refuses any request without TLS, and only the identities
+# efs-utils mounts with may mount and write: the CSI driver's role (IRSA; efs-imds-check shows the
+# driver's node pods use it) or a node group's role (were those pods to sign with the instance's
+# credentials). An NFS client without IAM, or with any other identity, is refused; mounts already
+# made keep working. No ClientRootAccess (above). Rollback in seconds:
+# aws efs delete-file-system-policy --file-system-id <id>.
+data "aws_iam_policy_document" "efs" {
+  statement {
+    sid       = "DenyWithoutTls"
+    effect    = "Deny"
+    actions   = ["*"]
+    resources = [aws_efs_file_system.this.arn]
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["false"]
+    }
+  }
+  statement {
+    sid       = "MountThroughTheCsiDriver"
+    effect    = "Allow"
+    actions   = ["elasticfilesystem:ClientMount", "elasticfilesystem:ClientWrite"]
+    resources = [aws_efs_file_system.this.arn]
+    principals {
+      type        = "AWS"
+      identifiers = concat([module.efs_csi_irsa.iam_role_arn], [for g in values(module.eks.eks_managed_node_groups) : g.iam_role_arn])
+    }
+  }
+}
+
+resource "aws_efs_file_system_policy" "this" {
+  file_system_id                     = aws_efs_file_system.this.id
+  policy                             = data.aws_iam_policy_document.efs.json
+  bypass_policy_lockout_safety_check = false
 }
 
 resource "aws_efs_mount_target" "this" {

@@ -1137,15 +1137,20 @@ The Terraform additions can stay (they grant nothing anyone uses), or go with a 
 
 ### Phase 2: the file system policy and hop limit 1
 
-Only after phase 1 is deployed and `efs-imds-check` passes in both regions. A Terraform change of
-its own, merged after phase 1 is deployed; until then the Terraform below isn't on `main`.
+Only after phase 1 is deployed and `efs-imds-check` passes in both regions.
 
-**Before you start.**
+**Why two node groups.** Changing the nodes' metadata options in place gives the group a new launch
+template, and EKS then replaces its nodes with its surge: up to twice its number of zones (six
+`m7i.large`, 12 vCPUs) on top of the 6 running and the operator instance, more than a 16-vCPU
+On-Demand quota allows. Instead Terraform adds a second group, `hardened` (hop limit 1), beside the
+old one, `default`: three more nodes per region (12 vCPUs in all, 14 with the operator instance in
+us-east-1). `deploy.sh node-swap` moves the pods across, then `legacy_node_group = false` removes the
+old group. No quota increase.
 
-- **vCPU quota.** The node roll below launches new nodes before it drains the old ones: EKS grows
-  the group by up to twice its number of zones (six nodes here). Six `m7i.large` are 12 vCPUs on
-  top of the 6 running (and the operator instance). Check the On-Demand Standard quota in both
-  regions and ask for more first if it is short (free, usually granted within minutes):
+**Before you start:**
+
+- Room for three more nodes in each region: the On-Demand Standard vCPU quota must be at least the
+  vCPUs running now plus 6 (16 covers 6 nodes and the operator instance):
 
   ```bash
   aws service-quotas get-service-quota --service-code ec2 --quota-code L-1216C47A --region us-east-1
@@ -1154,52 +1159,71 @@ its own, merged after phase 1 is deployed; until then the Terraform below isn't 
 
 - No switchover in progress and no `staging` workflow run; keep `CP_POLICY_MODE` as it is (Audit).
 
-**What it changes**, in `terraform/modules/region/main.tf`, both regions:
+**1. Terraform, apply 1** (both regions): the file system policy and the `hardened` group.
 
-- `aws_efs_file_system_policy.this`: deny any request without TLS (`aws:SecureTransport` false),
-  and allow `ClientMount` and `ClientWrite` only to the EFS CSI driver's role and the node group's
-  role (whichever efs-utils mounts with: `efs-imds-check`'s "who mounts EFS"). No
-  `ClientRootAccess`; `bypass_policy_lockout_safety_check = false`. An NFS client without IAM, or
-  with any other identity, can no longer mount; mounts already made keep working.
-- The node group's `metadata_options`: `http_endpoint = "enabled"`, `http_tokens = "required"`,
+- `aws_efs_file_system_policy.this`: deny any request without TLS (`aws:SecureTransport` false), and
+  allow `ClientMount` and `ClientWrite` only to the EFS CSI driver's role and the node groups' roles
+  (whichever efs-utils mounts with: `efs-imds-check`'s "who mounts EFS"). No `ClientRootAccess`;
+  `bypass_policy_lockout_safety_check = false`. An NFS client without IAM, or with any other identity,
+  can no longer mount; mounts already made keep working.
+- `module.eks.module.eks_managed_node_group["hardened"]`: the same instance type, sizes, subnets and
+  labels as `default`, with `metadata_options` `http_tokens = "required"`,
   `http_put_response_hop_limit = 1`.
 
-**The plan** must show, per region, exactly: `aws_efs_file_system_policy.this` to add;
-`module.eks.module.eks_managed_node_group["default"].aws_launch_template.this[0]` to update in
-place (`metadata_options.http_put_response_hop_limit` 2 to 1: a new launch template version, and
-`default_version` moves to it); and
-`module.eks.module.eks_managed_node_group["default"].aws_eks_node_group.this[0]` to update in place
-(its `launch_template.version`). Nothing to destroy or replace. Anything else: stop.
+The plan must show, per region, only additions: `aws_efs_file_system_policy.this`, and the hardened
+group's `aws_launch_template.this[0]`, `aws_eks_node_group.this[0]`, `aws_iam_role.this[0]` and its
+`aws_iam_role_policy_attachment.this[...]` (the worker, ECR read-only and CNI policies). **Nothing
+for `eks_managed_node_group["default"]`**, nothing to destroy or replace. Anything else: stop.
 
 ```bash
 cd deploy/aws/terraform/staging
-terraform plan -var deployer_role_arn=<deployer_role_arn> -target=module.recovery -out phase2-recovery.plan
-terraform apply phase2-recovery.plan        # the standby region first
-cd - && deploy/aws/deploy.sh efs-imds-check recovery && deploy/aws/deploy.sh netpol-check recovery
-cd deploy/aws/terraform/staging
-terraform plan -var deployer_role_arn=<deployer_role_arn> -out phase2.plan   # now the writer's only
-terraform apply phase2.plan
+terraform plan -var deployer_role_arn=<deployer_role_arn> -out phase2a.plan
+terraform apply phase2a.plan
 ```
 
-**What you see during the node roll** (each region, about 20 to 40 minutes): the node group's
-status is `UPDATING` (`aws eks describe-nodegroup`, `aws eks list-updates`). EKS launches the new
-nodes (hop limit 1) first, waits for them to be Ready, then cordons and drains the old ones, one at
-a time (the module's default `max_unavailable_percentage = 33`: one of three nodes), and finally
-removes them. Drains respect every PodDisruptionBudget: the engine's replicas go one at a time, and
-CloudNativePG switches the primary over to a replica before the primary's node drains (a few
-seconds of reconnects for clients of the engine); the API, controller and Kyverno keep their
-minimums. Every pod restarts once, on a new node. A pod that can't be evicted within 15 minutes
-stops the update (`PodEvictionFailure`) with the old nodes still in place: nothing is forced. If
-the drain stalls on the engine, see [Change a node group's instance type](#change-a-node-groups-instance-type), step 2.
+Wait for the three new nodes in each region (`kubectl get nodes -L eks.amazonaws.com/nodegroup`).
+The old ones keep every pod: nothing moves yet.
+
+**2. Move the pods**, the standby region first, then the writer:
+
+```bash
+deploy/aws/deploy.sh node-swap recovery
+deploy/aws/deploy.sh node-swap primary
+```
+
+Each checks that the `hardened` group has three ready nodes covering every zone an old node is in
+(a pod with an EBS volume, the engine's or the cache's, can only run in its volume's zone) and stops,
+changing nothing, if not. Then: gVisor on the new nodes when the cluster uses it (the same
+one-node-at-a-time step as a deploy), every old node cordoned, and the old nodes drained one at a
+time, the engine's primary's node last. Before that one, the primary is switched over to a ready
+instance on a new node (a planned switchover: a few seconds of reconnects, no committed write
+lost). Every drain respects every PodDisruptionBudget and forces nothing; after each, it waits until
+no pod is pending and every engine instance is ready (15 minutes at most). About 20 to 40 minutes a
+region. If it stops, nothing was forced: fix what it names and run it again (done nodes are skipped),
+or `kubectl uncordon` the old nodes to undo.
+
+**3. Check**, in each region: `deploy/aws/deploy.sh efs-imds-check <region>` and `deploy/aws/deploy.sh
+netpol-check <region>`. Every pod runs on the hardened nodes; the old nodes are empty but still
+listed, so efs-imds-check reports phase 2 as partly in effect until step 4.
+
+**4. Terraform, apply 2:** remove the old group.
+
+```bash
+terraform plan -var deployer_role_arn=<deployer_role_arn> -var legacy_node_group=false -out phase2b.plan
+terraform apply phase2b.plan
+```
+
+The plan must show, per region, the `default` group's launch template, node group, IAM role and its
+three policy attachments to destroy, and `aws_efs_file_system_policy.this` updated in place (the old
+group's role leaves the policy); nothing for `hardened`. Then set `legacy_node_group = false` in
+`terraform.tfvars` so later applies keep it so.
 
 **After**, in each region: `deploy/aws/deploy.sh efs-imds-check <region>` must end with `phase 2 is
-in effect` (the file system policy requires TLS and names the two roles; every node has hop limit
-1; the probe pod gets no answer from the metadata service), and `deploy/aws/deploy.sh netpol-check
-<region>` must pass as before (every pod ready). Then, once: `deploy/aws/deploy.sh policies report
-primary`, `deploy/aws/deploy.sh verify primary`, and `deploy/aws/deploy.sh restore-drill <region>`
-(a new EBS volume, and S3 as the engine reads it). With gVisor on (`sandbox.runtimeClassName:
-gvisor`; staging runs runc today), deploy each region once more: the new nodes get the gVisor label
-on a deploy.
+in effect` (the file system policy requires TLS and names the roles; every node has hop limit 1; the
+probe pod gets no answer from the metadata service), and `deploy/aws/deploy.sh netpol-check <region>`
+must pass as before. Then, once: `deploy/aws/deploy.sh policies report primary`,
+`deploy/aws/deploy.sh verify primary`, and `deploy/aws/deploy.sh restore-drill <region>` (a new EBS
+volume, and S3 as the engine reads it).
 
 **Rollback**, fastest first; each takes effect at once:
 
@@ -1218,8 +1242,7 @@ on a deploy.
     --http-put-response-hop-limit 2 --http-endpoint enabled      # each node
   ```
 
-- Then revert the phase-2 change and apply: the plan shows the policy destroyed and the launch
-  template back to hop limit 2 (another node roll, like the first).
+- Before apply 2, the old nodes are still there: `kubectl uncordon` them and the pods can go back.
 
 ## Secrets
 
@@ -1944,6 +1967,7 @@ lifecycle rule do it, then destroy again.
 | `deploy.sh` | Deploy a region, rehearse on kind, verify, report, proxy, wipe every project, rotate secrets, run a restore drill, set up and run the isolation canary, check the sandbox workers, check every staging flow with NetworkPolicies enforced (`netpol-check`), check the EFS and metadata-service hardening between its phases (`efs-imds-check`) |
 | `netpol_check.py`, `k8s/netpol_probe.py` | `deploy.sh netpol-check`: its judgements over kubectl's and the AWS CLI's output, and the probes it runs in pods ([Turning on NetworkPolicy enforcement](#turning-on-networkpolicy-enforcement)) |
 | `efs_imds.py` | The EFS volumes' mount options (`deploy.sh` adds them to existing volumes) and `deploy.sh efs-imds-check`'s judgements; its probe is `k8s/netpol_probe.py imds` ([EFS and the metadata service](#efs-and-the-metadata-service)) |
+| `node_swap.py` | `deploy.sh node-swap`'s judgements: which nodes are old and new, whether the new ones are ready in every zone, the drain order and the engine's switchover target ([EFS and the metadata service](#efs-and-the-metadata-service), phase 2) |
 | `external_secrets.py` | The External Secrets Operator's `SecretStore` and `ExternalSecret` for each region and role (`deploy.sh` renders them) |
 | `mail.py` | Outbound email: the mail server for each mode (Mailpit, or Postfix to SES or direct), its Service and NetworkPolicy, the control plane's SMTP settings, and `mail check`'s DNS checks (`deploy.sh mail` renders them) |
 | `cache.py` | Strata Cache: `valkey.conf` with the platform users' password hashes, the TLS proxy's Service (a Network Load Balancer on staging) and its address (`deploy.sh strata_cache` renders them; off on staging unless `enable_strata_cache`) |
