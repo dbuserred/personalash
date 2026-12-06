@@ -728,3 +728,27 @@ def test_the_parity_job_runs_the_pinned_cli_offline():
     step = step[:step.index("\n      - name:")]
     assert "tests/admission/parity.py" in step and "--network none" in step
     assert "kyverno-values.yaml" in step and "v*@sha256:*" in step
+
+
+def test_a_new_policys_results_read_as_its_check_and_the_report_survives_head():
+    reports = {"items": [{"metadata": {"namespace": "cp"}, "scope": {"kind": "Pod", "name": "web", "namespace": "cp"},
+                          "results": [{"policy": "strata-pod-security-seccomp", "result": "fail", "message": "m"},
+                                      {"policy": "strata-pod-security-seccomp", "result": "pass"}]}]}
+    assert pol.summary(reports) == {"strata-pod-security-seccomp": {"pass": 1, "fail": 1, "error": 0, "skip": 0}}
+    text = pol.report_text(reports)
+    assert "None" not in text and "cp/Pod/web: strata-pod-security-seccomp (fail): m" in text
+    r = subprocess.run(f"python3 {ROOT / 'deploy/aws/policies.py'} report | head -1", shell=True,
+                       input=json.dumps(reports), capture_output=True, text=True)
+    assert r.stdout.startswith("Admission policies") and "BrokenPipe" not in r.stderr
+
+
+def test_the_reports_controller_may_read_what_the_new_policies_match():
+    # Kyverno marks a background-scanning policies.kyverno.io policy ready only if its reports
+    # controller may get/list/watch every resource the policy matches: pods/ephemeralcontainers too.
+    values = yaml.safe_load(VALUES.read_text())
+    extra = values["reportsController"]["rbac"]["clusterRole"]["extraResources"]
+    matched = {r for p in _cel() if p["spec"]["evaluation"]["background"]["enabled"]
+               for rr in p["spec"]["matchConstraints"]["resourceRules"] for r in rr["resources"]}
+    granted = {r for e in extra if e["apiGroups"] == [""] for r in e["resources"]}
+    assert matched - {"pods"} <= granted and matched == {"pods", "pods/ephemeralcontainers"}
+    assert all(set(e) == {"apiGroups", "resources"} for e in extra)  # the chart grants read only
