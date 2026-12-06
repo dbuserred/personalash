@@ -1,7 +1,8 @@
 # Run once per AWS account, with local state, by someone with admin rights:
 #   the bucket the staging state lives in, GitHub's OIDC provider, and the role GitHub Actions
 #   assumes to deploy. That role can push images and deploy to the clusters; it cannot change
-#   infrastructure (Terraform runs as a person, see deploy/aws/README.md).
+#   infrastructure (Terraform runs as a person, see deploy/aws/README.md). Also the account's
+#   CloudTrail trail and its log bucket (cloudtrail.tf), which outlive any staging destroy.
 
 terraform {
   required_version = ">= 1.10"
@@ -218,6 +219,17 @@ data "aws_iam_policy_document" "deployer" {
     sid       = "ReadCredentials"
     actions   = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]
     resources = ["${local.arn}:secretsmanager:*:${local.account}:secret:${local.name}/*"]
+  }
+  # The audit trail (cloudtrail.tf) is never stopped, changed or deleted by a deploy, whatever is
+  # allowed above later. The trail's bucket and key deny this role the same in their own policies.
+  statement {
+    sid    = "LeaveTheAuditTrailAlone"
+    effect = "Deny"
+    actions = [
+      "cloudtrail:DeleteTrail", "cloudtrail:PutEventSelectors", "cloudtrail:PutInsightSelectors",
+      "cloudtrail:StopLogging", "cloudtrail:UpdateTrail",
+    ]
+    resources = ["${local.arn}:cloudtrail:*:${local.account}:trail/*"]
   }
 }
 

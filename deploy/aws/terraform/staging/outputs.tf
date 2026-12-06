@@ -39,6 +39,14 @@ output "public_url" {
   )
 }
 
+output "security_logging" {
+  description = "Each region's VPC flow logs bucket and GuardDuty detector (null while enable_guardduty is false). The account's CloudTrail trail is in ../bootstrap."
+  value = {
+    primary  = { flow_logs_bucket = module.primary.flow_logs_bucket, guardduty_detector = module.primary.guardduty_detector_id }
+    recovery = { flow_logs_bucket = module.recovery.flow_logs_bucket, guardduty_detector = module.recovery.guardduty_detector_id }
+  }
+}
+
 output "cloudfront_domain" {
   description = "Point your own name here (a CNAME at your registrar) when it isn't in Route 53."
   value       = one(aws_cloudfront_distribution.public[*].domain_name)

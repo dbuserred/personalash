@@ -423,7 +423,9 @@ def ch_pitr() -> None:
             "An operator onboards Acme on a committed contract. Acme loads orders, someone runs a\n"
             "DELETE without a WHERE, and Acme restores to the second before — into a new branch.")
     a = admin()
-    slug = f"acme-{uuid.uuid4().hex[:4]}"
+    # 8 hex characters: an offboarded tenant keeps its name, so with 4 the names earlier runs left
+    # behind were met again now and then ("that name is unavailable").
+    slug = f"acme-{uuid.uuid4().hex[:8]}"
     step(f"operator: POST /v1/tenants  {slug}, plan committed")
     out = a.request("POST", "/v1/tenants", json={"slug": slug, "name": "Acme Corp", "home_region": "us-east-1",
                                                  "plan": "committed", "admin_email": f"cto@{slug}.example"})
@@ -605,7 +607,7 @@ def ch_outage_after() -> None:
 
 
 # Tenants an earlier run of the tour created (see ch_signup and ch_pitr): nothing else is named so.
-TOUR_TENANT = re.compile(r"^(dana-[0-9a-f]{6}-[0-9a-f]{6}|acme-[0-9a-f]{4})$")
+TOUR_TENANT = re.compile(r"^(dana-[0-9a-f]{6}-[0-9a-f]{6}|acme-(?:[0-9a-f]{4}|[0-9a-f]{8}))$")   # acme: 4 before 2026-12-06
 
 
 def ch_cleanup() -> None:

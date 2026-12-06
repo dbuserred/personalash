@@ -47,6 +47,18 @@ module "vpc" {
   one_nat_gateway_per_az       = !var.single_nat_gateway
   enable_dns_hostnames         = true
 
+  # Flow logs to this region's flow logs bucket (flow_logs.tf), as Parquet with Hive-style keys.
+  # Only one aws_flow_log resource: with an S3 destination the module makes no log group or role.
+  enable_flow_log                     = true
+  flow_log_destination_type           = "s3"
+  flow_log_destination_arn            = local.flow_logs_destination_arn
+  flow_log_traffic_type               = "ALL"
+  flow_log_max_aggregation_interval   = 600 # one record per flow per 10 minutes, the cheaper choice
+  flow_log_file_format                = "parquet"
+  flow_log_hive_compatible_partitions = true
+  flow_log_per_hour_partition         = false
+  vpc_flow_log_tags                   = { Name = "${var.name}-flow-logs" }
+
   public_subnet_tags  = { "kubernetes.io/role/elb" = 1 }
   private_subnet_tags = { "kubernetes.io/role/internal-elb" = 1 }
   tags                = local.tags
@@ -101,7 +113,12 @@ module "eks" {
       configuration_values = jsonencode({ enableNetworkPolicy = var.enable_network_policy ? "true" : "false" })
     }
     eks-pod-identity-agent = {}
-    aws-ebs-csi-driver     = { service_account_role_arn = module.ebs_csi_irsa.iam_role_arn }
+    # Pinned like the EFS driver below (ebs_csi_addon_version): unset, a plan for an unrelated change
+    # moved it to AWS's newer default (v1.68.1 -> v1.69.0).
+    aws-ebs-csi-driver = {
+      service_account_role_arn = module.ebs_csi_irsa.iam_role_arn
+      addon_version            = var.ebs_csi_addon_version
+    }
     # Pinned (efs_csi_addon_version): left unset, the add-on follows AWS's default version for the
     # cluster, and a plan for an unrelated change picked up a new major (v3.6.0 -> v4.0.0).
     aws-efs-csi-driver = {
@@ -148,6 +165,8 @@ module "efs_csi_irsa" {
 
   role_name             = "${var.name}-efs-csi"
   attach_efs_csi_policy = true
+  # attach_efs_csi_policy covers access points only; mounting with IAM needs efs_client (below).
+  role_policy_arns = { efs_client = aws_iam_policy.efs_client.arn }
   oidc_providers = {
     main = {
       provider_arn               = module.eks.oidc_provider_arn
@@ -180,6 +199,26 @@ resource "aws_efs_file_system" "this" {
   performance_mode = "generalPurpose"
   throughput_mode  = "elastic"
   tags             = merge(local.tags, { Name = var.name })
+}
+
+# BH3-INFRA-4, phase 1 (deploy/aws/README.md, "EFS and the metadata service"): every EFS volume
+# mounts with `tls` and `iam`, so efs-utils in the CSI driver's node pods signs each mount with the
+# driver's credentials. Until the file system has a policy (phase 2) EFS lets any client in and this
+# grants nothing new; with one, the policy names who may mount. No ClientRootAccess: every mount
+# goes through an access point that maps the client to uid 10001 (deploy.sh, StorageClass cp-efs).
+data "aws_iam_policy_document" "efs_client" {
+  statement {
+    sid       = "MountAndWrite"
+    actions   = ["elasticfilesystem:ClientMount", "elasticfilesystem:ClientWrite"]
+    resources = [aws_efs_file_system.this.arn]
+  }
+}
+
+resource "aws_iam_policy" "efs_client" {
+  name        = "${var.name}-efs-client"
+  description = "${var.name}: the EFS CSI driver mounts and writes the shared file system with IAM"
+  policy      = data.aws_iam_policy_document.efs_client.json
+  tags        = local.tags
 }
 
 resource "aws_efs_mount_target" "this" {

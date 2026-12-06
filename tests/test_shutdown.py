@@ -136,6 +136,16 @@ def test_destroy_without_keep_backups_leaves_the_buckets_to_terraform(env):
     assert any("-auto-approve" in c for c in tf)
 
 
+def test_destroy_says_how_to_reuse_the_secret_name_and_deletes_no_secret_for_good(env):
+    """The credentials secret has a 7-day recovery window: an apply within it fails on the taken
+    name. destroy prints both ways out, and takes neither itself."""
+    r, log = run(env, "destroy", "--yes")
+    assert r.returncode == 0, r.stderr
+    assert "aws secretsmanager restore-secret --region us-east-1 --secret-id cp-staging/control-plane" in r.stderr
+    assert "--force-delete-without-recovery" in r.stderr
+    assert not any("secretsmanager" in " ".join(c) for c in log)
+
+
 def test_status_reads_only(env):
     r, log = run(env, "status")
     assert r.returncode == 0, r.stderr

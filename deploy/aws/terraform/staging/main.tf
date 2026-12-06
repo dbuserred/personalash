@@ -38,6 +38,7 @@ module "primary" {
   api_allowed_cidrs     = var.api_allowed_cidrs
   deployer_role_arn     = var.deployer_role_arn
   node_instance_types   = var.node_instance_types
+  ebs_csi_addon_version = var.ebs_csi_addon_version
   efs_csi_addon_version = var.efs_csi_addon_version
   single_nat_gateway    = var.single_nat_gateway
   db_name               = "cp"
@@ -48,10 +49,19 @@ module "primary" {
   valkey_node_type      = var.valkey_node_type
   enable_restore_drills = var.enable_restore_drills
 
+  # Kyverno reads our images' signatures with a role of its own, never the node's through the
+  # metadata service (deploy/aws/README.md, "EFS and the metadata service").
+  kyverno_ecr_repository = aws_ecr_repository.control_plane.name
+
   # The External Secrets Operator reads this region's copy of the credentials secret, and only that
   # (external_secrets.tf).
   enable_external_secrets      = var.enable_external_secrets
   external_secrets_secret_arns = [local.control_plane_secret_arns.primary]
+
+  # Security logging (BH3-INFRA-3): flow logs always, GuardDuty when enable_guardduty.
+  flow_log_retention_days = var.flow_log_retention_days
+  enable_guardduty        = var.enable_guardduty
+  guardduty_alert_email   = var.alert_email
 
   # After a failover the recovery region writes; to fail back, this region's engine follows the
   # recovery region's archive until it is promoted again (docs/runbooks/region-failover.md).
@@ -72,6 +82,7 @@ module "recovery" {
   api_allowed_cidrs     = var.api_allowed_cidrs
   deployer_role_arn     = var.deployer_role_arn
   node_instance_types   = var.node_instance_types
+  ebs_csi_addon_version = var.ebs_csi_addon_version
   efs_csi_addon_version = var.efs_csi_addon_version
   node_min_size         = 3
   node_desired_size     = 3
@@ -84,8 +95,16 @@ module "recovery" {
   valkey_node_type      = var.valkey_node_type
   enable_restore_drills = var.enable_restore_drills
 
+  # Kyverno reads our images' signatures with a role of its own, never the node's through the
+  # metadata service (deploy/aws/README.md, "EFS and the metadata service").
+  kyverno_ecr_repository = aws_ecr_repository.control_plane.name
+
   enable_external_secrets      = var.enable_external_secrets
   external_secrets_secret_arns = [local.control_plane_secret_arns.recovery]
+
+  flow_log_retention_days = var.flow_log_retention_days
+  enable_guardduty        = var.enable_guardduty
+  guardduty_alert_email   = var.alert_email
 
   # Its engine runs as a replica of the primary's, restored from the primary's archive (and is
   # promoted in a failover).
@@ -166,11 +185,16 @@ locals {
   }
 }
 
+# Deleted with a 7-day recovery window, as the mail secrets are: a destroy (or anyone with
+# secretsmanager:DeleteSecret) can't remove every generated credential for good at once, and
+# `aws secretsmanager restore-secret` brings it back within the window. The name stays taken until
+# then: to recreate staging sooner, restore and import it, or delete it for good deliberately
+# (deploy/aws/README.md, "Tear down").
 resource "aws_secretsmanager_secret" "control_plane" {
   provider                = aws.primary
   name                    = "${local.name}/control-plane"
   description             = "Control plane credentials for ${var.environment} (deploy.sh reads them)"
-  recovery_window_in_days = 0 # staging: a destroy frees the name at once, so the next apply can create it again
+  recovery_window_in_days = 7
   replica {
     region = var.recovery_region
   }
@@ -297,6 +321,8 @@ locals {
         lb_role       = module.primary.lb_controller_role_arn
         eso_role      = module.primary.external_secrets_role_arn
         drill_role    = module.primary.restore_drill_role_arn
+        kyverno_role  = module.primary.kyverno_role_arn
+        efs_csi_role  = module.primary.efs_csi_role_arn
         vpc_id        = module.primary.vpc_id
         vpc_cidr      = var.primary_cidr
       }
@@ -310,6 +336,8 @@ locals {
         lb_role       = module.recovery.lb_controller_role_arn
         eso_role      = module.recovery.external_secrets_role_arn
         drill_role    = module.recovery.restore_drill_role_arn
+        kyverno_role  = module.recovery.kyverno_role_arn
+        efs_csi_role  = module.recovery.efs_csi_role_arn
         vpc_id        = module.recovery.vpc_id
         vpc_cidr      = var.recovery_cidr
       }

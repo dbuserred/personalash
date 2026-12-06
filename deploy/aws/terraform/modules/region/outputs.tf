@@ -93,3 +93,24 @@ output "restore_drill_role_arn" {
 output "external_secrets_role_arn" {
   value = one(module.external_secrets_irsa[*].iam_role_arn)
 }
+
+# Security logging (flow_logs.tf, guardduty.tf).
+output "flow_logs_bucket" {
+  value = aws_s3_bucket.flow_logs.bucket
+}
+
+# null without enable_guardduty.
+output "guardduty_detector_id" {
+  value = one(aws_guardduty_detector.this[*].id)
+}
+
+# EFS and the metadata service (deploy/aws/README.md): Kyverno's own role (kyverno.tf; null without
+# kyverno_ecr_repository), and the EFS CSI driver's, which `deploy.sh efs-imds-check` compares with
+# the identity the driver's node pods mount with.
+output "kyverno_role_arn" {
+  value = one(aws_iam_role.kyverno[*].arn)
+}
+
+output "efs_csi_role_arn" {
+  value = module.efs_csi_irsa.iam_role_arn
+}

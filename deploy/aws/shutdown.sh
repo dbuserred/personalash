@@ -18,10 +18,12 @@
 #           pause again then, or destroy. CloudFront stays (it costs nothing idle; it answers 502
 #           until the next deploy), and so does WAF (~$10/month). The mail relay is scaled to zero
 #           (the next deploy starts it); an SES identity costs nothing.
-#   destroy ~ $0-2/month: the Terraform state bucket, its lock table and the CI role (bootstrap/),
-#           plus the backup buckets with --keep-backups. Recreate with terraform apply and the
-#           staging workflow (about 30 minutes). terraform destroy disables CloudFront, then
-#           deletes it, with its WAF: about 15 minutes of the run.
+#   destroy ~ $0-5/month: the Terraform state bucket, its lock table, the CI role and the account's
+#           CloudTrail trail (bootstrap/), plus the backup buckets with --keep-backups. Recreate
+#           with terraform apply and the staging workflow (about 30 minutes). terraform destroy
+#           disables CloudFront, then deletes it, with its WAF: about 15 minutes of the run. The
+#           credentials secret is only scheduled for deletion (a 7-day recovery window): an apply
+#           within those 7 days needs it restored or deleted for good first (printed at the end).
 #
 # Needs the AWS CLI with credentials (the operator's), kubectl, helm and terraform. Nothing is
 # deleted without a typed confirmation (or --yes).
@@ -309,7 +311,7 @@ leftovers() {
     left edge "CloudFront distribution" "$id" "disable it, wait until Deployed, then delete it: CloudFront console → Distributions → $id → Disable, then Delete (or: aws cloudfront get-distribution-config --id $id, set Enabled false, update-distribution --if-match <ETag>, then delete-distribution --id $id --if-match <new ETag>)"
   done
   if [ "$found" = 0 ]; then
-    log "nothing left behind. What remains: the Terraform state bucket, lock table and CI role (bootstrap/)."
+    log "nothing left behind. What remains: the Terraform state bucket, lock table, CI role and CloudTrail trail (bootstrap/)."
     return 0
   fi
   warn "the resources above still bill: remove them (in that order) with the commands shown, or in the AWS console"
@@ -338,6 +340,16 @@ destroy() {
   log "This machine (if it's an EC2 instance) still bills while running: stop it from the EC2 console."
   [ "$rc" = 0 ] || die "terraform destroy finished, but the resources listed above are still there (and billing)"
   log "destroyed. To bring staging back: terraform apply in $TF_DIR, then the staging workflow."
+  # The credentials secrets have a 7-day recovery window: their names stay taken until it ends, and
+  # an apply before then fails ("already scheduled for deletion"). Nothing is deleted for good here;
+  # the operator chooses (deploy/aws/README.md, "Tear down").
+  local sr
+  sr="$(region_of primary)"
+  log "The credentials secret cp-$ENV_NAME/control-plane (and cp-$ENV_NAME/mail-*, if mail was on) can be restored for 7 days."
+  printf '      to apply again within 7 days, either keep the old values:\n' >&2
+  printf '        aws secretsmanager restore-secret --region %s --secret-id cp-%s/control-plane, then terraform import (README, Tear down)\n' "$sr" "$ENV_NAME" >&2
+  printf '      or delete it for good, deliberately:\n' >&2
+  printf '        aws secretsmanager delete-secret --region %s --secret-id cp-%s/control-plane --force-delete-without-recovery\n' "$sr" "$ENV_NAME" >&2
 }
 
 cmd="${1:-}"; shift || true

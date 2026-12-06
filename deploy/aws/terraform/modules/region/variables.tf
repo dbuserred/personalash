@@ -123,6 +123,28 @@ variable "db_log_retention_days" {
   default     = 90
 }
 
+variable "flow_log_retention_days" {
+  description = "How long the VPC's flow logs (flow_logs.tf) are kept in their S3 bucket."
+  type        = number
+  default     = 90
+  validation {
+    condition     = var.flow_log_retention_days >= 1
+    error_message = "flow_log_retention_days must be at least 1."
+  }
+}
+
+variable "enable_guardduty" {
+  description = "A GuardDuty detector in this region with EKS audit logs, EKS runtime monitoring, S3 and RDS protection (guardduty.tf). Off: nothing GuardDuty-related is created."
+  type        = bool
+  default     = false
+}
+
+variable "guardduty_alert_email" {
+  description = "Where this region's GuardDuty findings (medium severity and above) are emailed through SNS. Empty: no topic; findings stay in the console."
+  type        = string
+  default     = ""
+}
+
 variable "namespace" {
   description = "Kubernetes namespace the control plane and its engine run in."
   type        = string
@@ -182,8 +204,20 @@ variable "external_secrets_kms_key_arns" {
   default     = []
 }
 
+variable "ebs_csi_addon_version" {
+  description = "The EBS CSI driver add-on version, e.g. v1.68.1-eksbuild.1. Null follows AWS's default for the cluster, which moves on its own."
+  type        = string
+  default     = null
+}
+
 variable "efs_csi_addon_version" {
   description = "The EFS CSI driver add-on version, e.g. v3.6.0-eksbuild.1. Null follows AWS's default for the cluster, which moves on its own."
   type        = string
   default     = null
+}
+
+variable "kyverno_ecr_repository" {
+  description = "The ECR repository (its name, e.g. cp-staging/control-plane) whose image signatures Kyverno reads with a role of its own (kyverno.tf). Empty: no role, and Kyverno uses the node's."
+  type        = string
+  default     = ""
 }

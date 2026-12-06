@@ -20,6 +20,7 @@ from sqlalchemy import select
 from control_plane import clock, create_app
 from control_plane.config import Settings
 from tests.test_strata import account, needs_pg, project, sapp, sc  # noqa: F401  (fixtures)
+from tests.test_threat_model_infra import TF as TF_ROOT
 from tests.test_threat_model_infra import _blocks, _tf
 
 
@@ -269,6 +270,188 @@ def test_bh3_infra_2_one_failing_project_does_not_stop_the_sweep(oapp, monkeypat
     monkeypatch.setattr(dataplane, "purge", real)
     assert dataplane.sweep_offboarded(app.state.platform) == {"found": 1, "purged": 1, "failed": 0}
     assert _leftovers(app, broken)["files"] is False
+
+
+# ---- BH3-INFRA-3: account-level security logging (CloudTrail, VPC flow logs; GuardDuty coded, off) -----
+
+def _flat(text: str) -> str:
+    return re.sub(r"\s+", " ", text)
+
+
+def _statement(doc: str, sid: str) -> str:
+    found = [s for s in _inner(doc, "statement") if f'sid = "{sid}"' in _flat(s)]
+    assert found, sid
+    return _flat(found[0])
+
+
+def test_bh3_infra_3_a_multi_region_trail_with_log_file_validation_and_its_own_key():
+    """Nothing recorded the account's API calls: the deploy role's sessions, a leaked IRSA
+    credential, reads of the credentials secret and KMS decrypts left no durable record."""
+    text = _tf("bootstrap/cloudtrail.tf")
+    trail = _flat(_blocks(text, "resource", "aws_cloudtrail")["account"])
+    for setting in ("is_multi_region_trail = true", "enable_log_file_validation = true",
+                    "include_global_service_events = true", "enable_logging = true",
+                    "kms_key_id = aws_kms_key.cloudtrail[0].arn", "s3_bucket_name = aws_s3_bucket.cloudtrail[0].id"):
+        assert setting in trail, setting
+    # Management events only: no data events, as the threat model decided.
+    sel = _flat(_inner(_blocks(text, "resource", "aws_cloudtrail")["account"], "event_selector")[0])
+    assert 'include_management_events = true' in sel and 'read_write_type = "All"' in sel
+    assert "data_resource" not in trail and "advanced_event_selector" not in trail
+    # On by default; one variable turns it off where an AWS Organization trail already records the account.
+    assert re.search(r'variable "enable_cloudtrail"\s*\{[^}]*default\s*=\s*true', text)
+    assert "trail_on     = var.enable_cloudtrail" in text
+    for kind in ("aws_cloudtrail", "aws_kms_key", "aws_kms_alias", "aws_s3_bucket", "aws_s3_bucket_policy",
+                 "aws_s3_bucket_versioning", "aws_s3_bucket_lifecycle_configuration"):
+        for name, body in _blocks(text, "resource", kind).items():
+            assert re.search(r"count\s*=\s*local\.trail_on \? 1 : 0", body), (kind, name)
+    # The key: rotated, and CloudTrail may use it only for this trail, as AWS documents.
+    key = _flat(_blocks(text, "resource", "aws_kms_key")["cloudtrail"])
+    assert "enable_key_rotation = true" in key and "data.aws_iam_policy_document.cloudtrail_key[0].json" in key
+    doc = _blocks(text, "data", "aws_iam_policy_document")["cloudtrail_key"]
+    enc = _statement(doc, "CloudTrailEncryptsLogs")
+    assert '"kms:GenerateDataKey*"' in enc and '"cloudtrail.amazonaws.com"' in enc
+    assert 'variable = "aws:SourceArn" values = [local.trail_arn]' in enc
+    assert 'variable = "kms:EncryptionContext:aws:cloudtrail:arn"' in enc
+    assert 'variable = "aws:SourceArn"' in _statement(doc, "CloudTrailDescribesKey")
+    assert 'trail_arn    = "${local.arn}:cloudtrail:${var.region}:${local.account}:trail/${local.trail_name}"' in text
+    # It lives in bootstrap: a staging destroy must not take the trail (and its record of the destroy).
+    for f in (TF_ROOT / "staging").glob("*.tf"):
+        assert 'resource "aws_cloudtrail"' not in f.read_text(), f.name
+    for f in (TF_ROOT / "modules").rglob("*.tf"):
+        assert 'resource "aws_cloudtrail"' not in f.read_text(), f.name
+
+
+def test_bh3_infra_3_the_trail_bucket_keeps_every_log_until_the_lifecycle_rule_ages_it_out():
+    text = _tf("bootstrap/cloudtrail.tf")
+    bucket = _flat(_blocks(text, "resource", "aws_s3_bucket")["cloudtrail"])
+    assert not re.search(r"force_destroy\s*=", bucket)
+    assert 'status = "Enabled"' in _flat(_blocks(text, "resource", "aws_s3_bucket_versioning")["cloudtrail"])
+    sse = _flat(_blocks(text, "resource", "aws_s3_bucket_server_side_encryption_configuration")["cloudtrail"])
+    assert 'sse_algorithm = "aws:kms"' in sse and "kms_master_key_id = aws_kms_key.cloudtrail[0].arn" in sse
+    life = _flat(_blocks(text, "resource", "aws_s3_bucket_lifecycle_configuration")["cloudtrail"])
+    assert "days = var.cloudtrail_transition_days" in life and "days = var.cloudtrail_retention_days" in life
+    assert re.search(r'variable "cloudtrail_transition_days"\s*\{[^}]*default\s*=\s*90', text)
+    assert re.search(r'variable "cloudtrail_retention_days"\s*\{.*?default\s*=\s*365', text, re.S)
+    assert "var.cloudtrail_retention_days > var.cloudtrail_transition_days" in text
+    doc = _blocks(text, "data", "aws_iam_policy_document")["cloudtrail_bucket"]
+    # Nobody, administrators included, deletes a log file or a version of one.
+    deny = _statement(doc, "DenyLogDeletion")
+    assert 'effect = "Deny"' in deny and '"s3:DeleteObject"' in deny and '"s3:DeleteObjectVersion"' in deny
+    assert 'principals { type = "*" identifiers = ["*"] }' in deny and "condition" not in deny
+    # The deploy role changes nothing about the bucket, the key or the trail.
+    dep = _statement(doc, "DeployRoleLeavesTheBucketAlone")
+    assert 'effect = "Deny"' in dep and "aws_iam_role.deployer.arn" in dep
+    for action in ("s3:PutBucketPolicy", "s3:DeleteBucketPolicy", "s3:PutLifecycleConfiguration",
+                   "s3:PutBucketVersioning", "s3:DeleteBucket"):
+        assert f'"{action}"' in dep, action
+    key_deny = _statement(_blocks(text, "data", "aws_iam_policy_document")["cloudtrail_key"], "DeployRoleLeavesTheKeyAlone")
+    assert '"kms:ScheduleKeyDeletion"' in key_deny and '"kms:DisableKey"' in key_deny
+    role = _statement(_blocks(_tf("bootstrap/main.tf"), "data", "aws_iam_policy_document")["deployer"],
+                      "LeaveTheAuditTrailAlone")
+    assert 'effect = "Deny"' in role
+    for action in ("cloudtrail:StopLogging", "cloudtrail:DeleteTrail", "cloudtrail:UpdateTrail", "cloudtrail:PutEventSelectors"):
+        assert f'"{action}"' in role, action
+    # CloudTrail writes only its own account's prefix, for this trail only.
+    write = _statement(doc, "CloudTrailWrite")
+    assert '"cloudtrail.amazonaws.com"' in write and "/AWSLogs/${local.account}/*" in write
+    assert 'variable = "aws:SourceArn" values = [local.trail_arn]' in write
+    assert 'variable = "aws:SourceArn" values = [local.trail_arn]' in _statement(doc, "CloudTrailAclCheck")
+
+
+def test_bh3_infra_3_vpc_flow_logs_go_to_an_s3_bucket_in_each_region():
+    main = _tf("modules/region/main.tf")
+    vpc = _flat(re.search(r'^module "vpc" \{(.*?)\n\}', main, re.S | re.M).group(1))
+    for setting in ("enable_flow_log = true", 'flow_log_destination_type = "s3"',
+                    "flow_log_destination_arn = local.flow_logs_destination_arn", 'flow_log_traffic_type = "ALL"',
+                    'flow_log_file_format = "parquet"', "flow_log_hive_compatible_partitions = true"):
+        assert setting in vpc, setting
+    assert "create_flow_log_cloudwatch" not in vpc  # an S3 flow log needs no log group or role
+    assert 'version = "~> 5.21"' in vpc  # the module's version is not changed (Renovate PRs are on hold)
+    text = _tf("modules/region/flow_logs.tf")
+    # The destination is built from the bucket policy, so the flow log waits for it.
+    assert "${aws_s3_bucket_policy.flow_logs.bucket}" in text
+    assert 'status = "Enabled"' in _flat(_blocks(text, "resource", "aws_s3_bucket_versioning")["flow_logs"])
+    life = _flat(_blocks(text, "resource", "aws_s3_bucket_lifecycle_configuration")["flow_logs"])
+    assert "expiration { days = var.flow_log_retention_days }" in life
+    sse = _flat(_blocks(text, "resource", "aws_s3_bucket_server_side_encryption_configuration")["flow_logs"])
+    assert "kms_master_key_id = aws_kms_key.logs.arn" in sse
+    assert "enable_key_rotation = true" in _flat(_blocks(text, "resource", "aws_kms_key")["logs"])
+    doc = _blocks(text, "data", "aws_iam_policy_document")
+    write = _statement(doc["flow_logs_bucket"], "AWSLogDeliveryWrite")
+    assert '"delivery.logs.amazonaws.com"' in write and 'variable = "aws:SourceAccount"' in write
+    assert 'variable = "aws:SourceAccount"' in _statement(doc["logs_key"], "FlowLogDelivery")
+    for path in ("modules/region/variables.tf", "staging/variables.tf"):
+        assert re.search(r'variable "flow_log_retention_days"\s*\{.*?default\s*=\s*90\n', _tf(path), re.S), path
+    assert _tf("staging/main.tf").count("flow_log_retention_days = var.flow_log_retention_days") == 2
+
+
+def test_bh3_infra_3_guardduty_is_coded_for_both_regions_and_off_by_default():
+    staging_vars = _tf("staging/variables.tf")
+    assert re.search(r'variable "enable_guardduty"\s*\{.*?default\s*=\s*false\n', staging_vars, re.S)
+    assert re.search(r'variable "enable_guardduty"\s*\{.*?default\s*=\s*false\n', _tf("modules/region/variables.tf"), re.S)
+    main = _tf("staging/main.tf")
+    assert main.count("enable_guardduty        = var.enable_guardduty") == 2  # the primary and the recovery region
+    assert main.count("guardduty_alert_email   = var.alert_email") == 2  # the uptime alarm's address
+    text = _tf("modules/region/guardduty.tf")
+    assert "guardduty_on     = var.enable_guardduty" in text
+    assert 'guardduty_alerts = var.enable_guardduty && var.guardduty_alert_email != ""' in text
+    # Every GuardDuty resource is counted on the switch: off, the plan creates none.
+    resources = re.findall(r'^resource "(aws_[a-z0-9_]+)" "([a-z0-9_]+)"', text, re.M)
+    assert len(resources) >= 10, resources
+    for kind, name in resources:
+        body = _blocks(text, "resource", kind)[name]
+        assert re.search(r"count\s*=\s*local\.guardduty_(on|alerts) \? 1 : 0", body), (kind, name)
+    for name, body in _blocks(text, "data", "aws_iam_policy_document").items():
+        assert re.search(r"count\s*=\s*local\.guardduty_alerts \? 1 : 0", body), name
+    # ... and nothing GuardDuty-related lives elsewhere, ungated.
+    for f in TF_ROOT.rglob("*.tf"):
+        if f.name != "guardduty.tf":
+            assert not re.search(r'resource "aws_guardduty_', f.read_text()), f
+    keyed = _blocks(_tf("modules/region/flow_logs.tf"), "data", "aws_iam_policy_document")["logs_key"]
+    assert "for_each = local.guardduty_alerts ? [1] : []" in keyed
+    # The current way: one aws_guardduty_detector_feature per protection, no deprecated datasources.
+    assert "datasources" not in _blocks(text, "resource", "aws_guardduty_detector")["this"]
+    features = {re.search(r'name\s*=\s*"([A-Z0-9_]+)"', b).group(1): _flat(b)
+                for b in _blocks(text, "resource", "aws_guardduty_detector_feature").values()}
+    assert set(features) == {"EKS_AUDIT_LOGS", "RUNTIME_MONITORING", "S3_DATA_EVENTS", "RDS_LOGIN_EVENTS"}
+    assert all('status = "ENABLED"' in b for b in features.values())
+    assert 'additional_configuration { name = "EKS_ADDON_MANAGEMENT" status = "ENABLED" }' in features["RUNTIME_MONITORING"]
+    # Findings by email, as the uptime alarm: SNS, encrypted, published only by this rule.
+    topic = _flat(_blocks(text, "resource", "aws_sns_topic")["guardduty"])
+    assert "kms_master_key_id = aws_kms_key.logs.arn" in topic
+    assert 'protocol = "email"' in _flat(_blocks(text, "resource", "aws_sns_topic_subscription")["guardduty_email"])
+    rule = _flat(_blocks(text, "resource", "aws_cloudwatch_event_rule")["guardduty"])
+    assert 'source = ["aws.guardduty"]' in rule and '"GuardDuty Finding"' in rule
+    pub = _flat(_blocks(text, "data", "aws_iam_policy_document")["guardduty_topic"])
+    assert '"events.amazonaws.com"' in pub and "aws_cloudwatch_event_rule.guardduty[0].arn" in pub
+
+
+def test_bh3_infra_3_is_decided_in_the_threat_model():
+    doc = (Path(__file__).resolve().parents[1] / "docs/threat-model.md").read_text()
+    rows = re.findall(r"^\| BH3-INFRA-3 \|.*$", doc, re.M)
+    assert len(rows) == 1, rows
+    assert "test_bh3_infra_3_" in rows[0]
+    open_part = doc.split("### Open, needs decision", 1)[1].split("\n## ", 1)[0]
+    assert "BH3-INFRA-3" not in open_part and "recovery_window_in_days = 0" not in open_part
+
+
+# ---- The credentials secret can be restored for 7 days after a delete ---------------------------------
+
+def test_the_credentials_secret_has_a_7_day_recovery_window_and_the_docs_say_how_to_recreate():
+    """`recovery_window_in_days = 0` let a destroy, or anyone with secretsmanager:DeleteSecret,
+    remove every generated credential (the master key among them) at once, for good."""
+    secrets_ = {}
+    for f in (TF_ROOT / "staging").glob("*.tf"):
+        secrets_.update(_blocks(f.read_text(), "resource", "aws_secretsmanager_secret"))
+    assert "control_plane" in secrets_
+    for name, body in secrets_.items():
+        assert re.search(r"recovery_window_in_days\s*=\s*7\b", body), name
+    readme = (Path(__file__).resolve().parents[1] / "deploy/aws/README.md").read_text()
+    teardown = readme.split("### Tear down", 1)[1]
+    assert "restore-secret" in teardown and "--force-delete-without-recovery" in teardown
+    shutdown = (Path(__file__).resolve().parents[1] / "deploy/aws/shutdown.sh").read_text()
+    destroy = shutdown.split("\ndestroy() {", 1)[1]
+    assert "restore-secret" in destroy and "--force-delete-without-recovery" in destroy
 
 
 # ---- BH3-INFRA-5: the AWS-integration role never assumes roles in Strata's own account ----------------
