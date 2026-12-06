@@ -721,6 +721,11 @@ def test_deploy_sh_applies_both_files_and_cleans_up_every_kind():
         assert res in _function("policies_cmd"), res  # policies remove
     # The new ones only report in stage 1: not ready is a warning, never a stop.
     assert "conditionStatus.ready" in fn and "WARNING: not every" in fn
+    # Kyverno re-checks a policy's readiness only when it changes: a new chart or values re-stamps
+    # every one (staging, 2026-12-06: a permission added by the values stayed unseen).
+    stamp = fn.index('"policies.strata/kyverno=$kyverno_stamp"')
+    assert '$KYVERNO_CHART_VERSION-$(sha256sum "$HERE/policies/kyverno-values.yaml"' in fn
+    assert stamp < fn.index("conditionStatus.ready")
 
 
 def test_the_parity_job_runs_the_pinned_cli_offline():

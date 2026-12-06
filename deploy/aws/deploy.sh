@@ -3641,9 +3641,15 @@ policies() {  # policies <slot>: Kyverno and the ClusterPolicies, in the current
   # Ready: Kyverno has registered the policies' webhooks (in Enforce, nothing slips in before).
   kubectl wait --for=condition=Ready clusterpolicy -l app.kubernetes.io/managed-by=deploy.sh --timeout=3m
   # The policies.kyverno.io ones only report (stage 1 of the migration): one not ready is a warning,
-  # not a stop, since it refuses nothing.
+  # not a stop, since it refuses nothing. Kyverno checks a policy's readiness (its reports
+  # controller's permissions among it) only when the policy changes, so each carries the chart
+  # version and its values' hash: a new chart or new RBAC in the values has every one re-checked.
+  local kyverno_stamp
+  kyverno_stamp="$KYVERNO_CHART_VERSION-$(sha256sum "$HERE/policies/kyverno-values.yaml" | cut -c1-12)"
   for res in validatingpolicies.policies.kyverno.io imagevalidatingpolicies.policies.kyverno.io; do
     [ -n "$(kubectl get "$res" -l app.kubernetes.io/managed-by=deploy.sh -o name 2>/dev/null)" ] || continue
+    kubectl annotate "$res" -l app.kubernetes.io/managed-by=deploy.sh --overwrite \
+      "policies.strata/kyverno=$kyverno_stamp" >/dev/null || log "WARNING: couldn't stamp the $res"
     kubectl wait --for=jsonpath='{.status.conditionStatus.ready}'=true "$res" \
         -l app.kubernetes.io/managed-by=deploy.sh --timeout=3m >/dev/null \
       || log "WARNING: not every $res is ready (kubectl get $res): they only report, so the deploy goes on"
