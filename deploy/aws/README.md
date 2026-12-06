@@ -1159,6 +1159,14 @@ old group. No quota increase.
 
 - No switchover in progress and no `staging` workflow run; keep `CP_POLICY_MODE` as it is (Audit).
 
+**All four steps in one command**, from this checkout on the machine you apply staging's Terraform
+from: `deploy/aws/deploy.sh phase2`. It runs steps 1 to 4 below in order and applies each Terraform
+plan only when `phase2_plan.py` finds it exactly as described there (anything else, above all
+anything about the `default` group in apply 1, stops it before the apply). It stops at the first
+failed check, forcing nothing; run it again after fixing the cause (applies already made and nodes
+already drained are skipped). At the end it sets `legacy_node_group = false` in `terraform.tfvars`.
+About an hour. The steps, to run by hand instead or to follow what it does:
+
 **1. Terraform, apply 1** (both regions): the file system policy and the `hardened` group.
 
 - `aws_efs_file_system_policy.this`: deny any request without TLS (`aws:SecureTransport` false), and
@@ -1968,6 +1976,7 @@ lifecycle rule do it, then destroy again.
 | `netpol_check.py`, `k8s/netpol_probe.py` | `deploy.sh netpol-check`: its judgements over kubectl's and the AWS CLI's output, and the probes it runs in pods ([Turning on NetworkPolicy enforcement](#turning-on-networkpolicy-enforcement)) |
 | `efs_imds.py` | The EFS volumes' mount options (`deploy.sh` adds them to existing volumes) and `deploy.sh efs-imds-check`'s judgements; its probe is `k8s/netpol_probe.py imds` ([EFS and the metadata service](#efs-and-the-metadata-service)) |
 | `node_swap.py` | `deploy.sh node-swap`'s judgements: which nodes are old and new, whether the new ones are ready in every zone, the drain order and the engine's switchover target ([EFS and the metadata service](#efs-and-the-metadata-service), phase 2) |
+| `phase2_plan.py` | `deploy.sh phase2`'s check that each Terraform plan of phase 2 is exactly what that step should change, before it is applied |
 | `external_secrets.py` | The External Secrets Operator's `SecretStore` and `ExternalSecret` for each region and role (`deploy.sh` renders them) |
 | `mail.py` | Outbound email: the mail server for each mode (Mailpit, or Postfix to SES or direct), its Service and NetworkPolicy, the control plane's SMTP settings, and `mail check`'s DNS checks (`deploy.sh mail` renders them) |
 | `cache.py` | Strata Cache: `valkey.conf` with the platform users' password hashes, the TLS proxy's Service (a Network Load Balancer on staging) and its address (`deploy.sh strata_cache` renders them; off on staging unless `enable_strata_cache`) |

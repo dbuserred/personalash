@@ -670,3 +670,73 @@ def test_phase2_node_swap_in_deploy_sh_is_ordered_and_forces_nothing():
     assert body.count("node_swap_settle") >= 2                       # after the switchover and after each drain
     header = DEPLOY.splitlines()[1:int(re.search(r"sed -n '2,(\d+)p' \"\$0\"", DEPLOY).group(1))]
     assert any("deploy.sh node-swap <primary|recovery>" in ln for ln in header)
+
+
+def _phase2_plan():
+    spec = importlib.util.spec_from_file_location("phase2_plan", AWS / "phase2_plan.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _tfplan(*changes):
+    return {"resource_changes": [{"address": a, "mode": "managed", "change": {"actions": acts}} for a, acts in changes]
+            + [{"address": "module.primary.data.aws_iam_policy_document.efs", "mode": "data", "change": {"actions": ["read"]}}]}
+
+
+def _group(region, which, n=6):
+    names = ["aws_launch_template.this[0]", "aws_eks_node_group.this[0]", "aws_iam_role.this[0]",
+             'aws_iam_role_policy_attachment.this["AmazonEKSWorkerNodePolicy"]',
+             'aws_iam_role_policy_attachment.this["AmazonEC2ContainerRegistryReadOnly"]',
+             'aws_iam_role_policy_attachment.this["AmazonEKS_CNI_Policy"]'][:n]
+    return [f'{region}.module.eks.module.eks_managed_node_group["{which}"].{r}' for r in names]
+
+
+def test_phase2_plan_check_apply_1_allows_only_the_policy_and_the_new_group():
+    pp = _phase2_plan()
+    good = [(f"{r}.aws_efs_file_system_policy.this", ["create"]) for r in ("module.primary", "module.recovery")]
+    good += [(a, ["create"]) for r in ("module.primary", "module.recovery") for a in _group(r, "hardened")]
+    changes, bad = pp.check(_tfplan(*good), "add-group")
+    assert bad == [] and len(changes) == 14
+    # Anything touching the old group, any update, any destroy, or a region missing: refused.
+    for extra in ([(_group("module.primary", "default", 1)[0], ["update"])],
+                  [("module.primary.module.vpc.aws_vpc.this[0]", ["delete", "create"])],
+                  [("module.recovery.aws_s3_bucket.flow_logs", ["update"])]):
+        assert pp.check(_tfplan(*good, *extra), "add-group")[1], extra
+    assert pp.check(_tfplan(*[g for g in good if not g[0].startswith("module.recovery")]), "add-group")[1]
+
+
+def test_phase2_plan_check_apply_2_allows_only_the_old_groups_removal_and_the_policy_update():
+    pp = _phase2_plan()
+    good = [(f"{r}.aws_efs_file_system_policy.this", ["update"]) for r in ("module.primary", "module.recovery")]
+    good += [(a, ["delete"]) for r in ("module.primary", "module.recovery") for a in _group(r, "default")]
+    assert pp.check(_tfplan(*good), "remove-group")[1] == []
+    for extra in ([(_group("module.primary", "hardened", 1)[0], ["delete"])],
+                  [("module.primary.module.eks.aws_eks_cluster.this[0]", ["update"])]):
+        assert pp.check(_tfplan(*good, *extra), "remove-group")[1], extra
+    # Nothing to change at all: the step is done (exit 3, skipped), never "OK".
+    import contextlib
+    import io
+    import sys
+    with contextlib.redirect_stdout(io.StringIO()):
+        old_stdin = sys.stdin
+        try:
+            sys.stdin = io.StringIO(json.dumps(_tfplan()))
+            assert pp.main(["phase2_plan.py", "remove-group"]) == 3
+        finally:
+            sys.stdin = old_stdin
+
+
+def test_phase2_command_applies_only_checked_plans_in_order():
+    body = _function("phase2")
+    steps = ["phase2_apply add-group", "phase2_wait_nodes recovery", "phase2_wait_nodes primary", "node_swap recovery",
+             "node_swap primary", "efs_imds_check recovery", "netpol_check primary", "phase2_apply remove-group"]
+    idx = [body.index(s) for s in steps]
+    assert idx == sorted(idx), steps                                  # the four steps in order
+    assert "-var legacy_node_group=false" in body and "legacy_node_group = false" in body
+    apply = _function("phase2_apply")
+    i_show, i_check, i_apply = apply.index("terraform show -json"), apply.index("phase2_plan.py"), apply.index("terraform apply")
+    assert i_show < i_check < i_apply                                 # checked before any apply
+    assert "0) ( cd \"$tf\" && terraform apply -input=false \"$plan\" )" in apply and "3) log" in apply
+    assert "-auto-approve" not in apply                               # a saved plan only, never a fresh one
+    assert 'phase2) phase2 ;;' in DEPLOY

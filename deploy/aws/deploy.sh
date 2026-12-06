@@ -85,6 +85,8 @@
 #                                   phase 2's hop limit: every pod from the old node group to 'hardened', one
 #                                   node at a time (the engine's primary switched over first); then
 #                                   legacy_node_group = false removes the old nodes
+#   deploy/aws/deploy.sh phase2     all of phase 2 from the operator machine: Terraform (each plan checked
+#                                   first), node-swap in both regions, the checks, Terraform again
 #
 # The tour, tokens, operator-token, report and console-service always use the region that writes.
 #
@@ -2600,6 +2602,70 @@ node_swap_settle() {  # node_swap_settle <what>: the engine has every instance r
   die "not settled 15 minutes after $what (pending pods: $pending; engine ready: $ready/$want). Nothing further was drained; the old nodes stay cordoned. Look at the pods above; to undo, kubectl uncordon each old node"
 }
 
+# ---- phase2: all of phase 2 in one command (README, "EFS and the metadata service") ------------------
+# Terraform apply 1 (the file system policy, the hardened node groups), node-swap in both regions, the
+# checks, Terraform apply 2 (the old node groups go). Each apply only when phase2_plan.py finds its plan
+# exactly as expected; every step stops the whole run on a surprise, with nothing forced. Run again
+# after a stop: an apply already made and a node already drained are skipped. Run it from this
+# checkout on the operator machine (Terraform's own credentials and terraform.tfvars).
+phase2_apply() {  # phase2_apply <add-group|remove-group> <deployer role ARN> [terraform plan args...]
+  local step=$1 role=$2 tf="$HERE/terraform/staging" plan rc
+  shift 2
+  plan="phase2-$step.plan"
+  ( cd "$tf" && terraform init -input=false >/dev/null && \
+    terraform plan -input=false -no-color -var deployer_role_arn="$role" "$@" -out "$plan" | grep -E '^(Plan:|No changes)' ) \
+    || die "phase2: terraform plan failed in $tf (run it by hand to see why); nothing was applied"
+  rc=0; ( cd "$tf" && terraform show -json "$plan" ) | python3 "$HERE/phase2_plan.py" "$step" || rc=$?
+  case "$rc" in
+    0) ( cd "$tf" && terraform apply -input=false "$plan" ) || die "phase2: terraform apply ($step) failed; run deploy.sh phase2 again once the cause is fixed" ;;
+    3) log "phase2: $step is already applied" ;;
+    *) rm -f "$tf/$plan"; die "phase2: the $step plan is not what phase 2 should change (above); nothing was applied. Send it to whoever reviews staging changes" ;;
+  esac
+  rm -f "$tf/$plan"
+}
+
+phase2_wait_nodes() {  # phase2_wait_nodes <primary|recovery>: the hardened group has 3 ready nodes in every zone
+  local slot=$1 i
+  use_cluster "$slot"
+  for i in $(seq 1 120); do
+    if node_swap_state | python3 "$HERE/node_swap.py" plan >/dev/null; then log "the $slot region's hardened nodes are ready"; return 0; fi
+    sleep 10
+  done
+  node_swap_state | python3 "$HERE/node_swap.py" plan | python3 -c 'import json,sys; [print("  - " + p) for p in json.load(sys.stdin)["problems"]]' >&2 || true
+  die "phase2: the $slot region's hardened nodes weren't ready after 20 minutes (above; a vCPU quota too small shows as nodes that never join). Nothing was moved; the old nodes run everything"
+}
+
+phase2() {
+  local role tfvars="$HERE/terraform/staging/terraform.tfvars"
+  command -v terraform >/dev/null || die "phase2 runs Terraform: run it on the machine you apply staging's Terraform from"
+  load_config
+  role="$(aws iam get-role --role-name "cp-$ENV_NAME-deployer" --query Role.Arn --output text)" || die "phase2: can't read the deploy role cp-$ENV_NAME-deployer"
+  log "phase 2 of the EFS and metadata-service hardening: about an hour. Don't run the staging workflow meanwhile"
+  log "step 1 of 4: Terraform adds the file system policy and the hardened node group in both regions"
+  phase2_apply add-group "$role"
+  phase2_wait_nodes recovery
+  phase2_wait_nodes primary
+  log "step 2 of 4: every pod onto the hardened nodes, the standby region first"
+  node_swap recovery
+  node_swap primary
+  log "step 3 of 4: checks in both regions"
+  efs_imds_check recovery
+  efs_imds_check primary
+  netpol_check recovery
+  netpol_check primary
+  log "step 4 of 4: Terraform removes the old node groups"
+  phase2_apply remove-group "$role" -var legacy_node_group=false
+  if [ -f "$tfvars" ] && ! grep -Eq '^[[:space:]]*legacy_node_group[[:space:]]*=' "$tfvars"; then
+    printf '\n# deploy.sh phase2: the old node groups are gone (deploy/aws/README.md, "EFS and the metadata service")\nlegacy_node_group = false\n' >>"$tfvars"
+    log "terraform.tfvars: legacy_node_group = false added, so a later apply doesn't bring the old group back"
+  elif [ ! -f "$tfvars" ] || ! grep -Eq '^[[:space:]]*legacy_node_group[[:space:]]*=[[:space:]]*false' "$tfvars"; then
+    log "set legacy_node_group = false in $tfvars, or a later apply brings the old node group back"
+  fi
+  efs_imds_check recovery
+  efs_imds_check primary
+  log "phase 2 is done in both regions"
+}
+
 node_swap() {  # node_swap <primary|recovery>
   local mode=${1:-} plan rc old order node primary on tgt i
   case "$mode" in primary|recovery) ;; *) die "usage: deploy/aws/deploy.sh node-swap <primary|recovery> (staging only)" ;; esac
@@ -3735,5 +3801,6 @@ case "$cmd" in
   netpol-check) netpol_check "${arg:-primary}" ;;
   efs-imds-check) efs_imds_check "${arg:-primary}" ;;
   node-swap) node_swap "${arg:-}" ;;
-  *) sed -n '2,87p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  phase2) phase2 ;;
+  *) sed -n '2,89p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
