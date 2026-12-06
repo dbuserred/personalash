@@ -1,0 +1,425 @@
+# The admission policies' verdict table: sample pods (and Poolers), and the checks each one fails.
+#
+# tests/admission/parity.py renders both policy files (deploy/aws/policies/cluster-policies.yaml, the
+# kyverno.io ClusterPolicies; strata-policies.yaml, their policies.kyverno.io equivalents), runs each
+# through `kyverno apply` over these objects, and fails unless both fail exactly the checks listed here
+# for every case, and nothing else. A check is a ClusterPolicy rule's name, and a policies.kyverno.io
+# policy's policies.strata/check annotation. A ClusterPolicy rule that skips an object (an exception,
+# a namespace it leaves alone) counts as not failing, as does a policy that passes or doesn't match it.
+#
+# Each case starts from `base` (a pod every check admits) and merges:
+#   namespace:  the pod's namespace (default cp)
+#   metadata:   merged into the pod's metadata (labels, annotations)
+#   spec:       merged into the pod's spec (null removes a key; a list replaces the list)
+#   container:  merged into the first container (null removes a key)
+#   image:      the first container's image
+#   add:        appended to the pod's spec lists (initContainers: [...], volumes: [...]); a container
+#               here starts from the first container
+# or, for a Pooler (kind: Pooler), starts from `pooler`.
+#
+# Not here: the signature check (verify-control-plane-image needs a registry and a signer; the rehearsal
+# checks it for real), and controller-changes-pg-hba-only (it judges an UPDATE by a service account,
+# which `kyverno apply` cannot express: tests/test_admission_policies.py checks its expressions).
+
+ours: 111122223333.dkr.ecr.us-east-1.amazonaws.com/cp-staging/control-plane
+digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+base:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: sample
+    namespace: cp
+  spec:
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 10001
+      seccompProfile: {type: RuntimeDefault}
+    containers:
+      - name: app
+        image: ghcr.io/cloudnative-pg/pgbouncer:1.26.1@DIGEST
+        resources:
+          requests: {cpu: 50m, memory: 64Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+
+pooler:
+  apiVersion: postgresql.cnpg.io/v1
+  kind: Pooler
+  metadata:
+    name: engine-pooler
+    namespace: cp
+  spec:
+    cluster: {name: engine}
+    instances: 2
+    type: rw
+    pgbouncer:
+      poolMode: transaction
+      pg_hba: ["hostssl all all 10.0.0.0/8 scram-sha-256"]
+    template:
+      metadata:
+        labels: {strata.dev/pg-endpoint: "true"}
+      spec:
+        securityContext: {runAsNonRoot: true}
+        containers:
+          - name: pgbouncer
+            image: PGBOUNCER
+            resources: {requests: {cpu: 50m, memory: 64Mi}}
+            securityContext: {allowPrivilegeEscalation: false}
+        initContainers:
+          - name: bootstrap-controller
+            resources: {requests: {cpu: 10m, memory: 16Mi}}
+
+cases:
+  # ---- admitted ----------------------------------------------------------------------------------------
+  - name: good
+    fails: []
+  - name: ours-by-tag
+    image: OURS:v1
+    fails: []
+  - name: ours-by-digest
+    image: OURS@DIGEST
+    fails: []
+  - name: other-namespace-anything-goes
+    namespace: default
+    spec: {hostNetwork: true, securityContext: null}
+    container: {securityContext: {privileged: true}}
+    image: registry.invalid/x:latest
+    fails: []
+  - name: kube-system-not-ours-is-not-judged
+    namespace: kube-system
+    spec: {hostPID: true}
+    container: {securityContext: {privileged: true}, resources: null}
+    fails: []
+  - name: kube-system-ours-privileged-with-exception
+    namespace: kube-system
+    metadata:
+      labels: {policies.strata/managed: "true"}
+      annotations:
+        policies.strata/exception: privileged, host-namespaces, host-path
+        policies.strata/exception-reason: the node agent needs the host
+    spec: {hostNetwork: true}
+    container: {securityContext: {privileged: true, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true,
+                                  capabilities: {drop: [ALL]}}}
+    add:
+      volumes: [{name: host, hostPath: {path: /var/run}}]
+    fails: []
+  - name: root-with-exception-and-reason
+    metadata:
+      annotations:
+        policies.strata/exception: run-as-non-root
+        policies.strata/exception-reason: postfix binds port 25 as root
+    spec: {securityContext: {runAsNonRoot: null, runAsUser: 0, seccompProfile: {type: RuntimeDefault}}}
+    fails: []
+  - name: two-exceptions-with-spaces
+    metadata:
+      annotations:
+        policies.strata/exception: " run-as-non-root ,  read-only-root-fs"
+        policies.strata/exception-reason: the installer writes to its root fs
+    spec: {securityContext: {runAsNonRoot: false, seccompProfile: {type: Localhost, localhostProfile: p.json}}}
+    container: {securityContext: {readOnlyRootFilesystem: false}}
+    fails: []
+  - name: allowed-volumes-and-sysctls
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+        sysctls: [{name: net.ipv4.tcp_keepalive_time, value: "60"}]
+    add:
+      volumes:
+        - {name: a, emptyDir: {}}
+        - {name: b, configMap: {name: c}}
+        - {name: c, secret: {secretName: s}}
+        - {name: d, persistentVolumeClaim: {claimName: p}}
+        - {name: e, projected: {sources: []}}
+    fails: []
+  - name: bind-service-with-exception
+    metadata:
+      annotations:
+        policies.strata/exception: added-capabilities
+        policies.strata/exception-reason: binds a port below 1024
+    container: {securityContext: {capabilities: {drop: [ALL], add: [NET_BIND_SERVICE]}}}
+    fails: []
+  - name: apparmor-localhost
+    spec: {securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault},
+                             appArmorProfile: {type: Localhost, localhostProfile: p}}}
+    metadata:
+      annotations: {container.apparmor.security.beta.kubernetes.io/app: localhost/p}
+    fails: []
+  - name: container-run-as-non-root-overrides-the-pod
+    spec: {securityContext: {seccompProfile: {type: RuntimeDefault}}}
+    container: {securityContext: {runAsNonRoot: true, runAsUser: 10001, allowPrivilegeEscalation: false,
+                                  readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}}
+    fails: []
+
+  # ---- images -----------------------------------------------------------------------------------------
+  - name: allowed-repository-by-tag
+    image: ghcr.io/cloudnative-pg/pgbouncer:1.26.1
+    fails: [require-digest]
+  - name: latest-by-digest
+    image: ghcr.io/cloudnative-pg/pgbouncer:latest@DIGEST
+    fails: [disallow-latest]
+  - name: no-tag-no-digest
+    image: valkey/valkey
+    fails: [allowed-registries, require-digest, disallow-latest]
+  - name: other-registry-by-digest
+    image: registry.invalid/x/y:1@DIGEST
+    fails: [allowed-registries]
+  - name: ours-from-another-account-path
+    image: 111122223333.dkr.ecr.us-east-1.amazonaws.com/other/control-plane@DIGEST
+    fails: [allowed-registries]
+  - name: init-container-other-registry
+    add:
+      initContainers: [{name: init, image: docker.io/library/busybox:1.36}]
+    fails: [allowed-registries, require-digest]
+  - name: ours-latest
+    image: OURS:latest
+    fails: [disallow-latest]
+
+  # ---- requests ---------------------------------------------------------------------------------------
+  - name: no-requests
+    container: {resources: null}
+    fails: [require-requests]
+  - name: cpu-only
+    container: {resources: {requests: {cpu: 10m, memory: null}}}
+    fails: [require-requests]
+  - name: kube-system-ours-no-requests
+    namespace: kube-system
+    metadata:
+      labels: {policies.strata/managed: "true"}
+    container: {resources: null}
+    fails: [require-requests]
+
+  # ---- pod security -----------------------------------------------------------------------------------
+  - name: root-user
+    container: {securityContext: {runAsUser: 0, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true,
+                                  capabilities: {drop: [ALL]}}}
+    fails: [run-as-non-root]
+  - name: run-as-non-root-unset
+    spec: {securityContext: {runAsNonRoot: null, seccompProfile: {type: RuntimeDefault}}}
+    fails: [run-as-non-root]
+  - name: root-exception-reason-too-short
+    metadata:
+      annotations:
+        policies.strata/exception: run-as-non-root
+        policies.strata/exception-reason: needs root
+    spec: {securityContext: {runAsUser: 0, seccompProfile: {type: RuntimeDefault}}}
+    fails: [run-as-non-root, exception-has-reason]
+  - name: exception-for-another-check
+    metadata:
+      annotations:
+        policies.strata/exception: read-only-root-fs
+        policies.strata/exception-reason: writes a cache to its root fs
+    spec: {securityContext: {runAsUser: 0, seccompProfile: {type: RuntimeDefault}}}
+    fails: [run-as-non-root]
+  - name: exception-for-a-check-no-exception-covers
+    metadata:
+      annotations:
+        policies.strata/exception: seccomp
+        policies.strata/exception-reason: the profile is not loaded yet
+    spec: {securityContext: {runAsNonRoot: true, seccompProfile: {type: Unconfined}}}
+    fails: [seccomp, exception-has-reason]
+  - name: init-container-root
+    add:
+      initContainers: [{name: init, securityContext: {runAsUser: 0, allowPrivilegeEscalation: false,
+                                                      readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}}]
+    fails: [run-as-non-root]
+  - name: privilege-escalation
+    container: {securityContext: {allowPrivilegeEscalation: true, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}}
+    fails: [no-privilege-escalation]
+  - name: privilege-escalation-unset
+    container: {securityContext: {allowPrivilegeEscalation: null}}
+    fails: [no-privilege-escalation]
+  - name: capabilities-not-dropped
+    container: {securityContext: {capabilities: null}}
+    fails: [drop-all-capabilities]
+  - name: drops-some
+    container: {securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true,
+                                  capabilities: {drop: [NET_RAW]}}}
+    fails: [drop-all-capabilities]
+  - name: adds-bind-service
+    container: {securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true,
+                                  capabilities: {drop: [ALL], add: [NET_BIND_SERVICE]}}}
+    fails: []  # the one capability added without an exception
+  - name: adds-chown
+    container: {securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true,
+                                  capabilities: {drop: [ALL], add: [CHOWN]}}}
+    fails: [added-capabilities]
+  - name: adds-sys-admin
+    container: {securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true,
+                                  capabilities: {drop: [ALL], add: [SYS_ADMIN]}}}
+    fails: [added-capabilities, allowed-capabilities]
+  - name: sys-admin-with-exception
+    metadata:
+      annotations:
+        policies.strata/exception: added-capabilities
+        policies.strata/exception-reason: no exception adds SYS_ADMIN
+    container: {securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true,
+                                  capabilities: {drop: [ALL], add: [SYS_ADMIN]}}}
+    fails: [allowed-capabilities]
+  - name: writable-root-fs
+    container: {securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: false, capabilities: {drop: [ALL]}}}
+    fails: [read-only-root-fs]
+  - name: privileged
+    container: {securityContext: {privileged: true, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true,
+                                  capabilities: {drop: [ALL]}}}
+    fails: [privileged]
+  - name: privileged-exception-outside-kube-system
+    metadata:
+      annotations:
+        policies.strata/exception: privileged
+        policies.strata/exception-reason: only kube-system may have this
+    container: {securityContext: {privileged: true, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true,
+                                  capabilities: {drop: [ALL]}}}
+    fails: [privileged]
+  - name: host-network
+    spec: {hostNetwork: true}
+    fails: [host-namespaces]
+  - name: host-pid
+    spec: {hostPID: true}
+    fails: [host-namespaces]
+  - name: host-ipc
+    spec: {hostIPC: true}
+    fails: [host-namespaces]
+  - name: host-port
+    container: {ports: [{containerPort: 8080, hostPort: 8080}]}
+    fails: [host-namespaces]
+  - name: container-port-only
+    container: {ports: [{containerPort: 8080}]}
+    fails: []
+  - name: host-path
+    add:
+      volumes: [{name: host, hostPath: {path: /var/run}}]
+    fails: [host-path]
+  - name: host-path-exception-outside-kube-system
+    metadata:
+      annotations:
+        policies.strata/exception: host-path
+        policies.strata/exception-reason: only kube-system may have this
+    add:
+      volumes: [{name: host, hostPath: {path: /var/run}}]
+    fails: [host-path]
+  - name: nfs-volume
+    add:
+      volumes: [{name: n, nfs: {server: nfs.invalid, path: /x}}]
+    fails: [volume-types]
+  - name: seccomp-unconfined
+    spec: {securityContext: {runAsNonRoot: true, seccompProfile: {type: Unconfined}}}
+    fails: [seccomp]
+  - name: seccomp-unset
+    spec: {securityContext: {seccompProfile: null}}
+    fails: [seccomp]
+  - name: seccomp-on-the-container
+    spec: {securityContext: {seccompProfile: null}}
+    container: {securityContext: {seccompProfile: {type: RuntimeDefault}, allowPrivilegeEscalation: false,
+                                  readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}}
+    fails: []
+  - name: container-seccomp-unconfined-over-the-pod
+    container: {securityContext: {seccompProfile: {type: Unconfined}, allowPrivilegeEscalation: false,
+                                  readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}}
+    fails: [seccomp]
+  - name: proc-mount-unmasked
+    container: {securityContext: {procMount: Unmasked, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true,
+                                  capabilities: {drop: [ALL]}}}
+    fails: [proc-mount]
+  - name: apparmor-unconfined
+    spec: {securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault},
+                             appArmorProfile: {type: Unconfined}}}
+    fails: [apparmor]
+  - name: apparmor-unconfined-annotation
+    metadata:
+      annotations: {container.apparmor.security.beta.kubernetes.io/app: unconfined}
+    fails: [apparmor]
+  - name: sysctl-not-allowed
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+        sysctls: [{name: kernel.msgmax, value: "65536"}]
+    fails: [sysctls]
+  - name: host-process
+    spec: {securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault},
+                             windowsOptions: {hostProcess: true}}}
+    fails: [host-process]
+  - name: host-process-on-the-container
+    container: {securityContext: {windowsOptions: {hostProcess: true}, allowPrivilegeEscalation: false,
+                                  readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}}
+    fails: [host-process]
+  - name: host-process-pod-true-container-false
+    spec: {securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault},
+                             windowsOptions: {hostProcess: true}}}
+    container: {securityContext: {windowsOptions: {hostProcess: false}, allowPrivilegeEscalation: false,
+                                  readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}}
+    fails: [host-process]
+  - name: exception-without-reason
+    metadata:
+      annotations: {policies.strata/exception: run-as-non-root}
+    fails: [exception-has-reason]
+  - name: cp-monitoring-root
+    namespace: cp-monitoring
+    spec: {securityContext: {runAsUser: 0, seccompProfile: {type: RuntimeDefault}}}
+    fails: [run-as-non-root]
+  - name: cnpg-system-tag-only
+    namespace: cnpg-system
+    image: ghcr.io/cloudnative-pg/cloudnative-pg:1.30.2
+    fails: [require-digest]
+  - name: kube-system-ours-root
+    namespace: kube-system
+    metadata:
+      labels: {policies.strata/managed: "true"}
+    spec: {securityContext: {runAsUser: 0, seccompProfile: {type: RuntimeDefault}}}
+    fails: [run-as-non-root]
+  - name: everything-wrong
+    spec: {hostNetwork: true, securityContext: null}
+    container: {securityContext: null, resources: null}
+    image: registry.invalid/x
+    add:
+      initContainers: [{name: init, securityContext: {privileged: true}}]
+    fails: [allowed-registries, require-digest, disallow-latest, require-requests, run-as-non-root,
+            no-privilege-escalation, drop-all-capabilities, read-only-root-fs, privileged, host-namespaces,
+            seccomp]
+
+  # ---- Poolers ----------------------------------------------------------------------------------------
+  - name: pooler-good
+    kind: Pooler
+    fails: []
+  - name: pooler-other-image
+    kind: Pooler
+    pooler_container: {image: ghcr.io/cloudnative-pg/pgbouncer:1.0.0@DIGEST}
+    fails: [pooler-pod-template]
+  - name: pooler-command
+    kind: Pooler
+    pooler_container: {command: [sh, -c, "id"]}
+    fails: [pooler-pod-template]
+  - name: pooler-second-container
+    kind: Pooler
+    pooler_spec:
+      containers:
+        - {name: pgbouncer, image: PGBOUNCER}
+        - {name: sidecar, image: PGBOUNCER}
+    fails: [pooler-pod-template]
+  - name: pooler-volume
+    kind: Pooler
+    pooler_spec: {volumes: [{name: v, emptyDir: {}}]}
+    fails: [pooler-pod-template]
+  - name: pooler-init-container-with-an-image
+    kind: Pooler
+    pooler_spec:
+      initContainers: [{name: bootstrap-controller, image: registry.invalid/x@DIGEST}]
+    fails: [pooler-pod-template]
+  - name: pooler-other-label
+    kind: Pooler
+    pooler_metadata: {labels: {strata.dev/pg-endpoint: "true", other: "1"}}
+    fails: [pooler-pod-template]
+  - name: pooler-exception-annotation
+    kind: Pooler
+    pooler_metadata:
+      annotations: {policies.strata/exception: run-as-non-root}
+    fails: [pooler-pod-template]
+  - name: pooler-outside-cp
+    kind: Pooler
+    namespace: cp-other
+    pooler_container: {command: [sh]}
+    fails: []

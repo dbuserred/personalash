@@ -3621,16 +3621,33 @@ policies() {  # policies <slot>: Kyverno and the ClusterPolicies, in the current
     fi
   fi
   # kubectl reads the YAML (no PyYAML needed); policies.py sets the mode and the environment.
+  # Both files: the ClusterPolicies, and their policies.kyverno.io/v1 equivalents (strata-policies.yaml),
+  # which run in Audit beside them until the migration's stage 2 (policies.py --cel-mode; README,
+  # "Admission policies"). The chart installs the policies.kyverno.io CRDs kubectl needs for them.
   rendered="$(kubectl create --dry-run=client -o json -f "$HERE/policies/cluster-policies.yaml" \
+      -f "$HERE/policies/strata-policies.yaml" \
     | python3 "$HERE/policies.py" render "$mode" "$env" "${extra[@]}")" || die "couldn't render the admission policies"
   printf '%s\n' "$rendered" | kubectl apply -f -
   # A policy deploy.sh no longer renders (the signature policy, in a rehearsal without a key) goes.
-  keep="$(printf '%s\n' "$rendered" | python3 -c 'import json,sys; print(" ".join(i["metadata"]["name"] for i in json.load(sys.stdin)["items"]))')"
-  for p in $(kubectl get clusterpolicy -l app.kubernetes.io/managed-by=deploy.sh -o jsonpath='{.items[*].metadata.name}'); do
-    case " $keep " in *" $p "*) ;; *) kubectl delete clusterpolicy "$p" ;; esac
+  keep="$(printf '%s\n' "$rendered" | python3 -c 'import json,sys; print(" ".join(i["kind"] + "/" + i["metadata"]["name"] for i in json.load(sys.stdin)["items"]))')"
+  local kind res
+  for kind in ClusterPolicy:clusterpolicies.kyverno.io ValidatingPolicy:validatingpolicies.policies.kyverno.io \
+      ImageValidatingPolicy:imagevalidatingpolicies.policies.kyverno.io; do
+    res=${kind#*:}; kind=${kind%%:*}
+    for p in $(kubectl get "$res" -l app.kubernetes.io/managed-by=deploy.sh -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+      case " $keep " in *" $kind/$p "*) ;; *) kubectl delete "$res" "$p" ;; esac
+    done
   done
   # Ready: Kyverno has registered the policies' webhooks (in Enforce, nothing slips in before).
   kubectl wait --for=condition=Ready clusterpolicy -l app.kubernetes.io/managed-by=deploy.sh --timeout=3m
+  # The policies.kyverno.io ones only report (stage 1 of the migration): one not ready is a warning,
+  # not a stop, since it refuses nothing.
+  for res in validatingpolicies.policies.kyverno.io imagevalidatingpolicies.policies.kyverno.io; do
+    [ -n "$(kubectl get "$res" -l app.kubernetes.io/managed-by=deploy.sh -o name 2>/dev/null)" ] || continue
+    kubectl wait --for=jsonpath='{.status.conditionStatus.ready}'=true "$res" \
+        -l app.kubernetes.io/managed-by=deploy.sh --timeout=3m >/dev/null \
+      || log "WARNING: not every $res is ready (kubectl get $res): they only report, so the deploy goes on"
+  done
 }
 
 policies_report() {  # in the current cluster: the failures the PolicyReports hold (POLICY_STRICT: exit 1 if any)
@@ -3688,7 +3705,7 @@ policies_selftest() {  # in the current cluster, in Enforce: the policies admit 
 }
 
 policies_cmd() {  # policies [install|report|selftest|remove] [primary|recovery|rehearsal]
-  local sub=${1:-report} slot=${2:-primary} p
+  local sub=${1:-report} slot=${2:-primary} p res
   case "$sub" in primary|recovery|rehearsal) slot=$sub; sub=${2:-report} ;; esac
   case "$slot" in
     primary|recovery) load_config; use_cluster "$slot" ;;
@@ -3702,8 +3719,10 @@ policies_cmd() {  # policies [install|report|selftest|remove] [primary|recovery|
     remove)
       # The emergency stop: nothing is checked any more. Kyverno stays; the next deploy puts the
       # policies back unless it runs with CP_POLICY_MODE=off (README, "Admission policies").
-      for p in $(kubectl get clusterpolicy -l app.kubernetes.io/managed-by=deploy.sh -o jsonpath='{.items[*].metadata.name}'); do
-        kubectl delete clusterpolicy "$p"
+      for res in clusterpolicies.kyverno.io validatingpolicies.policies.kyverno.io imagevalidatingpolicies.policies.kyverno.io; do
+        for p in $(kubectl get "$res" -l app.kubernetes.io/managed-by=deploy.sh -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+          kubectl delete "$res" "$p"
+        done
       done
       log "admission policies removed from $(kubectl config current-context)" ;;
     *) die "policies [install|report|selftest|remove] [primary|recovery|rehearsal]" ;;

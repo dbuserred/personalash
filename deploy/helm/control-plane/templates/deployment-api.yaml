@@ -90,12 +90,21 @@ spec:
               scheme: {{ if .Values.tls.secretName }}HTTPS{{ else }}HTTP{{ end }}
             periodSeconds: 2
             failureThreshold: 2
+          # Start-up gets up to 5 minutes before the liveness probe counts: on a busy node (its CPU
+          # shared with the engine and the sandboxes) the workers can take more than a minute to
+          # import and listen, and a liveness probe that fires first kills them in a loop.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+              scheme: {{ if .Values.tls.secretName }}HTTPS{{ else }}HTTP{{ end }}
+            periodSeconds: 5
+            failureThreshold: 60
           livenessProbe:
             httpGet:
               path: /healthz
               port: http
               scheme: {{ if .Values.tls.secretName }}HTTPS{{ else }}HTTP{{ end }}
-            initialDelaySeconds: 20
             periodSeconds: 10
             failureThreshold: 3
           lifecycle:
