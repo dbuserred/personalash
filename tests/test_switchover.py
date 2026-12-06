@@ -23,7 +23,11 @@ CONFIG = {
         for slot, region, short in (("primary", "us-east-1", "use1"), ("recovery", "us-east-2", "use2"))
     },
 }
-SECRET = {"CP_ADMIN_TOKEN": "admin", "CP_MASTER_KEY": "mk", "CP_METRICS_TOKEN": "mt",
+# Long, distinctive fake values: the tests check that none of them appears anywhere in a command's
+# arguments, and a two-letter value ("mk") turned up inside random temp-file names now and then.
+# Repeated words, so the secret scanner (gitleaks) sees no randomness in them.
+SECRET = {"CP_ADMIN_TOKEN": "admin-admin-admin-admin", "CP_MASTER_KEY": "masterkey-masterkey-masterkey",
+          "CP_METRICS_TOKEN": "metrics-metrics-metrics",
           "DIRECTORY_URL": "postgresql://dir", "PRIMARY_STORE_URL": "postgresql://store-use1",
           "RECOVERY_STORE_URL": "postgresql://store-use2", "RECOVERY_ADMIN_URL": "postgresql://admin-use2"}
 
@@ -425,7 +429,7 @@ def test_retry_operation_retries_from_inside_the_api_pod_without_printing_the_to
     calls = [c for c in fake.calls() if _kube(c, "primary", "exec", "deploy/cp-control-plane-api")]
     assert calls and "OP=op_cc171af3e147440f9ec5" in calls[-1]["argv"]
     assert ":retry" in calls[-1]["stdin"] and "CP_ADMIN_TOKEN" in calls[-1]["stdin"]
-    assert not any("admin" == a for c in calls for a in c["argv"])   # the token's value is never in argv
+    assert not any(SECRET["CP_ADMIN_TOKEN"] in a for c in calls for a in c["argv"])   # the token's value is never in argv
     r = fake.run("retry-operation", "not-an-op", check=False)
     assert r.returncode != 0 and "usage" in r.stderr
 

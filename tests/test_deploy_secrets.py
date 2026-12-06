@@ -307,7 +307,7 @@ def test_with_enable_external_secrets_false_deploy_sh_writes_cp_secrets_as_befor
     created = next(i for i, c in enumerate(calls) if c.get("argv", [])[:3] == ["create", "secret", "generic"]
                    and "cp-secrets" in c["argv"])
     assert orphan < created
-    assert "CP_ADMIN_TOKEN=admin" in calls[created]["files"]["env"]
+    assert f"CP_ADMIN_TOKEN={SECRET['CP_ADMIN_TOKEN']}" in calls[created]["files"]["env"]
     (cp,) = [h for h in _helm(calls, "cp") if any(x.startswith("region=") for x in h)]
     assert not any("extraSecrets" in x for x in cp)
 
