@@ -228,3 +228,17 @@ def test_the_crd_check_refuses_stale_crds(tmp_path):
     r = run(stale)
     assert r.returncode == 1, r.stderr
     assert "databaseroles.postgresql.cnpg.io: missing" in r.stderr and ".spec.primaryLease" in r.stderr
+
+
+def test_the_api_and_sandboxes_get_time_to_start_before_liveness_counts():
+    # Staging, 2026-12-06: on a CPU-busy node the API took over a minute to listen, and a liveness
+    # probe with a 20 s delay killed it in a loop (exit 137). A startup probe gates the liveness probe.
+    for name in ("deployment-api.yaml", "sandbox.yaml"):
+        text = (ROOT / "deploy/helm/control-plane/templates" / name).read_text()
+        start = re.search(r"startupProbe:\n(?:            .*\n)+", text)
+        assert start, name
+        period = int(re.search(r"periodSeconds: (\d+)", start.group(0)).group(1))
+        tries = int(re.search(r"failureThreshold: (\d+)", start.group(0)).group(1))
+        assert period * tries >= 180, name
+        live = re.search(r"livenessProbe:\n(?:            .*\n)+", text).group(0)
+        assert "initialDelaySeconds" not in live, name

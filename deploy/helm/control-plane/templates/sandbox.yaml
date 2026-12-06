@@ -188,10 +188,15 @@ spec:
               port: http
             periodSeconds: 5
             failureThreshold: 2
+          # As the API's: up to 5 minutes to start before the liveness probe counts.
+          startupProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
           livenessProbe:
             tcpSocket:
               port: http
-            initialDelaySeconds: 20
             periodSeconds: 10
             failureThreshold: 3
           resources:
