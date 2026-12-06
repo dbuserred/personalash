@@ -438,6 +438,8 @@ writer_operator_check() {  # writer_operator_check <slot>, staging only
 # (control_plane), so the deploy rolls them, one new pod ready before an old one stops, and every
 # pod mounts again with the options. Without a file system policy (phase 2) IAM mounts work as before.
 EFS_MOUNT_OPTIONS="tls,iam"
+# The namespaces whose every pod must be ready: efs-imds-check judges them, node-swap waits for them.
+READY_NAMESPACES="$NS,cp-monitoring,cp-cache,cnpg-system,external-secrets,kyverno,kube-system"
 
 storage_classes() {  # staging only: encrypted gp3 for the engine, EFS for shared files
   local role=$1 kms efs manifest
@@ -2532,7 +2534,7 @@ efs_imds_check() {  # efs_imds_check [primary|recovery]
       | python3 "$HERE/efs_imds.py" lb-controller "$region" "$(cfg "c['regions']['$mode']['vpc_id']")")" || rc=$?
     if [ "$rc" = 0 ]; then np_result pass "load balancer controller: region and VPC" "$out"; else np_result fail "load balancer controller: region and VPC" "$out"; fi
   fi
-  rc=0; out="$(python3 "$HERE/netpol_check.py" not-ready "$NS,cp-monitoring,cp-cache,cnpg-system,external-secrets,kyverno,kube-system" <<<"$pods")" || rc=$?
+  rc=0; out="$(python3 "$HERE/netpol_check.py" not-ready "$READY_NAMESPACES" <<<"$pods")" || rc=$?
   if [ "$rc" = 0 ]; then np_result pass "pods ready" "$out"; else np_result fail "pods ready" "$out"; fi
 
   # -- the metadata service: the nodes' setting, and what a pod off the host network sees ------------------
@@ -2586,20 +2588,24 @@ node_swap_state() {  # node_swap_state [<draining node>]: the JSON node_swap.py 
     "$(kubectl get nodes -o json)" "$(kubectl get pods -A -o json)" "$primary" "${1:-}"
 }
 
-node_swap_settle() {  # node_swap_settle <what>: the engine has every instance ready, and no pod is Pending
-  local what=$1 i pending ready want
+node_swap_settle() {  # node_swap_settle <what>: no pod Pending, every pod efs-imds-check judges ready, the engine whole
+  local what=$1 i pending ready want unready=""
   for i in $(seq 1 90); do
     pending="$(kubectl get pods -A --field-selector=status.phase=Pending -o name 2>/dev/null | wc -l)"
     ready="$(kubectl get cluster -n "$NS" engine -o jsonpath='{.status.readyInstances}' 2>/dev/null || echo 0)"
     want="$(kubectl get cluster -n "$NS" engine -o jsonpath='{.spec.instances}' 2>/dev/null || echo 0)"
-    if [ "$pending" = 0 ] && [ "${ready:-0}" = "${want:-0}" ]; then
-      log "settled after $what: no pod pending, engine $ready/$want ready"
+    # Running isn't enough: a pod just moved may still be starting (its readiness probe), and the
+    # checks after node-swap judge exactly these namespaces (READY_NAMESPACES).
+    unready="$(kubectl get pods -A -o json 2>/dev/null | python3 "$HERE/netpol_check.py" not-ready "$READY_NAMESPACES" 2>&1)" && unready=""
+    if [ "$pending" = 0 ] && [ "${ready:-0}" = "${want:-0}" ] && [ -z "$unready" ]; then
+      log "settled after $what: no pod pending, every pod ready, engine $ready/$want ready"
       return 0
     fi
     sleep 10
   done
   kubectl get pods -A --field-selector=status.phase=Pending 2>/dev/null || true
-  die "not settled 15 minutes after $what (pending pods: $pending; engine ready: $ready/$want). Nothing further was drained; the old nodes stay cordoned. Look at the pods above; to undo, kubectl uncordon each old node"
+  [ -z "$unready" ] || printf '%s\n' "$unready" >&2
+  die "not settled 15 minutes after $what (pending pods: $pending; engine ready: $ready/$want; not ready: ${unready:-none}). Nothing further was drained; the old nodes stay cordoned. Look at the pods above; to undo, kubectl uncordon each old node"
 }
 
 # ---- phase2: all of phase 2 in one command (README, "EFS and the metadata service") ------------------

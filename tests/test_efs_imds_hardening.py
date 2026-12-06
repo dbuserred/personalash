@@ -740,3 +740,14 @@ def test_phase2_command_applies_only_checked_plans_in_order():
     assert "0) ( cd \"$tf\" && terraform apply -input=false \"$plan\" )" in apply and "3) log" in apply
     assert "-auto-approve" not in apply                               # a saved plan only, never a fresh one
     assert 'phase2) phase2 ;;' in DEPLOY
+
+
+def test_node_swap_settles_only_when_every_pod_the_checks_judge_is_ready():
+    # A pod moved by the last drain was Running but not yet Ready; node-swap went on and the
+    # efs-imds-check right after failed on it (staging, 2026-12-06). Both judge the same namespaces now.
+    settle = _function("node_swap_settle")
+    assert 'netpol_check.py" not-ready "$READY_NAMESPACES"' in settle
+    assert '[ -z "$unready" ]' in settle.split("return 0")[0]          # a condition of settling
+    check = _function("efs_imds_check")
+    assert 'netpol_check.py" not-ready "$READY_NAMESPACES"' in check
+    assert re.search(r'^READY_NAMESPACES="\$NS,[a-z,-]+"$', DEPLOY, re.M)
