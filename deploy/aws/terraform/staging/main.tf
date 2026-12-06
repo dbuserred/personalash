@@ -40,6 +40,7 @@ module "primary" {
   node_instance_types   = var.node_instance_types
   ebs_csi_addon_version = var.ebs_csi_addon_version
   efs_csi_addon_version = var.efs_csi_addon_version
+  legacy_node_group     = var.legacy_node_group
   single_nat_gateway    = var.single_nat_gateway
   db_name               = "cp"
   db_instance_class     = var.db_instance_class
@@ -84,6 +85,7 @@ module "recovery" {
   node_instance_types   = var.node_instance_types
   ebs_csi_addon_version = var.ebs_csi_addon_version
   efs_csi_addon_version = var.efs_csi_addon_version
+  legacy_node_group     = var.legacy_node_group
   node_min_size         = 3
   node_desired_size     = 3
   single_nat_gateway    = var.single_nat_gateway

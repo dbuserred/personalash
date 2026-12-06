@@ -69,6 +69,12 @@ variable "node_desired_size" {
   default = 3
 }
 
+variable "legacy_node_group" {
+  description = "Keep the original node group (default) beside hardened, the hop-limit-1 group, while deploy.sh node-swap moves the pods; false removes it."
+  type        = bool
+  default     = true
+}
+
 variable "node_max_size" {
   type    = number
   default = 6

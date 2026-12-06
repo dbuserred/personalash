@@ -81,6 +81,12 @@
 #                                   between the two phases of README, "EFS and the metadata service": every
 #                                   EFS mount has tls and iam, every AWS caller off the host network its own
 #                                   role; says which phase is in effect, and fails on what phase 2 would break
+#   deploy/aws/deploy.sh node-swap <primary|recovery>
+#                                   phase 2's hop limit: every pod from the old node group to 'hardened', one
+#                                   node at a time (the engine's primary switched over first); then
+#                                   legacy_node_group = false removes the old nodes
+#   deploy/aws/deploy.sh phase2     all of phase 2 from the operator machine: Terraform (each plan checked
+#                                   first), node-swap in both regions, the checks, Terraform again
 #
 # The tour, tokens, operator-token, report and console-service always use the region that writes.
 #
@@ -2566,6 +2572,150 @@ efs_imds_check() {  # efs_imds_check [primary|recovery]
 }
 # ---- end of EFS and the metadata service ----------------------------------------------------------------
 
+# ---- node-swap: every pod onto the hardened node group (phase 2's hop limit 1) ------------------------
+# Changing the old group's metadata options in place would make EKS replace its nodes with its surge (up
+# to two new nodes per AZ at once), more vCPUs than the account's quota allows. So Terraform adds a
+# second group (`hardened`, hop limit 1) beside the old one (`default`), this moves the pods, and
+# legacy_node_group = false then removes the old nodes. One node at a time, each drain respecting every
+# PodDisruptionBudget, and everything healthy again before the next. Safe to run again: done nodes are
+# skipped. To stop and undo: kubectl uncordon <each old node> (their pods were never forced).
+node_swap_state() {  # node_swap_state [<draining node>]: the JSON node_swap.py reads
+  local primary
+  primary="$(kubectl get cluster -n "$NS" engine -o jsonpath='{.status.currentPrimary}' 2>/dev/null || true)"
+  printf '{"nodes":%s,"pods":%s,"primary":"%s","draining":"%s"}' \
+    "$(kubectl get nodes -o json)" "$(kubectl get pods -A -o json)" "$primary" "${1:-}"
+}
+
+node_swap_settle() {  # node_swap_settle <what>: the engine has every instance ready, and no pod is Pending
+  local what=$1 i pending ready want
+  for i in $(seq 1 90); do
+    pending="$(kubectl get pods -A --field-selector=status.phase=Pending -o name 2>/dev/null | wc -l)"
+    ready="$(kubectl get cluster -n "$NS" engine -o jsonpath='{.status.readyInstances}' 2>/dev/null || echo 0)"
+    want="$(kubectl get cluster -n "$NS" engine -o jsonpath='{.spec.instances}' 2>/dev/null || echo 0)"
+    if [ "$pending" = 0 ] && [ "${ready:-0}" = "${want:-0}" ]; then
+      log "settled after $what: no pod pending, engine $ready/$want ready"
+      return 0
+    fi
+    sleep 10
+  done
+  kubectl get pods -A --field-selector=status.phase=Pending 2>/dev/null || true
+  die "not settled 15 minutes after $what (pending pods: $pending; engine ready: $ready/$want). Nothing further was drained; the old nodes stay cordoned. Look at the pods above; to undo, kubectl uncordon each old node"
+}
+
+# ---- phase2: all of phase 2 in one command (README, "EFS and the metadata service") ------------------
+# Terraform apply 1 (the file system policy, the hardened node groups), node-swap in both regions, the
+# checks, Terraform apply 2 (the old node groups go). Each apply only when phase2_plan.py finds its plan
+# exactly as expected; every step stops the whole run on a surprise, with nothing forced. Run again
+# after a stop: an apply already made and a node already drained are skipped. Run it from this
+# checkout on the operator machine (Terraform's own credentials and terraform.tfvars).
+phase2_apply() {  # phase2_apply <add-group|remove-group> <deployer role ARN> [terraform plan args...]
+  local step=$1 role=$2 tf="$HERE/terraform/staging" plan rc
+  shift 2
+  plan="phase2-$step.plan"
+  ( cd "$tf" && terraform init -input=false >/dev/null && \
+    terraform plan -input=false -no-color -var deployer_role_arn="$role" "$@" -out "$plan" | grep -E '^(Plan:|No changes)' ) \
+    || die "phase2: terraform plan failed in $tf (run it by hand to see why); nothing was applied"
+  rc=0; ( cd "$tf" && terraform show -json "$plan" ) | python3 "$HERE/phase2_plan.py" "$step" || rc=$?
+  case "$rc" in
+    0) ( cd "$tf" && terraform apply -input=false "$plan" ) || die "phase2: terraform apply ($step) failed; run deploy.sh phase2 again once the cause is fixed" ;;
+    3) log "phase2: $step is already applied" ;;
+    *) rm -f "$tf/$plan"; die "phase2: the $step plan is not what phase 2 should change (above); nothing was applied. Send it to whoever reviews staging changes" ;;
+  esac
+  rm -f "$tf/$plan"
+}
+
+phase2_wait_nodes() {  # phase2_wait_nodes <primary|recovery>: the hardened group has 3 ready nodes in every zone
+  local slot=$1 i
+  use_cluster "$slot"
+  for i in $(seq 1 120); do
+    if node_swap_state | python3 "$HERE/node_swap.py" plan >/dev/null; then log "the $slot region's hardened nodes are ready"; return 0; fi
+    sleep 10
+  done
+  node_swap_state | python3 "$HERE/node_swap.py" plan | python3 -c 'import json,sys; [print("  - " + p) for p in json.load(sys.stdin)["problems"]]' >&2 || true
+  die "phase2: the $slot region's hardened nodes weren't ready after 20 minutes (above; a vCPU quota too small shows as nodes that never join). Nothing was moved; the old nodes run everything"
+}
+
+phase2() {
+  local role tfvars="$HERE/terraform/staging/terraform.tfvars"
+  command -v terraform >/dev/null || die "phase2 runs Terraform: run it on the machine you apply staging's Terraform from"
+  load_config
+  role="$(aws iam get-role --role-name "cp-$ENV_NAME-deployer" --query Role.Arn --output text)" || die "phase2: can't read the deploy role cp-$ENV_NAME-deployer"
+  log "phase 2 of the EFS and metadata-service hardening: about an hour. Don't run the staging workflow meanwhile"
+  log "step 1 of 4: Terraform adds the file system policy and the hardened node group in both regions"
+  phase2_apply add-group "$role"
+  phase2_wait_nodes recovery
+  phase2_wait_nodes primary
+  log "step 2 of 4: every pod onto the hardened nodes, the standby region first"
+  node_swap recovery
+  node_swap primary
+  log "step 3 of 4: checks in both regions"
+  efs_imds_check recovery
+  efs_imds_check primary
+  netpol_check recovery
+  netpol_check primary
+  log "step 4 of 4: Terraform removes the old node groups"
+  phase2_apply remove-group "$role" -var legacy_node_group=false
+  if [ -f "$tfvars" ] && ! grep -Eq '^[[:space:]]*legacy_node_group[[:space:]]*=' "$tfvars"; then
+    printf '\n# deploy.sh phase2: the old node groups are gone (deploy/aws/README.md, "EFS and the metadata service")\nlegacy_node_group = false\n' >>"$tfvars"
+    log "terraform.tfvars: legacy_node_group = false added, so a later apply doesn't bring the old group back"
+  elif [ ! -f "$tfvars" ] || ! grep -Eq '^[[:space:]]*legacy_node_group[[:space:]]*=[[:space:]]*false' "$tfvars"; then
+    log "set legacy_node_group = false in $tfvars, or a later apply brings the old node group back"
+  fi
+  efs_imds_check recovery
+  efs_imds_check primary
+  log "phase 2 is done in both regions"
+}
+
+node_swap() {  # node_swap <primary|recovery>
+  local mode=${1:-} plan rc old order node primary on tgt i
+  case "$mode" in primary|recovery) ;; *) die "usage: deploy/aws/deploy.sh node-swap <primary|recovery> (staging only)" ;; esac
+  load_config
+  use_cluster "$mode"
+  log "node-swap: the $mode region ($(region_of "$mode")): every pod from the old node group ('default') to 'hardened' (metadata hop limit 1)"
+  rc=0; plan="$(node_swap_state | python3 "$HERE/node_swap.py" plan)" || rc=$?
+  if [ "$rc" != 0 ]; then
+    python3 -c 'import json,sys; [print("  - " + p) for p in json.load(sys.stdin)["problems"]]' <<<"$plan" >&2 || true
+    die "node-swap ($mode): nothing was changed"
+  fi
+  mapfile -t old < <(python3 -c 'import json,sys; print("\n".join(json.load(sys.stdin)["old"]))' <<<"$plan" | sed '/^$/d')
+  mapfile -t order < <(python3 -c 'import json,sys; print("\n".join(json.load(sys.stdin)["order"]))' <<<"$plan" | sed '/^$/d')
+  if [ "${#old[@]}" = 0 ]; then
+    log "node-swap ($mode): no node of the old group is left; next: terraform apply with legacy_node_group = false"
+    return 0
+  fi
+  log "new nodes: $(python3 -c 'import json,sys; print(", ".join(json.load(sys.stdin)["new"]))' <<<"$plan"); old nodes, in drain order: ${order[*]}"
+  # Sandbox workers run only on nodes with gVisor: install it on the new nodes before any pod moves
+  # (the same one-node-at-a-time step as a deploy; nodes that have it already pass at once).
+  if kubectl get runtimeclass gvisor >/dev/null 2>&1; then gvisor "$mode"; fi
+  for node in "${old[@]}"; do kubectl cordon "$node" >/dev/null; done
+  log "old nodes cordoned: no new pod goes on them"
+  for node in "${order[@]}"; do
+    # The engine's primary isn't evicted (its PodDisruptionBudget): switch it to a ready instance on a
+    # new node first, a planned switchover (no committed write lost), then drain.
+    primary="$(kubectl get cluster -n "$NS" engine -o jsonpath='{.status.currentPrimary}' 2>/dev/null || true)"
+    on="$( [ -n "$primary" ] && kubectl get pod -n "$NS" "$primary" -o jsonpath='{.spec.nodeName}' 2>/dev/null || true)"
+    if [ -n "$primary" ] && [ "$on" = "$node" ]; then
+      tgt="$(node_swap_state "$node" | python3 "$HERE/node_swap.py" target)" \
+        || die "node-swap ($mode): no ready engine instance on a hardened node to switch the primary ($primary) to; $node was not drained. The old nodes stay cordoned (kubectl uncordon <node> to undo)"
+      log "engine: switchover $primary -> $tgt (on a hardened node), before draining $node"
+      kubectl patch cluster -n "$NS" engine --subresource=status --type merge -p "{\"status\":{\"targetPrimary\":\"$tgt\"}}" >/dev/null
+      for i in $(seq 1 60); do
+        [ "$(kubectl get cluster -n "$NS" engine -o jsonpath='{.status.currentPrimary}' 2>/dev/null)" = "$tgt" ] && break
+        sleep 10
+      done
+      [ "$(kubectl get cluster -n "$NS" engine -o jsonpath='{.status.currentPrimary}' 2>/dev/null)" = "$tgt" ] \
+        || die "node-swap ($mode): the engine's primary is not $tgt after 10 minutes; $node was not drained (kubectl get cluster -n $NS engine)"
+      node_swap_settle "the switchover to $tgt"
+    fi
+    log "draining $node"
+    kubectl drain "$node" --ignore-daemonsets --delete-emptydir-data --timeout=20m \
+      || die "node-swap ($mode): $node did not drain in 20 minutes (a PodDisruptionBudget, or a pod without a controller: the output above names it). Nothing was forced; run node-swap again once it is resolved, or kubectl uncordon the old nodes to undo"
+    node_swap_settle "draining $node"
+  done
+  log "node-swap ($mode): every old node is drained and every pod runs on the hardened nodes"
+  log "next: in both regions, then terraform apply -var legacy_node_group=false removes the old nodes (deploy/aws/README.md, \"EFS and the metadata service\")"
+}
+
 deploy() {
   local mode=$1 image=$2
   if [ "$mode" != rehearsal ]; then
@@ -3650,5 +3800,7 @@ case "$cmd" in
   sandbox-check) sandbox_check "${arg:-primary}" ;;
   netpol-check) netpol_check "${arg:-primary}" ;;
   efs-imds-check) efs_imds_check "${arg:-primary}" ;;
-  *) sed -n '2,83p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  node-swap) node_swap "${arg:-}" ;;
+  phase2) phase2 ;;
+  *) sed -n '2,89p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

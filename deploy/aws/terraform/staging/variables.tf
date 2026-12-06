@@ -62,6 +62,12 @@ variable "deployer_role_arn" {
   type        = string
 }
 
+variable "legacy_node_group" {
+  description = "Keep the original node group in both regions beside the hardened one (hop limit 1) until deploy.sh node-swap has moved every pod in that region; then false removes it (deploy/aws/README.md, \"EFS and the metadata service\")."
+  type        = bool
+  default     = true
+}
+
 variable "node_instance_types" {
   type    = list(string)
   default = ["m7i.large"]
