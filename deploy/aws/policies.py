@@ -241,7 +241,7 @@ def failures(reports: dict) -> list[dict]:
             rows.append({
                 "namespace": res.get("namespace") or rep.get("metadata", {}).get("namespace", ""),
                 "kind": res.get("kind", ""), "name": res.get("name", ""),
-                "policy": r.get("policy", ""), "rule": r.get("rule", ""), "result": r["result"],
+                "policy": r.get("policy", ""), "rule": r.get("rule") or "", "result": r["result"],
                 "message": " ".join(str(r.get("message", "")).split()),
             })
     rows.sort(key=lambda x: (x["namespace"], x["kind"], x["name"], x["policy"], x["rule"]))
@@ -254,7 +254,9 @@ def summary(reports: dict) -> dict[str, dict[str, int]]:
         for r in rep.get("results") or []:
             if not str(r.get("policy", "")).startswith("strata-"):
                 continue
-            row = out.setdefault(f"{r.get('policy')}/{r.get('rule')}", {"pass": 0, "fail": 0, "error": 0, "skip": 0})
+            # A policies.kyverno.io policy is one check: its results name no rule.
+            key = f"{r.get('policy')}/{r['rule']}" if r.get("rule") else str(r.get("policy"))
+            row = out.setdefault(key, {"pass": 0, "fail": 0, "error": 0, "skip": 0})
             row[r.get("result", "skip")] = row.get(r.get("result", "skip"), 0) + 1
     return dict(sorted(out.items()))
 
@@ -269,7 +271,8 @@ def report_text(reports: dict) -> str:
     rows = [r for r in failures(reports) if r["policy"].startswith("strata-")]
     lines += ["", f"Violations: {len(rows)}"]
     for r in rows:
-        lines.append(f"  {r['namespace']}/{r['kind']}/{r['name']}: {r['policy']}/{r['rule']} ({r['result']}): {r['message'][:220]}")
+        check = f"{r['policy']}/{r['rule']}" if r["rule"] else r["policy"]
+        lines.append(f"  {r['namespace']}/{r['kind']}/{r['name']}: {check} ({r['result']}): {r['message'][:220]}")
     if rows:
         lines += ["", "Fix the workload, or give its pod template policies.strata/exception (the checks) and",
                   "policies.strata/exception-reason (why); see deploy/aws/policies/cluster-policies.yaml."]
@@ -310,4 +313,6 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    import signal
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # `... report | head` stops quietly
     sys.exit(main(sys.argv[1:]))

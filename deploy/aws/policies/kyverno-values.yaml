@@ -84,6 +84,14 @@ cleanupController:
 
 reportsController:
   replicas: 1
+  # Read on pods/ephemeralcontainers (get/list/watch, nothing else): the policies.kyverno.io policies
+  # match it (kubectl debug's containers) and scan in the background, and Kyverno marks such a policy
+  # ready only once its reports controller may read every resource it matches. The scan reads pods.
+  rbac:
+    clusterRole:
+      extraResources:
+        - apiGroups: [""]
+          resources: [pods/ephemeralcontainers]
   image:
     registry: ghcr.io
     repository: kyverno/reports-controller
