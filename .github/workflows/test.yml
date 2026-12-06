@@ -11,46 +11,36 @@ permissions:
 
 jobs:
   changes:
-    # What the change touches. Docs, alert rules and their tests, and Terraform are covered by the
-    # light jobs (one test run, infra); anything else runs everything. A manual run runs everything.
+    # What the change touches (deploy/ci/ci_tier.py): docs, alert rules and Terraform run the light
+    # jobs (the Python tests once, infra); deploy/ alone runs the tests that read deploy/, the deploy,
+    # the kind rehearsal, infra and the scans; anything else runs everything. A manual run runs
+    # everything.
     runs-on: ubuntu-latest
     outputs:
       full: ${{ steps.c.outputs.full }}
+      deploy: ${{ steps.c.outputs.deploy }}
       matrix: ${{ steps.c.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
       - id: c
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          base="${{ github.event.pull_request.base.sha }}"
-          full=true
-          if [ -n "$base" ]; then
-            files="$(git diff --name-only "$base" HEAD)"
-            printf '%s\n' "$files"
-            printf '%s\n' "$files" \
-              | grep -qvE '(\.md$|^docs/|^deploy/monitoring/(rules|tests)/|^deploy/aws/terraform/)' || full=false
-          fi
-          # Each configuration runs as SHARDS parallel jobs (tests/conftest.py, CP_TEST_SHARD): whole
-          # test files per shard, balanced by tests/durations.json. Together they run every test.
-          shards=4
-          if [ "$full" = true ]; then
-            configs='3.11:sqlite 3.12:sqlite 3.13:sqlite 3.13:postgres'
+          if [ -n "$BASE" ]; then
+            git diff --name-only "$BASE" HEAD | tee /dev/stderr | python3 deploy/ci/ci_tier.py > out.txt
           else
-            configs='3.13:postgres'
+            python3 deploy/ci/ci_tier.py --all > out.txt
           fi
-          m=$(python3 -c '
-          import json, sys
-          shards, configs = int(sys.argv[1]), sys.argv[2].split()
-          print(json.dumps({"include": [{"python-version": c.split(":")[0], "metadata-store": c.split(":")[1],
-                                         "shard": f"{k}/{shards}"} for c in configs for k in range(1, shards + 1)]}))
-          ' "$shards" "$configs")
-          echo "full=$full" >> "$GITHUB_OUTPUT"
-          echo "matrix=$m" >> "$GITHUB_OUTPUT"
-          echo "full run: $full"
+          cat out.txt >> "$GITHUB_OUTPUT"
+          grep -E '^(tier|full|deploy)=' out.txt
 
   pytest:
     needs: changes
+    # The name branch protection requires; every configuration and shard always exists, and one this
+    # change doesn't need (matrix mode "skip", deploy/ci/ci_tier.py) passes without running.
+    name: pytest (${{ matrix.python-version }}, ${{ matrix.metadata-store }}, ${{ matrix.shard }})
     runs-on: ubuntu-latest
     # A shard takes about 20 minutes; a hang fails here (faulthandler_timeout in pyproject.toml
     # prints where) instead of holding the run for GitHub's 6 hours.
@@ -58,7 +48,8 @@ jobs:
     strategy:
       fail-fast: false
       # Every supported Python on SQLite, and one configuration with the control plane's own
-      # metadata in Postgres, each split into shards; a light change runs only the Postgres shards.
+      # metadata in Postgres, each split into shards; a light change runs only the Postgres shards, a
+      # deploy-only change only the tests that read deploy/ (in the first Postgres job).
       matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
     services:
       postgres:
@@ -89,19 +80,26 @@ jobs:
       CP_TEST_CACHE_URL: redis://localhost:6379/0
       CP_TEST_CACHE_PASSWORD: cache-tests-only
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+      - name: Not needed for this change
+        if: matrix.mode == 'skip'
+        run: echo "this change touches only what other jobs check (deploy/ci/ci_tier.py)"
+      - if: matrix.mode != 'skip'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: matrix.mode != 'skip'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install
+        if: matrix.mode != 'skip'
         run: |
           # The runner's default client (newer than the 16 server) on purpose: it exercises Mercury's
           # handling of a newer pg_dump/pg_restore against an older server.
           sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
           pip install -e '.[dev,postgres,datasets,valkey]'  # datasets: pyarrow, for Parquet import tests
       - name: Engine settings as deployed
+        if: matrix.mode != 'skip'
         # The engine's own max_connections and temp_file_limit (deploy/aws/deploy.sh): a project's
         # connection ceiling is a share of max_connections (strata/pipelines/endpoint.py), so the
         # tests see the plans' limits as staging does. The service container takes no server
@@ -114,10 +112,15 @@ jobs:
           test "$(psql -At postgresql://postgres:postgres@localhost:5432/postgres -c 'SHOW max_connections')" = 400
           test "$(psql -At postgresql://postgres:postgres@localhost:5432/postgres -c 'SHOW temp_file_limit')" = 5GB
       - name: Check migrations match models
+        if: matrix.mode != 'skip'
         run: alembic upgrade head && alembic check
         env:
           CP_DATABASE_URL: ${{ env.CP_TEST_POSTGRES_URL }}
       - name: Test
+        if: matrix.mode != 'skip'
+        env:
+          MODE: ${{ matrix.mode }}
+          FILES: ${{ matrix.files }}
         run: |
           if [ "${{ matrix.metadata-store }}" = "postgres" ]; then
             psql postgresql://postgres:postgres@localhost:5432/postgres -c "CREATE DATABASE cp_meta"
@@ -125,7 +128,11 @@ jobs:
             # Region pairs (primary, recovery store, directory) on Postgres too.
             export CP_TEST_REGION_PG=postgresql+psycopg://postgres:postgres@localhost:5432
           fi
-          CP_TEST_SHARD="${{ matrix.shard }}" pytest -q
+          if [ "$MODE" = files ]; then
+            pytest -q $FILES  # the tests that read deploy/ (names from tests/, no spaces)
+          else
+            CP_TEST_SHARD="${{ matrix.shard }}" pytest -q
+          fi
 
   clients:
     # API-01: the Terraform provider and the web console, end to end against a live control plane.
@@ -168,7 +175,7 @@ jobs:
     # HA-02 on Kubernetes: the Helm chart on a three-zone kind cluster, then a rolling upgrade and a
     # zone loss under continuous client load, with no failed request and no lost operation.
     needs: changes
-    if: needs.changes.outputs.full == 'true'
+    if: needs.changes.outputs.deploy == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -630,7 +637,7 @@ jobs:
     # CloudNativePG engine (three instances, one per zone, a synchronous standby), the same chart and
     # values, then the verification tour staging runs after every deploy.
     needs: changes
-    if: needs.changes.outputs.full == 'true'
+    if: needs.changes.outputs.deploy == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
