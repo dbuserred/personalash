@@ -1824,8 +1824,8 @@ mail_where() {  # mail_where [primary|recovery]: the cluster to look at (default
 
 netpol_enforced() {  # succeeds if the VPC CNI's network policy agent enforces NetworkPolicies
   local s
-  s="$(kubectl get daemonset -n kube-system aws-node \
-    -o jsonpath='{.spec.template.spec.containers[*].name} {.spec.template.spec.containers[*].args}' 2>/dev/null || true)"
+  # The agent's container is named aws-eks-nodeagent; aws-network-policy-agent is its image.
+  s="$(kubectl get daemonset -n kube-system aws-node -o jsonpath='{.spec.template.spec.containers[*].name} {.spec.template.spec.containers[*].image} {.spec.template.spec.containers[*].args}' 2>/dev/null || true)"
   case "$s" in *aws-network-policy-agent*enable-network-policy=true*) return 0 ;; esac
   return 1
 }
