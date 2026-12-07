@@ -120,7 +120,7 @@ def _meta(name: str, component: str | None = None) -> dict:
     return {"name": name, "namespace": NS, "labels": labels}
 
 
-# The admission policies' exception for Postfix (deploy/aws/policies/cluster-policies.yaml): the
+# The admission policies' exception for Postfix (deploy/aws/policies/strata-policies.yaml): the
 # checks its pod skips, and why. The rest (no privilege escalation, every other capability dropped,
 # its image by digest, resource requests) it meets.
 POSTFIX_POLICY_EXCEPTION = {

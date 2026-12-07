@@ -1,11 +1,10 @@
 """Supply-chain and admission regressions (TM-INFRA-13 and TM-INFRA-14, docs/threat-model.md).
 
 Each block is a finding that once held, with the test that showed it. Most are offline reads of the
-policies (deploy/aws/policies/cluster-policies.yaml, rendered by deploy/aws/policies.py), the staging
+policies (deploy/aws/policies/strata-policies.yaml, rendered by deploy/aws/policies.py), the staging
 workflow, deploy.sh and the Dockerfile. The ones that need Kyverno's engine run the Kyverno CLI
 (`kyverno apply`, KYVERNO_BIN or `kyverno` on PATH) and skip without it; the chart's workloads also
-need helm (HELM_BIN or `helm` on PATH). The CLI cannot load spec.webhookConfiguration (it panics), so
-those runs strip it: the matchConditions are checked separately (test_policies_that_name_*).
+need helm (HELM_BIN or `helm` on PATH). The CLI evaluates the policies' matchConditions too.
 
   KYVERNO_BIN=/path/to/kyverno HELM_BIN=/path/to/helm python -m pytest tests/test_admission_regressions.py
 """
@@ -26,7 +25,7 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-POLICY_FILE = ROOT / "deploy/aws/policies/cluster-policies.yaml"
+POLICY_FILE = ROOT / "deploy/aws/policies/strata-policies.yaml"
 STAGING = (ROOT / ".github/workflows/staging.yml").read_text()
 DEPLOY = (ROOT / "deploy/aws/deploy.sh").read_text()
 KEY = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest\n-----END PUBLIC KEY-----\n"
@@ -61,8 +60,23 @@ def by_name(items: list[dict]) -> dict[str, dict]:
     return {p["metadata"]["name"]: p for p in items}
 
 
-def rules(p: dict) -> dict[str, dict]:
-    return {r["name"]: r for r in p["spec"]["rules"]}
+def by_check(items: list[dict]) -> dict[str, dict]:
+    return {p["metadata"]["annotations"]["policies.strata/check"]: p for p in items}
+
+
+def cel(p: dict) -> str:
+    """A policy's expressions (variables, validations, match conditions), whitespace folded."""
+    spec = p["spec"]
+    parts = [c["expression"] for c in spec.get("matchConditions") or []]
+    parts += [v["expression"] for v in spec.get("variables") or []] + [v["expression"] for v in spec.get("validations") or []]
+    return " ".join(" ".join(parts).split())
+
+
+def ours_regex(p: dict) -> re.Pattern:
+    """The rendered regular expression a policy calls our registries (matches(r'...'))."""
+    m = re.search(r"matches\(r'([^']*)'\)", cel(p))
+    assert m, p["metadata"]["name"]
+    return re.compile(m.group(1))
 
 
 def kyverno_wildcard(pattern: str, value: str) -> bool:
@@ -128,19 +142,18 @@ def restricted_pod(name: str, image: str, ns: str = "cp", annotations: dict | No
 
 def kyverno_results(resources: list[dict], mode: str = "Enforce", env: str = "staging",
                     policies: list[str] | None = None, values: dict | None = None,
-                    username: str | None = None) -> dict[str, list[dict]]:
-    """`kyverno apply` of the rendered policies (webhookConfiguration stripped); results per resource name."""
+                    username: str | None = None, items: list[dict] | None = None) -> dict[str, list[dict]]:
+    """`kyverno apply` of the rendered policies (or items); results per resource name. policies: name prefixes."""
     exe = need_kyverno()
-    items = rendered(mode, env)
+    items = items if items is not None else rendered(mode, env)
     if policies:
-        items = [p for p in items if p["metadata"]["name"] in policies]
-    for p in items:
-        p["spec"].pop("webhookConfiguration", None)
+        items = [p for p in items if any(p["metadata"]["name"].startswith(n) for n in policies)]
     with tempfile.TemporaryDirectory() as d:
         pf, rf = Path(d, "policies.yaml"), Path(d, "resources.yaml")
         pf.write_text(yaml.safe_dump_all(items, sort_keys=False))
         rf.write_text(yaml.safe_dump_all(resources, sort_keys=False))
-        args = [exe, "apply", str(pf), "-r", str(rf), "--policy-report", "--output-format", "json"]
+        args = [exe, "apply", str(pf), "-r", str(rf), "--policy-report", "--output-format", "json",
+                "--crd-paths", str(ROOT / "tests/admission/pooler-crd.yaml")]
         if values:
             Path(d, "values.yaml").write_text(yaml.safe_dump({"apiVersion": "cli.kyverno.io/v1alpha1",
                                                                "kind": "Values", **values}))
@@ -167,7 +180,24 @@ def admitted(results: list[dict]) -> bool:
 
 
 def summary(results: list[dict]) -> str:
-    return "; ".join(f"{r['policy']}/{r['rule']}={r['result']}" for r in results if r["result"] != "skip")
+    return "; ".join(f"{r['policy']}={r['result']}" for r in results if r["result"] != "skip")
+
+
+def failed(results: list[dict], policy: str) -> bool:
+    return any(r["policy"] == policy and r["result"] == "fail" for r in results)
+
+
+def checks(results: list[dict], result: str) -> set[str]:
+    """The checks (policies.strata/check) whose policies gave this result."""
+    names = {p["metadata"]["name"]: p["metadata"]["annotations"]["policies.strata/check"] for p in rendered()}
+    return {names.get(r["policy"], r["policy"]) for r in results if r["result"] == result}
+
+
+def namespaces_condition(p: dict) -> str:
+    """A policy's namespace matchCondition (the first): strata-namespaces, or the Poolers' cp-only."""
+    c = p["spec"]["matchConditions"][0]
+    assert c["name"] in ("strata-namespaces", "cp-only"), c["name"]
+    return c["expression"]
 
 
 # ---- 1. our ECR repositories under ECR's other hostnames were never signature-checked -------------------
@@ -184,8 +214,9 @@ ALIASES = [
 
 
 def _verified(image: str) -> bool:
-    iv = rules(by_name(rendered("Enforce", "staging"))["strata-verify-images"])["verify-control-plane-image"]
-    return any(kyverno_wildcard(p, image) for p in iv["verifyImages"][0]["imageReferences"])
+    iv = by_name(rendered("Enforce", "staging"))["strata-verify-images"]
+    return any(kyverno_wildcard(g["glob"], image) for g in iv["spec"]["matchImageReferences"]) \
+        and bool(ours_regex(iv).match(image))
 
 
 def test_canonical_hostname_is_verified():
@@ -200,14 +231,13 @@ def test_ecr_endpoint_aliases_of_our_repository_are_signature_checked(image):
 def test_the_digest_exemption_and_the_allowlist_name_exactly_the_verified_registries():
     """An image exempt from require-digest, or allowed as ours, is one whose signature is checked."""
     for env in pol.ENVIRONMENTS:
-        out = by_name(rendered("Enforce", env))
-        refs = rules(out["strata-verify-images"])["verify-control-plane-image"]["verifyImages"][0]["imageReferences"]
-        ir = rules(out["strata-image-references"])
-        exempt = ir["require-digest"]["validate"]["foreach"][0]["preconditions"]["all"][0]["value"]
-        allowed = ir["allowed-registries"]["validate"]["foreach"][0]["deny"]["conditions"]["any"][0]["value"]
-        assert exempt == refs, env
-        ours = [a for a in allowed if a in pol.OURS]
-        assert ours == refs, env  # the other environment's registry is not allowed here
+        out = by_check(rendered("Enforce", env))
+        refs = [g["glob"] for g in out["verify-control-plane-image"]["spec"]["matchImageReferences"]]
+        want = pol.glob_regex(refs)
+        # One expression for our registries everywhere: the signature check's own, and the digest
+        # exemption's and the allowlist's (the other environment's registry is not allowed here).
+        for check in ("verify-control-plane-image", "require-digest", "allowed-registries"):
+            assert ours_regex(out[check]).pattern == want, (env, check)
 
 
 def test_enforce_refuses_our_repository_through_the_fips_endpoint_unsigned():
@@ -224,21 +254,17 @@ FOREIGN = f"ghcr.io/attacker/payload:1.0@{DIGEST1}"
 
 
 def test_policies_declare_a_registry_allowlist():
-    found = False
-    for p in rendered("Enforce", "staging"):
-        for r in p["spec"]["rules"]:
-            for fe in (r.get("validate") or {}).get("foreach", []):
-                conds = json.dumps((fe.get("deny") or {}).get("conditions") or {})
-                if '"key": "{{ element.image }}"' in conds and ('"AnyNotIn"' in conds or '"NotIn"' in conds):
-                    found = True
-                    # no exception skips it
-                    assert "policies.strata/exception" not in json.dumps(r.get("preconditions") or {}), r["name"]
-    assert found, "no rule limits which registries an image may come from; only a digest is required"
+    p = by_check(rendered("Enforce", "staging"))["allowed-registries"]
+    e = cel(p)
+    assert "variables.images.all(i, i.matches(" in e and "variables.thirdParty.exists(p, i.startsWith(p))" in e
+    assert "excepted" not in e and "policies.strata/exception" not in e  # no exception skips it
 
 
 def _allowed_third_party() -> list[str]:
-    r = rules(by_name(_source())["strata-image-references"])["allowed-registries"]
-    return [a for a in r["validate"]["foreach"][0]["deny"]["conditions"]["any"][0]["value"] if a not in pol.OURS]
+    """The allowlist's prefixes (the CEL list thirdParty), as Kyverno-style globs: '<prefix>*'."""
+    p = by_check(_source())["allowed-registries"]
+    expr = next(v["expression"] for v in p["spec"]["variables"] if v["name"] == "thirdParty")
+    return [prefix + "*" for prefix in re.findall(r"^\s*'([^']+)',?\s*$", expr, re.M)]
 
 
 def _pinned_images() -> dict[str, str]:
@@ -280,7 +306,7 @@ def test_the_allowlist_is_what_deploy_pins_and_nothing_more():
 def test_enforce_refuses_a_foreign_image_pinned_by_digest():
     res = kyverno_results([restricted_pod("foreign", FOREIGN)])["foreign"]
     assert not admitted(res), f"a foreign image by digest is admitted in cp: {summary(res)}"
-    assert any(r["rule"] == "allowed-registries" and r["result"] == "fail" for r in res), summary(res)
+    assert failed(res, "strata-image-references-allowed-registries"), summary(res)
 
 
 def test_the_controller_may_only_get_and_patch_the_named_poolers():
@@ -299,12 +325,16 @@ def _poolers() -> list[dict]:
 
 
 def test_the_pooler_policy_names_the_pgbouncer_pin():
-    p = by_name(rendered("Enforce", "staging"))["strata-poolers"]
+    out = by_check(rendered("Enforce", "staging"))
+    p = out["pooler-pod-template"]
     assert pol.PGBOUNCER_PLACEHOLDER not in json.dumps(p) and pg_endpoint.PGBOUNCER_IMAGE in json.dumps(p)
-    r = rules(p)
-    assert r["pooler-pod-template"]["match"]["any"][0]["resources"]["kinds"] == ["postgresql.cnpg.io/v1/Pooler"]
-    assert r["pooler-pod-template"]["validate"]["allowExistingViolations"] is False
-    assert "system:serviceaccount:cp:*" in json.dumps(r["controller-changes-pg-hba-only"]["preconditions"])
+    rr = p["spec"]["matchConstraints"]["resourceRules"][0]
+    assert rr["apiGroups"] == ["postgresql.cnpg.io"] and rr["resources"] == ["poolers"]
+    assert rr["operations"] == ["CREATE", "UPDATE"]
+    hba = out["controller-changes-pg-hba-only"]["spec"]
+    assert {c["name"]: c["expression"] for c in hba["matchConditions"]}["a-cp-service-account"] == \
+        "request.userInfo.username.startsWith('system:serviceaccount:cp:')"
+    assert hba["matchConstraints"]["resourceRules"][0]["operations"] == ["UPDATE"]
     try:
         pol.render(_source(), "Enforce", "staging", pgbouncer="ghcr.io/cloudnative-pg/pgbouncer:1.26.1")
     except SystemExit:
@@ -348,6 +378,30 @@ def test_every_pooler_deploy_writes_is_admitted_and_nothing_else():
             assert not admitted(res[name]), f"a Pooler template with {name} is admitted: {summary(res[name])}"
 
 
+def _cel_literal(o) -> str:
+    """A JSON value as a CEL literal: maps and lists of mixed types need each value as dyn()."""
+    if isinstance(o, dict):
+        return "{" + ", ".join(f"{json.dumps(k)}: dyn({_cel_literal(v)})" for k, v in o.items()) + "}"
+    if isinstance(o, list):
+        return "[" + ", ".join(f"dyn({_cel_literal(v)})" for v in o) + "]"
+    return json.dumps(o)
+
+
+def _with_old_object(policy: dict, old: dict) -> dict:
+    """The policy, judging a CREATE as if it were an UPDATE from `old`: the Kyverno CLI's UPDATE
+    passes the object itself as oldObject, so a change can't be shown to it. oldObject becomes a
+    variable holding `old` as a literal (JSON is CEL), and the expressions are Kyverno's own."""
+    p = copy.deepcopy(policy)
+    spec = p["spec"]
+    spec["matchConstraints"]["resourceRules"][0]["operations"] = ["CREATE"]
+    spec["variables"] = [{"name": "old", "expression": _cel_literal(old)}] + [
+        {**v, "expression": v["expression"].replace("oldObject", "variables.old")} for v in spec.get("variables", [])]
+    spec["validations"] = [{**v, "expression": v["expression"].replace("oldObject", "variables.old")}
+                           for v in spec["validations"]]
+    assert "oldObject" not in json.dumps(spec)
+    return p
+
+
 def test_a_service_account_in_cp_changes_only_the_poolers_pg_hba():
     good = _poolers()[0]
     good["metadata"]["annotations"] = {"cnpg.io/reconciliationLoop": "enabled"}
@@ -364,27 +418,26 @@ def test_a_service_account_in_cp_changes_only_the_poolers_pg_hba():
     case("source-ranges", lambda v: v["spec"]["serviceTemplate"]["spec"].update(loadBalancerSourceRanges=["0.0.0.0/0"]))
     case("pool-mode", lambda v: v["spec"]["pgbouncer"].update(poolMode="session"))
     case("auth-query", lambda v: v["spec"]["pgbouncer"].update(authQuery="SELECT usename, passwd FROM pg_shadow WHERE usename=$1"))
-    # (The CLI merges request.oldObject from the values into the resource, so a change shows as a
-    # changed value, not an added key; the API server sends the stored object whole.)
+    case("new-pgbouncer-key", lambda v: v["spec"]["pgbouncer"].update(parameters={"auth_type": "trust"}))
+    case("removed-key", lambda v: v["spec"].pop("serviceTemplate"))
     case("annotation", lambda v: v["metadata"].update(annotations={"cnpg.io/reconciliationLoop": "disabled"}))
+    case("label", lambda v: v["metadata"].setdefault("labels", {}).update({"x": "y"}))
     for name, v in cases.items():
         v["metadata"]["name"] = f"engine-pooler-{name}"
-    resources = [{"name": v["metadata"]["name"], "values": {"request.oldObject": {**old, "metadata": {
-        **old["metadata"], "name": v["metadata"]["name"]}}}} for v in cases.values()]
-    values = {"globalValues": {"request.operation": "UPDATE"},
-              "policies": [{"name": "strata-poolers", "resources": resources}]}
-    res = kyverno_results(list(cases.values()), policies=["strata-poolers"], values=values,
-                          username="system:serviceaccount:cp:cp-control-plane")
-    assert admitted(res["engine-pooler-pg-hba"]), summary(res["engine-pooler-pg-hba"])
-    assert any(r["rule"] == "controller-changes-pg-hba-only" and r["result"] == "pass" for r in res["engine-pooler-pg-hba"])
+    policy = by_check(rendered("Enforce", "staging"))["controller-changes-pg-hba-only"]
+    items = [_with_old_object(policy, old)]
+    res = kyverno_results(list(cases.values()), items=items, username="system:serviceaccount:cp:cp-control-plane")
+    assert not failed(res["engine-pooler-pg-hba"], policy["metadata"]["name"]), summary(res["engine-pooler-pg-hba"])
+    assert any(r["result"] == "pass" for r in res["engine-pooler-pg-hba"]), summary(res["engine-pooler-pg-hba"])
     for name in cases:
         if name != "pg-hba":
             got = res[f"engine-pooler-{name}"]
-            assert not admitted(got), f"the controller's service account changed {name}: {summary(got)}"
-    # deploy.sh (the deploy role, not a service account) may change the rest.
-    res = kyverno_results([cases["instances"]], policies=["strata-poolers"], values=values,
+            assert failed(got, policy["metadata"]["name"]), f"the controller's service account changed {name}: {summary(got)}"
+    # deploy.sh (the deploy role, not a service account) may change the rest: the policy doesn't match it.
+    res = kyverno_results([cases["instances"]], items=items,
                           username="arn:aws:sts::123456789012:assumed-role/cp-deploy/session")
-    assert admitted(res["engine-pooler-instances"]), summary(res["engine-pooler-instances"])
+    assert admitted(res.get("engine-pooler-instances", [])), summary(res.get("engine-pooler-instances", []))
+    assert not any(r["result"] == "pass" for r in res.get("engine-pooler-instances", []))  # not judged at all
 
 
 # ---- 3. staging signed whatever the tag pointed to, not the image it built -------------------------------
@@ -503,16 +556,19 @@ def test_only_the_jobs_that_assume_the_deploy_role_get_an_oidc_token():
 
 @pytest.mark.parametrize("mode", ["Audit", "Enforce"])
 def test_policies_that_name_kube_system_can_evaluate_it(mode):
-    bad = []
     for p in rendered(mode, "staging"):
-        rules_ns = {ns for r in p["spec"]["rules"] for ns in r["match"]["any"][0]["resources"].get("namespaces", [])}
-        conds = (p["spec"].get("webhookConfiguration") or {}).get("matchConditions") or []
-        for ns in rules_ns - {"cp-*"}:
-            if not all(_cel_admits(c["expression"], ns) for c in conds):
-                bad.append((p["metadata"]["name"], ns))
-        assert all(_cel_admits(c["expression"], "cp-monitoring") for c in conds) == ("cp-*" in rules_ns)
-        assert not any(_cel_admits(c["expression"], other) for c in conds for other in ("kyverno", "default"))
-    assert not bad, f"rules name these namespaces but matchConditions exclude them (never evaluated): {bad}"
+        name, cond = p["metadata"]["name"], namespaces_condition(p)
+        if name.startswith("strata-poolers"):
+            assert cond == "request.namespace == 'cp'", name
+            continue
+        for ns in ("cp", "cp-monitoring", "cnpg-system", "external-secrets"):
+            assert _cel_admits(cond, ns), (name, ns)
+        assert not any(_cel_admits(cond, other) for other in ("kyverno", "default")), name
+        # kube-system: every check but the signature's (Kyverno's webhooks are never sent it; the
+        # background scan judges our labelled installers there, and only those).
+        assert _cel_admits(cond, "kube-system") == (name != "strata-verify-images"), name
+        if _cel_admits(cond, "kube-system"):
+            assert "policies.strata/managed" in p["spec"]["matchConditions"][1]["expression"], name
 
 
 def test_kyverno_never_sends_kube_system_to_the_webhooks():
@@ -529,8 +585,8 @@ def test_the_gvisor_installer_passes_in_kube_system():
     got = res[pod["metadata"]["name"]]
     assert admitted(got), summary(got)
     # Checked, not skipped: its exceptions apply, the rest pass.
-    assert {r["rule"] for r in got if r["result"] == "pass"} >= {"allowed-registries", "seccomp", "allowed-capabilities",
-                                                                 "volume-types", "read-only-root-fs"}
+    assert checks(got, "pass") >= {"allowed-registries", "seccomp", "allowed-capabilities", "volume-types",
+                                   "read-only-root-fs"}
     # Without its label it is not ours, and nothing judges it.
     unlabelled = copy.deepcopy(pod)
     unlabelled["metadata"]["name"] = "unlabelled"
@@ -552,9 +608,9 @@ POSTFIX_CAPS = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "SETGID", "
 
 
 def test_a_non_exceptable_rule_refuses_dangerous_capabilities():
-    r = rules(by_name(rendered("Enforce", "staging"))["strata-pod-security"])["allowed-capabilities"]
-    assert "SYS_ADMIN" in json.dumps(r) and "policies.strata/exception" not in json.dumps(r.get("preconditions") or {})
-    allowed = r["validate"]["foreach"][0]["deny"]["conditions"]["any"][0]["value"]
+    e = cel(by_check(rendered("Enforce", "staging"))["allowed-capabilities"])
+    assert "excepted" not in e and "policies.strata/exception" not in e
+    allowed = re.findall(r"'([A-Z_]+)'", re.search(r"a in \[([^\]]*)\]", e).group(1))
     assert sorted(allowed) == sorted(POSTFIX_CAPS)  # NET_BIND_SERVICE and what Postfix needs, no more
     assert not set(DANGEROUS) & set(allowed)
     assert "allowed-capabilities" in pol.NON_EXCEPTABLE and "allowed-capabilities" not in pol.EXCEPTABLE
@@ -574,7 +630,7 @@ def test_enforce_refuses_sys_admin_even_with_an_exception():
     for p in pods:
         got = res[p["metadata"]["name"]]
         assert not admitted(got), f"{p['metadata']['name']} admitted in cp with a self-written exception: {summary(got)}"
-        assert [r["rule"] for r in got if r["result"] == "fail"] == ["allowed-capabilities"], summary(got)
+        assert checks(got, "fail") == {"allowed-capabilities"}, summary(got)
 
 
 # ---- 6. strata-pod-security was not the restricted profile -----------------------------------------------
@@ -632,7 +688,7 @@ def test_enforce_admits_what_restricted_admits(restricted_results, case):
 
 @pytest.mark.parametrize("field", ["seccompProfile", "procMount", "appArmorProfile", "sysctls", "nfs", "hostProcess"])
 def test_pod_security_mentions_each_restricted_field(field):
-    text = json.dumps(by_name(rendered("Enforce", "staging"))["strata-pod-security"]["spec"]["rules"])
+    text = json.dumps([p["spec"] for p in rendered("Enforce", "staging") if p["metadata"]["name"].startswith("strata-pod-security-")])
     if field == "nfs":  # a volume-type allowlist names the allowed types instead
         assert "persistentVolumeClaim" in text, "only hostPath volumes are refused"
     else:
@@ -640,21 +696,26 @@ def test_pod_security_mentions_each_restricted_field(field):
 
 
 def test_the_restricted_rules_take_no_exception():
-    r = rules(by_name(_source())["strata-pod-security"])
+    r = {c: p for c, p in by_check(_source()).items() if p["metadata"]["name"].startswith("strata-pod-security-")}
     assert set(r) == {*pol.EXCEPTABLE, *pol.NON_EXCEPTABLE, "exception-has-reason"}
     for name in pol.NON_EXCEPTABLE:
-        assert "policies.strata/exception" not in json.dumps(r[name].get("preconditions") or {}), name
-        assert "any" not in (r[name].get("preconditions") or {}), name
+        assert "excepted" not in cel(r[name]) and "policies.strata/exception" not in cel(r[name]), name
 
 
 # ---- 7. ephemeral containers skipped every pod-security check --------------------------------------------
 # `kubectl debug --profile=sysadmin` added a privileged root container to a running API pod.
 
 def test_pod_security_checks_ephemeral_containers():
-    p = by_name(rendered("Enforce", "staging"))["strata-pod-security"]
-    missing = [r["name"] for r in p["spec"]["rules"]
-               for fe in (r.get("validate") or {}).get("foreach", []) if "ephemeralContainers" not in fe["list"]]
-    assert not missing, f"rules that never look at ephemeral containers: {missing}"
+    missing = []
+    for p in rendered("Enforce", "staging"):
+        name, spec = p["metadata"]["name"], p["spec"]
+        if name.startswith("strata-poolers"):
+            continue
+        # kubectl debug adds them through pods/ephemeralcontainers: matched, and judged.
+        assert "pods/ephemeralcontainers" in spec["matchConstraints"]["resourceRules"][0]["resources"], name
+        if "variables.containers" in cel(p) and "ephemeralContainers" not in cel(p):
+            missing.append(name)
+    assert not missing, f"checks that never look at ephemeral containers: {missing}"
 
 
 def test_enforce_refuses_a_privileged_ephemeral_container():
@@ -665,7 +726,7 @@ def test_enforce_refuses_a_privileged_ephemeral_container():
                             "allowPrivilegeEscalation": True, "capabilities": {"add": ["SYS_ADMIN"]}}}]
     res = kyverno_results([pod])["debugged"]
     assert not admitted(res), f"a privileged root ephemeral container is admitted: {summary(res)}"
-    assert {"privileged", "run-as-non-root", "allowed-capabilities"} <= {r["rule"] for r in res if r["result"] == "fail"}
+    assert {"privileged", "run-as-non-root", "allowed-capabilities"} <= checks(res, "fail"), summary(res)
 
 
 # ---- 8. the image we sign was built from a base image by tag ---------------------------------------------
@@ -685,12 +746,9 @@ def test_every_base_image_is_pinned_by_digest():
 
 def test_external_secrets_is_in_scope():
     for p in rendered("Enforce", "staging"):
-        if p["metadata"]["name"] == "strata-poolers":
+        if p["metadata"]["name"].startswith("strata-poolers"):
             continue
-        ns = set(p["spec"]["rules"][0]["match"]["any"][0]["resources"]["namespaces"])
-        conds = p["spec"]["webhookConfiguration"]["matchConditions"]
-        assert "external-secrets" in ns and all(_cel_admits(c["expression"], "external-secrets") for c in conds), (
-            p["metadata"]["name"], sorted(ns))
+        assert _cel_admits(namespaces_condition(p), "external-secrets"), p["metadata"]["name"]
 
 
 def test_the_external_secrets_operator_requests_resources_and_is_pinned():
@@ -866,7 +924,7 @@ def test_every_manifest_and_generated_workload_passes_in_enforce(env):
     assert not bad, bad
     for p in pods:  # each one was judged, not skipped
         got = res.get(p["metadata"]["name"], [])
-        assert any(r["result"] == "pass" and r["rule"] == "allowed-registries" for r in got), p["metadata"]["name"]
+        assert "allowed-registries" in checks(got, "pass"), p["metadata"]["name"]
 
 
 @pytest.mark.parametrize("env", ["staging", "rehearsal"])
@@ -917,7 +975,7 @@ def test_the_cnpg_operator_pods_pass_in_enforce():
         bad = {n: summary(res.get(n, [])) for n in names if not admitted(res.get(n, []))}
         assert not bad, (env, bad)
         for n in names:  # each one judged, not skipped
-            assert any(r["result"] == "pass" and r["rule"] == "allowed-registries" for r in res.get(n, [])), (env, n)
+            assert "allowed-registries" in checks(res.get(n, []), "pass"), (env, n)
 
 
 def _cnpg_chart() -> Path | None:

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Sign an image we built, and attest its SLSA provenance (and, given one, its SBOM), with cosign
 # (docs/security-scanning.md, "Signing and admission"). What the admission policy
-# strata-verify-images checks before such an image runs (deploy/aws/policies/cluster-policies.yaml).
+# strata-verify-images checks before such an image runs (deploy/aws/policies/strata-policies.yaml).
 #
 #   deploy/ci/sign_image.sh <registry/repository@sha256:<digest>> [--key <cosign.key>] [--sbom <cyclonedx.json>]
 #
