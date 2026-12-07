@@ -117,10 +117,21 @@
 - name: a restore drill that last passed 9 days ago warns
   series:
     'cp_restore_drill_last_success_timestamp': '-777600x90'
+    'kube_cronjob_spec_suspend{namespace="cp",cronjob="restore-drill"}': '0x90'
   fires: {CPRestoreDrillStale: 70m}
 - name: a restore drill that passed this week does not
   series:
     'cp_restore_drill_last_success_timestamp': '-86400x90'
+    'kube_cronjob_spec_suspend{namespace="cp",cronjob="restore-drill"}': '0x90'
+  quiet: {CPRestoreDrillStale: 90m}
+- name: the standby's last pass from when it was the writer, 9 days old, with its CronJob suspended, does not
+  series:
+    'cp_restore_drill_last_success_timestamp': '-777600x90'
+    'kube_cronjob_spec_suspend{namespace="cp",cronjob="restore-drill"}': '1x90'
+  quiet: {CPRestoreDrillStale: 90m}
+- name: an old pass with no drill CronJob at all (kind) does not
+  series:
+    'cp_restore_drill_last_success_timestamp': '-777600x90'
   quiet: {CPRestoreDrillStale: 90m}
 - name: a drill CronJob 9 days old that never passed warns
   series:
