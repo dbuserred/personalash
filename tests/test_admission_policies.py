@@ -651,3 +651,21 @@ def test_the_reports_controller_may_read_what_the_new_policies_match():
     granted = {r for e in extra if e["apiGroups"] == [""] for r in e["resources"]}
     assert matched - {"pods"} <= granted and matched == {"pods", "pods/ephemeralcontainers"}
     assert all(set(e) == {"apiGroups", "resources"} for e in extra)  # the chart grants read only
+
+
+def test_only_the_rehearsal_lets_kyverno_read_a_plain_http_registry():
+    # The policies.kyverno.io signature check ignores the policy's allowInsecureRegistry (Kyverno's
+    # global flag decides): without the flag the rehearsal's kind-registry:5000 is tried over HTTPS
+    # and every one of our images is refused (PR #126's rehearsal).
+    fn = _function("policies")
+    i = fn.index("--set features.registryClient.allowInsecure=true")
+    guard = fn.rfind('if [ "$slot" = rehearsal ]; then', 0, i)
+    assert guard != -1 and fn.find("fi", guard) > i
+    assert fn.count("registryClient.allowInsecure") == 1
+    assert yaml.safe_load(VALUES.read_text()).get("features", {}).get("registryClient", {}).get("allowInsecure") in (None, False)
+
+
+def test_the_rehearsal_fails_on_a_violation_the_report_lists():
+    step = TEST_WF[TEST_WF.index("- name: Admission policies (nothing that ran is in violation)"):]
+    step = step[:step.index("\n      - name:")]
+    assert "set -o pipefail" in step and "policies report rehearsal --strict" in step

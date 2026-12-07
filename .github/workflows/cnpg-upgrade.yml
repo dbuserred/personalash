@@ -186,6 +186,7 @@ jobs:
           kubectl get cluster,pooler,backup -n cp -o wide || true
           kubectl describe cluster -n cp engine || true
           kubectl get events -n cp --sort-by=.lastTimestamp | tail -80 || true
+          kubectl get events -A --field-selector reason=FailedCreate -o custom-columns=NS:.metadata.namespace,OBJECT:.involvedObject.name,MESSAGE:.message | tail -20 || true
           kubectl logs -n cnpg-system deploy/cnpg-cloudnative-pg --tail=120 || true
           bash deploy/aws/deploy.sh policies report rehearsal || true
           kubectl logs -n kyverno -l app.kubernetes.io/component=admission-controller --tail=60 --prefix || true

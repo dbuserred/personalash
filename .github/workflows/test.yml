@@ -751,12 +751,17 @@ jobs:
       - name: Availability report
         run: bash deploy/aws/deploy.sh report rehearsal | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Admission policies (nothing that ran is in violation)
-        run: bash deploy/aws/deploy.sh policies report rehearsal --strict | tee -a "$GITHUB_STEP_SUMMARY"
+        # pipefail: without it tee's success hid --strict's exit 1 (15 violations passed unseen).
+        run: |
+          set -o pipefail
+          bash deploy/aws/deploy.sh policies report rehearsal --strict | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Diagnostics
         if: failure()
         run: |
           kubectl get pods -A -o wide || true
           kubectl get validatingpolicies.policies.kyverno.io,imagevalidatingpolicies.policies.kyverno.io -o wide || true
+          # A pod an admission policy refused never exists: its controller's FailedCreate says why.
+          kubectl get events -A --field-selector reason=FailedCreate -o custom-columns=NS:.metadata.namespace,OBJECT:.involvedObject.name,MESSAGE:.message | tail -20 || true
           bash deploy/aws/deploy.sh policies report rehearsal || true
           kubectl logs -n kyverno -l app.kubernetes.io/component=admission-controller --tail=60 --prefix || true
           kubectl get cluster,backup -n cp -o wide || true
