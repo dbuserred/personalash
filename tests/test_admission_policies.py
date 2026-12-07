@@ -381,7 +381,7 @@ def test_staging_signs_keyless_with_provenance_and_the_sbom():
 def test_the_rehearsal_signs_with_a_run_key_and_enforces():
     job = _job(TEST_WF, "staging-rehearsal")
     assert COSIGN_INSTALLER in job and "cosign-release: v3.1.4" in job
-    assert "registry: true" in job and "registry_name: kind-registry" in job
+    assert "registry: true" in job and "registry_name: kind-registry.localhost\n" in job
     assert re.search(r"registry_image: registry:[0-9.]+@sha256:[0-9a-f]{64}", job)
     assert "kind_publish.sh control-plane:ci control-plane)" in job
     assert "--unsigned" in job and "CP_POLICY_UNSIGNED_IMAGE" in job and "CP_REHEARSAL_COSIGN_PUB" in job
@@ -403,7 +403,7 @@ def test_every_action_is_pinned_by_sha():
 
 
 def test_sign_image_signs_by_digest_only(tmp_path):
-    for ref in ("kind-registry:5000/control-plane:ci", "123.dkr.ecr.us-east-1.amazonaws.com/cp-staging/control-plane:abc",
+    for ref in ("kind-registry.localhost:5000/control-plane:ci", "123.dkr.ecr.us-east-1.amazonaws.com/cp-staging/control-plane:abc",
                 "control-plane@sha256:" + "0" * 64):
         r = subprocess.run(["bash", str(ROOT / "deploy/ci/sign_image.sh"), ref], capture_output=True, text=True)
         assert r.returncode != 0 and "by digest" in r.stderr, ref
@@ -507,8 +507,8 @@ def test_deploy_sh_parses_and_has_the_commands():
 
 
 def test_the_rehearsal_pushes_through_localhost_and_the_cluster_pulls_the_same_digest(tmp_path):
-    # CI's Docker refused plain HTTP to kind-registry:5000 (only localhost may skip TLS), so the
-    # runner pushes and signs through localhost:<port>; the nodes pull that digest as kind-registry.
+    # CI's Docker refused plain HTTP to the registry's name (only localhost may skip TLS), so the
+    # runner pushes and signs through localhost:<port>; the nodes pull that digest by the registry's name.
     fake = tmp_path / "bin"
     fake.mkdir()
     log = tmp_path / "docker.log"
@@ -521,7 +521,7 @@ def test_the_rehearsal_pushes_through_localhost_and_the_cluster_pulls_the_same_d
     r = subprocess.run(["bash", str(ROOT / "deploy/ci/kind_publish.sh"), "control-plane:ci", "control-plane-unsigned",
                         "--unsigned"], capture_output=True, text=True, env=env)
     assert r.returncode == 0, r.stderr
-    assert r.stdout.strip() == "kind-registry:5000/control-plane-unsigned@sha256:" + "a" * 64
+    assert r.stdout.strip() == "kind-registry.localhost:5000/control-plane-unsigned@sha256:" + "a" * 64
     assert "push localhost:5000/control-plane-unsigned:ci" in log.read_text()
     assert "kind-registry" not in log.read_text()
 
@@ -653,17 +653,20 @@ def test_the_reports_controller_may_read_what_the_new_policies_match():
     assert all(set(e) == {"apiGroups", "resources"} for e in extra)  # the chart grants read only
 
 
-def test_only_the_rehearsal_lets_kyverno_read_a_plain_http_registry():
-    # The policies.kyverno.io signature check ignores the policy's allowInsecureRegistry (Kyverno's
-    # global flag decides): without the flag the rehearsal's kind-registry:5000 is tried over HTTPS
-    # and every one of our images is refused (PR #126's rehearsal).
-    fn = _function("policies")
-    i = fn.index("--set features.registryClient.allowInsecure=true")
-    guard = fn.rfind('if [ "$slot" = rehearsal ]; then', 0, i)
-    assert guard != -1 and fn.find("fi", guard) > i
-    assert fn.count("registryClient.allowInsecure") == 1
-    assert yaml.safe_load(VALUES.read_text()).get("features", {}).get("registryClient", {}).get("allowInsecure") in (None, False)
-
+def test_the_rehearsal_registry_is_one_kyverno_reaches_over_plain_http():
+    # Kyverno's policies.kyverno.io verifier fetches each signature bundle by a reference it parses
+    # without the policy's insecure-registry option (Kyverno 1.19.2 and 1.20.0): a registry it reaches
+    # over plain HTTP must be one go-containerregistry treats as plain HTTP by name. kind-registry:5000
+    # was tried over HTTPS and every one of our images refused (PR #126's rehearsal).
+    assert pol.REHEARSAL_IMAGES == "kind-registry.localhost:5000/*"
+    host = pol.REHEARSAL_IMAGES.split("/")[0]
+    assert re.fullmatch(r".*\.localhost(?::\d{1,5})?", host)
+    for wf in (TEST_WF, (ROOT / ".github/workflows/cnpg-upgrade.yml").read_text()):
+        assert "registry_name: kind-registry.localhost\n" in wf and "registry_port: 5000" in wf
+    assert 'registry="${KIND_REGISTRY:-kind-registry.localhost:5000}"' in (ROOT / "deploy/ci/kind_publish.sh").read_text()
+    assert "kind-registry.localhost:*|" in (ROOT / "deploy/ci/sign_image.sh").read_text()
+    # Kyverno's global insecure-registry flag stays off everywhere (the policy's credentials replace it).
+    assert "registryClient.allowInsecure" not in DEPLOY
 
 def test_the_rehearsal_fails_on_a_violation_the_report_lists():
     step = TEST_WF[TEST_WF.index("- name: Admission policies (nothing that ran is in violation)"):]

@@ -51,7 +51,7 @@ spec:
     - glob: "*.dkr.ecr-fips.*.amazonaws.com/cp-*/*"
     - glob: "*.dkr-ecr.*.on.aws/cp-*/*"
     - glob: "*.dkr-ecr-fips.*.on.aws/cp-*/*"
-    - glob: "kind-registry:5000/*"
+    - glob: "kind-registry.localhost:5000/*"
   validationConfigurations:
     mutateDigest: false
     verifyDigest: false

@@ -19,7 +19,7 @@ ImageValidatingPolicy; a JSON List):
   * both: images come only from this environment's registry or the third-party repositories the
     file lists (allowed-registries), and the Poolers' pod template names the PgBouncer image
     pg_endpoint.py pins (strata-poolers-pod-template).
-  * rehearsal: our images are the kind registry's (kind-registry:5000), signed with the rehearsal's
+  * rehearsal: our images are the kind registry's (kind-registry.localhost:5000), signed with the rehearsal's
     one-run key (--key: its public key), without Rekor; the registry is plain HTTP. A rehearsal of
     an image loaded into kind (no registry, no key: a laptop) leaves the signature policy out
     (--no-signatures).
@@ -43,7 +43,9 @@ FILE_REPOSITORY = "dbuserred/personalash"  # what strata-policies.yaml names; --
 # authenticates them all): the standard endpoint, FIPS, and the dual-stack ones.
 STAGING_IMAGES = ("*.dkr.ecr.*.amazonaws.com/cp-*/*", "*.dkr.ecr-fips.*.amazonaws.com/cp-*/*",
                   "*.dkr-ecr.*.on.aws/cp-*/*", "*.dkr-ecr-fips.*.on.aws/cp-*/*")
-REHEARSAL_IMAGES = "kind-registry:5000/*"
+# A .localhost name: Kyverno fetches a signature bundle from it over plain HTTP without being told
+# (go-containerregistry's rule for *.localhost); its insecure-registry options don't reach that fetch.
+REHEARSAL_IMAGES = "kind-registry.localhost:5000/*"
 OURS = [*STAGING_IMAGES, REHEARSAL_IMAGES]  # as the file lists them; render keeps one environment's
 REKOR = "https://rekor.sigstore.dev"
 # The checks a pod may skip with policies.strata/exception (and a reason): strata-pod-security-*.

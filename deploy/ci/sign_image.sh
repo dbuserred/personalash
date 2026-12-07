@@ -36,7 +36,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 common=()
 case "${ref%%/*}" in
   # The kind rehearsal's registry: plain HTTP on the runner (CI only).
-  kind-registry:*|localhost:*|127.0.0.1:*) common+=(--allow-insecure-registry --allow-http-registry) ;;
+  kind-registry.localhost:*|localhost:*|127.0.0.1:*) common+=(--allow-insecure-registry --allow-http-registry) ;;
 esac
 
 if [ -n "$key" ]; then

@@ -33,7 +33,7 @@ DIGEST1 = "sha256:" + "1" * 64
 DIGEST2 = "sha256:" + "2" * 64
 ACCOUNT, REGION, REPO = "123456789012", "us-east-1", "cp-staging/control-plane"
 OUR_STAGING_IMAGE = f"{ACCOUNT}.dkr.ecr.{REGION}.amazonaws.com/{REPO}:0123456789ab"
-OUR_REHEARSAL_IMAGE = f"kind-registry:5000/control-plane@{DIGEST2}"
+OUR_REHEARSAL_IMAGE = f"kind-registry.localhost:5000/control-plane@{DIGEST2}"
 
 
 def _load(name: str, rel: str):

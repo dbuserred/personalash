@@ -3610,13 +3610,6 @@ policies() {  # policies <slot>: Kyverno and the admission policies, in the curr
     fi
   fi
   # ---- end of Kyverno's own AWS identity ------------------------------------------------------------
-  # The kind rehearsal's registry is plain HTTP (kind-registry:5000). The signature policy's
-  # credentials.allowInsecureRegistry doesn't reach the policies.kyverno.io verifier: whether a
-  # registry may be plain HTTP is Kyverno's own --allowInsecureRegistry, so the rehearsal turns it on.
-  # Never in staging: ECR is HTTPS, and nothing there may be read over plain HTTP.
-  if [ "$slot" = rehearsal ]; then
-    kyverno_sets+=(--set features.registryClient.allowInsecure=true)
-  fi
   helm upgrade --install kyverno "$chart" --namespace kyverno --create-namespace \
     -f "$HERE/policies/kyverno-values.yaml" "${kyverno_sets[@]}" --wait --timeout 10m
   if [ "$env" = rehearsal ]; then

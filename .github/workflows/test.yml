@@ -674,11 +674,11 @@ jobs:
           cluster_name: cp
           config: deploy/ci/kind.yaml
           wait: 180s
-          # ---- admission policies: the nodes pull from a local registry (kind-registry:5000, plain
+          # ---- admission policies: the nodes pull from a local registry (kind-registry.localhost:5000, plain
           # HTTP), where the image is pushed and signed as staging's is in ECR.
           registry: true
           registry_image: registry:3.1.2@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
-          registry_name: kind-registry
+          registry_name: kind-registry.localhost
           registry_port: 5000
       # ---- admission policies: sign the image (deploy/ci/sign_image.sh) ---------------------------
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
