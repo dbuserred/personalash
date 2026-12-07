@@ -37,16 +37,30 @@ def test_every_required_pytest_job_exists_in_every_tier():
         m = tiers.matrix(t)["include"]
         assert {(e["python-version"], e["metadata-store"], e["shard"]) for e in m} == want and len(m) == 16, t
         running = [e for e in m if e["mode"] != "skip"]
-        if t == "full":
-            assert len(running) == 16 and all(e["mode"] == "shard" for e in m)
-        elif t == "light":
+        if t in ("full", "light"):
+            # A pull request: production's configuration only, every shard of it.
             assert {(e["python-version"], e["metadata-store"]) for e in running} == {("3.13", "postgres")}
-            assert len(running) == 4
+            assert len(running) == 4 and all(e["mode"] == "shard" for e in running)
         else:
             assert len(running) == 1 and running[0]["mode"] == "files"
             files = running[0]["files"].split()
             assert "tests/test_admission_policies.py" in files and "tests/test_switchover.py" in files
             assert all((ROOT / f).is_file() and "deploy/" in (ROOT / f).read_text() for f in files)
+
+
+def test_the_weekly_and_manual_runs_run_every_configuration():
+    m = tiers.matrix("full", every_config=True)["include"]
+    assert len(m) == 16 and all(e["mode"] == "shard" for e in m)
+    on = WF.get(True, WF.get("on"))
+    assert on["schedule"] == [{"cron": "23 4 * * 1"}] and "workflow_dispatch" in on
+    # No pull request base there: the changes job asks for everything.
+    run = WF["jobs"]["changes"]["steps"][1]["run"]
+    assert 'python3 deploy/ci/ci_tier.py --all' in run and '[ -n "$BASE" ]' in run
+
+
+def test_a_new_push_cancels_the_pull_requests_older_run():
+    assert WF["concurrency"] == {"group": "tests-${{ github.event.pull_request.number || github.ref }}",
+                                 "cancel-in-progress": "${{ github.event_name == 'pull_request' }}"}
 
 
 def test_a_skipped_job_runs_nothing_and_the_test_step_takes_the_files_from_the_environment():
@@ -79,3 +93,5 @@ def test_the_cli_prints_the_step_outputs():
     r = subprocess.run(["python3", str(ROOT / "deploy/ci/ci_tier.py"), "--all"], input="", capture_output=True,
                        text=True, check=True)
     assert "tier=full" in r.stdout and "full=true" in r.stdout
+    m = json.loads(r.stdout.split("matrix=", 1)[1])["include"]
+    assert all(e["mode"] == "shard" for e in m)

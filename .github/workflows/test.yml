@@ -5,16 +5,25 @@ name: tests
 on:
   pull_request:
   workflow_dispatch:
+  # Weekly on main: the Python tests on every supported version, on SQLite and on Postgres (a pull
+  # request runs only 3.13 with Postgres; deploy/ci/ci_tier.py).
+  schedule:
+    - cron: "23 4 * * 1"
 
 permissions:
   contents: read
+
+# A new push to a pull request cancels the run for its older commit (only the newest can merge).
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   changes:
     # What the change touches (deploy/ci/ci_tier.py): docs, alert rules and Terraform run the light
     # jobs (the Python tests once, infra); deploy/ alone runs the tests that read deploy/, the deploy,
-    # the kind rehearsal, infra and the scans; anything else runs everything. A manual run runs
-    # everything.
+    # the kind rehearsal, infra and the scans; anything else runs every job, with the Python tests in
+    # one configuration (3.13, Postgres). The weekly and manual runs run every configuration.
     runs-on: ubuntu-latest
     outputs:
       full: ${{ steps.c.outputs.full }}
@@ -48,8 +57,9 @@ jobs:
     strategy:
       fail-fast: false
       # Every supported Python on SQLite, and one configuration with the control plane's own
-      # metadata in Postgres, each split into shards; a light change runs only the Postgres shards, a
-      # deploy-only change only the tests that read deploy/ (in the first Postgres job).
+      # metadata in Postgres, each split into shards. A pull request runs only the Postgres shards (a
+      # deploy-only one only the tests that read deploy/, in the first Postgres job); the weekly and
+      # manual runs, every configuration.
       matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
     services:
       postgres:
