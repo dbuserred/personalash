@@ -59,7 +59,9 @@ def test_the_weekly_and_manual_runs_run_every_configuration():
 
 
 def test_a_new_push_cancels_the_pull_requests_older_run():
-    assert WF["concurrency"] == {"group": "tests-${{ github.event.pull_request.number || github.ref }}",
+    # github.ref is refs/pull/<n>/merge for a pull request: one group per PR, from no event text
+    # (tests/test_threat_model_infra.py).
+    assert WF["concurrency"] == {"group": "tests-${{ github.ref }}",
                                  "cancel-in-progress": "${{ github.event_name == 'pull_request' }}"}
 
 
