@@ -129,7 +129,7 @@ ESO_IMAGE="${ESO_IMAGE:-ghcr.io/external-secrets/external-secrets:v2.15.0@sha256
 CNPG_OPERATOR_IMAGE="${CNPG_OPERATOR_IMAGE:-ghcr.io/cloudnative-pg/cloudnative-pg:1.30.2@sha256:f96f6be3d81ec93819b443c665c575c609342fca840df90d4d87dae314a5b913}"
 # Kyverno 1.19.2 (chart 3.9.2, released 2026-10-21); its images are in policies/kyverno-values.yaml.
 # renovate: datasource=helm registryUrl=https://kyverno.github.io/kyverno depName=kyverno
-KYVERNO_CHART_VERSION="${KYVERNO_CHART_VERSION:-3.9.2}"
+KYVERNO_CHART_VERSION="${KYVERNO_CHART_VERSION:-3.10.0}"
 KYVERNO_CHART_SHA256="${KYVERNO_CHART_SHA256-f6fe7184544d5e2ee33a77808c09e67aa603ce6560cc197038fde31d727c861e}"
 # The rehearsal's image: control-plane:ci loaded into kind, or (CI) pushed to the kind registry and
 # signed (CP_REHEARSAL_COSIGN_PUB: the public key it was signed with).
