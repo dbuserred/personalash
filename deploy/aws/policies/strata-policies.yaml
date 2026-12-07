@@ -1,21 +1,19 @@
-# Admission policies as Kyverno's policies.kyverno.io/v1 types (ValidatingPolicy, ImageValidatingPolicy):
-# the same checks as cluster-policies.yaml's kyverno.io/v1 ClusterPolicies, which Kyverno 1.20 no longer
-# runs (deploy/aws/README.md, "Admission policies"). One ValidatingPolicy per ClusterPolicy rule
-# (strata-pod-security-run-as-non-root for strata-pod-security's run-as-non-root, ...), so a report names
-# the check, and tests/admission/ compares every check's verdict with its ClusterPolicy rule's.
+# The admission policies, as Kyverno's policies.kyverno.io/v1 types: an ImageValidatingPolicy for the
+# signature and provenance of our images, and one ValidatingPolicy per check (strata-pod-security-run-as-
+# non-root, ...), so a report names the check (deploy/aws/README.md, "Admission policies"). They replaced
+# the kyverno.io ClusterPolicies, which Kyverno 1.20 no longer runs; tests/admission/cases.yaml is the
+# table of what each check refuses, run through the Kyverno CLI in CI (tests/admission/verdicts.py).
 #
-# Migration, stage 1: these run beside the ClusterPolicies, in Audit in every mode (policies.py render
-# --cel-mode, default Audit): they report, refuse nothing and rewrite nothing, while the ClusterPolicies
-# keep enforcing. Stage 2 makes them follow CP_POLICY_MODE and removes the ClusterPolicies.
-#
-# policies.py fills in, per environment: __OURS_RE__ (a regular expression for our registries, the same
-# globs as the signature policy's matchImageReferences), the signer (the staging workflow on main of
+# The file's validationActions (Audit) and failurePolicy (Ignore) are a default: policies.py render sets
+# both from the mode (CP_POLICY_MODE: Audit reports and fails open; Enforce refuses and fails closed),
+# and fills in, per environment: __OURS_RE__ (a regular expression for our registries, the same globs
+# as the signature policy's matchImageReferences), the signer (the staging workflow on main of
 # --repository, keyless; or the rehearsal's one-run key), and __PGBOUNCER_IMAGE__.
 #
-# The exception annotations are cluster-policies.yaml's (policies.strata/exception and
-# policies.strata/exception-reason, at least 20 characters): a policy for one of
-# strata-pod-security's exceptable checks passes a pod that names it with a reason (privileged,
-# host-namespaces and host-path in kube-system only), as the ClusterPolicy rule skips it.
+# Exceptions are annotations on the pod: policies.strata/exception (the checks, comma-separated) and
+# policies.strata/exception-reason (why, at least 20 characters). Only the exceptable pod-security
+# checks honour them (privileged, host-namespaces and host-path in kube-system only); a new exception
+# goes through review like any other change here.
 ---
 apiVersion: policies.kyverno.io/v1
 kind: ImageValidatingPolicy
@@ -53,7 +51,7 @@ spec:
     - glob: "*.dkr.ecr-fips.*.amazonaws.com/cp-*/*"
     - glob: "*.dkr-ecr.*.on.aws/cp-*/*"
     - glob: "*.dkr-ecr-fips.*.on.aws/cp-*/*"
-    - glob: "kind-registry:5000/*"
+    - glob: "kind-registry.localhost:5000/*"
   validationConfigurations:
     mutateDigest: false
     verifyDigest: false

@@ -1578,7 +1578,7 @@ scan):
 - our image must be signed by the staging workflow on main, with SLSA provenance, under whichever
   ECR hostname names it;
 - every other image must come from a repository `deploy/` pins (the list is in
-  `policies/cluster-policies.yaml`, `allowed-registries`), be pinned by digest, and never be
+  `policies/strata-policies.yaml`, `allowed-registries`), be pinned by digest, and never be
   `:latest`;
 - every container must request CPU and memory;
 - pods must run non-root, with no privilege escalation, with every capability dropped and a
@@ -1587,7 +1587,7 @@ scan):
   profile, `/proc` masked, no AppArmor `Unconfined`, safe sysctls only, the usual volume types only,
   no Windows host process; `kubectl debug`'s ephemeral containers are checked like the others.
 
-The PgBouncer Poolers are checked too (`strata-poolers`): their pod template must be the one
+The PgBouncer Poolers are checked too (`strata-poolers-*`): their pod template must be the one
 `pg_endpoint.py` writes, with its pinned image, and the controller's service account may change only
 their `pg_hba`.
 
@@ -1621,7 +1621,7 @@ the workload, or give its pod template an exception and its reason.
 1. Deploy in Audit and wait an hour. `deploy.sh policies report primary` and `... recovery` must
    both show `Violations: 0`.
    - With `enable_pg_endpoint`, the Poolers must have been re-applied by this version's deploy
-     (their template names the pinned PgBouncer image); `strata-poolers` reports any that weren't.
+     (their template names the pinned PgBouncer image); `strata-poolers-pod-template` reports any that weren't.
    - A new third-party image must be added to `allowed-registries` before it can run.
    - Check the image you will deploy is signed. See the cosign commands in
      docs/security-scanning.md.
@@ -1663,7 +1663,7 @@ the workload, or give its pod template an exception and its reason.
 - **The engine.** CloudNativePG's operator and the engine image are pinned by digest
   (`CNPG_OPERATOR_IMAGE`, `ENGINE_IMAGE`). A bump that dropped the digest would be refused, and
   `tests/test_admission_policies.py` fails it first. A PgBouncer bump (`pg_endpoint.py`) changes the
-  rendered `strata-poolers`: the same deploy re-applies the Poolers right after the operator
+  rendered `strata-poolers-pod-template`: the same deploy re-applies the Poolers right after the operator
   (before the engine's rolling update, so within a minute or two of the policies), and until it
   has, the controller's `pg_hba` patches are refused (it retries). The pods the operator makes
   (instances, initdb, join and recovery jobs, poolers) are checked against the policies in
@@ -1679,35 +1679,26 @@ the workload, or give its pod template an exception and its reason.
    `CP_POLICY_MODE=Audit deploy/aws/deploy.sh policies install primary` (then `recovery`).
    Nothing is refused and the webhooks fail open again.
 2. **Remove the policies.** `deploy/aws/deploy.sh policies remove primary` deletes the
-   ClusterPolicies and their policies.kyverno.io equivalents, and Kyverno drops their webhook rules. The next deploy puts them back unless
+   policies (and any ClusterPolicies an older deploy.sh left), and Kyverno drops their webhook rules. The next deploy puts them back unless
    `CP_POLICY_MODE=off` (set the variable to `off`).
 3. **Kyverno itself is stuck and refusing pods.** Run
    `kubectl delete validatingwebhookconfiguration,mutatingwebhookconfiguration -l webhook.kyverno.io/managed-by=kyverno`
    (Kyverno recreates them once it is healthy). Then do step 1 or 2. To uninstall it, run
    `helm uninstall kyverno -n kyverno`.
 
-**Moving off the ClusterPolicies.** Kyverno 1.20 no longer runs `kyverno.io` ClusterPolicies; its
-policies are the `policies.kyverno.io` types, whose checks are CEL expressions. The migration has
-three steps, each its own deploy:
+**The policies are Kyverno's `policies.kyverno.io` kinds.** Kyverno 1.20 no longer runs the
+`kyverno.io` ClusterPolicies these checks began as, so they are an ImageValidatingPolicy for the
+signature and one ValidatingPolicy per check, whose rules are CEL expressions
+(`policies/strata-policies.yaml`): `strata-pod-security-run-as-non-root`, `strata-image-references-require-digest`
+and so on, so a report names the check. A deploy removes the ClusterPolicies an older deploy.sh
+made. In Enforce a policy that isn't ready (`kubectl get validatingpolicies.policies.kyverno.io`)
+stops the deploy; in Audit it's a warning.
 
-1. **Side by side (now).** `policies/strata-policies.yaml` holds the same checks as
-   `cluster-policies.yaml`: an ImageValidatingPolicy for the signature, and one ValidatingPolicy per
-   ClusterPolicy rule (`strata-pod-security-run-as-non-root` for `strata-pod-security`'s
-   `run-as-non-root`, and so on), with the same namespaces and the same exception annotations.
-   deploy.sh installs both. The new ones are always in **Audit** (`policies.py render --cel-mode`):
-   they report and refuse nothing, while the ClusterPolicies keep `CP_POLICY_MODE`. Their results
-   appear in `policies report` under their own names. A new policy that isn't ready is a warning,
-   not a failed deploy.
-2. **Switch over.** The new policies take `CP_POLICY_MODE`, and the ClusterPolicies are removed.
-3. **Upgrade** Kyverno to 1.20.
-
-Before step 2, the two must agree. CI checks this on every change: `tests/admission/parity.py`
-runs both files through the pinned Kyverno CLI over the sample pods and Poolers in
-`tests/admission/cases.yaml`, and fails unless both refuse exactly what the table says. The
-signature check, and the Poolers' `pg_hba`-only rule (an update by a service account), can't run
-there: the rehearsal checks the first for real, and `tests/test_admission_policies.py` checks the
-second's expression. In staging, `policies report` should show the same failures under both names.
-To change a check, change it in both files and add a case to the table.
+CI checks what each policy refuses on every change to it: `tests/admission/verdicts.py` runs them
+through the pinned Kyverno CLI over the sample pods and Poolers in `tests/admission/cases.yaml`, and
+fails unless they refuse exactly what the table says. The signature check can't run there (it
+needs a registry and a signer): the rehearsal checks it for real. To change a check, change the
+policy and add a case to the table.
 
 ## Stop paying for it
 
@@ -2008,7 +1999,7 @@ lifecycle rule do it, then destroy again.
 | `edge.py` | The public edge: the load balancer's annotations (CloudFront only, with the secret header), the public address, and pointing CloudFront's origin at the writer's load balancer |
 | `engine_purge.py` | `wipe-projects --purge-engine-backups`: one region's engine archive emptied of everything older than a fresh base backup |
 | `values-staging*.yaml`, `values-rehearsal.yaml` | Chart values for staging, its standby, and the CI rehearsal |
-| `policies/`, `policies.py` | The admission policies (Kyverno's values and the ClusterPolicies, and the External Secrets Operator's resource requests they require) and their renderer and report ([Admission policies](#admission-policies)) |
+| `policies/`, `policies.py` | The admission policies (Kyverno's values and the policies.kyverno.io policies, and the External Secrets Operator's resource requests they require) and their renderer and report ([Admission policies](#admission-policies)) |
 | `../monitoring/cnpg-queries.yaml` | The metrics queries every CloudNativePG cluster's exporter runs, in place of the chart's (none in a tenant's database; [CloudNativePG upgrades](#cloudnativepg-upgrades)) |
 | `../ci/cnpg-upgrade-from.env`, `../ci/cnpg_upgrade_probe.py` | The operator upgrade rehearsal's starting pins (what staging ran before) and its data probe (`.github/workflows/cnpg-upgrade.yml`) |
 | `k8s/` | Tour Job, canary, the isolation canary's CronJob, the restore drill (`restore_drill.py` and its CronJob), the test tenant's Vault, the sample datasets' build and sync Jobs, the rehearsal's Valkey and shared volume, gVisor's RuntimeClass and installer (`gvisor.yaml`, `gvisor-check.yaml`), the sandbox workers' check (`sandbox_check.py`), and Strata Cache (`cache.yaml`: the customers' Valkey, its exporter and TLS proxy) |

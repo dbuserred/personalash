@@ -1,32 +1,30 @@
-"""The admission policies (deploy/aws/policies/cluster-policies.yaml) for one mode and environment, and
+"""The admission policies (deploy/aws/policies/strata-policies.yaml) for one mode and environment, and
 what the policy reports say (deploy/aws/README.md, "Admission policies").
 
-    kubectl create --dry-run=client -o json -f policies/cluster-policies.yaml -f policies/strata-policies.yaml \\
+    kubectl create --dry-run=client -o json -f policies/strata-policies.yaml \\
       | python3 policies.py render <Audit|Enforce> <staging|rehearsal> [--key <cosign.pub> | --no-signatures]
-                                   [--repository <owner/name>] [--cel-mode <Audit|Enforce>]
+                                   [--repository <owner/name>]
     kubectl get policyreports.wgpolicyk8s.io -A -o json | python3 policies.py report [--strict]
 
-render prints the ClusterPolicies to apply (a JSON List):
+render prints the policies to apply (Kyverno's policies.kyverno.io/v1 ValidatingPolicy and
+ImageValidatingPolicy; a JSON List):
   * Audit: failures are reported, never refused; the webhooks fail open (failurePolicy Ignore);
     image references are not rewritten (a tag the signature check resolved stays a tag).
-  * Enforce: failures are refused; the webhooks fail closed (Fail) for our namespaces only (the
-    matchConditions); a verified image is pinned to the digest that was verified (mutateDigest).
+  * Enforce: failures are refused (validationActions Deny); the webhooks fail closed (Fail) for our
+    namespaces only (the matchConditions); a verified image is pinned to the digest that was
+    verified (mutateDigest).
   * staging: our images are the ECR repositories cp-*/... (under each of ECR's hostnames), signed
     keyless by the staging workflow on main of --repository (default: the repository in the file,
     or CP_SIGNER_REPOSITORY).
   * both: images come only from this environment's registry or the third-party repositories the
     file lists (allowed-registries), and the Poolers' pod template names the PgBouncer image
-    pg_endpoint.py pins (strata-poolers).
-  * rehearsal: our images are the kind registry's (kind-registry:5000), signed with the rehearsal's
+    pg_endpoint.py pins (strata-poolers-pod-template).
+  * rehearsal: our images are the kind registry's (kind-registry.localhost:5000), signed with the rehearsal's
     one-run key (--key: its public key), without Rekor; the registry is plain HTTP. A rehearsal of
     an image loaded into kind (no registry, no key: a laptop) leaves the signature policy out
     (--no-signatures).
 
-The policies.kyverno.io/v1 policies (strata-policies.yaml: ValidatingPolicy, ImageValidatingPolicy) get
-the same environment, and --cel-mode for their mode (default Audit: in the migration's stage 1 they
-report beside the ClusterPolicies, refusing and rewriting nothing).
-
-report prints the failures (and a count per rule) from the PolicyReports; --strict exits 1 if any.
+report prints the failures (and a count per check) from the PolicyReports; --strict exits 1 if any.
 Only the standard library: deploy.sh runs it wherever kubectl runs.
 """
 from __future__ import annotations
@@ -40,18 +38,20 @@ import sys
 
 MODES = ("Audit", "Enforce")
 ENVIRONMENTS = ("staging", "rehearsal")
-FILE_REPOSITORY = "dbuserred/personalash"  # what cluster-policies.yaml names; --repository replaces it
+FILE_REPOSITORY = "dbuserred/personalash"  # what strata-policies.yaml names; --repository replaces it
 # Our ECR repositories under every hostname ECR serves them at (the nodes' credential provider
 # authenticates them all): the standard endpoint, FIPS, and the dual-stack ones.
 STAGING_IMAGES = ("*.dkr.ecr.*.amazonaws.com/cp-*/*", "*.dkr.ecr-fips.*.amazonaws.com/cp-*/*",
                   "*.dkr-ecr.*.on.aws/cp-*/*", "*.dkr-ecr-fips.*.on.aws/cp-*/*")
-REHEARSAL_IMAGES = "kind-registry:5000/*"
+# A .localhost name: Kyverno fetches a signature bundle from it over plain HTTP without being told
+# (go-containerregistry's rule for *.localhost); its insecure-registry options don't reach that fetch.
+REHEARSAL_IMAGES = "kind-registry.localhost:5000/*"
 OURS = [*STAGING_IMAGES, REHEARSAL_IMAGES]  # as the file lists them; render keeps one environment's
 REKOR = "https://rekor.sigstore.dev"
-# The checks a pod may skip with policies.strata/exception (and a reason): strata-pod-security's.
+# The checks a pod may skip with policies.strata/exception (and a reason): strata-pod-security-*.
 EXCEPTABLE = ("run-as-non-root", "no-privilege-escalation", "drop-all-capabilities", "added-capabilities",
               "read-only-root-fs", "privileged", "host-namespaces", "host-path")
-# strata-pod-security's rules no exception skips.
+# The strata-pod-security-* checks no exception skips.
 NON_EXCEPTABLE = ("allowed-capabilities", "seccomp", "proc-mount", "apparmor", "sysctls", "volume-types",
                   "host-process")
 PGBOUNCER_PLACEHOLDER = "__PGBOUNCER_IMAGE__"
@@ -79,16 +79,7 @@ def load_stream(text: str) -> list[dict]:
             break
         obj, i = dec.raw_decode(text, i)
         out.extend(obj.get("items", []) if obj.get("kind") == "List" else [obj])
-    return [o for o in out if o.get("kind") in ("ClusterPolicy", *CEL_KINDS)]
-
-
-def _keyed(public_key: str) -> list[dict]:
-    return [{"count": 1, "entries": [{"keys": {
-        "publicKeys": public_key,
-        # The rehearsal signs offline: no transparency log entry, no certificate timestamp.
-        "rekor": {"url": REKOR, "ignoreTlog": True},
-        "ctlog": {"ignoreSCT": True},
-    }}]}]
+    return [o for o in out if o.get("kind") in CEL_KINDS]
 
 
 def signer_subject(repository: str) -> str:
@@ -148,18 +139,8 @@ def _render_cel(policy: dict, mode: str, env: str, ours: list[str], public_key: 
     return p
 
 
-def _ours_first(value, ours: list[str]):
-    """A condition's list that starts with every registry of ours: this environment's only."""
-    if isinstance(value, list) and value[:len(OURS)] == OURS:
-        return list(ours) + value[len(OURS):]
-    return value
-
-
 def render(policies: list[dict], mode: str, env: str, public_key: str | None = None,
-           repository: str | None = None, signatures: bool = True, pgbouncer: str | None = None,
-           cel_mode: str = "Audit") -> list[dict]:
-    if cel_mode not in MODES:
-        raise SystemExit(f"--cel-mode must be one of {MODES}, not {cel_mode!r}")
+           repository: str | None = None, signatures: bool = True, pgbouncer: str | None = None) -> list[dict]:
     if mode not in MODES:
         raise SystemExit(f"mode must be one of {MODES}, not {mode!r}")
     if env not in ENVIRONMENTS:
@@ -172,57 +153,23 @@ def render(policies: list[dict], mode: str, env: str, public_key: str | None = N
     out = []
     ours = list(STAGING_IMAGES) if env == "staging" else [REHEARSAL_IMAGES]
     for policy in policies:
-        signature_policy = policy["kind"] == "ImageValidatingPolicy" or (
-            policy["kind"] == "ClusterPolicy" and any("verifyImages" in r for r in policy["spec"]["rules"]))
-        if not signatures and signature_policy:
+        if policy.get("kind") not in CEL_KINDS:
+            raise SystemExit(f"not a policies.kyverno.io policy: {policy.get('kind')} {policy.get('metadata', {}).get('name')}")
+        if not signatures and policy["kind"] == "ImageValidatingPolicy":
             continue  # a rehearsal of an image loaded into kind, unsigned (no CI): no signature to check
         policy = json.loads(json.dumps(policy).replace(PGBOUNCER_PLACEHOLDER, pgbouncer))
-        if policy["kind"] in CEL_KINDS:
-            # Our registries count as ours only where their signature is checked (as for the
-            # ClusterPolicies below): this environment's, and none without the signature policy.
-            p = _render_cel(copy.deepcopy(policy), cel_mode, env, ours if signatures else [], public_key,
-                            repository or FILE_REPOSITORY)
-            if p["kind"] == "ImageValidatingPolicy":
-                p["spec"]["matchImageReferences"] = [{"glob": g} for g in ours]
-            p.setdefault("metadata", {}).setdefault("labels", {})["app.kubernetes.io/managed-by"] = "deploy.sh"
-            p["metadata"]["annotations"] = {**(p["metadata"].get("annotations") or {}),
-                                            "policies.strata/mode": cel_mode, "policies.strata/environment": env}
-            for key in ("creationTimestamp", "resourceVersion", "uid", "generation"):
-                p["metadata"].pop(key, None)
-            p.pop("status", None)
-            out.append(p)
-            continue
-        p = _for_repository(copy.deepcopy(policy), repository or FILE_REPOSITORY)
+        # Our registries count as ours (exempt from the digest rule, allowed at all) only where their
+        # signature is checked: this environment's, and none without the signature policy.
+        p = _render_cel(copy.deepcopy(policy), mode, env, ours if signatures else [], public_key,
+                        repository or FILE_REPOSITORY)
+        if p["kind"] == "ImageValidatingPolicy":
+            p["spec"]["matchImageReferences"] = [{"glob": g} for g in ours]
         p.setdefault("metadata", {}).setdefault("labels", {})["app.kubernetes.io/managed-by"] = "deploy.sh"
         p["metadata"]["annotations"] = {**(p["metadata"].get("annotations") or {}),
                                         "policies.strata/mode": mode, "policies.strata/environment": env}
         for key in ("creationTimestamp", "resourceVersion", "uid", "generation"):
             p["metadata"].pop(key, None)
         p.pop("status", None)
-        spec = p["spec"]
-        spec.setdefault("webhookConfiguration", {})["failurePolicy"] = "Fail" if mode == "Enforce" else "Ignore"
-        for rule in spec["rules"]:
-            if "validate" in rule:
-                rule["validate"]["failureAction"] = mode
-                # Our images are exempt from the digest rule, and allowed at all, only where their
-                # signature is checked: this environment's registry, not the other's (and nowhere
-                # without the signature policy).
-                for fe in rule["validate"].get("foreach", []):
-                    for block in (fe.get("preconditions") or {}, (fe.get("deny") or {}).get("conditions") or {}):
-                        for cond in block.get("all", []) + block.get("any", []):
-                            if "value" in cond:
-                                cond["value"] = _ours_first(cond["value"], ours if signatures else [])
-            for iv in rule.get("verifyImages", []):
-                iv["failureAction"] = mode
-                # Audit leaves references as they are (Kyverno refuses mutateDigest in Audit);
-                # Enforce pins each pod to the digest whose signature it checked.
-                iv["mutateDigest"] = iv["verifyDigest"] = mode == "Enforce"
-                iv["imageReferences"] = list(ours)
-                if env == "rehearsal":
-                    iv["imageRegistryCredentials"] = {"allowInsecureRegistry": True}
-                    iv["attestors"] = _keyed(public_key)
-                    for att in iv.get("attestations", []):
-                        att["attestors"] = _keyed(public_key)
         out.append(p)
     return out
 
@@ -275,7 +222,7 @@ def report_text(reports: dict) -> str:
         lines.append(f"  {r['namespace']}/{r['kind']}/{r['name']}: {check} ({r['result']}): {r['message'][:220]}")
     if rows:
         lines += ["", "Fix the workload, or give its pod template policies.strata/exception (the checks) and",
-                  "policies.strata/exception-reason (why); see deploy/aws/policies/cluster-policies.yaml."]
+                  "policies.strata/exception-reason (why); see deploy/aws/policies/strata-policies.yaml."]
     return "\n".join(lines)
 
 
@@ -283,7 +230,7 @@ def main(argv: list[str]) -> int:
     if len(argv) >= 3 and argv[0] == "render":
         mode, env, rest = argv[1], argv[2], argv[3:]
         key = repository = None
-        signatures, cel_mode = True, "Audit"
+        signatures = True
         while rest:
             if rest[0] == "--no-signatures":
                 signatures, rest = False, rest[1:]
@@ -293,15 +240,13 @@ def main(argv: list[str]) -> int:
                 key = open(value).read()
             elif flag == "--repository":
                 repository = value
-            elif flag == "--cel-mode":
-                cel_mode = value
             else:
                 raise SystemExit(f"unknown option {flag}")
         repository = repository or os.environ.get("CP_SIGNER_REPOSITORY") or FILE_REPOSITORY
         policies = load_stream(sys.stdin.read())
         if not policies:
             raise SystemExit("no policy on stdin")
-        items = render(policies, mode, env, key, repository, signatures, cel_mode=cel_mode)
+        items = render(policies, mode, env, key, repository, signatures)
         print(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}, sort_keys=True))
         return 0
     if argv and argv[0] == "report":

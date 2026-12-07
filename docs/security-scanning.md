@@ -162,7 +162,7 @@ cosign verify-attestation --type slsaprovenance1 --certificate-oidc-issuer https
 ### Why the rehearsal uses a key of its own
 
 The kind rehearsal (`test.yml`, `staging-rehearsal`) pushes the image it built to a local registry
-(`kind-registry:5000`, plain HTTP). `deploy/ci/kind_publish.sh` signs it there with a cosign key
+(`kind-registry.localhost:5000`, plain HTTP). `deploy/ci/kind_publish.sh` signs it there with a cosign key
 pair made for that run in `$RUNNER_TEMP`. The pair is never stored, and nothing is sent to Fulcio
 or Rekor. The cluster's policy trusts only that run's public key. The rehearsal does not sign
 keyless for three reasons:
@@ -178,17 +178,19 @@ with `kind load`, the signature policy is left out and the other policies stay.
 
 ### The admission policies
 
-`deploy/aws/policies/cluster-policies.yaml` is the source, in Audit mode. `deploy/aws/policies.py`
-renders it for a mode and an environment. The policies apply to pods in `cp`, `cp-*`,
+`deploy/aws/policies/strata-policies.yaml` is the source, in Audit mode: Kyverno's `policies.kyverno.io`
+kinds, an ImageValidatingPolicy and one ValidatingPolicy per check (named `<policy>-<check>` below,
+e.g. `strata-pod-security-seccomp`), each a CEL expression. `deploy/aws/policies.py` renders it for a
+mode and an environment. The policies apply to pods in `cp`, `cp-*`,
 `cnpg-system` and `external-secrets` (the operator whose IAM role reads `cp-secrets`). In
 `kube-system` they apply only to pods labelled `policies.strata/managed: "true"` (our own
 installers), and only in the background scan: Kyverno's webhooks never see `kube-system`, but the
 policies' `matchConditions` name it, as Kyverno applies them to the scan too. They check by rule,
 not against a list of today's pods:
 
-| Policy / rule | Requires | Exception? |
+| Policy / check | Requires | Exception? |
 |---|---|---|
-| `strata-verify-images` / `verify-control-plane-image` | An image from our registries (staging's ECR `cp-*/…` under every ECR hostname: `dkr.ecr`, `dkr.ecr-fips`, `dkr-ecr.….on.aws`, `dkr-ecr-fips.….on.aws`; the rehearsal's `kind-registry:5000`) carries a signature and SLSA provenance from the staging workflow on main (rehearsal: the run's key). In Enforce, the pod is pinned to the verified digest. Pods only, so a Deployment's template keeps its tag. | no |
+| `strata-verify-images` / `verify-control-plane-image` | An image from our registries (staging's ECR `cp-*/…` under every ECR hostname: `dkr.ecr`, `dkr.ecr-fips`, `dkr-ecr.….on.aws`, `dkr-ecr-fips.….on.aws`; the rehearsal's `kind-registry.localhost:5000`) carries a signature and SLSA provenance from the staging workflow on main (rehearsal: the run's key). In Enforce, the pod is pinned to the verified digest. Pods only, so a Deployment's template keeps its tag. | no |
 | `strata-image-references` / `allowed-registries` | Every image is ours (this environment's registry) or from a repository `deploy/` pins: `ghcr.io/cloudnative-pg/{postgresql,cloudnative-pg,pgbouncer}`, `ghcr.io/external-secrets/external-secrets`, `axllent/mailpit`, `boky/postfix`, `valkey/valkey`, `oliver006/redis_exporter`, `curlimages/curl`, `hashicorp/vault`, `prom/prometheus`, `prom/alertmanager`, `registry.k8s.io/kube-state-metrics/kube-state-metrics`, written as `deploy/` writes them (Docker Hub without `docker.io/`). A new one is added to the list, in review. | no |
 | `strata-image-references` / `require-digest` | Every other image is `name:tag@sha256:…` | no |
 | `strata-image-references` / `disallow-latest` | No `:latest`, and no image without a tag | no |
@@ -201,7 +203,7 @@ not against a list of today's pods:
 | `strata-poolers` / `pooler-pod-template` | A CloudNativePG Pooler in `cp` has deploy's pod template: one container `pgbouncer` on the PgBouncer image `pg_endpoint.py` pins (the policy is rendered with it), resources and securityContext only, `bootstrap-controller` without an image, no other pod field, the one label, no `policies.strata/*` annotation | no |
 | `strata-poolers` / `controller-changes-pg-hba-only` | A service account in `cp` (the controller may patch the Poolers) changes nothing but `spec.pgbouncer.pg_hba`; the deploy role may change the rest | no |
 
-Every pod-security rule looks at ephemeral containers too: `kubectl debug` in our namespaces needs
+Every pod-security check looks at ephemeral containers too: `kubectl debug` in our namespaces needs
 an allowed image by digest and a restricted security context (a custom profile with
 `readOnlyRootFilesystem: true`), like any other container.
 

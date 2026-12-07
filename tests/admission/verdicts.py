@@ -1,16 +1,15 @@
-"""Do the policies.kyverno.io policies judge exactly as the ClusterPolicies do? (tests/admission/cases.yaml)
+"""Do the admission policies refuse exactly what tests/admission/cases.yaml says?
 
-    python3 tests/admission/parity.py [--kyverno <the kyverno CLI>] [--keep <dir>]
+    python3 tests/admission/verdicts.py [--kyverno <the kyverno CLI>] [--keep <dir>]
 
-Renders deploy/aws/policies/cluster-policies.yaml (the kyverno.io ClusterPolicies) and
-strata-policies.yaml (their policies.kyverno.io equivalents) for staging, writes the sample objects of
-cases.yaml, runs `kyverno apply` with each set over them, and compares every check's verdict on every
-object with the table. Exits 1 on any difference, printing each; 0 when both agree with the table.
+Renders deploy/aws/policies/strata-policies.yaml for staging (Enforce), writes the sample objects of
+cases.yaml, runs `kyverno apply` over them, and compares every check's verdict on every object with the
+table. Exits 1 on any difference, printing each; 0 when the policies agree with the table.
 
-The signature policies are left out (they need a registry and a signer: the kind rehearsal checks
-them), so is controller-changes-pg-hba-only (an UPDATE by a service account; see cases.yaml).
+The signature policy is left out (it needs a registry and a signer: the kind rehearsal checks it), so
+is controller-changes-pg-hba-only (an UPDATE by a service account; see cases.yaml).
 --kyverno defaults to $KYVERNO, else `kyverno` on the PATH. CI runs it with the pinned kyverno-cli image
-(.github/workflows/test.yml, "admission policy parity").
+(.github/workflows/test.yml, "admission policy verdicts").
 """
 from __future__ import annotations
 
@@ -29,7 +28,6 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-LEGACY = ROOT / "deploy/aws/policies/cluster-policies.yaml"
 CEL = ROOT / "deploy/aws/policies/strata-policies.yaml"
 # Not compared (see the docstring): the signature checks, and the one that needs an UPDATE's old object.
 LEFT_OUT = {"verify-control-plane-image", "controller-changes-pg-hba-only"}
@@ -92,25 +90,12 @@ def objects(cases_doc: dict) -> list[dict]:
     return out
 
 
-def rendered(pol) -> tuple[list[dict], list[dict]]:
-    """(the ClusterPolicies, the policies.kyverno.io policies) for staging, signature policies left out."""
-    src = [d for path in (LEGACY, CEL) for d in yaml.safe_load_all(path.read_text()) if d]
-    items = pol.render(src, "Audit", "staging", pgbouncer=PGBOUNCER, cel_mode="Audit")
-    legacy, cel = [], []
-    for p in items:
-        if p["kind"] == "ImageValidatingPolicy":
-            continue
-        if p["kind"] == "ClusterPolicy":
-            p["spec"]["rules"] = [r for r in p["spec"]["rules"] if r["name"] not in LEFT_OUT]
-            # The CLI can't evaluate a ClusterPolicy's webhook matchConditions (it asks a cluster for
-            # its version, and crashes without one). They repeat the rules' match namespaces, which it
-            # does evaluate (tests/test_admission_policies.py checks the two agree).
-            p["spec"].get("webhookConfiguration", {}).pop("matchConditions", None)
-            if p["spec"]["rules"]:
-                legacy.append(p)
-        elif p["metadata"]["annotations"]["policies.strata/check"] not in LEFT_OUT:
-            cel.append(p)
-    return legacy, cel
+def rendered(pol) -> list[dict]:
+    """The policies for staging in Enforce, the signature policy and LEFT_OUT left out."""
+    src = [d for d in yaml.safe_load_all(CEL.read_text()) if d]
+    items = pol.render(src, "Enforce", "staging", pgbouncer=PGBOUNCER)
+    return [p for p in items if p["kind"] != "ImageValidatingPolicy"
+            and p["metadata"]["annotations"]["policies.strata/check"] not in LEFT_OUT]
 
 
 def check_of(policy: dict) -> dict[str, str]:
@@ -137,32 +122,31 @@ def run(kyverno: str, policies: list[dict], objs_file: Path, work: Path, label: 
     return results
 
 
-def verdicts(results: list[dict], checks: dict[str, str] | None) -> tuple[dict[str, set[str]], list[str]]:
+def verdicts(results: list[dict], checks: dict[str, str]) -> tuple[dict[str, set[str]], list[str]]:
     """{object name: the checks it fails}, and anything that errored (a broken expression)."""
     fails: dict[str, set[str]] = {}
     errors = []
     for res in results:
-        check = res.get("rule") if checks is None else checks.get(res.get("policy"), "?" + str(res.get("policy")))
+        check = checks.get(res.get("policy"), "?" + str(res.get("policy")))
         for obj in res.get("resources") or [{}]:
             name = obj.get("name", "?")
             if res.get("result") == "fail":
                 fails.setdefault(name, set()).add(check)
             elif res.get("result") == "error":
-                errors.append(f"{name}: {res.get('policy')}/{res.get('rule')}: {res.get('message')}")
+                errors.append(f"{name}: {res.get('policy')}: {res.get('message')}")
     return fails, errors
 
 
-def compare(cases: list[dict], legacy: dict[str, set[str]], cel: dict[str, set[str]]) -> list[str]:
+def compare(cases: list[dict], got: dict[str, set[str]]) -> list[str]:
     problems = []
     for case in cases:
         want = set(case["fails"]) - LEFT_OUT
-        for label, got in (("ClusterPolicies", legacy), ("policies.kyverno.io", cel)):
-            g = got.get(case["name"], set())
-            if g != want:
-                extra, missing = sorted(g - want), sorted(want - g)
-                problems.append(f"{case['name']}: the {label} "
-                                + "; ".join(x for x in (f"also fail {extra}" if extra else "",
-                                                        f"don't fail {missing}" if missing else "") if x))
+        g = got.get(case["name"], set())
+        if g != want:
+            extra, missing = sorted(g - want), sorted(want - g)
+            problems.append(f"{case['name']}: "
+                            + "; ".join(x for x in (f"also fails {extra}" if extra else "",
+                                                    f"doesn't fail {missing}" if missing else "") if x))
     return problems
 
 
@@ -182,27 +166,21 @@ def main(argv: list[str]) -> int:
     if len(names) != len(set(names)):
         raise SystemExit("cases.yaml: two cases with one name")
     pol = _load_policies_module()
-    legacy_p, cel_p = rendered(pol)
-    work = Path(args.keep or tempfile.mkdtemp(prefix="admission-parity-"))
+    policies = rendered(pol)
+    work = Path(args.keep or tempfile.mkdtemp(prefix="admission-verdicts-"))
     work.mkdir(parents=True, exist_ok=True)
     objs_file = work / "objects.yaml"
     objs_file.write_text(yaml.safe_dump_all(objects(doc), sort_keys=False))
-    legacy, errs_l = verdicts(run(args.kyverno, legacy_p, objs_file, work, "legacy"), None)
-    cel, errs_c = verdicts(run(args.kyverno, cel_p, objs_file, work, "cel"), check_of(cel_p))
-    all_checks = set(check_of(cel_p).values())
-    problems = ([f"error: {e}" for e in errs_l + errs_c] + coverage(doc["cases"], all_checks)
-                + compare(doc["cases"], legacy, cel))
-    legacy_checks = {r["name"] for p in legacy_p for r in p["spec"]["rules"]}
-    if legacy_checks != all_checks:
-        problems.append(f"the two files' checks differ: only ClusterPolicy rules {sorted(legacy_checks - all_checks)}, "
-                        f"only policies.kyverno.io {sorted(all_checks - legacy_checks)}")
-    print(f"admission parity: {len(doc['cases'])} cases, {len(all_checks)} checks, "
-          f"{len(legacy_p)} ClusterPolicies, {len(cel_p)} policies.kyverno.io policies (work: {work})")
+    checks = check_of(policies)
+    got, errors = verdicts(run(args.kyverno, policies, objs_file, work, "policies"), checks)
+    problems = ([f"error: {e}" for e in errors] + coverage(doc["cases"], set(checks.values()))
+                + compare(doc["cases"], got))
+    print(f"admission verdicts: {len(doc['cases'])} cases, {len(policies)} policies (work: {work})")
     for p in problems:
         print("  DIFFERENT: " + p)
     if problems:
         return 1
-    print("  both agree with the table on every case")
+    print("  every case as the table says")
     return 0
 
 

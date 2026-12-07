@@ -2755,7 +2755,7 @@ deploy() {
   # operator and its CRDs, before any Cluster or Pooler spec is applied.
   policies "$mode"
   operator
-  # Poolers an earlier deploy made name the PgBouncer image the policies pinned then; strata-poolers
+  # Poolers an earlier deploy made name the PgBouncer image the policies pinned then; strata-poolers-pod-template
   # now names this one's, so (in Enforce) the controller's pg_hba patches are refused until the
   # Poolers are re-applied. Re-applied here, at once, rather than after the engine's rolling update
   # (pg_endpoint below applies them again, unchanged).
@@ -3549,7 +3549,7 @@ capacity_cmd() {  # capacity <start|status|report|stop> [loadtest.capacity optio
 # Kyverno admits a pod in cp, cp-*, cnpg-system or external-secrets only if the images we build are
 # signed by our workflow (with SLSA provenance), every other image comes from a repository deploy/
 # pins and is pinned by digest, and it runs unprivileged with CPU and memory requests; and a PgBouncer
-# Pooler only with the pod template pg_endpoint.py writes (policies/cluster-policies.yaml says exactly
+# Pooler only with the pod template pg_endpoint.py writes (policies/strata-policies.yaml says exactly
 # what, and how a pod takes an exception). Staging runs them in Audit (reported, never refused)
 # unless CP_POLICY_MODE=Enforce; the CI rehearsal in Enforce. README, "Admission policies":
 # switching, reports, rolling back.
@@ -3580,7 +3580,7 @@ policy_mode() {  # policy_mode <slot>: Audit, Enforce or off (CP_POLICY_MODE; el
 
 kyverno_role() { cfg "(c['regions']['$1'].get('kyverno_role') or '')" 2>/dev/null || true; }
 
-policies() {  # policies <slot>: Kyverno and the ClusterPolicies, in the current cluster
+policies() {  # policies <slot>: Kyverno and the admission policies, in the current cluster
   local slot=$1 mode env=staging chart rendered keep p extra=()
   mode="$(policy_mode "$slot")"
   if [ "$mode" = off ]; then
@@ -3620,15 +3620,14 @@ policies() {  # policies <slot>: Kyverno and the ClusterPolicies, in the current
       log "the rehearsal's image isn't signed (no CP_REHEARSAL_COSIGN_PUB): the signature policy is left out"
     fi
   fi
-  # kubectl reads the YAML (no PyYAML needed); policies.py sets the mode and the environment.
-  # Both files: the ClusterPolicies, and their policies.kyverno.io/v1 equivalents (strata-policies.yaml),
-  # which run in Audit beside them until the migration's stage 2 (policies.py --cel-mode; README,
-  # "Admission policies"). The chart installs the policies.kyverno.io CRDs kubectl needs for them.
-  rendered="$(kubectl create --dry-run=client -o json -f "$HERE/policies/cluster-policies.yaml" \
-      -f "$HERE/policies/strata-policies.yaml" \
+  # kubectl reads the YAML (no PyYAML needed); policies.py sets the mode and the environment. The
+  # policies are Kyverno's policies.kyverno.io/v1 kinds (ValidatingPolicy, ImageValidatingPolicy),
+  # whose CRDs the chart installs; the kyverno.io ClusterPolicies they replaced are removed below.
+  rendered="$(kubectl create --dry-run=client -o json -f "$HERE/policies/strata-policies.yaml" \
     | python3 "$HERE/policies.py" render "$mode" "$env" "${extra[@]}")" || die "couldn't render the admission policies"
   printf '%s\n' "$rendered" | kubectl apply -f -
-  # A policy deploy.sh no longer renders (the signature policy, in a rehearsal without a key) goes.
+  # A policy deploy.sh no longer renders goes: the signature policy in a rehearsal without a key, and
+  # the kyverno.io ClusterPolicies the policies.kyverno.io ones replaced (README, "Admission policies").
   keep="$(printf '%s\n' "$rendered" | python3 -c 'import json,sys; print(" ".join(i["kind"] + "/" + i["metadata"]["name"] for i in json.load(sys.stdin)["items"]))')"
   local kind res
   for kind in ClusterPolicy:clusterpolicies.kyverno.io ValidatingPolicy:validatingpolicies.policies.kyverno.io \
@@ -3638,27 +3637,28 @@ policies() {  # policies <slot>: Kyverno and the ClusterPolicies, in the current
       case " $keep " in *" $kind/$p "*) ;; *) kubectl delete "$res" "$p" ;; esac
     done
   done
-  # Ready: Kyverno has registered the policies' webhooks (in Enforce, nothing slips in before).
-  kubectl wait --for=condition=Ready clusterpolicy -l app.kubernetes.io/managed-by=deploy.sh --timeout=3m
-  # The policies.kyverno.io ones only report (stage 1 of the migration): one not ready is a warning,
-  # not a stop, since it refuses nothing. Kyverno checks a policy's readiness (its reports
-  # controller's permissions among it) only when the policy changes, so each carries the chart
-  # version and its values' hash: a new chart or new RBAC in the values has every one re-checked.
+  # Ready: Kyverno has registered the policies' webhooks, and may read what they scan. In Enforce
+  # nothing slips in before, so a policy not ready stops the deploy; in Audit, which refuses nothing,
+  # it's a warning. Kyverno checks a policy's readiness (its reports controller's permissions among
+  # it) only when the policy changes, so each carries the chart version and its values' hash: a new
+  # chart or new RBAC in the values has every one re-checked.
   local kyverno_stamp
   kyverno_stamp="$KYVERNO_CHART_VERSION-$(sha256sum "$HERE/policies/kyverno-values.yaml" | cut -c1-12)"
   for res in validatingpolicies.policies.kyverno.io imagevalidatingpolicies.policies.kyverno.io; do
     [ -n "$(kubectl get "$res" -l app.kubernetes.io/managed-by=deploy.sh -o name 2>/dev/null)" ] || continue
     kubectl annotate "$res" -l app.kubernetes.io/managed-by=deploy.sh --overwrite \
       "policies.strata/kyverno=$kyverno_stamp" >/dev/null || log "WARNING: couldn't stamp the $res"
-    kubectl wait --for=jsonpath='{.status.conditionStatus.ready}'=true "$res" \
-        -l app.kubernetes.io/managed-by=deploy.sh --timeout=3m >/dev/null \
-      || log "WARNING: not every $res is ready (kubectl get $res): they only report, so the deploy goes on"
+    if ! kubectl wait --for=jsonpath='{.status.conditionStatus.ready}'=true "$res" \
+        -l app.kubernetes.io/managed-by=deploy.sh --timeout=3m >/dev/null; then
+      [ "$mode" = Enforce ] && die "not every $res is ready (kubectl get $res; kubectl get $res <name> -o jsonpath='{.status}')"
+      log "WARNING: not every $res is ready (kubectl get $res): in Audit they refuse nothing, so the deploy goes on"
+    fi
   done
 }
 
 policies_report() {  # in the current cluster: the failures the PolicyReports hold (POLICY_STRICT: exit 1 if any)
   local json mode
-  mode="$(kubectl get clusterpolicy strata-pod-security -o jsonpath='{.metadata.annotations.policies\.strata/mode}' 2>/dev/null || true)"
+  mode="$(kubectl get validatingpolicies.policies.kyverno.io strata-pod-security-run-as-non-root -o jsonpath='{.metadata.annotations.policies\.strata/mode}' 2>/dev/null || true)"
   log "admission policies in $(kubectl config current-context): ${mode:-not installed (deploy.sh policies install)}"
   json="$(kubectl get policyreports.wgpolicyk8s.io -A -o json 2>/dev/null)" \
     || json="$(kubectl get reports.openreports.io -A -o json 2>/dev/null)" \
@@ -3681,7 +3681,7 @@ policy_try() {  # policy_try <admit|the policy that must refuse it> <what> <imag
 policies_selftest() {  # in the current cluster, in Enforce: the policies admit and refuse what they should (server-side dry runs)
   local mode ours bad=0
   local why='{"policies.strata/exception":"run-as-non-root","policies.strata/exception-reason":"the self-test: an exception with its reason"}'
-  mode="$(kubectl get clusterpolicy strata-pod-security -o jsonpath='{.metadata.annotations.policies\.strata/mode}' 2>/dev/null || true)"
+  mode="$(kubectl get validatingpolicies.policies.kyverno.io strata-pod-security-run-as-non-root -o jsonpath='{.metadata.annotations.policies\.strata/mode}' 2>/dev/null || true)"
   if [ "$mode" != Enforce ]; then
     log "admission self-test: skipped, the policies are in ${mode:-no mode} (it checks Enforce)"
     return 0

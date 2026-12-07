@@ -606,14 +606,14 @@ jobs:
             deploy/aws/netpol_check.py deploy/aws/k8s/netpol_probe.py deploy/aws/efs_imds.py deploy/aws/node_swap.py deploy/aws/phase2_plan.py
           bash -n deploy/aws/shutdown.sh deploy/ci/sign_image.sh deploy/ci/kind_publish.sh
           python3 -c "import json; json.load(open('renovate.json'))"
-      - name: "Admission policies: the policies.kyverno.io ones judge as the ClusterPolicies do"
+      - name: "Admission policies: they refuse what tests/admission/cases.yaml says"
         run: |
-          # tests/admission/parity.py: both policy files through `kyverno apply` over the sample objects
-          # of tests/admission/cases.yaml. The CLI is the kyverno-cli image the chart values pin, by
+          # tests/admission/verdicts.py: the policies through `kyverno apply` over the sample objects of
+          # tests/admission/cases.yaml. The CLI is the kyverno-cli image the chart values pin, by
           # digest, run without a network (nothing it judges needs one).
           tag="$(sed -n '/repository: kyverno\/kyverno-cli/{n;s/^ *tag: *//p}' deploy/aws/policies/kyverno-values.yaml)"
           case "$tag" in v*@sha256:*) ;; *) echo "no pinned kyverno-cli in kyverno-values.yaml"; exit 1 ;; esac
-          work="$RUNNER_TEMP/admission-parity"
+          work="$RUNNER_TEMP/admission-verdicts"
           mkdir -p "$work"
           cat > "$RUNNER_TEMP/kyverno" <<EOF
           #!/bin/sh
@@ -622,7 +622,7 @@ jobs:
           EOF
           chmod +x "$RUNNER_TEMP/kyverno"
           "$RUNNER_TEMP/kyverno" version
-          python3 tests/admission/parity.py --kyverno "$RUNNER_TEMP/kyverno" --keep "$work"
+          python3 tests/admission/verdicts.py --kyverno "$RUNNER_TEMP/kyverno" --keep "$work"
       - name: Staging's flows against every NetworkPolicy (the VPC CNI's enforcement)
         run: |
           # Here helm is certain (setup-helm above): the chart's policies are rendered, never skipped.
@@ -674,11 +674,11 @@ jobs:
           cluster_name: cp
           config: deploy/ci/kind.yaml
           wait: 180s
-          # ---- admission policies: the nodes pull from a local registry (kind-registry:5000, plain
+          # ---- admission policies: the nodes pull from a local registry (kind-registry.localhost:5000, plain
           # HTTP), where the image is pushed and signed as staging's is in ECR.
           registry: true
           registry_image: registry:3.1.2@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
-          registry_name: kind-registry
+          registry_name: kind-registry.localhost
           registry_port: 5000
       # ---- admission policies: sign the image (deploy/ci/sign_image.sh) ---------------------------
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
@@ -751,12 +751,17 @@ jobs:
       - name: Availability report
         run: bash deploy/aws/deploy.sh report rehearsal | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Admission policies (nothing that ran is in violation)
-        run: bash deploy/aws/deploy.sh policies report rehearsal --strict | tee -a "$GITHUB_STEP_SUMMARY"
+        # pipefail: without it tee's success hid --strict's exit 1 (15 violations passed unseen).
+        run: |
+          set -o pipefail
+          bash deploy/aws/deploy.sh policies report rehearsal --strict | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Diagnostics
         if: failure()
         run: |
           kubectl get pods -A -o wide || true
-          kubectl get clusterpolicy -o wide || true
+          kubectl get validatingpolicies.policies.kyverno.io,imagevalidatingpolicies.policies.kyverno.io -o wide || true
+          # A pod an admission policy refused never exists: its controller's FailedCreate says why.
+          kubectl get events -A --field-selector reason=FailedCreate -o custom-columns=NS:.metadata.namespace,OBJECT:.involvedObject.name,MESSAGE:.message | tail -20 || true
           bash deploy/aws/deploy.sh policies report rehearsal || true
           kubectl logs -n kyverno -l app.kubernetes.io/component=admission-controller --tail=60 --prefix || true
           kubectl get cluster,backup -n cp -o wide || true

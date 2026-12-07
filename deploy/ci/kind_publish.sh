@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Push an image to the staging rehearsal's local registry (kind-registry:5000, helm/kind-action's
+# Push an image to the staging rehearsal's local registry (kind-registry.localhost:5000, helm/kind-action's
 # `registry`) and sign it there with a key pair made for this CI run; prints its digest reference.
 #
 #   deploy/ci/kind_publish.sh <local image> <name> [--unsigned]
@@ -16,10 +16,10 @@ die() { printf 'kind_publish: %s\n' "$*" >&2; exit 1; }
 src="${1:-}"; name="${2:-}"; unsigned="${3:-}"
 [ -n "$src" ] && [[ "$name" =~ ^[a-z0-9][a-z0-9._/-]*$ ]] || die "usage: kind_publish.sh <local image> <name> [--unsigned]"
 case "$unsigned" in ""|--unsigned) ;; *) die "unknown option $unsigned" ;; esac
-registry="${KIND_REGISTRY:-kind-registry:5000}"
+registry="${KIND_REGISTRY:-kind-registry.localhost:5000}"
 # The runner reaches the same registry on its published port. Docker only speaks plain HTTP to
-# localhost (it refused kind-registry:5000, though /etc/hosts points that at 127.0.0.1), so the
-# push and the signing go through localhost; the cluster pulls the same digest as kind-registry.
+# localhost (it refused the registry's name, though /etc/hosts points that at 127.0.0.1), so the
+# push and the signing go through localhost; the cluster pulls the same digest by the registry's name.
 push_registry="${KIND_PUSH_REGISTRY:-localhost:${registry##*:}}"
 keys="${RUNNER_TEMP:?RUNNER_TEMP (a GitHub Actions runner) holds the run key}"
 

@@ -16,6 +16,12 @@ kubectl get pods -o wide
 kubectl create configmap probe --from-file=probe.py=deploy/ci/probe.py --dry-run=client -o yaml | kubectl apply -f -
 kubectl delete job probe --ignore-not-found
 kubectl apply -f deploy/ci/probe-job.yaml
+# The Job controller makes the pod a moment after the Job: wait for it to exist before waiting for it
+# to be ready (kubectl wait on a selector that matches nothing yet fails at once).
+for _ in $(seq 60); do
+  [ -n "$(kubectl get pod -l job-name=probe -o name 2>/dev/null)" ] && break
+  sleep 2
+done
 kubectl wait --for=condition=ready pod -l job-name=probe --timeout=120s
 sleep 20
 

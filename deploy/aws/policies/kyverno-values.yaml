@@ -23,7 +23,7 @@ config:
           values: [kube-system]
 
 features:
-  # Exceptions are annotations the policies read (cluster-policies.yaml), not PolicyException
+  # Exceptions are annotations the policies read (strata-policies.yaml), not PolicyException
   # objects: whoever can create one of those could exempt any pod from anything.
   policyExceptions:
     enabled: false

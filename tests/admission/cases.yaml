@@ -1,11 +1,9 @@
 # The admission policies' verdict table: sample pods (and Poolers), and the checks each one fails.
 #
-# tests/admission/parity.py renders both policy files (deploy/aws/policies/cluster-policies.yaml, the
-# kyverno.io ClusterPolicies; strata-policies.yaml, their policies.kyverno.io equivalents), runs each
-# through `kyverno apply` over these objects, and fails unless both fail exactly the checks listed here
-# for every case, and nothing else. A check is a ClusterPolicy rule's name, and a policies.kyverno.io
-# policy's policies.strata/check annotation. A ClusterPolicy rule that skips an object (an exception,
-# a namespace it leaves alone) counts as not failing, as does a policy that passes or doesn't match it.
+# tests/admission/verdicts.py renders deploy/aws/policies/strata-policies.yaml, runs `kyverno apply` over
+# these objects, and fails unless every case fails exactly the checks listed here, and nothing else. A
+# check is a policy's policies.strata/check annotation. A policy that passes an object, or doesn't match
+# it (an exception, a namespace it leaves alone), counts as not failing.
 #
 # Each case starts from `base` (a pod every check admits) and merges:
 #   namespace:  the pod's namespace (default cp)

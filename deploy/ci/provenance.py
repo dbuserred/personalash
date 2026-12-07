@@ -1,6 +1,6 @@
 """The SLSA v1 provenance predicate of an image built in this GitHub Actions run (deploy/ci/sign_image.sh
 attests it with cosign; the admission policy strata-verify-images requires it, see
-deploy/aws/policies/cluster-policies.yaml).
+deploy/aws/policies/strata-policies.yaml).
 
     python3 provenance.py > predicate.json
 
